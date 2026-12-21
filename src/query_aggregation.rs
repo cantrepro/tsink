@@ -1,20 +1,11 @@
-use crate::value::{i64_to_f64_exact, u64_to_f64_exact};
+//! Streaming reductions over a single series.
 use crate::{Aggregation, DataPoint, Result, TsinkError, Value};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NumericDomain {
-    F64,
-    I64,
-    U64,
-    Mixed,
-}
-
 fn aggregation_name(aggregation: Aggregation) -> &'static str {
     match aggregation {
         Aggregation::Sum => "sum",
         Aggregation::Min => "min",
         Aggregation::Max => "max",
-        Aggregation::Mean => "avg",
+        Aggregation::Mean => "mean",
         Aggregation::First => "first",
         Aggregation::Last => "last",
         Aggregation::Count => "count",
@@ -25,164 +16,30 @@ fn aggregation_name(aggregation: Aggregation) -> &'static str {
     }
 }
 
-fn is_nan_f64(value: &Value) -> bool {
-    matches!(value, Value::F64(v) if v.is_nan())
-}
-
-fn numeric_domain(points: &[DataPoint], aggregation: Aggregation) -> Result<Option<NumericDomain>> {
-    let mut has_f64 = false;
-    let mut has_i64 = false;
-    let mut has_u64 = false;
-
-    for point in points {
-        match &point.value {
-            Value::F64(v) => {
-                if !v.is_nan() {
-                    has_f64 = true;
-                }
+fn unsupported(op: Aggregation, value: &Value) -> TsinkError {
+    TsinkError::UnsupportedAggregation {
+        aggregation: aggregation_name(op).into(),
+        value_type: match value {
+            Value::I64(_) | Value::U64(_) => {
+                format!("{} (cannot be represented exactly as f64)", value.kind())
             }
-            Value::I64(_) => has_i64 = true,
-            Value::U64(_) => has_u64 = true,
-            _ => {
-                return Err(TsinkError::UnsupportedAggregation {
-                    aggregation: aggregation_name(aggregation).to_string(),
-                    value_type: point.value.kind().to_string(),
-                });
-            }
-        }
-    }
-
-    let count = has_f64 as u8 + has_i64 as u8 + has_u64 as u8;
-    if count == 0 {
-        Ok(None)
-    } else if count > 1 {
-        Ok(Some(NumericDomain::Mixed))
-    } else if has_f64 {
-        Ok(Some(NumericDomain::F64))
-    } else if has_i64 {
-        Ok(Some(NumericDomain::I64))
-    } else {
-        Ok(Some(NumericDomain::U64))
+            _ => value.kind().into(),
+        },
     }
 }
 
-fn numeric_values_f64(points: &[DataPoint], aggregation: Aggregation) -> Result<Vec<f64>> {
-    let mut values = Vec::with_capacity(points.len());
-    for point in points {
-        match &point.value {
-            Value::F64(v) if v.is_nan() => {}
-            Value::F64(v) => values.push(*v),
-            Value::I64(v) => {
-                let Some(value) = i64_to_f64_exact(*v) else {
-                    return Err(TsinkError::UnsupportedAggregation {
-                        aggregation: aggregation_name(aggregation).to_string(),
-                        value_type: format!(
-                            "{} (cannot be represented exactly as f64)",
-                            point.value.kind()
-                        ),
-                    });
-                };
-                values.push(value);
-            }
-            Value::U64(v) => {
-                let Some(value) = u64_to_f64_exact(*v) else {
-                    return Err(TsinkError::UnsupportedAggregation {
-                        aggregation: aggregation_name(aggregation).to_string(),
-                        value_type: format!(
-                            "{} (cannot be represented exactly as f64)",
-                            point.value.kind()
-                        ),
-                    });
-                };
-                values.push(value);
-            }
-            _ => {
-                return Err(TsinkError::UnsupportedAggregation {
-                    aggregation: aggregation_name(aggregation).to_string(),
-                    value_type: point.value.kind().to_string(),
-                });
-            }
-        }
-    }
-    Ok(values)
+fn overflow(op: Aggregation) -> TsinkError {
+    TsinkError::AggregationOverflow { aggregation: op }
 }
 
-fn integral_f64_to_i128(value: f64) -> Option<i128> {
-    if !value.is_finite() {
-        return None;
-    }
-
-    let bits = value.to_bits();
-    let sign = (bits >> 63) != 0;
-    let exponent_bits = ((bits >> 52) & 0x7ff) as i32;
-    let fraction = bits & ((1u64 << 52) - 1);
-
-    let magnitude = if exponent_bits == 0 {
-        if fraction == 0 {
-            0u128
-        } else {
-            return None;
-        }
-    } else {
-        let exponent = exponent_bits - 1023;
-        let significand = ((1u64 << 52) | fraction) as u128;
-
-        if exponent < 0 {
-            return None;
-        }
-
-        if exponent >= 52 {
-            let shift = (exponent - 52) as u32;
-            significand.checked_shl(shift)?
-        } else {
-            let shift = (52 - exponent) as u32;
-            let mask = (1u128 << shift) - 1;
-            if (significand & mask) != 0 {
-                return None;
-            }
-            significand >> shift
-        }
-    };
-
-    if sign {
-        let min_abs = (i128::MAX as u128) + 1;
-        if magnitude == min_abs {
-            Some(i128::MIN)
-        } else if magnitude <= i128::MAX as u128 {
-            Some(-(magnitude as i128))
-        } else {
-            None
-        }
-    } else if magnitude <= i128::MAX as u128 {
-        Some(magnitude as i128)
-    } else {
-        None
-    }
-}
-
+/// Cast toward zero first. All integer inputs lie strictly within the i128
+/// range, so even a saturating float conversion produces the right ordering.
+/// If the integral parts agree, check the fraction and the sign of zero.
 fn cmp_f64_with_i128(value: f64, integer: i128) -> std::cmp::Ordering {
-    if value.is_nan() {
-        return value.total_cmp(&(integer as f64));
-    }
-    if value.is_infinite() {
-        return if value.is_sign_negative() {
-            std::cmp::Ordering::Less
-        } else {
-            std::cmp::Ordering::Greater
-        };
-    }
-
-    let rounded = integer as f64;
-    let ord = value.total_cmp(&rounded);
-    if !ord.is_eq() {
-        return ord;
-    }
-
-    integral_f64_to_i128(value)
-        .map(|parsed| parsed.cmp(&integer))
-        .unwrap_or(std::cmp::Ordering::Equal)
+    (value as i128)
+        .cmp(&integer)
+        .then_with(|| value.total_cmp(&(integer as f64)))
 }
-
 fn value_cmp(lhs: &Value, rhs: &Value) -> Result<std::cmp::Ordering> {
     match (lhs, rhs) {
         (Value::F64(a), Value::F64(b)) => Ok(a.total_cmp(b)),
@@ -208,433 +65,271 @@ fn value_cmp(lhs: &Value, rhs: &Value) -> Result<std::cmp::Ordering> {
     }
 }
 
-fn min_point(points: &[DataPoint]) -> Result<Option<DataPoint>> {
-    let mut best: Option<DataPoint> = None;
-    for point in points {
-        if is_nan_f64(&point.value) {
-            continue;
-        }
-        if matches!(point.value, Value::Histogram(_)) {
-            return Err(TsinkError::UnsupportedAggregation {
-                aggregation: aggregation_name(Aggregation::Min).to_string(),
-                value_type: point.value.kind().to_string(),
-            });
-        }
+enum Total {
+    Signed(i128),
+    Unsigned(u128),
+    Float(f64),
+}
 
-        match &best {
-            Some(current) if value_cmp(&point.value, &current.value)?.is_lt() => {
-                best = Some(point.clone())
+impl Total {
+    fn add(total: &mut Option<Self>, value: Value) -> Result<()> {
+        let too_large = || overflow(Aggregation::Sum);
+        match (total.as_mut(), value) {
+            (None, Value::I64(n)) => *total = Some(Self::Signed(i128::from(n))),
+            (None, Value::U64(n)) => *total = Some(Self::Unsigned(u128::from(n))),
+            (None, Value::F64(n)) => *total = Some(Self::Float(n)),
+            (Some(Self::Signed(sum)), Value::I64(n)) => {
+                *sum = sum.checked_add(i128::from(n)).ok_or_else(too_large)?
             }
-            None => best = Some(point.clone()),
-            _ => {}
-        }
-    }
-    Ok(best)
-}
-
-fn max_point(points: &[DataPoint]) -> Result<Option<DataPoint>> {
-    let mut best: Option<DataPoint> = None;
-    for point in points {
-        if is_nan_f64(&point.value) {
-            continue;
-        }
-        if matches!(point.value, Value::Histogram(_)) {
-            return Err(TsinkError::UnsupportedAggregation {
-                aggregation: aggregation_name(Aggregation::Max).to_string(),
-                value_type: point.value.kind().to_string(),
-            });
-        }
-
-        match &best {
-            Some(current) if value_cmp(&point.value, &current.value)?.is_gt() => {
-                best = Some(point.clone())
+            (Some(Self::Unsigned(sum)), Value::U64(n)) => {
+                *sum = sum.checked_add(u128::from(n)).ok_or_else(too_large)?
             }
-            None => best = Some(point.clone()),
-            _ => {}
+            (Some(Self::Float(sum)), Value::F64(n)) => *sum += n,
+            (_, other) => return Err(unsupported(Aggregation::Sum, &other)),
         }
-    }
-    Ok(best)
-}
-
-fn sum_numeric(points: &[DataPoint]) -> Result<Option<Value>> {
-    let Some(domain) = numeric_domain(points, Aggregation::Sum)? else {
-        return Ok(None);
-    };
-
-    let value = match domain {
-        NumericDomain::F64 => {
-            let sum: f64 = points
-                .iter()
-                .filter_map(|p| match &p.value {
-                    Value::F64(v) if !v.is_nan() => Some(*v),
-                    _ => None,
-                })
-                .sum();
-            Value::F64(sum)
-        }
-        NumericDomain::I64 => {
-            let sum = points
-                .iter()
-                .filter_map(|p| match &p.value {
-                    Value::I64(v) => Some(*v as i128),
-                    _ => None,
-                })
-                .sum::<i128>()
-                .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
-            Value::I64(sum)
-        }
-        NumericDomain::U64 => {
-            let sum = points
-                .iter()
-                .filter_map(|p| match &p.value {
-                    Value::U64(v) => Some(*v as u128),
-                    _ => None,
-                })
-                .sum::<u128>()
-                .min(u64::MAX as u128) as u64;
-            Value::U64(sum)
-        }
-        NumericDomain::Mixed => {
-            let sum: f64 = numeric_values_f64(points, Aggregation::Sum)?
-                .into_iter()
-                .sum();
-            Value::F64(sum)
-        }
-    };
-
-    Ok(Some(value))
-}
-
-fn average_numeric(points: &[DataPoint]) -> Result<Option<Value>> {
-    let values = numeric_values_f64(points, Aggregation::Mean)?;
-    if values.is_empty() {
-        return Ok(None);
-    }
-    let sum: f64 = values.iter().sum();
-    Ok(Some(Value::F64(sum / values.len() as f64)))
-}
-
-fn median_numeric(points: &[DataPoint]) -> Result<Option<Value>> {
-    let mut values = numeric_values_f64(points, Aggregation::Median)?;
-    if values.is_empty() {
-        return Ok(None);
+        Ok(())
     }
 
-    values.sort_by(|a, b| a.total_cmp(b));
-    let mid = values.len() / 2;
-    let median = if values.len() % 2 == 1 {
-        values[mid]
-    } else {
-        (values[mid - 1] + values[mid]) / 2.0
-    };
-
-    Ok(Some(Value::F64(median)))
+    fn finish(self) -> Result<Value> {
+        let too_large = |_| overflow(Aggregation::Sum);
+        match self {
+            Self::Signed(sum) => i64::try_from(sum).map(Value::I64).map_err(too_large),
+            Self::Unsigned(sum) => u64::try_from(sum).map(Value::U64).map_err(too_large),
+            Self::Float(sum) => Ok(Value::F64(sum)),
+        }
+    }
 }
 
-fn range_numeric(points: &[DataPoint]) -> Result<Option<Value>> {
-    let Some(domain) = numeric_domain(points, Aggregation::Range)? else {
-        return Ok(None);
-    };
+fn spread(lo: Value, hi: Value) -> Result<Value> {
+    match (lo, hi) {
+        (Value::I64(a), Value::I64(b)) => b
+            .checked_sub(a)
+            .map(Value::I64)
+            .ok_or_else(|| overflow(Aggregation::Range)),
+        (Value::U64(a), Value::U64(b)) => b
+            .checked_sub(a)
+            .map(Value::U64)
+            .ok_or_else(|| overflow(Aggregation::Range)),
+        (Value::I64(a), Value::U64(b)) => Ok(Value::F64((i128::from(b) - i128::from(a)) as f64)),
+        (Value::U64(a), Value::I64(b)) => Ok(Value::F64((i128::from(b) - i128::from(a)) as f64)),
+        (a, b) => {
+            let number = |v: &Value| v.as_f64().ok_or_else(|| unsupported(Aggregation::Range, v));
+            Ok(Value::F64(number(&b)? - number(&a)?))
+        }
+    }
+}
 
-    let value = match domain {
-        NumericDomain::F64 => {
-            let values: Vec<f64> = points
-                .iter()
-                .filter_map(|p| match &p.value {
-                    Value::F64(v) if !v.is_nan() => Some(*v),
-                    _ => None,
-                })
-                .collect();
-            if values.is_empty() {
-                return Ok(None);
-            }
-            let min = values
-                .iter()
-                .copied()
-                .min_by(|a, b| a.total_cmp(b))
-                .unwrap();
-            let max = values
-                .iter()
-                .copied()
-                .max_by(|a, b| a.total_cmp(b))
-                .unwrap();
-            Value::F64(max - min)
-        }
-        NumericDomain::I64 => {
-            let values: Vec<i64> = points
-                .iter()
-                .filter_map(|p| match &p.value {
-                    Value::I64(v) => Some(*v),
-                    _ => None,
-                })
-                .collect();
-            if values.is_empty() {
-                return Ok(None);
-            }
-            let min = values.iter().min().copied().unwrap() as i128;
-            let max = values.iter().max().copied().unwrap() as i128;
-            Value::I64((max - min).clamp(i64::MIN as i128, i64::MAX as i128) as i64)
-        }
-        NumericDomain::U64 => {
-            let values: Vec<u64> = points
-                .iter()
-                .filter_map(|p| match &p.value {
-                    Value::U64(v) => Some(*v),
-                    _ => None,
-                })
-                .collect();
-            if values.is_empty() {
-                return Ok(None);
-            }
-            let min = values.iter().min().copied().unwrap();
-            let max = values.iter().max().copied().unwrap();
-            Value::U64(max.saturating_sub(min))
-        }
-        NumericDomain::Mixed => {
-            // Preserve integer precision when the mixed set is i64/u64 only.
-            let mut int_min: Option<i128> = None;
-            let mut int_max: Option<i128> = None;
-            let mut has_f64 = false;
+enum State {
+    Count,
+    Sum(Option<Total>),
+    Pick(Option<DataPoint>),
+    Range(Option<(Value, Value)>),
+    Moments { mean: f64, m2: f64 },
+    Median(Vec<f64>),
+}
 
-            for point in points {
-                match &point.value {
-                    Value::I64(v) => {
-                        let value = *v as i128;
-                        int_min = Some(int_min.map_or(value, |min| min.min(value)));
-                        int_max = Some(int_max.map_or(value, |max| max.max(value)));
-                    }
-                    Value::U64(v) => {
-                        let value = *v as i128;
-                        int_min = Some(int_min.map_or(value, |min| min.min(value)));
-                        int_max = Some(int_max.map_or(value, |max| max.max(value)));
-                    }
-                    Value::F64(v) if v.is_nan() => {}
-                    Value::F64(_) => {
-                        has_f64 = true;
-                        break;
-                    }
-                    _ => {
-                        return Err(TsinkError::UnsupportedAggregation {
-                            aggregation: aggregation_name(Aggregation::Range).to_string(),
-                            value_type: point.value.kind().to_string(),
-                        });
-                    }
+/// One accumulator per nonempty window. Only an exact median needs a buffer
+/// proportional to the number of samples in the window.
+struct Reducer {
+    op: Aggregation,
+    state: State,
+    last: Option<i64>,
+    count: u64,
+}
+
+impl Reducer {
+    fn new(op: Aggregation) -> Self {
+        use Aggregation::*;
+        let state = match op {
+            Count => State::Count,
+            First | Last | Min | Max => State::Pick(None),
+            Sum => State::Sum(None),
+            Range => State::Range(None),
+            Mean | Variance | StdDev => State::Moments { mean: 0.0, m2: 0.0 },
+            Median => State::Median(Vec::new()),
+        };
+        Self {
+            op,
+            state,
+            last: None,
+            count: 0,
+        }
+    }
+
+    fn push(&mut self, point: DataPoint) -> Result<()> {
+        use Aggregation::*;
+        self.last = Some(point.timestamp);
+        if !matches!(self.op, First | Last) && matches!(point.value, Value::F64(f) if f.is_nan()) {
+            return Ok(());
+        }
+        self.count = self.count.checked_add(1).ok_or_else(|| overflow(Count))?;
+        let op = self.op;
+        let number = |v: &Value| v.as_f64().ok_or_else(|| unsupported(op, v));
+        match &mut self.state {
+            State::Count => {}
+            State::Sum(sum) => Total::add(sum, point.value)?,
+            State::Pick(best) => {
+                if matches!(op, Min | Max) && matches!(point.value, Value::Histogram(_)) {
+                    return Err(unsupported(op, &point.value));
+                }
+                let replace = match (op, best.as_ref()) {
+                    (_, None) | (Last, _) => true,
+                    (Min, Some(previous)) => value_cmp(&point.value, &previous.value)?.is_lt(),
+                    (Max, Some(previous)) => value_cmp(&point.value, &previous.value)?.is_gt(),
+                    _ => false,
+                };
+                if replace {
+                    *best = Some(point);
                 }
             }
+            State::Range(bounds) => {
+                if !matches!(point.value, Value::I64(_) | Value::U64(_) | Value::F64(_)) {
+                    return Err(unsupported(op, &point.value));
+                }
+                if let Some((lo, hi)) = bounds {
+                    if value_cmp(&point.value, lo)?.is_lt() {
+                        *lo = point.value;
+                    } else if value_cmp(&point.value, hi)?.is_gt() {
+                        *hi = point.value;
+                    }
+                } else {
+                    *bounds = Some((point.value.clone(), point.value));
+                }
+            }
+            State::Median(values) => values.push(number(&point.value)?),
+            State::Moments { mean, m2 } => {
+                let x = number(&point.value)?;
+                // Welford's update avoids subtracting large squared totals.
+                // For opposite finite extremes scale before subtracting.
+                if !x.is_finite() || !mean.is_finite() {
+                    *mean += x;
+                    *m2 = f64::NAN;
+                } else {
+                    let n = self.count as f64;
+                    let delta = x - *mean;
+                    *mean += if delta.is_finite() {
+                        delta / n
+                    } else {
+                        x / n - *mean / n
+                    };
+                    *m2 += delta * (x - *mean);
+                }
+            }
+        }
+        Ok(())
+    }
 
-            if !has_f64 {
-                let (Some(min), Some(max)) = (int_min, int_max) else {
-                    return Ok(None);
+    fn finish(self, window_start: Option<i64>) -> Result<Option<DataPoint>> {
+        let Some(last) = self.last else {
+            return Ok(None);
+        };
+        if self.count == 0 && self.op != Aggregation::Count {
+            return Ok(None);
+        }
+        let value = match self.state {
+            State::Count => Value::U64(self.count),
+            State::Pick(point) => {
+                return Ok(point.map(|mut p| {
+                    p.timestamp = window_start.unwrap_or(p.timestamp);
+                    p
+                }))
+            }
+            State::Sum(Some(total)) => total.finish()?,
+            State::Range(Some((lo, hi))) => spread(lo, hi)?,
+            State::Sum(None) | State::Range(None) => return Ok(None),
+            State::Moments { mean, m2 } => Value::F64(match self.op {
+                Aggregation::Mean => mean,
+                Aggregation::StdDev => (m2 / self.count as f64).sqrt(),
+                _ => m2 / self.count as f64,
+            }),
+            State::Median(mut values) => {
+                let middle = values.len() / 2;
+                let even = values.len() % 2 == 0;
+                let (left, upper, _) = values.select_nth_unstable_by(middle, f64::total_cmp);
+                let median = if even {
+                    left.iter()
+                        .copied()
+                        .max_by(f64::total_cmp)
+                        .map_or(*upper, |lower| lower.midpoint(*upper))
+                } else {
+                    *upper
                 };
-                return Ok(Some(Value::F64((max - min) as f64)));
+                Value::F64(median)
             }
-
-            let values = numeric_values_f64(points, Aggregation::Range)?;
-            if values.is_empty() {
-                return Ok(None);
-            }
-            let min = values
-                .iter()
-                .copied()
-                .min_by(|a, b| a.total_cmp(b))
-                .unwrap();
-            let max = values
-                .iter()
-                .copied()
-                .max_by(|a, b| a.total_cmp(b))
-                .unwrap();
-            Value::F64(max - min)
-        }
-    };
-
-    Ok(Some(value))
-}
-
-fn population_variance_numeric(points: &[DataPoint]) -> Result<Option<Value>> {
-    let values = numeric_values_f64(points, Aggregation::Variance)?;
-    if values.is_empty() {
-        return Ok(None);
+        };
+        Ok(Some(DataPoint::new(window_start.unwrap_or(last), value)))
     }
-
-    let mut count = 0.0f64;
-    let mut mean = 0.0f64;
-    let mut m2 = 0.0f64;
-
-    for value in values {
-        count += 1.0;
-        let delta = value - mean;
-        mean += delta / count;
-        let delta2 = value - mean;
-        m2 += delta * delta2;
-    }
-
-    Ok(Some(Value::F64(m2 / count)))
 }
 
-pub(crate) fn aggregate_series(
-    points: &[DataPoint],
-    aggregation: Aggregation,
-) -> Result<Option<DataPoint>> {
-    let Some(last) = points.last() else {
-        return Ok(None);
-    };
-
-    let aggregated = match aggregation {
-        Aggregation::First => return Ok(points.first().cloned()),
-        Aggregation::Last => return Ok(points.last().cloned()),
-        Aggregation::Count => Some(DataPoint::new(
-            last.timestamp,
-            Value::U64(
-                points
-                    .iter()
-                    .filter(|point| !is_nan_f64(&point.value))
-                    .count() as u64,
-            ),
-        )),
-        Aggregation::Sum => sum_numeric(points)?.map(|value| DataPoint::new(last.timestamp, value)),
-        Aggregation::Mean => {
-            average_numeric(points)?.map(|value| DataPoint::new(last.timestamp, value))
-        }
-        Aggregation::Min => min_point(points)?,
-        Aggregation::Max => max_point(points)?,
-        Aggregation::Median => {
-            median_numeric(points)?.map(|value| DataPoint::new(last.timestamp, value))
-        }
-        Aggregation::Range => {
-            range_numeric(points)?.map(|value| DataPoint::new(last.timestamp, value))
-        }
-        Aggregation::Variance => {
-            population_variance_numeric(points)?.map(|value| DataPoint::new(last.timestamp, value))
-        }
-        Aggregation::StdDev => population_variance_numeric(points)?
-            .and_then(|value| match value {
-                Value::F64(v) => Some(Value::F64(v.sqrt())),
-                _ => None,
-            })
-            .map(|value| DataPoint::new(last.timestamp, value)),
-    };
-
-    Ok(aggregated)
-}
-
-fn aggregate_bucket(
-    points: &[DataPoint],
-    aggregation: Aggregation,
-    bucket_start: i64,
-) -> Result<Option<DataPoint>> {
-    if points.is_empty() {
-        return Ok(None);
-    }
-
-    let aggregated = match aggregation {
-        Aggregation::First => points
-            .first()
-            .map(|point| DataPoint::new(bucket_start, point.value.clone())),
-        Aggregation::Last => points
-            .last()
-            .map(|point| DataPoint::new(bucket_start, point.value.clone())),
-        Aggregation::Count => Some(DataPoint::new(
-            bucket_start,
-            Value::U64(
-                points
-                    .iter()
-                    .filter(|point| !is_nan_f64(&point.value))
-                    .count() as u64,
-            ),
-        )),
-        Aggregation::Sum => sum_numeric(points)?.map(|value| DataPoint::new(bucket_start, value)),
-        Aggregation::Mean => {
-            average_numeric(points)?.map(|value| DataPoint::new(bucket_start, value))
-        }
-        Aggregation::Min => {
-            min_point(points)?.map(|point| DataPoint::new(bucket_start, point.value))
-        }
-        Aggregation::Max => {
-            max_point(points)?.map(|point| DataPoint::new(bucket_start, point.value))
-        }
-        Aggregation::Median => {
-            median_numeric(points)?.map(|value| DataPoint::new(bucket_start, value))
-        }
-        Aggregation::Range => {
-            range_numeric(points)?.map(|value| DataPoint::new(bucket_start, value))
-        }
-        Aggregation::Variance => {
-            population_variance_numeric(points)?.map(|value| DataPoint::new(bucket_start, value))
-        }
-        Aggregation::StdDev => population_variance_numeric(points)?
-            .and_then(|value| match value {
-                Value::F64(v) => Some(Value::F64(v.sqrt())),
-                _ => None,
-            })
-            .map(|value| DataPoint::new(bucket_start, value)),
-    };
-
-    Ok(aggregated)
-}
-
-pub(crate) fn bucket_start_for_origin(ts: i64, origin: i64, interval: i64) -> i64 {
-    let rel = ts as i128 - origin as i128;
-    let bucket = origin as i128 + rel.div_euclid(interval as i128) * interval as i128;
-    bucket.clamp(i64::MIN as i128, i64::MAX as i128) as i64
-}
-
-pub(crate) fn downsample_points(
-    points: &[DataPoint],
-    interval: i64,
-    aggregation: Aggregation,
-    start: i64,
-    end: i64,
+/// Input is sorted and restricted to the validated query interval. Compute
+/// bucket offsets in i128 to cover windows spanning both ends of i64.
+pub(crate) fn aggregate(
+    points: impl Iterator<Item = Result<DataPoint>>,
+    op: Aggregation,
+    opts: &crate::QueryOptions,
 ) -> Result<Vec<DataPoint>> {
-    downsample_points_with_origin(points, interval, aggregation, start, start, end)
-}
-
-pub(crate) fn downsample_points_with_origin(
-    points: &[DataPoint],
-    interval: i64,
-    aggregation: Aggregation,
-    origin: i64,
-    start: i64,
-    end: i64,
-) -> Result<Vec<DataPoint>> {
-    if points.is_empty() || interval <= 0 || start >= end {
-        return Ok(Vec::new());
-    }
-
-    let mut result = Vec::new();
-    let mut idx = 0;
-
-    while idx < points.len() && points[idx].timestamp < start {
-        idx += 1;
-    }
-
-    while idx < points.len() {
-        if points[idx].timestamp >= end {
-            break;
-        }
-
-        let bucket_start = bucket_start_for_origin(points[idx].timestamp, origin, interval);
-        let bucket_end = bucket_start.saturating_add(interval);
-        let bucket_begin = idx;
-
-        while idx < points.len() {
-            let ts = points[idx].timestamp;
-            if ts >= end || ts >= bucket_end {
-                break;
+    let mut output = Vec::new();
+    let mut skip = opts.offset;
+    let mut window_start = None;
+    let mut reducer = Reducer::new(op);
+    let mut emit = |point: Option<DataPoint>| {
+        if let Some(point) = point {
+            if skip > 0 {
+                skip -= 1;
+            } else {
+                output.push(point);
             }
-            idx += 1;
         }
-
-        if let Some(dp) = aggregate_bucket(&points[bucket_begin..idx], aggregation, bucket_start)? {
-            result.push(dp);
+        Some(output.len()) == opts.limit
+    };
+    for point in points {
+        let point = point?;
+        if let Some(window) = opts.downsample {
+            let origin = i128::from(opts.start);
+            let width = i128::from(window.interval);
+            if width <= 0 {
+                return Err(TsinkError::InvalidConfiguration(
+                    "window interval must be positive".into(),
+                ));
+            }
+            let offset = (i128::from(point.timestamp) - origin).div_euclid(width);
+            let bucket = i64::try_from(origin + offset * width).map_err(|_| overflow(op))?;
+            if window_start.is_some_and(|previous| bucket != previous) {
+                if emit(reducer.finish(window_start)?) {
+                    return Ok(output);
+                }
+                reducer = Reducer::new(op);
+            }
+            window_start = Some(bucket);
         }
+        reducer.push(point)?;
     }
-
-    Ok(result)
+    emit(reducer.finish(window_start)?);
+    Ok(output)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{aggregate_bucket, aggregate_series};
+    use super::Reducer;
+    fn aggregate_bucket(
+        points: &[DataPoint],
+        op: Aggregation,
+        start: i64,
+    ) -> crate::Result<Option<DataPoint>> {
+        let mut reducer = Reducer::new(op);
+        for p in points {
+            reducer.push(p.clone())?;
+        }
+        reducer.finish(Some(start))
+    }
+    fn aggregate_series(points: &[DataPoint], op: Aggregation) -> crate::Result<Option<DataPoint>> {
+        let mut reducer = Reducer::new(op);
+        for p in points {
+            reducer.push(p.clone())?;
+        }
+        reducer.finish(None)
+    }
+
     use crate::{Aggregation, DataPoint, TsinkError, Value};
 
     #[test]

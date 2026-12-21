@@ -182,20 +182,3 @@ impl ChunkStorage {
         Ok(page)
     }
 }
-
-pub(super) fn apply_offset_limit_in_place(
-    points: &mut Vec<DataPoint>,
-    offset: u64,
-    limit: Option<usize>,
-) {
-    let offset = usize::try_from(offset).unwrap_or(usize::MAX);
-    if offset > 0 && offset < points.len() {
-        points.drain(0..offset);
-    } else if offset >= points.len() {
-        points.clear();
-    }
-
-    if let Some(limit) = limit {
-        points.truncate(limit);
-    }
-}

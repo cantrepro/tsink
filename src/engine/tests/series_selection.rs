@@ -4107,6 +4107,19 @@ fn select_with_options_pagination_stops_before_decoding_full_persisted_history()
         assert_eq!(persisted_decodes.load(Ordering::SeqCst), 1);
     }
 
+    persisted_decodes.store(0, Ordering::SeqCst);
+    let first_window = storage
+        .select_with_options(
+            "cpu",
+            QueryOptions::new(0, 1000)
+                .with_labels(vec![Label::new("host", "paged")])
+                .with_downsample(4, crate::Aggregation::Sum)
+                .with_pagination(0, Some(1)),
+        )
+        .unwrap();
+    assert_eq!(first_window, [DataPoint::new(0, 6.0)]);
+    assert!(persisted_decodes.load(Ordering::SeqCst) <= 5);
+
     storage.clear_query_persisted_chunk_decode_hook();
     let _ = storage.close();
 }

@@ -4,9 +4,7 @@ use crate::engine::series::{SeriesId, SeriesRegistry};
 use crate::storage::{QueryRowsPage, QueryRowsScanOptions};
 use crate::{MetricSeries, Result};
 
-use super::query_read::{
-    apply_offset_limit_in_place, PersistedReads, RawSeriesPagination, RawSeriesScanPage,
-};
+use super::query_read::{PersistedReads, RawSeriesPagination, RawSeriesScanPage};
 #[cfg(test)]
 use super::IngestCommitHook;
 use super::{

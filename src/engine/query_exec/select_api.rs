@@ -2,10 +2,9 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use super::{
-    apply_offset_limit_in_place, elapsed_nanos_u64, saturating_u64_from_usize, ChunkStorage,
-    PersistedReads, RawSeriesPagination,
+    elapsed_nanos_u64, saturating_u64_from_usize, ChunkStorage, PersistedReads, RawSeriesPagination,
 };
-use crate::query_aggregation::{aggregate_series, downsample_points};
+use crate::query_aggregation::aggregate;
 use crate::validation::{validate_labels, validate_metric};
 use crate::{DataPoint, Label, MetricSeries, QueryOptions, Result, SeriesPoints, TsinkError};
 
@@ -152,45 +151,24 @@ impl ChunkStorage {
                 self.record_persisted_reads(page.stats);
                 return Ok(page.points);
             };
-            if opts.downsample.is_none()
-                && matches!(
-                    aggregation,
-                    crate::Aggregation::First | crate::Aggregation::Last
-                )
-            {
-                if opts.offset != 0 {
-                    return Ok(Vec::new());
-                }
-                let Some(mut cursor) =
-                    self.cursor_for_metric(metric, &opts.labels, opts.start, opts.end)?
-                else {
-                    return Ok(Vec::new());
-                };
-                let point = if aggregation == crate::Aggregation::First {
-                    cursor.next_visible()?
-                } else {
-                    cursor.latest()?
-                };
-                self.record_persisted_reads(cursor.reads());
-                return Ok(point.into_iter().collect());
+            if opts.downsample.is_none() && opts.offset != 0 {
+                return Ok(Vec::new());
             }
-            let mut points = Vec::new();
-            let stats =
-                self.select_into_impl(metric, &opts.labels, opts.start, opts.end, &mut points)?;
-            self.record_persisted_reads(stats);
-            let mut processed = if let Some(window) = opts.downsample {
-                downsample_points(&points, window.interval, aggregation, opts.start, opts.end)?
-            } else {
-                aggregate_series(&points, aggregation)?
-                    .into_iter()
-                    .collect()
+            let Some(mut cursor) =
+                self.cursor_for_metric(metric, &opts.labels, opts.start, opts.end)?
+            else {
+                return Ok(Vec::new());
             };
-            apply_offset_limit_in_place(
-                &mut processed,
-                saturating_u64_from_usize(opts.offset),
-                opts.limit,
-            );
-
+            let processed = match (opts.downsample, aggregation) {
+                (None, crate::Aggregation::First) => cursor.next_visible()?.into_iter().collect(),
+                (None, crate::Aggregation::Last) => cursor.latest()?.into_iter().collect(),
+                _ => aggregate(
+                    std::iter::from_fn(|| cursor.next_visible().transpose()),
+                    aggregation,
+                    &opts,
+                )?,
+            };
+            self.record_persisted_reads(cursor.reads());
             Ok(processed)
         })();
 

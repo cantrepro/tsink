@@ -93,6 +93,10 @@ pub enum TsinkError {
         newest_active_partition_id: i64,
     },
 
+    /// An integer reduction cannot be expressed in the result type.
+    #[error("Integer overflow computing {aggregation:?}")]
+    AggregationOverflow { aggregation: crate::Aggregation },
+
     #[error("Unsupported aggregation '{aggregation}' for value type '{value_type}'")]
     UnsupportedAggregation {
         aggregation: String,
