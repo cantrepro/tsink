@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use super::super::super::{
-    Result, SamplesBatchFrame, SeriesId, SeriesValueFamily, TsinkError, Value, ValueLane,
+    Result, SamplesBatchFrame, SeriesId, SeriesValueFamily, TsinkError, ValueLane,
     WriteApplyContext, WriteSeriesValidationContext,
 };
 use super::super::lane_name;
@@ -16,17 +16,6 @@ pub(super) struct WriteApplier<'a> {
 impl<'a> WriteApplier<'a> {
     pub(super) fn new(engine: WriteApplyContext<'a>) -> Self {
         Self { engine }
-    }
-
-    pub(super) fn append_point_to_series(
-        &self,
-        series_id: SeriesId,
-        lane: ValueLane,
-        ts: i64,
-        value: Value,
-    ) -> Result<()> {
-        self.engine
-            .append_legacy_point_to_series(series_id, lane, ts, value)
     }
 
     pub(super) fn rollback_prepared_write(&self, prepared: PreparedWrite) {

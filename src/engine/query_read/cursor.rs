@@ -128,9 +128,10 @@ impl SeriesCursor {
             // Only out-of-order active heads require materialization.
             merge.add(
                 active_points
-                    .iter_points_in_partition_order()
+                    .into_points_in_partition_order()
+                    .into_iter()
                     .filter(|p| sources.visible(p.ts))
-                    .map(|p| DataPoint::new(p.ts, p.value.clone()))
+                    .map(|p| DataPoint::new(p.ts, p.value))
                     .collect(),
             );
             ActiveSeriesSnapshot::default().into_cursor()

@@ -60,7 +60,6 @@ pub struct CompactionRunStats {
     pub output_points: usize,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Default)]
 pub(super) struct CompactionOutcome {
     pub(super) stats: CompactionRunStats,

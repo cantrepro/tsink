@@ -208,7 +208,6 @@ impl ChunkBuilderSnapshotBlock {
         self.as_slice().get(idx)
     }
 
-    #[cfg(test)]
     fn into_points(self) -> Vec<ChunkPoint> {
         match self {
             Self::Shared(points) => match Arc::try_unwrap(points) {
@@ -224,7 +223,6 @@ impl ChunkBuilderSnapshotBlock {
 pub(crate) struct ChunkBuilderSnapshot {
     point_blocks: Vec<ChunkBuilderSnapshotBlock>,
     #[cfg(test)]
-    #[allow(dead_code)]
     point_count: usize,
 }
 
@@ -255,7 +253,6 @@ impl ChunkBuilderSnapshot {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) fn len(&self) -> usize {
         self.point_count
     }
@@ -274,8 +271,6 @@ impl ChunkBuilderSnapshot {
         }
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) fn into_points(self) -> Vec<ChunkPoint> {
         let point_count = self
             .point_blocks

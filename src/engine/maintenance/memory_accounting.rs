@@ -179,16 +179,6 @@ impl ChunkStorage {
         }
     }
 
-    #[allow(dead_code)]
-    pub(in super::super) fn account_memory_delta_bytes(
-        &self,
-        shard_idx: usize,
-        before: usize,
-        after: usize,
-    ) {
-        self.account_memory_delta(shard_idx, MemoryDeltaBytes::between(before, after));
-    }
-
     pub(in super::super) fn refresh_memory_usage(&self) -> usize {
         self.memory_accounting_context().refresh_memory_usage()
     }

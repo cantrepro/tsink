@@ -1,11 +1,6 @@
 use super::*;
 
 impl ChunkStorage {
-    #[allow(dead_code)]
-    pub(in super::super) fn invoke_query_persisted_chunk_decode_hook(&self) {
-        super::invoke_commit_hook(&self.persist_test_hooks.query_persisted_chunk_decode_hook);
-    }
-
     pub(in super::super) fn set_metadata_live_series_snapshot_hook<F>(&self, hook: F)
     where
         F: Fn() + Send + Sync + 'static,
@@ -236,15 +231,6 @@ impl ChunkStorage {
             &self
                 .persist_test_hooks
                 .metadata_time_range_segment_prune_hook,
-        );
-    }
-
-    #[allow(dead_code)]
-    pub(in super::super) fn invoke_metadata_time_range_segment_spill_hook(&self) {
-        super::invoke_commit_hook(
-            &self
-                .persist_test_hooks
-                .metadata_time_range_segment_spill_hook,
         );
     }
 

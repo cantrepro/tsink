@@ -10,8 +10,14 @@ publication decision to the maintainer.
   Removed remote storage, distributed metadata and persistent rollups. The
   retained suite passed 436 unit and 86 integration tests. All-target Clippy
   passed with warnings denied.
-- [ ] B. Expose the synchronous database API, simplify ownership and
+- [x] B. Expose the synchronous database API, simplify ownership and
   configuration, settle data semantics, guard incompatible directories.
+  The retained suite passed 482 unit tests and 53 other tests. All-target
+  Clippy passed with warnings denied. Ordering, duplicate and aggregation
+  cases cover active, persisted and overlapping sources. The public API
+  uses owned database handles, range queries and streaming iterators.
+  Historical fixtures cover the final 0.10.2 layout with and without
+  pending WAL records. Publication and recovery still require phase C.
 - [ ] C. Harden WAL, segments, compaction, retention, snapshots and shutdown.
   Exercise failures, reference histories, concurrency, fuzz and soak tests.
 - [ ] D. Measure ingestion, reads, maintenance and codecs. Compare like

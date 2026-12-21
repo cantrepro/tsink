@@ -46,6 +46,7 @@ impl ChunkStorage {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn append_finalized_chunks_to_sealed_shard<I>(&self, shard_idx: usize, finalized: I)
     where
         I: IntoIterator<Item = (SeriesId, Chunk)>,
@@ -65,7 +66,7 @@ impl ChunkStorage {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn append_sealed_chunk(&self, series_id: SeriesId, chunk: Chunk) {
         let shard_idx = Self::series_shard_idx(series_id);
         self.append_finalized_chunks_to_sealed_shard(

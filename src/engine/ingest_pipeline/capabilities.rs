@@ -4,11 +4,10 @@ use std::sync::atomic::Ordering;
 
 use super::super::super::{
     ActiveSeriesState, Chunk, ChunkStorage, MemoryDeltaBytes, Result, SeriesId, SeriesRegistry,
-    SeriesResolution, SeriesValueFamily, TsinkError, Value, ValueLane, WalHighWatermark,
-    WriteApplyContext, WriteApplyMemoryAccountingContext, WriteApplyPublicationContext,
-    WriteApplyRegistryContext, WriteApplyShardMutationContext, WriteApplyWalContext,
-    WriteCommitStageContext, WriteCommitWalCompletionContext, WriteSeriesValidationContext,
-    IN_MEMORY_SHARD_COUNT,
+    SeriesResolution, SeriesValueFamily, TsinkError, ValueLane, WalHighWatermark,
+    WriteApplyMemoryAccountingContext, WriteApplyPublicationContext, WriteApplyRegistryContext,
+    WriteApplyShardMutationContext, WriteApplyWalContext, WriteCommitStageContext,
+    WriteCommitWalCompletionContext, WriteSeriesValidationContext, IN_MEMORY_SHARD_COUNT,
 };
 use super::super::lane_name;
 use super::phases::{PendingPoint, PreparedWalWrite, StagedWalWrite};
@@ -34,34 +33,6 @@ fn collect_pending_series_lanes(points: &[PendingPoint]) -> Result<BTreeMap<Seri
 }
 
 impl<'a> WriteSeriesValidationContext<'a> {
-    fn validate_series_family_from_registry(
-        self,
-        series_id: SeriesId,
-        family: SeriesValueFamily,
-        actual_kind: &str,
-    ) -> Result<bool> {
-        self.with_registry(|registry| {
-            if registry.get_by_id(series_id).is_none() {
-                return Err(TsinkError::DataCorruption(format!(
-                    "series id {} missing from registry during family validation",
-                    series_id
-                )));
-            }
-
-            if let Some(existing_family) = registry.series_value_family(series_id) {
-                if existing_family != family {
-                    return Err(TsinkError::ValueTypeMismatch {
-                        expected: existing_family.name().to_string(),
-                        actual: actual_kind.to_string(),
-                    });
-                }
-                return Ok(false);
-            }
-
-            Ok(true)
-        })
-    }
-
     pub(super) fn active_lane(self, series_id: SeriesId) -> Option<ValueLane> {
         self.chunks
             .active_shard(series_id)
@@ -413,46 +384,6 @@ impl<'a> WriteApplyShardMutationContext<'a> {
         self.timestamps
             .note_series_timestamps(observed_series_timestamps);
         publication.publish_materialized_series_ids(materialized_series_ids);
-        Ok(())
-    }
-}
-
-impl<'a> WriteApplyContext<'a> {
-    pub(in crate::engine::storage_engine) fn append_legacy_point_to_series(
-        self,
-        series_id: SeriesId,
-        lane: ValueLane,
-        ts: i64,
-        value: Value,
-    ) -> Result<()> {
-        let family = SeriesValueFamily::from_value(&value, lane)?;
-        let family_missing = self
-            .series_validation
-            .validate_series_family_from_registry(series_id, family, value.kind())?;
-        let assigned_series_families = if family_missing {
-            self.registry
-                .reserve_series_value_families(&BTreeMap::from([(series_id, family)]))?
-        } else {
-            Vec::new()
-        };
-
-        let append_result = self.shard_mutation.ingest_pending_points(
-            self.memory,
-            self.publication,
-            vec![PendingPoint {
-                series_id,
-                lane,
-                ts,
-                value,
-                wal_highwater: WalHighWatermark::default(),
-            }],
-        );
-        if let Err(err) = append_result {
-            self.registry
-                .rollback_series_value_family_reservations(&assigned_series_families);
-            return Err(err);
-        }
-
         Ok(())
     }
 }

@@ -1,6 +1,7 @@
 use super::*;
 
 impl ChunkStorage {
+    #[cfg(test)]
     pub(in crate::engine::storage_engine) fn mark_materialized_series_ids<I>(
         &self,
         series_ids: I,

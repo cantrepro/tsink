@@ -1,6 +1,5 @@
 use super::super::{
-    saturating_u64_from_usize, ChunkStorage, Result, Row, SamplesBatchFrame, SeriesId, Value,
-    ValueLane, WalHighWatermark,
+    saturating_u64_from_usize, ChunkStorage, Result, Row, SamplesBatchFrame, WalHighWatermark,
 };
 use crate::WriteResult;
 
@@ -113,17 +112,6 @@ impl<'a> IngestPipeline<'a> {
         self.applier()
             .ingest_replayed_pending_points(pending_points)?;
         Ok(saturating_u64_from_usize(replayed_points))
-    }
-
-    pub(super) fn append_point_to_series(
-        &self,
-        series_id: SeriesId,
-        lane: ValueLane,
-        ts: i64,
-        value: Value,
-    ) -> Result<()> {
-        self.applier()
-            .append_point_to_series(series_id, lane, ts, value)
     }
 
     fn resolver(&self) -> WriteResolver<'a> {

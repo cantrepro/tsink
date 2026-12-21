@@ -1,6 +1,4 @@
-use super::{
-    ChunkStorage, Result, Row, SamplesBatchFrame, SeriesId, Value, ValueLane, WalHighWatermark,
-};
+use super::{ChunkStorage, Result, Row, SamplesBatchFrame, ValueLane, WalHighWatermark};
 use crate::WriteResult;
 
 #[path = "ingest_pipeline.rs"]
@@ -22,18 +20,6 @@ impl ChunkStorage {
     ) -> Result<u64> {
         self.ingest_pipeline()
             .replay_wal_sample_batches(sample_batches, wal_highwater)
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn append_point_to_series(
-        &self,
-        series_id: SeriesId,
-        lane: ValueLane,
-        ts: i64,
-        value: Value,
-    ) -> Result<()> {
-        self.ingest_pipeline()
-            .append_point_to_series(series_id, lane, ts, value)
     }
 }
 

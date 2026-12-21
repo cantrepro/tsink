@@ -997,7 +997,7 @@ fn rejects_lane_mismatch_for_same_series() {
 }
 
 #[test]
-fn legacy_append_point_to_series_respects_chunk_cap() {
+fn insert_into_existing_series_respects_chunk_cap() {
     let storage = new_ingest_test_storage(2);
     let labels = vec![Label::new("host", "a")];
     let series_id = storage
@@ -1009,13 +1009,25 @@ fn legacy_append_point_to_series_respects_chunk_cap() {
         .series_id;
 
     storage
-        .append_point_to_series(series_id, ValueLane::Numeric, 1, Value::F64(1.0))
+        .insert_rows(&[Row::with_labels(
+            "cpu",
+            labels.clone(),
+            DataPoint::new(1, 1.0),
+        )])
         .unwrap();
     storage
-        .append_point_to_series(series_id, ValueLane::Numeric, 2, Value::F64(2.0))
+        .insert_rows(&[Row::with_labels(
+            "cpu",
+            labels.clone(),
+            DataPoint::new(2, 2.0),
+        )])
         .unwrap();
     storage
-        .append_point_to_series(series_id, ValueLane::Numeric, 3, Value::F64(3.0))
+        .insert_rows(&[Row::with_labels(
+            "cpu",
+            labels.clone(),
+            DataPoint::new(3, 3.0),
+        )])
         .unwrap();
 
     let sealed = storage.chunks.sealed_chunks[ChunkStorage::series_shard_idx(series_id)].read();
@@ -1029,7 +1041,7 @@ fn legacy_append_point_to_series_respects_chunk_cap() {
 }
 
 #[test]
-fn legacy_append_point_to_series_respects_partition_window_and_head_limit() {
+fn insert_into_existing_series_respects_partition_window_and_head_limit() {
     let storage = new_ingest_test_storage_with_options(
         8,
         ChunkStorageOptions {
@@ -1049,7 +1061,11 @@ fn legacy_append_point_to_series_respects_partition_window_and_head_limit() {
 
     for (ts, value) in [(21, 21.0), (22, 22.0), (1, 1.0), (11, 11.0)] {
         storage
-            .append_point_to_series(series_id, ValueLane::Numeric, ts, Value::F64(value))
+            .insert_rows(&[Row::with_labels(
+                "latency",
+                labels.clone(),
+                DataPoint::new(ts, value),
+            )])
             .unwrap();
     }
 
@@ -1081,7 +1097,7 @@ fn legacy_append_point_to_series_respects_partition_window_and_head_limit() {
 }
 
 #[test]
-fn legacy_append_point_to_series_rolls_back_family_assignment_on_apply_error() {
+fn insert_into_existing_series_rolls_back_family_assignment_on_apply_error() {
     let storage = new_ingest_test_storage(4);
     let labels = vec![Label::new("host", "a")];
     let series_id = storage
@@ -1098,7 +1114,11 @@ fn legacy_append_point_to_series_rolls_back_family_assignment_on_apply_error() {
     );
 
     let err = storage
-        .append_point_to_series(series_id, ValueLane::Numeric, 1, Value::F64(1.0))
+        .insert_rows(&[Row::with_labels(
+            "events",
+            labels.clone(),
+            DataPoint::new(1, 1.0),
+        )])
         .unwrap_err();
 
     assert!(matches!(err, TsinkError::ValueTypeMismatch { .. }));

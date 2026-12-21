@@ -32,6 +32,7 @@ impl LogicalWriteProgress {
             .unwrap_or_default()
     }
 
+    #[cfg(test)]
     fn active_segment_size_after_append(&self) -> u64 {
         self.frame_start_len.saturating_add(self.appended_bytes)
     }
@@ -101,7 +102,7 @@ impl LogicalWalWrite<'_> {
         Ok(())
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(in crate::engine) fn commit(mut self) -> Result<WalHighWatermark> {
         self.publication.ensure_writeable("commit logical write")?;
 
@@ -644,6 +645,7 @@ impl FramedWal {
         self.rotate_to_next_segment(writer, false)
     }
 
+    #[cfg(test)]
     fn rotate_if_needed(
         &self,
         writer: &mut BufWriter<File>,

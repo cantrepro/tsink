@@ -26,7 +26,6 @@ impl ActivePartitionSnapshot {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(in crate::engine::storage_engine) fn point_count(&self) -> usize {
         self.points.len()
     }
@@ -41,8 +40,6 @@ impl ActivePartitionSnapshot {
         self.points.into_cursor()
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
     pub(in crate::engine::storage_engine) fn into_points(self) -> Vec<ChunkPoint> {
         self.points.into_points()
     }
@@ -66,7 +63,6 @@ impl ActiveSeriesSnapshot {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(in crate::engine::storage_engine) fn point_count(&self) -> usize {
         self.partition_heads
             .iter()
@@ -89,8 +85,6 @@ impl ActiveSeriesSnapshot {
         }
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
     pub(in crate::engine::storage_engine) fn into_points_in_partition_order(
         self,
     ) -> Vec<ChunkPoint> {
@@ -99,7 +93,7 @@ impl ActiveSeriesSnapshot {
             count.set(count.get().saturating_add(1));
         });
 
-        let mut points = Vec::with_capacity(self.point_count());
+        let mut points = Vec::new();
         for partition in self.partition_heads {
             points.extend(partition.into_points());
         }
@@ -141,8 +135,7 @@ impl ActiveSeriesSnapshotCursor {
 
         self.current_partition
             .as_mut()
-            .expect("active snapshot cursor must have a partition after ensure_head")
-            .advance()
+            .is_some_and(ChunkBuilderSnapshotCursor::advance)
     }
 }
 
