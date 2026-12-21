@@ -188,3 +188,39 @@ fn load_persisted_state_merges_legacy_and_segmented_incremental_sidecars() {
         .resolve_existing("cpu", &[Label::new("host", "segmented")])
         .is_some());
 }
+
+#[test]
+fn registry_rejects_impossible_counts_and_invalid_series_ids() {
+    use crate::engine::binio::{decode_optional_zstd_framed_file, write_u32_at, write_u64_at};
+    let root = TempDir::new().unwrap();
+    let index = root.path().join("series_index.bin");
+    let registry = SeriesRegistry::new();
+    registry
+        .resolve_or_insert("metric", &[Label::new("host", "a")])
+        .unwrap();
+    registry.persist_to_path(&index).unwrap();
+    let bytes = std::fs::read(&index).unwrap();
+    let logical = decode_optional_zstd_framed_file(&bytes, *b"RIDX", 2, "test").unwrap();
+    let decode = SeriesRegistry::decode_registry;
+    assert!(decode(&logical).is_ok());
+    for end in 0..logical.len() {
+        assert!(decode(&logical[..end]).is_err())
+    }
+    let definition = logical.len() - 24;
+    for offset in [16, 20, 24, definition + 8, definition + 16, definition + 20] {
+        let mut changed = logical.to_vec();
+        write_u32_at(&mut changed, offset, u32::MAX).unwrap();
+        assert!(decode(&changed).is_err(), "offset {offset}");
+    }
+    for (offset, value) in [
+        (8, 1),
+        (28, u64::MAX),
+        (44, 1),
+        (definition, 0),
+        (definition, u64::MAX),
+    ] {
+        let mut changed = logical.to_vec();
+        write_u64_at(&mut changed, offset, value).unwrap();
+        assert!(decode(&changed).is_err(), "offset {offset}");
+    }
+}

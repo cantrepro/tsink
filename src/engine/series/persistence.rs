@@ -10,7 +10,8 @@ use super::value_family::{
 use super::*;
 use crate::engine::binio::{
     append_u16, append_u32, append_u64, decode_optional_zstd_framed_file,
-    encode_optional_zstd_framed_file, read_array, read_bytes, read_u16, read_u32, read_u64,
+    encode_optional_zstd_framed_file, parse_dictionary, read_metadata, read_u16, read_u32,
+    read_u64,
 };
 use crate::engine::fs_utils::{
     path_exists_no_follow, sync_parent_dir, write_file_atomically_and_sync_parent,
@@ -150,9 +151,13 @@ impl SeriesRegistry {
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self> {
-        let raw_bytes = fs::read(path)?;
+        let raw_bytes = read_metadata(fs::File::open(path)?, path)?;
+        Self::decode_registry(&raw_bytes)
+    }
+
+    pub(in crate::engine) fn decode_registry(raw_bytes: &[u8]) -> Result<Self> {
         let bytes = decode_optional_zstd_framed_file(
-            &raw_bytes,
+            raw_bytes,
             REGISTRY_INDEX_MAGIC,
             REGISTRY_INDEX_VERSION,
             "series index",
@@ -163,44 +168,59 @@ impl SeriesRegistry {
             ));
         }
 
-        let mut pos = 0usize;
-        let magic = read_array::<4>(&bytes, &mut pos)?;
-        if magic != REGISTRY_INDEX_MAGIC {
-            return Err(TsinkError::DataCorruption(
-                "series index magic mismatch".to_string(),
+        let mut pos = 6;
+        if read_u16(&bytes, &mut pos)? != 0 {
+            return Err(TsinkError::UnsupportedFormat(
+                "unknown registry flags".into(),
             ));
         }
-
-        let version = read_u16(&bytes, &mut pos)?;
-        if version != REGISTRY_INDEX_VERSION {
-            return Err(TsinkError::DataCorruption(format!(
-                "unsupported series index version {version}"
-            )));
-        }
-
-        let _flags = read_u16(&bytes, &mut pos)?;
         let next_series_id = read_u64(&bytes, &mut pos)?;
         let metric_count = read_u32(&bytes, &mut pos)? as usize;
         let label_name_count = read_u32(&bytes, &mut pos)? as usize;
         let label_value_count = read_u32(&bytes, &mut pos)? as usize;
-        let series_count = read_u64(&bytes, &mut pos)? as usize;
+        let series_count = usize::try_from(read_u64(&bytes, &mut pos)?).map_err(|_| {
+            TsinkError::DataCorruption("registry count exceeds platform range".into())
+        })?;
         let section_flags = read_u64(&bytes, &mut pos)?;
         if section_flags & !REGISTRY_SECTION_VALUE_FAMILY != 0 {
             return Err(TsinkError::DataCorruption(format!(
                 "invalid series index section flags {section_flags:#018x}"
             )));
         }
-        let _reserved_postings_count = read_u64(&bytes, &mut pos)? as usize;
+        if read_u64(&bytes, &mut pos)? != 0 || next_series_id == 0 {
+            return Err(TsinkError::DataCorruption("invalid registry header".into()));
+        }
 
-        let metric_values = parse_dictionary(&bytes, &mut pos, metric_count)?;
-        let label_name_values = parse_dictionary(&bytes, &mut pos, label_name_count)?;
-        let label_value_values = parse_dictionary(&bytes, &mut pos, label_value_count)?;
+        let metric_values = parse_dictionary(
+            &bytes,
+            &mut pos,
+            metric_count,
+            1..=crate::label::MAX_METRIC_NAME_LEN,
+        )?;
+        let label_name_values = parse_dictionary(
+            &bytes,
+            &mut pos,
+            label_name_count,
+            1..=crate::label::MAX_LABEL_NAME_LEN,
+        )?;
+        let label_value_values = parse_dictionary(
+            &bytes,
+            &mut pos,
+            label_value_count,
+            0..=crate::label::MAX_LABEL_VALUE_LEN,
+        )?;
 
         let metric_dict = StringDictionary::from_values(metric_values, "metric")?;
         let label_name_dict = StringDictionary::from_values(label_name_values, "label name")?;
         let label_value_dict = StringDictionary::from_values(label_value_values, "label value")?;
 
-        let mut definitions = Vec::with_capacity(series_count);
+        let invalid =
+            || TsinkError::DataCorruption("invalid or duplicate registry definition".into());
+        if series_count > (bytes.len() - pos) / 16 {
+            return Err(invalid());
+        }
+        let mut previous = 0;
+        let mut definitions = Vec::with_capacity(series_count.min(4096));
         for _ in 0..series_count {
             let series_id = read_u64(&bytes, &mut pos)?;
             let metric_id = read_u32(&bytes, &mut pos)?;
@@ -208,17 +228,32 @@ impl SeriesRegistry {
             let value_family = if section_flags & REGISTRY_SECTION_VALUE_FAMILY != 0 {
                 decode_optional_series_value_family(read_u16(&bytes, &mut pos)?)?
             } else {
-                let _reserved = read_u16(&bytes, &mut pos)?;
+                if read_u16(&bytes, &mut pos)? != 0 {
+                    return Err(invalid());
+                }
                 None
             };
+            if series_id <= previous
+                || series_id >= next_series_id
+                || metric_id as usize >= metric_count
+                || pair_count > (bytes.len() - pos) / 8
+            {
+                return Err(invalid());
+            }
+            previous = series_id;
             let mut label_pairs = Vec::with_capacity(pair_count);
             for _ in 0..pair_count {
                 let name_id = read_u32(&bytes, &mut pos)?;
                 let value_id = read_u32(&bytes, &mut pos)?;
+                if name_id as usize >= label_name_count || value_id as usize >= label_value_count {
+                    return Err(invalid());
+                }
                 label_pairs.push(LabelPairId { name_id, value_id });
             }
             label_pairs.sort_unstable();
-            label_pairs.dedup();
+            if label_pairs.windows(2).any(|w| w[0].name_id == w[1].name_id) {
+                return Err(invalid());
+            }
             definitions.push((
                 SeriesDefinition {
                     series_id,
@@ -236,7 +271,7 @@ impl SeriesRegistry {
         }
 
         let registry = Self {
-            next_series_id: AtomicU64::new(next_series_id.max(1)),
+            next_series_id: AtomicU64::new(next_series_id),
             pending_series_reservations: AtomicUsize::new(0),
             estimated_total_bytes: AtomicUsize::new(0),
             postings_generation: AtomicU64::new(0),
@@ -274,7 +309,9 @@ impl SeriesRegistry {
                         .estimated_series_bytes
                         .saturating_add(Self::value_family_entry_bytes());
                 }
-                shard.by_key.insert(key, series_id);
+                if shard.by_key.insert(key, series_id).is_some() {
+                    return Err(invalid());
+                }
                 shard.by_id.insert(series_id, definition);
             }
             registry.series_id_shards[Self::series_id_index_shard_idx(series_id)]
@@ -405,23 +442,4 @@ fn write_dict_entry(out: &mut Vec<u8>, id: u32, value: &str) -> Result<()> {
     append_u32(out, len);
     out.extend_from_slice(value_bytes);
     Ok(())
-}
-
-fn parse_dictionary(bytes: &[u8], pos: &mut usize, count: usize) -> Result<Vec<String>> {
-    let mut values = Vec::with_capacity(count);
-    for expected_id in 0..count {
-        let id = read_u32(bytes, pos)? as usize;
-        if id != expected_id {
-            return Err(TsinkError::DataCorruption(format!(
-                "registry dictionary id {} is not dense at expected {}",
-                id, expected_id
-            )));
-        }
-
-        let len = read_u32(bytes, pos)? as usize;
-        let value_bytes = read_bytes(bytes, pos, len)?;
-        let value = String::from_utf8(value_bytes.to_vec())?;
-        values.push(value);
-    }
-    Ok(values)
 }

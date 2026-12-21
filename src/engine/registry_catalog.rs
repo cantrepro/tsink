@@ -78,9 +78,11 @@ pub(super) fn validate_registry_catalog(
     }
 
     let expected_segments = build_catalog_entries(sources)?;
-    let actual = serde_json::from_slice::<PersistedRegistryCatalogFile>(&std::fs::read(&path)?)
-        .map_err(TsinkError::decode)?;
-    if actual.segments != expected_segments {
+    let actual = serde_json::from_slice::<PersistedRegistryCatalogFile>(
+        &crate::engine::binio::read_metadata(std::fs::File::open(&path)?, &path)?,
+    )
+    .map_err(TsinkError::decode)?;
+    if actual.version != REGISTRY_CATALOG_VERSION || actual.segments != expected_segments {
         return Ok(None);
     }
 

@@ -1,5 +1,12 @@
+//! Little-endian fields and bounded, single-frame metadata compression.
 use crate::{Result, TsinkError};
+use std::borrow::Cow;
+use std::io::Read;
+use std::path::Path;
 
+// Each metadata component is independent. Enforce the same ceiling when
+// producing a file, reading it, and expanding its optional compression.
+pub(in crate::engine) const MAX_METADATA_FILE_BYTES: usize = 512 * 1024 * 1024;
 pub(crate) const FILE_FLAG_ZSTD_BODY: u16 = 0b0000_0001;
 const FILE_ZSTD_ORIGINAL_LEN_PREFIX_BYTES: usize = 4;
 const FILE_ZSTD_LEVEL_FAST: i32 = 1;
@@ -119,14 +126,13 @@ pub(crate) fn read_array<const N: usize>(bytes: &[u8], pos: &mut usize) -> Resul
 }
 
 pub(crate) fn read_bytes<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8]> {
-    let end = pos.saturating_add(len);
-    if end > bytes.len() {
+    let Some(end) = pos.checked_add(len).filter(|end| *end <= bytes.len()) else {
         return Err(TsinkError::DataCorruption(format!(
             "payload truncated: need {} bytes, have {}",
             len,
             bytes.len().saturating_sub(*pos)
         )));
-    }
+    };
 
     let out = &bytes[*pos..end];
     *pos = end;
@@ -134,6 +140,11 @@ pub(crate) fn read_bytes<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> Re
 }
 
 pub(crate) fn encode_optional_zstd_framed_file(logical_bytes: &[u8]) -> Result<Vec<u8>> {
+    if logical_bytes.len() > MAX_METADATA_FILE_BYTES {
+        return Err(TsinkError::InvalidConfiguration(
+            "metadata file exceeds 512 MiB".into(),
+        ));
+    }
     if logical_bytes.len() < 8 {
         return Err(TsinkError::InvalidConfiguration(
             "framed file is too short to compress".to_string(),
@@ -173,56 +184,181 @@ pub(crate) fn encode_optional_zstd_framed_file(logical_bytes: &[u8]) -> Result<V
     Ok(out)
 }
 
-pub(crate) fn decode_optional_zstd_framed_file(
-    bytes: &[u8],
+/// Zstd stores an independent length in frames produced by the bulk encoder.
+/// Validate both lengths and the exact frame boundary before reserving memory.
+pub(in crate::engine) fn decompress_exact(
+    compressed: &[u8],
+    expected: usize,
+    limit: usize,
+    name: &str,
+    prefix: &[u8],
+) -> Result<Vec<u8>> {
+    let invalid =
+        || TsinkError::DataCorruption(format!("invalid {name} compressed size or frame boundary"));
+    let total = expected
+        .checked_add(prefix.len())
+        .filter(|&n| n <= limit)
+        .ok_or_else(invalid)?;
+    if zstd::zstd_safe::get_frame_content_size(compressed)
+        .ok()
+        .flatten()
+        != Some(expected as u64)
+        || zstd::zstd_safe::find_frame_compressed_size(compressed).ok() != Some(compressed.len())
+    {
+        return Err(invalid());
+    }
+    let mut decoded = Vec::new();
+    decoded
+        .try_reserve_exact(total)
+        .map_err(|e| TsinkError::Compression(format!("reserving {total} bytes for {name}: {e}")))?;
+    decoded.extend_from_slice(prefix);
+    decoded.resize(total, 0);
+    let actual = zstd::bulk::decompress_to_buffer(compressed, &mut decoded[prefix.len()..])
+        .map_err(|e| TsinkError::DataCorruption(format!("invalid {name} zstd payload: {e}")))?;
+    if actual != expected {
+        return Err(invalid());
+    }
+    Ok(decoded)
+}
+
+pub(crate) fn decode_optional_zstd_framed_file<'a>(
+    bytes: &'a [u8],
     expected_magic: [u8; 4],
     expected_version: u16,
     file_name: &str,
-) -> Result<Vec<u8>> {
-    if bytes.len() < 8 {
-        return Err(TsinkError::DataCorruption(format!(
-            "{file_name} is too short"
-        )));
+) -> Result<Cow<'a, [u8]>> {
+    if bytes.len() > MAX_METADATA_FILE_BYTES {
+        return Err(TsinkError::DataCorruption(format!("oversized {file_name}")));
     }
-
-    let mut pos = 0usize;
+    let mut pos = 0;
     let magic = read_array::<4>(bytes, &mut pos)?;
     if magic != expected_magic {
         return Err(TsinkError::DataCorruption(format!(
             "{file_name} magic mismatch"
         )));
     }
-
     let version = read_u16(bytes, &mut pos)?;
     if version != expected_version {
-        return Err(TsinkError::DataCorruption(format!(
-            "unsupported {file_name} version {version}"
+        return Err(TsinkError::UnsupportedFormat(format!(
+            "{file_name} version {version}"
         )));
     }
-
     let flags = read_u16(bytes, &mut pos)?;
+    if flags & FILE_FLAG_ZSTD_BODY == 0 {
+        return Ok(Cow::Borrowed(bytes));
+    }
+    let mut header = [0; 8];
+    header[..6].copy_from_slice(&bytes[..6]);
+    header[6..].copy_from_slice(&(flags & !FILE_FLAG_ZSTD_BODY).to_le_bytes());
+    let length = read_u32(bytes, &mut pos)? as usize;
+    decompress_exact(
+        &bytes[pos..],
+        length,
+        MAX_METADATA_FILE_BYTES,
+        file_name,
+        &header,
+    )
+    .map(Cow::Owned)
+}
 
-    let body = if flags & FILE_FLAG_ZSTD_BODY != 0 {
-        let expected_len = usize::try_from(read_u32(bytes, &mut pos)?).unwrap_or(usize::MAX);
-        let compressed = &bytes[pos..];
-        let decoded = zstd::bulk::decompress(compressed, expected_len).map_err(|err| {
-            TsinkError::Compression(format!("zstd decompress {file_name} failed: {err}"))
+pub(in crate::engine) fn read_metadata(file: std::fs::File, path: &Path) -> Result<Vec<u8>> {
+    let len = file.metadata()?.len();
+    if len > MAX_METADATA_FILE_BYTES as u64 {
+        return Err(TsinkError::DataCorruption(format!(
+            "metadata file exceeds 512 MiB at {}",
+            path.display()
+        )));
+    }
+    let mut data = Vec::new();
+    data.try_reserve_exact(len as usize)
+        .map_err(|e| TsinkError::IoWithPath {
+            path: path.into(),
+            source: std::io::Error::other(e),
         })?;
-        if decoded.len() != expected_len {
+    file.take(len + 1).read_to_end(&mut data)?;
+    if data.len() as u64 != len {
+        return Err(TsinkError::DataCorruption(format!(
+            "file changed while reading {}",
+            path.display()
+        )));
+    }
+    Ok(data)
+}
+
+pub(in crate::engine) fn parse_dictionary(
+    bytes: &[u8],
+    pos: &mut usize,
+    count: usize,
+    allowed: std::ops::RangeInclusive<usize>,
+) -> Result<Vec<String>> {
+    // Even an empty entry needs a u32 index and a u32 length. Do not
+    // reserve the complete count until entries have been validated.
+    if count > bytes.len().saturating_sub(*pos) / 8 {
+        return Err(TsinkError::DataCorruption(
+            "impossible dictionary count".into(),
+        ));
+    }
+    let mut values = Vec::with_capacity(count.min(4096));
+    let mut unique = std::collections::HashSet::new();
+    for expected in 0..count {
+        let id = read_u32(bytes, pos)? as usize;
+        let len = read_u32(bytes, pos)? as usize;
+        if id != expected || !allowed.contains(&len) {
             return Err(TsinkError::DataCorruption(format!(
-                "{file_name} decompressed length mismatch: expected {expected_len}, got {}",
-                decoded.len()
+                "invalid dictionary entry {id} at position {expected}"
             )));
         }
-        decoded
-    } else {
-        bytes[pos..].to_vec()
-    };
+        let text = std::str::from_utf8(read_bytes(bytes, pos, len)?).map_err(TsinkError::decode)?;
+        if !unique.insert(text) {
+            return Err(TsinkError::DataCorruption(format!(
+                "duplicate dictionary value at {expected}"
+            )));
+        }
+        values.push(text.to_owned());
+    }
+    Ok(values)
+}
 
-    let mut logical = Vec::with_capacity(8usize.saturating_add(body.len()));
-    logical.extend_from_slice(&expected_magic);
-    append_u16(&mut logical, expected_version);
-    append_u16(&mut logical, flags & !FILE_FLAG_ZSTD_BODY);
-    logical.extend_from_slice(&body);
-    Ok(logical)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compression_requires_exact_external_and_internal_sizes() {
+        let packed = zstd::bulk::compress(&[7; 32768], 1).unwrap();
+        let read =
+            |bytes: &[u8], n| decompress_exact(bytes, n, MAX_METADATA_FILE_BYTES, "test", &[]);
+        assert_eq!(read(&packed, 32768).unwrap(), [7; 32768]);
+        for n in [
+            0,
+            1,
+            32767,
+            32769,
+            MAX_METADATA_FILE_BYTES + 1,
+            u32::MAX as usize,
+            usize::MAX,
+        ] {
+            assert!(read(&packed, n).is_err());
+        }
+        for end in 0..packed.len() {
+            assert!(read(&packed[..end], 32768).is_err())
+        }
+        let mut extra = packed.clone();
+        extra.extend_from_slice(&packed);
+        assert!(read(&extra, 32768).is_err());
+    }
+
+    #[test]
+    fn dictionary_counts_and_offsets_do_not_trust_the_input() {
+        assert!(parse_dictionary(&[0; 8], &mut 0, usize::MAX, 0..=10).is_err());
+        assert!(read_bytes(&[], &mut 1, usize::MAX).is_err());
+        let mut offset = usize::MAX;
+        assert!(read_bytes(&[], &mut offset, 1).is_err());
+        let mut bytes = Vec::new();
+        for id in [0, 1] {
+            append_u32(&mut bytes, id);
+            append_u32(&mut bytes, 0);
+        }
+        assert!(parse_dictionary(&bytes, &mut 0, 2, 0..=10).is_err());
+    }
 }

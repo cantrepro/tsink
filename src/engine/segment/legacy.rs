@@ -76,7 +76,7 @@ pub(in crate::engine) fn upgrade(root: &Path) -> Result<()> {
             let mut data = header.to_vec();
             input
                 .by_ref()
-                .take(super::format::MAX_METADATA_FILE_BYTES as u64 + 1)
+                .take(crate::engine::binio::MAX_METADATA_FILE_BYTES as u64 + 1)
                 .read_to_end(&mut data)?;
             verify_file_manifest_entry(entry, 3, &data)?;
             data[..8].copy_from_slice(&current);

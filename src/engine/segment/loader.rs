@@ -3,17 +3,17 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use crate::engine::chunk::Chunk;
+use crate::engine::chunk::{Chunk, ChunkHeader};
 use crate::engine::index::ChunkIndex;
 use crate::engine::series::SeriesId;
-use crate::mmap::{create_mmap, PlatformMmap};
+use crate::mmap::create_mmap;
 use crate::{Result, TsinkError};
 
 use super::format::{
-    decode_persisted_series, parse_chunk_index_file, parse_chunks_file, parse_manifest,
+    check_series_index, decode_persisted_series, parse_chunk_index_file, parse_manifest,
     parse_postings_file, parse_series_file, segment_manifest_from_parsed,
-    validate_chunk_index_against_chunks_file, verify_file_manifest_entry, ChunkRecordMeta,
-    FILE_KIND_CHUNKS, FILE_KIND_CHUNK_INDEX, FILE_KIND_POSTINGS, FILE_KIND_SERIES,
+    validate_chunk_index_against_chunks_file, verify_file_manifest_entry, FILE_KIND_CHUNKS,
+    FILE_KIND_CHUNK_INDEX, FILE_KIND_POSTINGS, FILE_KIND_SERIES,
 };
 use super::postings::SegmentPostingsIndex;
 #[cfg(test)]
@@ -37,23 +37,6 @@ fn validation_error(path: &Path, context: SegmentValidationContext, err: TsinkEr
     }
 }
 
-#[derive(Debug)]
-struct ParsedSegment {
-    root: PathBuf,
-    manifest: SegmentManifest,
-    series: Vec<PersistedSeries>,
-    chunks_by_series: HashMap<SeriesId, Vec<Chunk>>,
-}
-
-struct ParsedIndexedSegment {
-    root: PathBuf,
-    manifest: SegmentManifest,
-    series: Vec<PersistedSeries>,
-    postings: SegmentPostingsIndex,
-    chunk_index: ChunkIndex,
-    chunks_mmap: PlatformMmap,
-}
-
 #[cfg(test)]
 pub(crate) fn load_segments(base: impl AsRef<Path>) -> Result<LoadedSegments> {
     let dirs = collect_segment_dirs(base.as_ref(), 0..=2u8)?;
@@ -62,7 +45,7 @@ pub(crate) fn load_segments(base: impl AsRef<Path>) -> Result<LoadedSegments> {
     let mut max_segment_id = 0u64;
 
     for dir in dirs {
-        let segment = load_segment_dir(&dir)
+        let segment = load_segment(&dir)
             .map_err(|e| validation_error(&dir, SegmentValidationContext::Compaction, e))?;
         max_segment_id = max_segment_id.max(segment.manifest.segment_id);
         parsed.push(segment);
@@ -74,7 +57,7 @@ pub(crate) fn load_segments(base: impl AsRef<Path>) -> Result<LoadedSegments> {
     let mut chunks_by_series = HashMap::<SeriesId, Vec<Chunk>>::new();
 
     for segment in parsed {
-        merge_persisted_series(&mut series_by_id, segment.series)?;
+        merge_persisted_series(&mut series_by_id, &segment.series)?;
 
         for (series_id, mut chunks) in segment.chunks_by_series {
             chunks_by_series
@@ -101,33 +84,8 @@ pub fn list_segment_dirs(base: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
     collect_segment_dirs(base.as_ref(), 0..=2u8)
 }
 
-pub fn load_segment(path: impl AsRef<Path>) -> Result<LoadedSegment> {
-    let segment = load_segment_dir(path.as_ref())?;
-    Ok(LoadedSegment {
-        root: segment.root,
-        manifest: segment.manifest,
-        series: segment.series,
-        chunks_by_series: segment.chunks_by_series,
-    })
-}
-
 pub fn load_segment_index(path: impl AsRef<Path>) -> Result<IndexedSegment> {
     load_segment_index_with_series(path, true)
-}
-
-pub fn load_segment_index_with_series(
-    path: impl AsRef<Path>,
-    load_series: bool,
-) -> Result<IndexedSegment> {
-    let segment = load_segment_dir_indexed(path.as_ref(), load_series)?;
-    Ok(IndexedSegment {
-        root: segment.root,
-        manifest: segment.manifest,
-        series: segment.series,
-        postings: segment.postings,
-        chunk_index: segment.chunk_index,
-        chunks_mmap: segment.chunks_mmap,
-    })
 }
 
 pub(crate) fn load_segment_series_metadata(path: impl AsRef<Path>) -> Result<Vec<PersistedSeries>> {
@@ -154,7 +112,7 @@ pub(crate) fn load_segment_indexes_from_dirs_strict_with_series(
     let mut max_segment_id = 0;
     let mut max_wal_highwater = WalHighWatermark::default();
     for dir in dirs {
-        let segment = load_segment_dir_indexed(&dir, load_series)
+        let segment = load_segment_index_with_series(&dir, load_series)
             .map_err(|err| validation_error(&dir, SegmentValidationContext::Startup, err))?;
         max_segment_id = max_segment_id.max(segment.manifest.segment_id);
         max_wal_highwater = max_wal_highwater.max(segment.manifest.wal_highwater);
@@ -183,69 +141,27 @@ pub(crate) fn verify_segment_fingerprint(
     path: impl AsRef<Path>,
 ) -> Result<SegmentContentFingerprint> {
     let root = path.as_ref();
-    let layout = SegmentLayout::from_root(root.to_path_buf());
-    let parsed_manifest = checked_manifest(&layout)?;
-
-    let chunks_bytes =
-        read_required_segment_file(root, &layout.chunks_path, parsed_manifest.files[0].file_len)?;
-    let chunk_index_bytes = read_required_segment_file(
-        root,
-        &layout.chunk_index_path,
-        parsed_manifest.files[1].file_len,
-    )?;
-    let series_bytes =
-        read_required_segment_file(root, &layout.series_path, parsed_manifest.files[2].file_len)?;
-    let postings_bytes = read_required_segment_file(
-        root,
-        &layout.postings_path,
-        parsed_manifest.files[3].file_len,
-    )?;
-
-    verify_file_manifest_entry(&parsed_manifest.files[0], FILE_KIND_CHUNKS, &chunks_bytes)?;
-    verify_file_manifest_entry(
-        &parsed_manifest.files[1],
-        FILE_KIND_CHUNK_INDEX,
-        &chunk_index_bytes,
-    )?;
-    verify_file_manifest_entry(&parsed_manifest.files[2], FILE_KIND_SERIES, &series_bytes)?;
-    verify_file_manifest_entry(
-        &parsed_manifest.files[3],
-        FILE_KIND_POSTINGS,
-        &postings_bytes,
-    )?;
-
-    Ok(segment_fingerprint_from_parsed_manifest(parsed_manifest))
+    load_segment_index(root)?;
+    read_segment_manifest_fingerprint(root)
 }
 
 fn finalize_loaded_segment_indexes(
-    mut parsed: Vec<ParsedIndexedSegment>,
+    mut parsed: Vec<IndexedSegment>,
     max_segment_id: u64,
     max_wal_highwater: WalHighWatermark,
 ) -> Result<LoadedSegmentIndexes> {
     parsed.sort_by_key(|segment| (segment.manifest.level, segment.manifest.segment_id));
 
     let mut series_by_id = BTreeMap::<SeriesId, PersistedSeries>::new();
-    let mut indexed_segments = Vec::with_capacity(parsed.len());
-
-    for segment in parsed {
-        merge_persisted_series(&mut series_by_id, segment.series.clone())?;
-
-        indexed_segments.push(IndexedSegment {
-            root: segment.root,
-            manifest: segment.manifest,
-            series: segment.series,
-            postings: segment.postings,
-            chunk_index: segment.chunk_index,
-            chunks_mmap: segment.chunks_mmap,
-        });
+    for segment in &parsed {
+        merge_persisted_series(&mut series_by_id, &segment.series)?;
     }
-
     Ok(LoadedSegmentIndexes {
         next_segment_id: max_segment_id
             .checked_add(1)
             .ok_or_else(|| TsinkError::DataCorruption("segment ID exhausted".into()))?,
         series: series_by_id.into_values().collect(),
-        indexed_segments,
+        indexed_segments: parsed,
         wal_replay_highwater: max_wal_highwater,
     })
 }
@@ -406,16 +322,14 @@ fn checked_manifest(layout: &SegmentLayout) -> Result<super::format::ParsedManif
 }
 
 fn read_required_segment_file(segment_root: &Path, path: &Path, expected: u64) -> Result<Vec<u8>> {
-    let mut file = open_required_segment_file(segment_root, path)?;
+    let file = open_required_segment_file(segment_root, path)?;
     if file.metadata()?.len() != expected {
         return Err(TsinkError::DataCorruption(format!(
             "segment file length mismatch: {}",
             path.display()
         )));
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
+    crate::engine::binio::read_metadata(file, path)
 }
 
 fn check_manifest_index(
@@ -506,63 +420,54 @@ fn open_required_segment_file(segment_root: &Path, path: &Path) -> Result<File> 
     File::open(path).map_err(|err| map_required_segment_file_error(segment_root, path, err))
 }
 
-fn load_segment_dir(path: &Path) -> Result<ParsedSegment> {
-    let layout = SegmentLayout::from_root(path.to_path_buf());
-
-    let parsed_manifest = checked_manifest(&layout)?;
-
-    let chunks_bytes =
-        read_required_segment_file(path, &layout.chunks_path, parsed_manifest.files[0].file_len)?;
-    let chunk_index_bytes = read_required_segment_file(
-        path,
-        &layout.chunk_index_path,
-        parsed_manifest.files[1].file_len,
-    )?;
-    let series_bytes =
-        read_required_segment_file(path, &layout.series_path, parsed_manifest.files[2].file_len)?;
-    let postings_bytes = read_required_segment_file(
-        path,
-        &layout.postings_path,
-        parsed_manifest.files[3].file_len,
-    )?;
-
-    verify_file_manifest_entry(&parsed_manifest.files[0], FILE_KIND_CHUNKS, &chunks_bytes)?;
-    verify_file_manifest_entry(
-        &parsed_manifest.files[1],
-        FILE_KIND_CHUNK_INDEX,
-        &chunk_index_bytes,
-    )?;
-    verify_file_manifest_entry(&parsed_manifest.files[2], FILE_KIND_SERIES, &series_bytes)?;
-    verify_file_manifest_entry(
-        &parsed_manifest.files[3],
-        FILE_KIND_POSTINGS,
-        &postings_bytes,
-    )?;
-
-    let parsed_series = parse_series_file(&series_bytes)?;
-    let series = decode_persisted_series(&parsed_series)?;
-    let series_value_families = series
-        .iter()
-        .map(|series| (series.series_id, series.value_family))
-        .collect::<HashMap<_, _>>();
-
-    let _parsed_postings = parse_postings_file(&postings_bytes, &parsed_series)?;
-
-    let chunk_index = parse_chunk_index_file(&chunk_index_bytes)?;
-    check_manifest_index(&parsed_manifest, &chunk_index)?;
-    let chunk_records = parse_chunks_file(&chunks_bytes)?;
-    let chunks_by_series =
-        rebuild_chunks_by_series(&chunk_index, &chunk_records, &series_value_families)?;
-
-    Ok(ParsedSegment {
-        root: path.to_path_buf(),
-        manifest: segment_manifest_from_parsed(&parsed_manifest),
-        series,
+/// Compaction and retention consume the same validated index as readers.
+/// Materialize only the encoded payloads, with one owned copy per chunk.
+pub fn load_segment(path: impl AsRef<Path>) -> Result<LoadedSegment> {
+    let indexed = load_segment_index(path)?;
+    let mut chunks_by_series = HashMap::with_capacity(indexed.series.len());
+    let groups = indexed
+        .chunk_index
+        .entries
+        .chunk_by(|a, b| a.series_id == b.series_id);
+    for (series, entries) in indexed.series.iter().zip(groups) {
+        let mut chunks = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let payload = super::chunk_payload_from_record(
+                indexed.chunks_mmap.as_slice(),
+                entry.chunk_offset,
+                entry.chunk_len,
+            )?;
+            chunks.push(Chunk {
+                header: ChunkHeader {
+                    series_id: entry.series_id,
+                    lane: entry.lane,
+                    value_family: series.value_family,
+                    point_count: entry.point_count,
+                    min_ts: entry.min_ts,
+                    max_ts: entry.max_ts,
+                    ts_codec: entry.ts_codec,
+                    value_codec: entry.value_codec,
+                },
+                points: Vec::new(),
+                encoded_payload: payload.into_owned(),
+            });
+        }
+        sort_chunks_by_time(&mut chunks);
+        chunks_by_series.insert(series.series_id, chunks);
+    }
+    Ok(LoadedSegment {
+        root: indexed.root,
+        manifest: indexed.manifest,
+        series: indexed.series,
         chunks_by_series,
     })
 }
 
-fn load_segment_dir_indexed(path: &Path, load_series: bool) -> Result<ParsedIndexedSegment> {
+pub fn load_segment_index_with_series(
+    path: impl AsRef<Path>,
+    load_series: bool,
+) -> Result<IndexedSegment> {
+    let path = path.as_ref();
     let layout = SegmentLayout::from_root(path.to_path_buf());
 
     let parsed_manifest = checked_manifest(&layout)?;
@@ -594,6 +499,8 @@ fn load_segment_dir_indexed(path: &Path, load_series: bool) -> Result<ParsedInde
         &chunk_index_bytes,
     )?;
 
+    let chunk_index = parse_chunk_index_file(&chunk_index_bytes)?;
+    check_manifest_index(&parsed_manifest, &chunk_index)?;
     let mut postings = SegmentPostingsIndex::default();
     let series = if load_series {
         let series_bytes = read_required_segment_file(
@@ -614,6 +521,7 @@ fn load_segment_dir_indexed(path: &Path, load_series: bool) -> Result<ParsedInde
         )?;
 
         let parsed_series = parse_series_file(&series_bytes)?;
+        check_series_index(&parsed_series, &chunk_index)?;
         postings = parse_postings_file(&postings_bytes, &parsed_series)?;
         decode_persisted_series(&parsed_series)?
     } else {
@@ -640,8 +548,6 @@ fn load_segment_dir_indexed(path: &Path, load_series: bool) -> Result<ParsedInde
         Vec::new()
     };
 
-    let chunk_index = parse_chunk_index_file(&chunk_index_bytes)?;
-    check_manifest_index(&parsed_manifest, &chunk_index)?;
     validate_chunk_index_against_chunks_file(chunks_mmap.as_slice(), &chunk_index)?;
     if !load_series {
         postings.series_postings = chunk_index
@@ -651,7 +557,7 @@ fn load_segment_dir_indexed(path: &Path, load_series: bool) -> Result<ParsedInde
             .collect();
     }
 
-    Ok(ParsedIndexedSegment {
+    Ok(IndexedSegment {
         root: path.to_path_buf(),
         manifest: segment_manifest_from_parsed(&parsed_manifest),
         series,
@@ -661,71 +567,22 @@ fn load_segment_dir_indexed(path: &Path, load_series: bool) -> Result<ParsedInde
     })
 }
 
-fn rebuild_chunks_by_series(
-    chunk_index: &ChunkIndex,
-    chunk_records: &BTreeMap<u64, ChunkRecordMeta>,
-    series_value_families: &HashMap<SeriesId, Option<crate::engine::series::SeriesValueFamily>>,
-) -> Result<HashMap<SeriesId, Vec<Chunk>>> {
-    let mut chunks_by_series = HashMap::<SeriesId, Vec<Chunk>>::new();
-
-    for entry in &chunk_index.entries {
-        let Some(meta) = chunk_records.get(&entry.chunk_offset) else {
-            return Err(TsinkError::DataCorruption(format!(
-                "chunk index references missing chunk offset {}",
-                entry.chunk_offset
-            )));
-        };
-
-        if meta.len != entry.chunk_len {
-            return Err(TsinkError::DataCorruption(format!(
-                "chunk length mismatch at offset {}: index {}, chunk {}",
-                entry.chunk_offset, entry.chunk_len, meta.len
-            )));
-        }
-
-        if meta.chunk.header.series_id != entry.series_id
-            || meta.chunk.header.min_ts != entry.min_ts
-            || meta.chunk.header.max_ts != entry.max_ts
-            || meta.chunk.header.point_count != entry.point_count
-            || meta.chunk.header.lane != entry.lane
-            || meta.chunk.header.ts_codec != entry.ts_codec
-            || meta.chunk.header.value_codec != entry.value_codec
-        {
-            return Err(TsinkError::DataCorruption(
-                "chunk index entry does not match chunk header".to_string(),
-            ));
-        }
-
-        let Some(value_family) = series_value_families.get(&entry.series_id).copied() else {
-            return Err(TsinkError::DataCorruption(format!(
-                "chunk index references series id {} missing from series metadata",
-                entry.series_id
-            )));
-        };
-
-        let mut chunk = meta.chunk.clone();
-        chunk.header.value_family = value_family;
-        chunks_by_series
-            .entry(entry.series_id)
-            .or_default()
-            .push(chunk);
-    }
-
-    for chunks in chunks_by_series.values_mut() {
-        sort_chunks_by_time(chunks);
-    }
-
-    Ok(chunks_by_series)
-}
-
 fn merge_persisted_series(
     series_by_id: &mut BTreeMap<SeriesId, PersistedSeries>,
-    incoming: Vec<PersistedSeries>,
+    incoming: &[PersistedSeries],
 ) -> Result<()> {
     for series in incoming {
-        match series_by_id.get(&series.series_id) {
+        match series_by_id.get_mut(&series.series_id) {
             Some(existing)
-                if existing.metric == series.metric && existing.labels == series.labels => {}
+                if existing.metric == series.metric
+                    && existing.labels == series.labels
+                    && existing
+                        .value_family
+                        .zip(series.value_family)
+                        .is_none_or(|(a, b)| a == b) =>
+            {
+                existing.value_family = existing.value_family.or(series.value_family);
+            }
             Some(_) => {
                 return Err(TsinkError::DataCorruption(format!(
                     "series id {} conflicts across segments",
@@ -733,7 +590,7 @@ fn merge_persisted_series(
                 )));
             }
             None => {
-                series_by_id.insert(series.series_id, series);
+                series_by_id.insert(series.series_id, series.clone());
             }
         }
     }

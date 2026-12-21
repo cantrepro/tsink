@@ -562,3 +562,48 @@ fn registry_fast_path_rejects_corrupted_metadata_instead_of_masking_it() {
         fs::write(path, bytes).unwrap();
     }
 }
+
+#[test]
+fn hostile_counts_offsets_and_duplicate_posting_containers_fail_closed() {
+    use crate::engine::binio::{decode_optional_zstd_framed_file, write_u32_at, write_u64_at};
+    let tmp = TempDir::new().unwrap();
+    let (registry, chunks) = sample_segment_input();
+    let writer = SegmentWriter::new(tmp.path(), 0, 1).unwrap();
+    writer.write_segment(&registry, &chunks).unwrap();
+    let layout = writer.layout();
+    let logical = |path: &std::path::Path, magic| {
+        decode_optional_zstd_framed_file(&fs::read(path).unwrap(), magic, 2, "test")
+            .unwrap()
+            .into_owned()
+    };
+    let series = logical(&layout.series_path, *b"SRS2");
+    let parsed = parse_series_file(&series).unwrap();
+    let postings = logical(&layout.postings_path, *b"PST2");
+    parse_postings_file(&postings, &parsed).unwrap();
+    for i in 0..series.len() {
+        assert!(parse_series_file(&series[..i]).is_err(), "cut {i}");
+    }
+    // One table entry and one trailing label pair.
+    let stub = series.len() - 32;
+    for offset in [8, 12, 16, stub + 12, series.len() - 4] {
+        let mut changed = series.clone();
+        write_u32_at(&mut changed, offset, u32::MAX).unwrap();
+        assert!(parse_series_file(&changed).is_err());
+    }
+    for offset in [20, stub, stub + 16] {
+        let mut changed = series.clone();
+        write_u64_at(&mut changed, offset, u64::MAX).unwrap();
+        assert!(parse_series_file(&changed).is_err());
+    }
+    for offset in 6..postings.len() {
+        let mut changed = postings.clone();
+        changed[offset] ^= 0x40;
+        assert!(
+            parse_postings_file(&changed, &parsed).is_err(),
+            "posting byte {offset}"
+        );
+    }
+    let mut extra = postings.clone();
+    extra.extend_from_slice(&postings[16..]);
+    assert!(parse_postings_file(&extra, &parsed).is_err());
+}

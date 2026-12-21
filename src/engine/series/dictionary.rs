@@ -50,7 +50,7 @@ impl StringDictionary {
     }
 
     pub(super) fn from_values(values: Vec<String>, dict_name: &str) -> Result<Self> {
-        if values.len() > DictionaryId::MAX as usize + 1 {
+        if values.len().saturating_sub(1) > DictionaryId::MAX as usize {
             return Err(TsinkError::InvalidConfiguration(format!(
                 "{dict_name} dictionary exceeded u32 id space"
             )));
