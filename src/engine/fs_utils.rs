@@ -352,10 +352,17 @@ pub(crate) fn write_tmp_and_sync(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
         {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err.into()),
+            Err(source) => {
+                return Err(TsinkError::IoWithPath {
+                    path: tmp_path,
+                    source,
+                })
+            }
         };
         if let Err(source) = (|| {
             let mut writer = BufWriter::new(file);
+            #[cfg(test)]
+            crate::engine::interruption::Fault::MetadataFull.partial(&mut writer, bytes)?;
             writer.write_all(bytes)?;
             writer.flush()?;
             writer.get_ref().sync_all()
@@ -380,11 +387,19 @@ pub(crate) fn write_tmp_and_sync(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
 }
 
 pub(crate) fn rename_tmp(tmp_path: &Path, path: &Path) -> Result<()> {
+    let failure = |source| TsinkError::IoWithPath {
+        path: path.into(),
+        source,
+    };
+    #[cfg(test)]
+    if crate::engine::interruption::Fault::RenameDenied.take() {
+        return Err(failure(std::io::ErrorKind::PermissionDenied.into()));
+    }
     #[cfg(windows)]
-    windows_move(tmp_path, path, true)?;
+    let result = windows_move(tmp_path, path, true);
     #[cfg(not(windows))]
-    std::fs::rename(tmp_path, path)?;
-    Ok(())
+    let result = std::fs::rename(tmp_path, path);
+    result.map_err(failure)
 }
 
 #[cfg(windows)]

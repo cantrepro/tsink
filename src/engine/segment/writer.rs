@@ -181,6 +181,8 @@ impl SegmentWriter {
 fn write_staged(path: &Path, bytes: &[u8]) -> Result<()> {
     (|| {
         let mut file = fs::File::create_new(path)?;
+        #[cfg(test)]
+        crate::engine::interruption::Fault::SegmentFull.partial(&mut file, bytes)?;
         file.write_all(bytes)?;
         file.sync_all()
     })()

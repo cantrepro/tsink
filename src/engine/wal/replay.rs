@@ -74,7 +74,7 @@ impl WalReplayStream {
 }
 
 pub(super) fn read_frame(
-    reader: &mut BufReader<File>,
+    reader: &mut impl Read,
     segment: u64,
     payload: &mut Vec<u8>,
 ) -> Result<Option<(u64, ReplayFrame, [u8; FRAME_HEADER_LEN])>> {
@@ -238,7 +238,7 @@ pub(super) fn parse_frame_header(
     }))
 }
 
-pub(super) fn read_header(reader: &mut BufReader<File>) -> Result<HeaderRead> {
+pub(super) fn read_header(reader: &mut impl Read) -> Result<HeaderRead> {
     let mut header = [0u8; FRAME_HEADER_LEN];
     let mut offset = 0usize;
     while offset < FRAME_HEADER_LEN {

@@ -1690,3 +1690,62 @@ fn invalid_series_ids_do_not_round_trip_through_wal() {
         assert!(decode_series_definition(&bad).is_err());
     }
 }
+
+#[test]
+fn frame_reads_retry_interruptions_and_distinguish_eof_from_io_errors() {
+    use std::io::{self, ErrorKind};
+    struct Fragmented<'a> {
+        data: &'a [u8],
+        interrupt: bool,
+        eof: Option<ErrorKind>,
+    }
+    impl Read for Fragmented<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.interrupt = !self.interrupt;
+            if self.interrupt {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            if self.data.is_empty() {
+                if let Some(kind) = self.eof {
+                    return Err(kind.into());
+                }
+                return Ok(0);
+            }
+            let len = buf.len().min(1);
+            self.data.read(&mut buf[..len])
+        }
+    }
+
+    let data = encode_series_definition(&SeriesDefinitionFrame {
+        series_id: 2,
+        metric: "cpu".into(),
+        labels: vec![],
+    })
+    .unwrap();
+    let header = series_def_frame_header(1, data.len(), checksum32(&data));
+    let bytes = [&header[..], &data].concat();
+    let read = |len, eof| {
+        let mut source = Fragmented {
+            data: &bytes[..len],
+            interrupt: false,
+            eof,
+        };
+        super::replay::read_frame(&mut source, 1, &mut Vec::new())
+    };
+    assert!(
+        matches!(read(bytes.len(), None), Ok(Some((1,ReplayFrame::SeriesDefinition(s),_))) if s.series_id == 2 && s.metric == "cpu")
+    );
+    assert!(read(0, None).unwrap().is_none());
+    for len in 0..bytes.len() {
+        if len > 0 {
+            assert!(
+                matches!(read(len, None), Err(TsinkError::DataCorruption(_))),
+                "cut at {len}"
+            );
+        }
+        assert!(
+            matches!(read(len, Some(ErrorKind::PermissionDenied)), Err(TsinkError::Io(e)) if e.kind() == ErrorKind::PermissionDenied),
+            "denied at {len}"
+        );
+    }
+}

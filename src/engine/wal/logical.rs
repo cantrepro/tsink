@@ -80,6 +80,10 @@ impl LogicalWalWrite<'_> {
             } else {
                 "wal.header"
             });
+            #[cfg(test)]
+            if frame_type == FRAME_TYPE_SAMPLES {
+                crate::engine::interruption::Fault::WalFull.partial(file, payload)?;
+            }
             file.write_all(payload)
         }) {
             return Err(self.failed(err.into()));
