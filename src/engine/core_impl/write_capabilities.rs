@@ -105,11 +105,6 @@ impl<'a> WriteCommitTestHooksContext<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::engine::storage_engine) struct WriteResolveSupportContext<'a> {
-    pub(in crate::engine::storage_engine) registry_memory: RegistryMemoryContext<'a>,
-}
-
-#[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct WritePrepareConfigContext {
     pub(in crate::engine::storage_engine) chunk_point_cap: usize,
     pub(in crate::engine::storage_engine) partition_window: i64,
@@ -135,12 +130,6 @@ pub(in crate::engine::storage_engine) struct WritePrepareWalContext<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::engine::storage_engine) struct WritePrepareMemoryBudgetContext<'a> {
-    pub(in crate::engine::storage_engine) used_bytes: &'a AtomicU64,
-    pub(in crate::engine::storage_engine) budget_bytes: &'a AtomicU64,
-}
-
-#[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct WriteAdmissionControlContext<'a> {
     pub(in crate::engine::storage_engine) lifecycle: &'a AtomicU8,
     pub(in crate::engine::storage_engine) budget: PersistedSealedBudgetContext<'a>,
@@ -149,12 +138,6 @@ pub(in crate::engine::storage_engine) struct WriteAdmissionControlContext<'a> {
     pub(in crate::engine::storage_engine) write_timeout: Duration,
     pub(in crate::engine::storage_engine) admission_poll_interval: Duration,
     pub(in crate::engine::storage_engine) admission_backpressure_lock: &'a Mutex<()>,
-}
-
-#[derive(Clone, Copy)]
-pub(in crate::engine::storage_engine) struct WriteApplyRegistryContext<'a> {
-    pub(in crate::engine::storage_engine) series_validation: WriteSeriesValidationContext<'a>,
-    pub(in crate::engine::storage_engine) registry_memory: RegistryMemoryContext<'a>,
 }
 
 #[derive(Clone, Copy)]
@@ -174,11 +157,6 @@ pub(in crate::engine::storage_engine) struct WriteApplyShardMutationContext<'a> 
     pub(in crate::engine::storage_engine) chunk_point_cap: usize,
     pub(in crate::engine::storage_engine) partition_window: i64,
     pub(in crate::engine::storage_engine) max_active_partition_heads_per_series: usize,
-}
-
-#[derive(Clone, Copy)]
-pub(in crate::engine::storage_engine) struct WriteApplyMemoryAccountingContext<'a> {
-    pub(in crate::engine::storage_engine) shards: ShardMemoryAccountingContext<'a>,
 }
 
 #[derive(Clone, Copy)]
@@ -213,11 +191,8 @@ pub(in crate::engine::storage_engine) struct LifecyclePublicationContext<'a> {
     pub(in crate::engine::storage_engine) registry: &'a RwLock<SeriesRegistry>,
     pub(in crate::engine::storage_engine) persisted_index: &'a RwLock<PersistedIndexState>,
     pub(in crate::engine::storage_engine) accounting_enabled: bool,
-    pub(in crate::engine::storage_engine) registry_used_bytes: &'a AtomicU64,
     pub(in crate::engine::storage_engine) persisted_index_used_bytes: &'a AtomicU64,
     pub(in crate::engine::storage_engine) persisted_mmap_used_bytes: &'a AtomicU64,
-    pub(in crate::engine::storage_engine) shared_used_bytes: &'a AtomicU64,
-    pub(in crate::engine::storage_engine) used_bytes: &'a AtomicU64,
     pub(in crate::engine::storage_engine) registry_bookkeeping: RegistryBookkeepingContext<'a>,
     pub(in crate::engine::storage_engine) materialized_series: MaterializedSeriesWriteContext<'a>,
     pub(in crate::engine::storage_engine) runtime_metadata_delta:

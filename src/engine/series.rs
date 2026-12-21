@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use parking_lot::RwLock;
 use roaring::RoaringTreemap;
@@ -137,7 +138,7 @@ struct LabelPostingsShard {
 pub struct SeriesRegistry {
     next_series_id: AtomicU64,
     pending_series_reservations: AtomicUsize,
-    estimated_total_bytes: AtomicUsize,
+    estimated_total_bytes: Arc<AtomicUsize>,
     postings_generation: AtomicU64,
     metric_dict: RwLock<StringDictionary>,
     label_name_dict: RwLock<StringDictionary>,
@@ -161,7 +162,7 @@ impl SeriesRegistry {
         Self {
             next_series_id: AtomicU64::new(1),
             pending_series_reservations: AtomicUsize::new(0),
-            estimated_total_bytes: AtomicUsize::new(0),
+            estimated_total_bytes: Arc::new(AtomicUsize::new(0)),
             postings_generation: AtomicU64::new(0),
             metric_dict: RwLock::new(StringDictionary::default()),
             label_name_dict: RwLock::new(StringDictionary::default()),
@@ -263,6 +264,19 @@ impl SeriesRegistry {
             .series_id_to_registry_shard
             .get(&series_id)
             .copied()
+    }
+
+    // Admission checks read the registry's own estimate. In particular
+    // a read can grow cached postings without going through ingestion.
+    pub(super) fn memory_counter(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.estimated_total_bytes)
+    }
+
+    pub(super) fn install(&mut self, mut loaded: Self) {
+        self.estimated_total_bytes
+            .store(loaded.memory_usage_bytes(), Ordering::Release);
+        loaded.estimated_total_bytes = self.memory_counter();
+        *self = loaded;
     }
 
     pub fn memory_usage_bytes(&self) -> usize {

@@ -14,12 +14,7 @@ impl ChunkStorage {
         if let Some(id) = self.visibility.tombstones.read().keys().copied().max() {
             registry.reserve_series_id(id)?;
         }
-        self.with_included_memory_delta(
-            &self.memory.registry_used_bytes,
-            &mut *self.catalog.registry.write(),
-            SeriesRegistry::memory_usage_bytes,
-            |current| *current = registry,
-        );
+        self.catalog.registry.write().install(registry);
         self.catalog.delta_series_count.store(
             saturating_u64_from_usize(delta_series_count),
             Ordering::Release,

@@ -72,7 +72,7 @@ impl From<&Config> for ChunkStorageOptions {
             max_active_partition_heads_per_series: builder.max_active_partition_heads_per_series,
             max_writers: builder.max_writers,
             write_timeout: builder.write_timeout,
-            memory_budget_bytes: builder.memory_limit_bytes.min(u64::MAX as usize) as u64,
+            memory_budget_bytes: builder.memory_budget_bytes.min(u64::MAX as usize) as u64,
             cardinality_limit: builder.cardinality_limit,
             wal_size_limit_bytes: builder.wal_size_limit_bytes.min(u64::MAX as usize) as u64,
             admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,

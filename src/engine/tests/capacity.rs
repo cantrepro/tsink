@@ -171,7 +171,7 @@ fn reduced_hot_chunk_state_fits_previous_spill_budget() {
 
 #[test]
 fn memory_budget_stats_reflect_builder_configuration() {
-    let storage = Config::new().with_memory_limit(1234).build().unwrap();
+    let storage = Config::new().with_memory_budget(1234).build().unwrap();
     let snapshot = storage.observability_snapshot();
 
     assert_eq!(storage.memory_budget(), 1234);
@@ -183,7 +183,7 @@ fn memory_budget_stats_reflect_builder_configuration() {
 fn memory_budget_guard_rejects_writes_when_in_memory_budget_cannot_be_relaxed() {
     let storage = Config::new()
         .with_durability(crate::Durability::NoWal)
-        .with_memory_limit(1)
+        .with_memory_budget(1)
         .with_write_timeout(Duration::ZERO)
         .with_current_time_override_for_tests(0)
         .build()
@@ -388,7 +388,7 @@ fn restart_memory_reconciliation_counts_persisted_registry_and_index_state() {
     let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_durability(crate::Durability::NoWal)
-        .with_memory_limit(1_000_000)
+        .with_memory_budget(1_000_000)
         .with_current_time_override_for_tests(0)
         .build()
         .unwrap();
@@ -417,7 +417,7 @@ fn restart_memory_reconciliation_counts_persisted_registry_and_index_state() {
     let over_budget = Config::new()
         .with_data_path(temp_dir.path())
         .with_durability(crate::Durability::NoWal)
-        .with_memory_limit(tightened_budget)
+        .with_memory_budget(tightened_budget)
         .with_current_time_override_for_tests(0)
         .build()
         .unwrap();
@@ -463,7 +463,7 @@ fn restart_query_budget_counts_persisted_mmap_and_rejects_new_writes() {
     let baseline = Config::new()
         .with_data_path(temp_dir.path())
         .with_durability(crate::Durability::NoWal)
-        .with_memory_limit(1_000_000)
+        .with_memory_budget(1_000_000)
         .with_current_time_override_for_tests(0)
         .build()
         .unwrap();
@@ -478,7 +478,7 @@ fn restart_query_budget_counts_persisted_mmap_and_rejects_new_writes() {
     let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_durability(crate::Durability::NoWal)
-        .with_memory_limit(tightened_budget)
+        .with_memory_budget(tightened_budget)
         .with_write_timeout(Duration::ZERO)
         .with_current_time_override_for_tests(0)
         .build()
@@ -762,5 +762,82 @@ fn cardinality_limit_rejection_does_not_grow_string_dictionaries() {
     assert_eq!(label_name_len, baseline_label_name_len);
     assert_eq!(label_value_len, baseline_label_value_len);
 
+    storage.close().unwrap();
+}
+
+#[test]
+fn memory_budget_reconciles_after_concurrent_ingest_flush_and_queries() {
+    const BUDGET: u64 = 64 << 20;
+    let temp = TempDir::new().unwrap();
+    let storage = Arc::new(new_memory_budget_test_storage(&temp, BUDGET));
+    let start = Arc::new(std::sync::Barrier::new(4));
+    let (finished, outcomes) = std::sync::mpsc::channel();
+    let mut workers = Vec::new();
+    for role in 0..4 {
+        let storage = Arc::clone(&storage);
+        let start = Arc::clone(&start);
+        let finished = finished.clone();
+        workers.push(std::thread::spawn(move || {
+            start.wait();
+            match role {
+                0 | 1 => {
+                    for ts in 1..=100 {
+                        storage
+                            .insert_rows(&[Row::with_labels(
+                                "cpu",
+                                vec![Label::new("id", format!("{role}-{}", ts % 8))],
+                                DataPoint::new(ts, ts),
+                            )])
+                            .unwrap();
+                    }
+                }
+                2 => {
+                    for _ in 0..12 {
+                        storage.background_flush_pipeline_once().unwrap();
+                    }
+                }
+                _ => {
+                    for _ in 0..100 {
+                        let memory = storage.memory_observability_snapshot();
+                        assert!(memory.budgeted_bytes < BUDGET as usize);
+                        assert_eq!(
+                            memory.budgeted_bytes,
+                            memory.active_and_sealed_bytes
+                                + memory.registry_bytes
+                                + memory.metadata_cache_bytes
+                                + memory.persisted_index_bytes
+                                + memory.persisted_mmap_bytes
+                                + memory.tombstone_bytes
+                        );
+                    }
+                }
+            }
+            finished.send(role).unwrap();
+        }));
+    }
+    drop(finished);
+    let mut done = Vec::new();
+    while done.len() < workers.len() {
+        done.push(
+            outcomes
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap_or_else(|err| panic!("workers completed {done:?}: {err}")),
+        );
+    }
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    assert_engine_memory_usage_reconciled(&storage);
+    storage.flush().unwrap();
+    assert_engine_memory_usage_reconciled(&storage);
+    let id = storage.catalog.registry.read().label_name_id("id").unwrap();
+    assert!(storage
+        .catalog
+        .registry
+        .read()
+        .missing_label_postings_for_id(id)
+        .is_empty());
+    assert_engine_memory_usage_reconciled(&storage);
+    assert_eq!(storage.stats().series, 16);
     storage.close().unwrap();
 }

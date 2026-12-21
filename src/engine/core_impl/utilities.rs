@@ -9,6 +9,32 @@ pub(in crate::engine::storage_engine) struct MemoryDeltaBytes {
 }
 
 impl MemoryDeltaBytes {
+    // Counters are estimates read across independently locked components.
+    // Never let an adjustment wrap into a permanent admission failure.
+    pub(in crate::engine::storage_engine) fn apply(self, component: &AtomicU64) {
+        if self.added_bytes == self.removed_bytes {
+            return;
+        }
+        let delta = saturating_u64_from_usize(self.added_bytes.abs_diff(self.removed_bytes));
+        let mut current = component.load(Ordering::Relaxed);
+        loop {
+            let next = if self.added_bytes > self.removed_bytes {
+                current.saturating_add(delta)
+            } else {
+                current.saturating_sub(delta)
+            };
+            match component.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
     pub(in crate::engine::storage_engine) fn from_totals(
         added_bytes: usize,
         removed_bytes: usize,

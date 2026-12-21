@@ -26,10 +26,8 @@ pub(in crate::engine::storage_engine) struct WriteSeriesValidationContext<'a> {
 #[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct WriteResolveContext<'a> {
     pub(in crate::engine::storage_engine) catalog: CatalogContext<'a>,
-    pub(in crate::engine::storage_engine) support: WriteResolveSupportContext<'a>,
     pub(in crate::engine::storage_engine) cardinality_limit: usize,
-    pub(in crate::engine::storage_engine) used_bytes: &'a AtomicU64,
-    pub(in crate::engine::storage_engine) budget_bytes: &'a AtomicU64,
+    pub(in crate::engine::storage_engine) memory: &'a MemoryAccountingState,
 }
 
 #[derive(Clone, Copy)]
@@ -38,17 +36,16 @@ pub(in crate::engine::storage_engine) struct WritePrepareContext<'a> {
     pub(in crate::engine::storage_engine) config: WritePrepareConfigContext,
     pub(in crate::engine::storage_engine) visibility: WritePrepareVisibilityContext<'a>,
     pub(in crate::engine::storage_engine) wal: WritePrepareWalContext<'a>,
-    pub(in crate::engine::storage_engine) memory_budget: WritePrepareMemoryBudgetContext<'a>,
+    pub(in crate::engine::storage_engine) memory_budget: &'a MemoryAccountingState,
     pub(in crate::engine::storage_engine) admission: WriteAdmissionControlContext<'a>,
 }
 
 #[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct WriteApplyContext<'a> {
     pub(in crate::engine::storage_engine) series_validation: WriteSeriesValidationContext<'a>,
-    pub(in crate::engine::storage_engine) registry: WriteApplyRegistryContext<'a>,
     pub(in crate::engine::storage_engine) wal: WriteApplyWalContext<'a>,
     pub(in crate::engine::storage_engine) shard_mutation: WriteApplyShardMutationContext<'a>,
-    pub(in crate::engine::storage_engine) memory: WriteApplyMemoryAccountingContext<'a>,
+    pub(in crate::engine::storage_engine) memory: &'a MemoryAccountingState,
     pub(in crate::engine::storage_engine) publication: WriteApplyPublicationContext<'a>,
 }
 
@@ -82,18 +79,6 @@ impl ChunkStorage {
             chunks: self.chunk_context(),
             registry: &self.catalog.registry,
             persisted_index: &self.persisted.persisted_index,
-        }
-    }
-
-    pub(in crate::engine::storage_engine) fn registry_memory_context(
-        &self,
-    ) -> RegistryMemoryContext<'_> {
-        RegistryMemoryContext {
-            accounting_enabled: self.memory.accounting_enabled,
-            registry: &self.catalog.registry,
-            registry_used_bytes: &self.memory.registry_used_bytes,
-            shared_used_bytes: &self.memory.shared_used_bytes,
-            used_bytes: &self.memory.used_bytes,
         }
     }
 
@@ -141,18 +126,6 @@ impl ChunkStorage {
             accounting_enabled: self.memory.accounting_enabled,
             pending_series_ids: &self.catalog.pending_series_ids,
             metadata_used_bytes: &self.memory.metadata_used_bytes,
-            shared_used_bytes: &self.memory.shared_used_bytes,
-            used_bytes: &self.memory.used_bytes,
-        }
-    }
-
-    pub(in crate::engine::storage_engine) fn shard_memory_accounting_context(
-        &self,
-    ) -> ShardMemoryAccountingContext<'_> {
-        ShardMemoryAccountingContext {
-            accounting_enabled: self.memory.accounting_enabled,
-            used_bytes_by_shard: &self.memory.used_bytes_by_shard,
-            used_bytes: &self.memory.used_bytes,
         }
     }
 
@@ -160,7 +133,7 @@ impl ChunkStorage {
         &self,
     ) -> PersistedSealedBudgetContext<'_> {
         PersistedSealedBudgetContext {
-            memory: self.shard_memory_accounting_context(),
+            memory: &self.memory,
             backpressure_lock: &self.memory.backpressure_lock,
             has_persisted_lanes: self.persisted.numeric_lane_path.is_some()
                 || self.persisted.blob_lane_path.is_some(),
@@ -189,8 +162,6 @@ impl ChunkStorage {
             live_series_pruning_generation: &self.visibility.live_series_pruning_generation,
             accounting_enabled: self.memory.accounting_enabled,
             metadata_used_bytes: &self.memory.metadata_used_bytes,
-            shared_used_bytes: &self.memory.shared_used_bytes,
-            used_bytes: &self.memory.used_bytes,
         }
     }
 
@@ -202,8 +173,6 @@ impl ChunkStorage {
             materialized_series: &self.visibility.materialized_series,
             live_series_pruning_generation: &self.visibility.live_series_pruning_generation,
             metadata_used_bytes: &self.memory.metadata_used_bytes,
-            shared_used_bytes: &self.memory.shared_used_bytes,
-            used_bytes: &self.memory.used_bytes,
         }
     }
 
@@ -213,7 +182,7 @@ impl ChunkStorage {
         SealedChunkPublishContext {
             sealed_chunks: &self.chunks.sealed_chunks,
             next_chunk_sequence: &self.chunks.next_chunk_sequence,
-            memory: self.shard_memory_accounting_context(),
+            memory: &self.memory,
             #[cfg(test)]
             pre_publish_hook: &self.persist_test_hooks.pre_sealed_chunk_publish_hook,
         }
@@ -244,12 +213,8 @@ impl ChunkStorage {
     ) -> WriteResolveContext<'_> {
         WriteResolveContext {
             catalog: self.catalog_context(),
-            support: WriteResolveSupportContext {
-                registry_memory: self.registry_memory_context(),
-            },
             cardinality_limit: self.runtime.cardinality_limit,
-            used_bytes: &self.memory.used_bytes,
-            budget_bytes: &self.memory.budget_bytes,
+            memory: &self.memory,
         }
     }
 
@@ -279,10 +244,7 @@ impl ChunkStorage {
                 wal: self.persisted.wal.as_ref(),
                 wal_size_limit_bytes: self.runtime.wal_size_limit_bytes,
             },
-            memory_budget: WritePrepareMemoryBudgetContext {
-                used_bytes: &self.memory.used_bytes,
-                budget_bytes: &self.memory.budget_bytes,
-            },
+            memory_budget: &self.memory,
             admission: WriteAdmissionControlContext {
                 lifecycle: self.coordination.lifecycle.as_ref(),
                 budget: self.persisted_sealed_budget_context(),
@@ -299,10 +261,6 @@ impl ChunkStorage {
         let series_validation = self.write_series_validation_context();
         WriteApplyContext {
             series_validation,
-            registry: WriteApplyRegistryContext {
-                series_validation,
-                registry_memory: self.registry_memory_context(),
-            },
             wal: WriteApplyWalContext {
                 #[cfg(test)]
                 test_hooks: self.write_apply_test_hooks_context(),
@@ -322,9 +280,7 @@ impl ChunkStorage {
                     .runtime
                     .max_active_partition_heads_per_series,
             },
-            memory: WriteApplyMemoryAccountingContext {
-                shards: self.shard_memory_accounting_context(),
-            },
+            memory: &self.memory,
             publication: WriteApplyPublicationContext {
                 registry_bookkeeping: self.registry_bookkeeping_context(),
                 materialized_series: self.materialized_series_write_context(),
@@ -362,11 +318,8 @@ impl ChunkStorage {
             registry: &self.catalog.registry,
             persisted_index: &self.persisted.persisted_index,
             accounting_enabled: self.memory.accounting_enabled,
-            registry_used_bytes: &self.memory.registry_used_bytes,
             persisted_index_used_bytes: &self.memory.persisted_index_used_bytes,
             persisted_mmap_used_bytes: &self.memory.persisted_mmap_used_bytes,
-            shared_used_bytes: &self.memory.shared_used_bytes,
-            used_bytes: &self.memory.used_bytes,
             registry_bookkeeping: self.registry_bookkeeping_context(),
             materialized_series: self.materialized_series_write_context(),
             runtime_metadata_delta: self.runtime_metadata_delta_write_context(),

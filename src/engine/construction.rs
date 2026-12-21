@@ -79,8 +79,10 @@ impl ChunkStorage {
             )
             .with_tombstones(Arc::clone(&tombstones))
         };
+        let catalog = Self::build_catalog_state();
+        let memory = Self::build_memory_accounting_state(&options, &catalog);
         let storage = Self {
-            catalog: Self::build_catalog_state(),
+            catalog,
             chunks: Self::build_chunk_buffer_state(chunk_point_cap),
             visibility,
             persisted: PersistedStorageState {
@@ -98,7 +100,7 @@ impl ChunkStorage {
                 wal,
             },
             runtime: Self::build_runtime_config_state(&options),
-            memory: Self::build_memory_accounting_state(&options),
+            memory,
             coordination: CoordinationState {
                 post_flush_maintenance_pending: AtomicBool::new(false),
                 startup_metadata_reconcile_pending: AtomicBool::new(false),
@@ -167,13 +169,14 @@ impl ChunkStorage {
         }
     }
 
-    fn build_memory_accounting_state(options: &ChunkStorageOptions) -> MemoryAccountingState {
+    fn build_memory_accounting_state(
+        options: &ChunkStorageOptions,
+        catalog: &CatalogState,
+    ) -> MemoryAccountingState {
         MemoryAccountingState {
             accounting_enabled: options.memory_budget_bytes != u64::MAX,
-            used_bytes: AtomicU64::new(0),
-            used_bytes_by_shard: std::array::from_fn(|_| AtomicU64::new(0)),
-            shared_used_bytes: AtomicU64::new(0),
-            registry_used_bytes: AtomicU64::new(0),
+            chunk_bytes: AtomicU64::new(0),
+            registry_used_bytes: catalog.registry.read().memory_counter(),
             metadata_used_bytes: AtomicU64::new(0),
             persisted_index_used_bytes: AtomicU64::new(0),
             persisted_mmap_used_bytes: AtomicU64::new(0),

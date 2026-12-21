@@ -16,8 +16,6 @@ pub(in crate::engine::storage_engine) struct RuntimeMetadataDeltaWriteContext<'a
     pub(in crate::engine::storage_engine) materialized_series: &'a RwLock<BTreeSet<SeriesId>>,
     pub(in crate::engine::storage_engine) persisted_index: &'a RwLock<PersistedIndexState>,
     pub(in crate::engine::storage_engine) persisted_index_used_bytes: &'a AtomicU64,
-    pub(in crate::engine::storage_engine) shared_used_bytes: &'a AtomicU64,
-    pub(in crate::engine::storage_engine) used_bytes: &'a AtomicU64,
 }
 
 impl<'a> RuntimeMetadataDeltaWriteContext<'a> {
@@ -34,8 +32,6 @@ impl<'a> RuntimeMetadataDeltaWriteContext<'a> {
         with_included_memory_delta(
             self.accounting_enabled,
             self.persisted_index_used_bytes,
-            self.shared_used_bytes,
-            self.used_bytes,
             &mut persisted_index,
             |persisted_index| {
                 ChunkStorage::bitmap_memory_usage_bytes(
@@ -89,16 +85,7 @@ impl<'a> LifecyclePublicationContext<'a> {
         self,
         mutate: impl FnOnce(&mut SeriesRegistry) -> R,
     ) -> R {
-        let mut registry = self.registry.write();
-        with_included_memory_delta(
-            self.accounting_enabled,
-            self.registry_used_bytes,
-            self.shared_used_bytes,
-            self.used_bytes,
-            &mut registry,
-            |registry| registry.memory_usage_bytes(),
-            |registry| mutate(&mut *registry),
-        )
+        mutate(&mut self.registry.write())
     }
 }
 
@@ -111,8 +98,6 @@ impl ChunkStorage {
             materialized_series: &self.visibility.materialized_series,
             persisted_index: &self.persisted.persisted_index,
             persisted_index_used_bytes: &self.memory.persisted_index_used_bytes,
-            shared_used_bytes: &self.memory.shared_used_bytes,
-            used_bytes: &self.memory.used_bytes,
         }
     }
 }

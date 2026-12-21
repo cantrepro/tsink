@@ -306,7 +306,7 @@ impl SeriesRegistry {
         let registry = Self {
             next_series_id: AtomicU64::new(next_series_id),
             pending_series_reservations: AtomicUsize::new(0),
-            estimated_total_bytes: AtomicUsize::new(0),
+            estimated_total_bytes: Arc::new(AtomicUsize::new(0)),
             postings_generation: AtomicU64::new(0),
             metric_dict: RwLock::new(metric_dict),
             label_name_dict: RwLock::new(label_name_dict),

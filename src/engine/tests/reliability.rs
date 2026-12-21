@@ -1059,7 +1059,7 @@ fn pressure_relief_keeps_the_write_permit_through_disk_publication() {
     let db = super::super::bootstrap::open(
         Config::new()
             .with_max_writers(1)
-            .with_memory_limit(1_000_000)
+            .with_memory_budget(1_000_000)
             .with_data_path(dir.path()),
         false,
     )

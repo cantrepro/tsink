@@ -4,9 +4,9 @@ use std::time::Instant;
 
 use super::super::super::{
     partition_id_for_timestamp, state, value_heap_bytes, ActiveSeriesState, ChunkPoint, FramedWal,
-    Result, SeriesDefinitionFrame, SeriesId, SeriesRegistry, SeriesResolution, SeriesValueFamily,
-    SeriesVisibilitySummary, TsinkError, ValueLane, WriteAdmissionControlContext,
-    WritePrepareContext, WritePrepareMemoryBudgetContext, WritePrepareVisibilityContext,
+    MemoryAccountingState, Result, SeriesDefinitionFrame, SeriesId, SeriesRegistry,
+    SeriesResolution, SeriesValueFamily, SeriesVisibilitySummary, TsinkError, ValueLane,
+    WriteAdmissionControlContext, WritePrepareContext, WritePrepareVisibilityContext,
     WritePrepareWalContext, STORAGE_OPEN,
 };
 use super::apply::WriteApplier;
@@ -189,25 +189,6 @@ impl<'a> WritePrepareVisibilityContext<'a> {
     }
 }
 
-impl<'a> WritePrepareMemoryBudgetContext<'a> {
-    fn shortfall(self, estimated_growth_bytes: usize) -> Option<(usize, usize)> {
-        let budget = self
-            .budget_bytes
-            .load(Ordering::Acquire)
-            .min(usize::MAX as u64) as usize;
-        if budget == usize::MAX {
-            return None;
-        }
-
-        let used = self
-            .used_bytes
-            .load(Ordering::Acquire)
-            .min(usize::MAX as u64) as usize;
-        let required = used.saturating_add(estimated_growth_bytes);
-        (required > budget).then_some((budget, required))
-    }
-}
-
 impl<'a> WritePrepareWalContext<'a> {
     fn size_shortfall(self, estimated_growth_bytes: u64) -> Result<Option<(u64, u64)>> {
         let limit = self.wal_size_limit_bytes;
@@ -328,7 +309,7 @@ impl<'a> WriteAdmissionControlContext<'a> {
 
     fn enforce_admission_controls(
         self,
-        memory_budget: WritePrepareMemoryBudgetContext<'a>,
+        memory_budget: &'a MemoryAccountingState,
         wal: WritePrepareWalContext<'a>,
         estimated_memory_growth_bytes: usize,
         estimated_wal_growth_bytes: u64,

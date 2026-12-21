@@ -307,11 +307,9 @@ impl ChunkStorage {
             payload.as_ref(),
         )?;
         let built_bytes = built.memory_usage_bytes();
-        if timestamp_search_index.set(built).is_ok() {
-            self.add_included_memory_component_bytes(
-                &self.memory.persisted_index_used_bytes,
-                built_bytes,
-            );
+        if timestamp_search_index.set(built).is_ok() && self.memory.accounting_enabled {
+            MemoryDeltaBytes::from_totals(built_bytes, 0)
+                .apply(&self.memory.persisted_index_used_bytes);
         }
         Ok(timestamp_search_index
             .get()

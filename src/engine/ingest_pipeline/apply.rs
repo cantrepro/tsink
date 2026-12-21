@@ -20,7 +20,7 @@ impl<'a> WriteApplier<'a> {
 
     pub(super) fn rollback_prepared_write(&self, prepared: PreparedWrite) {
         self.engine
-            .registry
+            .series_validation
             .rollback_created_series(&prepared.resolved.created_series);
     }
 
@@ -50,7 +50,7 @@ impl<'a> WriteApplier<'a> {
             err
         };
         self.engine
-            .registry
+            .series_validation
             .rollback_series_value_family_reservations(&assigned_series_families);
         self.engine
             .shard_mutation
@@ -81,7 +81,7 @@ impl<'a> WriteApplier<'a> {
 
         staged.assigned_series_families = match self
             .engine
-            .registry
+            .series_validation
             .reserve_series_value_families(&staged.prepared.pending_series_families)
         {
             Ok(assigned_series_families) => assigned_series_families,
@@ -312,7 +312,7 @@ impl<'a> WriteApplier<'a> {
         // state without re-running admission-control or retention rejections from live ingest.
         let assigned_series_families = match self
             .engine
-            .registry
+            .series_validation
             .reserve_series_value_families(&pending_series_families)
         {
             Ok(assigned_series_families) => assigned_series_families,
@@ -332,7 +332,7 @@ impl<'a> WriteApplier<'a> {
             }
             Err(err) => {
                 self.engine
-                    .registry
+                    .series_validation
                     .rollback_series_value_family_reservations(&assigned_series_families);
                 self.engine
                     .shard_mutation

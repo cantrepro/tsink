@@ -62,7 +62,7 @@ impl ChunkStorage {
         );
         drop(sealed);
         if account_memory {
-            self.account_memory_delta(shard_idx, memory_delta);
+            self.memory.account_chunks(memory_delta);
         }
     }
 
@@ -108,7 +108,6 @@ impl ChunkStorage {
             let account_memory = self.memory.accounting_enabled;
             for (shard_idx, shard) in self.chunks.active_builders.iter().enumerate() {
                 let mut active = shard.write();
-                let mut shard_delta = MemoryDeltaBytes::default();
                 for (series_id, state) in active.iter_mut() {
                     let mut flushed_any_for_series = false;
                     loop {
@@ -117,27 +116,38 @@ impl ChunkStorage {
                         } else {
                             0
                         };
-                        let chunk = match policy {
-                            ActiveFlushPolicy::All => state.flush_partial()?,
+                        let result = match policy {
+                            ActiveFlushPolicy::All => state.flush_partial(),
                             ActiveFlushPolicy::BackgroundEligible => {
-                                state.flush_background_eligible_partial()?
+                                state.flush_background_eligible_partial()
                             }
                             ActiveFlushPolicy::BackgroundBounded => {
-                                let chunk = state.flush_background_eligible_partial()?;
-                                if chunk.is_some() {
-                                    chunk
-                                } else {
-                                    state.flush_current_partial()?
-                                }
+                                state.flush_background_eligible_partial().and_then(|chunk| {
+                                    if chunk.is_some() {
+                                        Ok(chunk)
+                                    } else {
+                                        state.flush_current_partial()
+                                    }
+                                })
                             }
                         };
-                        let Some(chunk) = chunk else {
-                            break;
-                        };
+                        // An empty head left by an exact chunk boundary
+                        // can disappear even when there is no chunk to emit.
+                        let mut delta = MemoryDeltaBytes::default();
                         if account_memory {
-                            let state_bytes_after = Self::active_state_memory_usage_bytes(state);
-                            shard_delta.record_change(state_bytes_before, state_bytes_after);
+                            delta.record_change(
+                                state_bytes_before,
+                                Self::active_state_memory_usage_bytes(state),
+                            );
                         }
+                        let chunk = match result {
+                            Ok(Some(chunk)) => chunk,
+                            other => {
+                                self.memory.account_chunks(delta);
+                                other?;
+                                break;
+                            }
+                        };
 
                         if !flushed_any_for_series {
                             flushed_series = flushed_series.saturating_add(1);
@@ -152,12 +162,10 @@ impl ChunkStorage {
                             &mut sealed,
                             std::iter::once((*series_id, chunk)),
                             account_memory,
-                            &mut shard_delta,
+                            &mut delta,
                         );
+                        self.memory.account_chunks(delta);
                     }
-                }
-                if account_memory {
-                    self.account_memory_delta(shard_idx, shard_delta);
                 }
             }
 

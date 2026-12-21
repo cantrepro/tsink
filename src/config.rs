@@ -38,7 +38,7 @@ pub struct Config {
     pub(crate) write_timeout: Duration,
     pub(crate) partition_duration: Duration,
     pub(crate) max_active_partition_heads_per_series: usize,
-    pub(crate) memory_limit_bytes: usize,
+    pub(crate) memory_budget_bytes: usize,
     pub(crate) cardinality_limit: usize,
     durability: Durability,
     pub(crate) wal_size_limit_bytes: usize,
@@ -59,7 +59,7 @@ impl Default for Config {
             write_timeout: Duration::from_secs(30),
             partition_duration: Duration::from_secs(3600),
             max_active_partition_heads_per_series: DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
-            memory_limit_bytes: usize::MAX,
+            memory_budget_bytes: usize::MAX,
             cardinality_limit: usize::MAX,
             durability: Durability::Sync,
             wal_size_limit_bytes: usize::MAX,
@@ -155,13 +155,22 @@ impl Config {
         self
     }
 
-    /// Sets a global in-memory byte budget for active + sealed chunks.
+    /// Set an estimated storage budget in bytes. The default is unlimited.
     ///
-    /// When exceeded, the engine applies backpressure by persisting sealed chunks to L0
-    /// and evicting the oldest sealed chunks from RAM before admitting new writes.
+    /// The budget includes active and sealed chunks, series and label indexes,
+    /// visibility metadata, tombstones and the **full lengths** of all loaded
+    /// segment mappings. Mapping length can greatly exceed resident memory.
+    /// Allow headroom for the data retained on disk and its indexes.
+    ///
+    /// This controls write admission. A write may trigger a flush, wait for
+    /// space or fail with [`crate::TsinkError::MemoryBudgetExceeded`]. A
+    /// database larger than this budget can still open for reads. Concurrent
+    /// writes can overshoot. Query results, detached iterators, temporary
+    /// buffers, allocator overhead and the host application's memory are
+    /// outside this estimate.
     #[must_use]
-    pub fn with_memory_limit(mut self, bytes: usize) -> Self {
-        self.memory_limit_bytes = bytes;
+    pub fn with_memory_budget(mut self, bytes: usize) -> Self {
+        self.memory_budget_bytes = bytes;
         self
     }
 

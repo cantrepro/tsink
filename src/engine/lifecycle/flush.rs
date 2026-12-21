@@ -496,9 +496,6 @@ impl ChunkStorage {
                         .persist_noop_total
                         .fetch_add(1, Ordering::Relaxed);
                 }
-                if self.memory.accounting_enabled && outcome.persisted {
-                    self.refresh_memory_usage();
-                }
                 Ok(outcome)
             }
             Err(err) => {

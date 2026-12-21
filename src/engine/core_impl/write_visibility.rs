@@ -109,8 +109,6 @@ pub(in crate::engine::storage_engine) struct SeriesTimestampWriteContext<'a> {
     pub(in crate::engine::storage_engine) live_series_pruning_generation: &'a AtomicU64,
     pub(in crate::engine::storage_engine) accounting_enabled: bool,
     pub(in crate::engine::storage_engine) metadata_used_bytes: &'a AtomicU64,
-    pub(in crate::engine::storage_engine) shared_used_bytes: &'a AtomicU64,
-    pub(in crate::engine::storage_engine) used_bytes: &'a AtomicU64,
 }
 
 impl<'a> SeriesTimestampWriteContext<'a> {
@@ -140,23 +138,7 @@ impl<'a> SeriesTimestampWriteContext<'a> {
             cache,
             bounded_cache,
         );
-        if after >= before {
-            add_included_memory_component_bytes(
-                true,
-                self.metadata_used_bytes,
-                self.shared_used_bytes,
-                self.used_bytes,
-                after.saturating_sub(before),
-            );
-        } else {
-            sub_included_memory_component_bytes(
-                true,
-                self.metadata_used_bytes,
-                self.shared_used_bytes,
-                self.used_bytes,
-                before.saturating_sub(after),
-            );
-        }
+        MemoryDeltaBytes::between(before, after).apply(self.metadata_used_bytes);
         result
     }
 
@@ -347,8 +329,6 @@ pub(in crate::engine::storage_engine) struct MaterializedSeriesWriteContext<'a> 
     pub(in crate::engine::storage_engine) materialized_series: &'a RwLock<BTreeSet<SeriesId>>,
     pub(in crate::engine::storage_engine) live_series_pruning_generation: &'a AtomicU64,
     pub(in crate::engine::storage_engine) metadata_used_bytes: &'a AtomicU64,
-    pub(in crate::engine::storage_engine) shared_used_bytes: &'a AtomicU64,
-    pub(in crate::engine::storage_engine) used_bytes: &'a AtomicU64,
 }
 
 impl<'a> MaterializedSeriesWriteContext<'a> {
@@ -368,8 +348,6 @@ impl<'a> MaterializedSeriesWriteContext<'a> {
         let inserted_series_ids = with_included_memory_delta(
             self.accounting_enabled,
             self.metadata_used_bytes,
-            self.shared_used_bytes,
-            self.used_bytes,
             &mut materialized_series,
             |materialized_series| {
                 ChunkStorage::btree_set_series_id_memory_usage_bytes(materialized_series)
@@ -407,8 +385,6 @@ impl<'a> MaterializedSeriesWriteContext<'a> {
         with_included_memory_delta(
             self.accounting_enabled,
             self.metadata_used_bytes,
-            self.shared_used_bytes,
-            self.used_bytes,
             &mut materialized_series,
             |materialized_series| {
                 ChunkStorage::btree_set_series_id_memory_usage_bytes(materialized_series)

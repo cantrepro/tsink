@@ -3,11 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 
 use super::super::super::{
-    ActiveSeriesState, Chunk, ChunkStorage, MemoryDeltaBytes, Result, SeriesId, SeriesRegistry,
-    SeriesResolution, SeriesValueFamily, TsinkError, ValueLane, WriteApplyMemoryAccountingContext,
-    WriteApplyPublicationContext, WriteApplyRegistryContext, WriteApplyShardMutationContext,
-    WriteApplyWalContext, WriteCommitStageContext, WriteCommitWalCompletionContext,
-    WriteSeriesValidationContext, IN_MEMORY_SHARD_COUNT,
+    ActiveSeriesState, Chunk, ChunkStorage, MemoryAccountingState, MemoryDeltaBytes, Result,
+    SeriesId, SeriesRegistry, SeriesResolution, SeriesValueFamily, TsinkError, ValueLane,
+    WriteApplyPublicationContext, WriteApplyShardMutationContext, WriteApplyWalContext,
+    WriteCommitStageContext, WriteCommitWalCompletionContext, WriteSeriesValidationContext,
+    IN_MEMORY_SHARD_COUNT,
 };
 use super::super::lane_name;
 use super::phases::{PendingPoint, PreparedShard, PreparedWalWrite, StagedWalWrite};
@@ -72,17 +72,13 @@ impl<'a> WriteSeriesValidationContext<'a> {
         let registry = self.registry.read();
         f(&registry)
     }
-}
 
-impl<'a> WriteApplyRegistryContext<'a> {
     pub(super) fn rollback_created_series(self, created_series: &[SeriesResolution]) {
         if created_series.is_empty() {
             return;
         }
 
-        self.series_validation
-            .with_registry(|registry| registry.rollback_created_series(created_series));
-        self.registry_memory.sync_registry_memory_usage();
+        self.with_registry(|registry| registry.rollback_created_series(created_series));
     }
 
     pub(super) fn reserve_series_value_families(
@@ -93,27 +89,22 @@ impl<'a> WriteApplyRegistryContext<'a> {
             return Ok(Vec::new());
         }
 
-        let assigned =
-            self.series_validation
-                .with_registry(|registry| -> Result<Vec<SeriesId>> {
-                    let mut assigned = Vec::new();
-                    for (series_id, family) in pending_series_families {
-                        match registry.assign_series_value_family_if_missing(*series_id, *family) {
-                            Ok(true) => assigned.push(*series_id),
-                            Ok(false) => {}
-                            Err(err) => {
-                                for assigned_series_id in &assigned {
-                                    registry.clear_series_value_family(*assigned_series_id);
-                                }
-                                return Err(err);
-                            }
+        self.with_registry(|registry| -> Result<Vec<SeriesId>> {
+            let mut assigned = Vec::new();
+            for (series_id, family) in pending_series_families {
+                match registry.assign_series_value_family_if_missing(*series_id, *family) {
+                    Ok(true) => assigned.push(*series_id),
+                    Ok(false) => {}
+                    Err(err) => {
+                        for assigned_series_id in &assigned {
+                            registry.clear_series_value_family(*assigned_series_id);
                         }
+                        return Err(err);
                     }
-                    Ok(assigned)
-                })?;
-        self.registry_memory.sync_registry_memory_usage();
-
-        Ok(assigned)
+                }
+            }
+            Ok(assigned)
+        })
     }
 
     pub(super) fn rollback_series_value_family_reservations(self, series_ids: &[SeriesId]) {
@@ -121,12 +112,11 @@ impl<'a> WriteApplyRegistryContext<'a> {
             return;
         }
 
-        self.series_validation.with_registry(|registry| {
+        self.with_registry(|registry| {
             for series_id in series_ids {
                 registry.clear_series_value_family(*series_id);
             }
         });
-        self.registry_memory.sync_registry_memory_usage();
     }
 }
 
@@ -160,17 +150,13 @@ impl<'a> WriteApplyWalContext<'a> {
     }
 }
 
-impl<'a> WriteApplyMemoryAccountingContext<'a> {
-    fn active_state_bytes(self, state: &ActiveSeriesState) -> usize {
-        if self.shards.accounting_enabled {
+impl MemoryAccountingState {
+    fn active_state_bytes(&self, state: &ActiveSeriesState) -> usize {
+        if self.accounting_enabled {
             ChunkStorage::active_state_memory_usage_bytes(state)
         } else {
             0
         }
-    }
-
-    fn account_shard_delta(self, shard_idx: usize, delta: MemoryDeltaBytes) {
-        self.shards.account_memory_delta(shard_idx, delta);
     }
 }
 
@@ -207,7 +193,7 @@ impl<'a> WriteApplyPublicationContext<'a> {
 impl<'a> WriteApplyShardMutationContext<'a> {
     pub(super) fn reserve_series_lanes(
         self,
-        memory: WriteApplyMemoryAccountingContext<'a>,
+        memory: &'a MemoryAccountingState,
         points: &[PendingPoint],
     ) -> Result<Vec<SeriesId>> {
         let series_lanes = collect_pending_series_lanes(points)?;
@@ -221,14 +207,10 @@ impl<'a> WriteApplyShardMutationContext<'a> {
 
         let mut shard_guards = Vec::with_capacity(lanes_by_shard.len());
         for (shard_idx, entries) in lanes_by_shard {
-            shard_guards.push((
-                shard_idx,
-                entries,
-                self.chunks.active_builders[shard_idx].write(),
-            ));
+            shard_guards.push((entries, self.chunks.active_builders[shard_idx].write()));
         }
 
-        for (_, entries, active) in &shard_guards {
+        for (entries, active) in &shard_guards {
             for (series_id, lane) in entries {
                 if let Some(state) = active.get(series_id) {
                     if state.lane != *lane {
@@ -242,7 +224,7 @@ impl<'a> WriteApplyShardMutationContext<'a> {
         }
 
         let mut reserved = Vec::new();
-        for (shard_idx, entries, active) in &mut shard_guards {
+        for (entries, active) in &mut shard_guards {
             let mut shard_delta = MemoryDeltaBytes::default();
             for (series_id, lane) in entries {
                 if active.contains_key(series_id) {
@@ -253,7 +235,7 @@ impl<'a> WriteApplyShardMutationContext<'a> {
                 active.insert(*series_id, state);
                 reserved.push(*series_id);
             }
-            memory.account_shard_delta(*shard_idx, shard_delta);
+            memory.account_chunks(shard_delta);
         }
 
         Ok(reserved)
@@ -261,7 +243,7 @@ impl<'a> WriteApplyShardMutationContext<'a> {
 
     pub(super) fn rollback_empty_series_lane_reservations(
         self,
-        memory: WriteApplyMemoryAccountingContext<'a>,
+        memory: &'a MemoryAccountingState,
         series_ids: &[SeriesId],
     ) {
         if series_ids.is_empty() {
@@ -289,7 +271,7 @@ impl<'a> WriteApplyShardMutationContext<'a> {
                     }
                 }
             }
-            memory.account_shard_delta(shard_idx, shard_delta);
+            memory.account_chunks(shard_delta);
         }
     }
 
@@ -367,7 +349,7 @@ impl<'a> WriteApplyShardMutationContext<'a> {
 
     pub(super) fn install_changes(
         self,
-        memory: WriteApplyMemoryAccountingContext<'a>,
+        memory: &'a MemoryAccountingState,
         publication: WriteApplyPublicationContext<'a>,
         changes: Vec<PreparedShard>,
     ) {
@@ -394,7 +376,7 @@ impl<'a> WriteApplyShardMutationContext<'a> {
                 }
                 publication.publish_finalized_chunks(index, finalized);
             }
-            memory.account_shard_delta(index, delta);
+            memory.account_chunks(delta);
             for (_, ts) in &timestamps {
                 self.timestamps.record_ingested_timestamp(*ts);
             }

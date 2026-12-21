@@ -59,7 +59,7 @@ struct WorkloadConfig {
     ingest_latency_writer_threads: usize,
     ingest_latency_series_per_writer: usize,
     ingest_latency_duration_secs: u64,
-    ingest_latency_memory_limit_bytes: usize,
+    ingest_latency_memory_budget_bytes: usize,
     ingest_latency_chunk_points: usize,
     ingest_latency_batch_size: usize,
 }
@@ -112,7 +112,7 @@ impl WorkloadConfig {
                 64usize,
             ),
             ingest_latency_duration_secs: parse_env("TSINK_INGEST_LATENCY_DURATION_SECS", 5u64),
-            ingest_latency_memory_limit_bytes: parse_env(
+            ingest_latency_memory_budget_bytes: parse_env(
                 "TSINK_INGEST_LATENCY_MEMORY_LIMIT_BYTES",
                 256 * 1024usize,
             ),
@@ -828,7 +828,7 @@ fn run_ingest_latency_once(
         .with_max_active_partition_heads_per_series(cfg.max_active_partition_heads_per_series)
         .with_max_writers(cfg.ingest_latency_writer_threads.max(1))
         .with_write_timeout(Duration::from_secs(2))
-        .with_memory_limit(cfg.ingest_latency_memory_limit_bytes)
+        .with_memory_budget(cfg.ingest_latency_memory_budget_bytes)
         .open(&data_path)
         .map_err(|e| format!("storage build failed: {e}"))?;
 
@@ -1173,13 +1173,13 @@ fn main() {
     if cfg.ingest_latency_bench {
         println!("workload: starting ingest latency benchmark");
         println!(
-            "workload: runs={} writers={} series_per_writer={} batch_size={} duration_secs={} memory_limit_bytes={} chunk_points={}",
+            "workload: runs={} writers={} series_per_writer={} batch_size={} duration_secs={} memory_budget_bytes={} chunk_points={}",
             cfg.runs,
             cfg.ingest_latency_writer_threads,
             cfg.ingest_latency_series_per_writer,
             cfg.ingest_latency_batch_size,
             cfg.ingest_latency_duration_secs,
-            cfg.ingest_latency_memory_limit_bytes,
+            cfg.ingest_latency_memory_budget_bytes,
             cfg.ingest_latency_chunk_points
         );
 

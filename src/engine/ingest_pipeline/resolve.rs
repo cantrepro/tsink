@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
 
 use super::super::super::{
     lane_for_value, Label, Result, Row, SeriesRegistry, SeriesResolution, TsinkError,
@@ -36,10 +35,6 @@ impl<'a> WriteResolveContext<'a> {
         f(&registry)
     }
 
-    fn sync_registry_memory_usage(self) {
-        self.support.registry_memory.sync_registry_memory_usage();
-    }
-
     fn rollback_created_series(self, created: &[SeriesResolution]) {
         if created.is_empty() {
             return;
@@ -48,7 +43,6 @@ impl<'a> WriteResolveContext<'a> {
         self.with_registry(|registry| {
             registry.rollback_created_series(created);
         });
-        self.sync_registry_memory_usage();
     }
 
     fn reserve_new_series_capacity(
@@ -75,20 +69,7 @@ impl<'a> WriteResolveContext<'a> {
     }
 
     fn enforce_new_series_admission(self, estimated_registry_growth: usize) -> Result<()> {
-        let budget = self
-            .budget_bytes
-            .load(Ordering::Acquire)
-            .min(usize::MAX as u64) as usize;
-        if budget == usize::MAX {
-            return Ok(());
-        }
-
-        let used = self
-            .used_bytes
-            .load(Ordering::Acquire)
-            .min(usize::MAX as u64) as usize;
-        let required = used.saturating_add(estimated_registry_growth);
-        if required > budget {
+        if let Some((budget, required)) = self.memory.shortfall(estimated_registry_growth) {
             return Err(TsinkError::MemoryBudgetExceeded { budget, required });
         }
 
@@ -218,9 +199,6 @@ impl<'a> WriteResolver<'a> {
             }
 
             self.engine.release_new_series_capacity(reserved_capacity);
-            if !newly_created_series.is_empty() {
-                self.engine.sync_registry_memory_usage();
-            }
             created_series.extend(newly_created_series.iter().cloned());
             for (point_idx, plan_idx) in pending_new_point_refs {
                 pending_points[point_idx].series_id = pending_plan_series_ids[plan_idx];

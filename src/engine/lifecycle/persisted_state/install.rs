@@ -22,46 +22,23 @@ impl ChunkStorage {
         mutate: impl FnOnce(&mut PersistedIndexState) -> R,
     ) -> R {
         let mut persisted_index = publication.persisted_index.write();
-        let before_included = if publication.accounting_enabled {
-            Self::persisted_index_included_memory_usage_bytes(&persisted_index)
-        } else {
-            0
-        };
-        let before_mmap = if publication.accounting_enabled {
-            Self::persisted_index_persisted_mmap_bytes(&persisted_index)
-        } else {
-            0
-        };
         let result = mutate(&mut persisted_index);
-        let account = |component: &std::sync::atomic::AtomicU64, before: usize, after: usize| {
-            if !publication.accounting_enabled || before == after {
-                return;
-            }
-            let delta = saturating_u64_from_usize(before.abs_diff(after));
-            if after >= before {
-                component.fetch_add(delta, Ordering::AcqRel);
-                publication
-                    .shared_used_bytes
-                    .fetch_add(delta, Ordering::AcqRel);
-                publication.used_bytes.fetch_add(delta, Ordering::AcqRel);
-            } else {
-                component.fetch_sub(delta, Ordering::AcqRel);
-                publication
-                    .shared_used_bytes
-                    .fetch_sub(delta, Ordering::AcqRel);
-                publication.used_bytes.fetch_sub(delta, Ordering::AcqRel);
-            }
-        };
-        account(
-            publication.persisted_index_used_bytes,
-            before_included,
-            Self::persisted_index_included_memory_usage_bytes(&persisted_index),
-        );
-        account(
-            publication.persisted_mmap_used_bytes,
-            before_mmap,
-            Self::persisted_index_persisted_mmap_bytes(&persisted_index),
-        );
+        if publication.accounting_enabled {
+            // The index is exclusively locked, including its lazy search
+            // indexes. Read it once after installing the changes.
+            publication.persisted_index_used_bytes.store(
+                saturating_u64_from_usize(Self::persisted_index_included_memory_usage_bytes(
+                    &persisted_index,
+                )),
+                Ordering::Relaxed,
+            );
+            publication.persisted_mmap_used_bytes.store(
+                saturating_u64_from_usize(Self::persisted_index_persisted_mmap_bytes(
+                    &persisted_index,
+                )),
+                Ordering::Relaxed,
+            );
+        }
         result
     }
 

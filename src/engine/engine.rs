@@ -81,10 +81,9 @@ pub(in crate::engine::storage_engine) use core_impl::{
     duration_to_timestamp_units, elapsed_nanos_u64, lane_for_value, partition_id_for_timestamp,
     persisted_chunk_payload, saturating_u64_from_usize, value_heap_bytes, CatalogContext,
     ChunkContext, LifecyclePublicationContext, MemoryDeltaBytes, WriteAdmissionControlContext,
-    WriteApplyContext, WriteApplyMemoryAccountingContext, WriteApplyPublicationContext,
-    WriteApplyRegistryContext, WriteApplyShardMutationContext, WriteApplyWalContext,
-    WriteCommitContext, WriteCommitStageContext, WriteCommitWalCompletionContext,
-    WritePrepareContext, WritePrepareMemoryBudgetContext, WritePrepareVisibilityContext,
+    WriteApplyContext, WriteApplyPublicationContext, WriteApplyShardMutationContext,
+    WriteApplyWalContext, WriteCommitContext, WriteCommitStageContext,
+    WriteCommitWalCompletionContext, WritePrepareContext, WritePrepareVisibilityContext,
     WritePrepareWalContext, WriteResolveContext, WriteSeriesValidationContext,
 };
 use metrics::StorageObservabilityCounters;
@@ -197,10 +196,8 @@ struct RuntimeConfigState {
 /// Memory-accounting counters and backpressure coordination.
 struct MemoryAccountingState {
     accounting_enabled: bool,
-    used_bytes: AtomicU64,
-    used_bytes_by_shard: [AtomicU64; IN_MEMORY_SHARD_COUNT],
-    shared_used_bytes: AtomicU64,
-    registry_used_bytes: AtomicU64,
+    chunk_bytes: AtomicU64,
+    registry_used_bytes: Arc<std::sync::atomic::AtomicUsize>,
     metadata_used_bytes: AtomicU64,
     persisted_index_used_bytes: AtomicU64,
     persisted_mmap_used_bytes: AtomicU64,
@@ -258,11 +255,7 @@ impl ChunkStorage {
 
     #[cfg(test)]
     pub fn memory_used(&self) -> usize {
-        if self.memory.accounting_enabled {
-            self.memory_used_value()
-        } else {
-            self.refresh_memory_usage()
-        }
+        self.memory_observability_snapshot().budgeted_bytes
     }
 
     #[cfg(test)]
