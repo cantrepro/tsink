@@ -2290,8 +2290,9 @@ fn snapshot_fences_background_flush_before_copying_wal_state() {
     use std::thread;
 
     let temp_dir = TempDir::new().unwrap();
-    let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
-    let wal_path = temp_dir.path().join(WAL_DIR_NAME);
+    let data_path = temp_dir.path().join("data");
+    let lane_path = data_path.join(NUMERIC_LANE_ROOT);
+    let wal_path = data_path.join(WAL_DIR_NAME);
     let snapshot_path = temp_dir.path().join("snapshot");
     let restore_path = temp_dir.path().join("restore");
 
@@ -2352,7 +2353,13 @@ fn snapshot_fences_background_flush_before_copying_wal_state() {
         "snapshot should keep WAL-backed writes when a background flush races the staging copy",
     );
     drop(snapshot_wal);
-    let _ = std::fs::remove_dir_all(snapshot_path.join(NUMERIC_LANE_ROOT));
+    // The snapshot has only a log and empty inventories. All points must
+    // come from the captured log even after the original finishes flushing.
+    assert!(
+        crate::engine::segment::list_segment_dirs(snapshot_path.join(NUMERIC_LANE_ROOT))
+            .unwrap()
+            .is_empty()
+    );
 
     Config::restore_from_snapshot(&snapshot_path, &restore_path).unwrap();
     let restored = Config::new()

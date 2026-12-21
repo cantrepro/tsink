@@ -1,8 +1,4 @@
 use super::*;
-use crate::engine::fs_utils::{
-    copy_dir_contents, path_exists_no_follow, remove_path_if_exists_and_sync_parent,
-    rename_and_sync_parents, stage_dir_path, sync_dir,
-};
 use crate::engine::segment::{LoadedSegmentIndexes, WalHighWatermark};
 
 #[path = "bootstrap/recovery.rs"]
@@ -14,6 +10,11 @@ mod tests;
 use super::config::StoragePathLayout;
 
 pub(super) fn build_storage(config: Config) -> Result<Arc<ChunkStorage>> {
+    open(config, true)
+}
+
+/// Staged copies are validated without launching background workers.
+pub(super) fn open(config: Config, start_workers: bool) -> Result<Arc<ChunkStorage>> {
     directory::preflight(&config)?;
     let lock = config
         .data_path()
@@ -35,7 +36,7 @@ pub(super) fn build_storage(config: Config) -> Result<Arc<ChunkStorage>> {
 
     // Neither compaction nor flushing may race with initial hydration and replay.
     let mut options = ChunkStorageOptions::from(&config);
-    let background = options.background_threads_enabled;
+    let background = start_workers && options.background_threads_enabled;
     let compaction_interval = options.compaction_interval;
     options.background_threads_enabled = false;
     let storage = Arc::new(ChunkStorage::new_with_data_path_and_options(
@@ -138,84 +139,6 @@ fn open_wal(
     )?;
     wal.ensure_min_highwater(replay_from)?;
     Ok(Some(wal))
-}
-
-pub(super) fn restore_storage_from_snapshot(snapshot_path: &Path, data_path: &Path) -> Result<()> {
-    if snapshot_path == data_path {
-        return Err(TsinkError::InvalidConfiguration(
-            "snapshot and restore paths must differ".to_string(),
-        ));
-    }
-
-    let snapshot_meta =
-        std::fs::symlink_metadata(snapshot_path).map_err(|err| TsinkError::IoWithPath {
-            path: snapshot_path.to_path_buf(),
-            source: err,
-        })?;
-    if !snapshot_meta.is_dir() {
-        return Err(TsinkError::InvalidConfiguration(format!(
-            "snapshot path is not a directory: {}",
-            snapshot_path.display()
-        )));
-    }
-
-    let Some(parent) = data_path.parent() else {
-        return Err(TsinkError::InvalidConfiguration(format!(
-            "restore target has no parent directory: {}",
-            data_path.display()
-        )));
-    };
-    std::fs::create_dir_all(parent)?;
-
-    let staging = stage_dir_path(data_path, "restore-staging")?;
-    std::fs::create_dir_all(&staging)?;
-    if let Err(err) = copy_dir_contents(snapshot_path, &staging) {
-        let _ = remove_path_if_exists_and_sync_parent(&staging);
-        return Err(err);
-    }
-
-    sync_dir(&staging)?;
-
-    let backup = if path_exists_no_follow(data_path)? {
-        Some(stage_dir_path(data_path, "restore-backup")?)
-    } else {
-        None
-    };
-
-    if let Some(backup_path) = backup.as_ref() {
-        if let Err(err) = rename_and_sync_parents(data_path, backup_path) {
-            let _ = remove_path_if_exists_and_sync_parent(&staging);
-            return Err(err);
-        }
-    }
-
-    if let Err(activate_err) = rename_and_sync_parents(&staging, data_path) {
-        let mut rollback_err = None;
-        if let Some(backup_path) = backup.as_ref() {
-            if let Err(err) = rename_and_sync_parents(backup_path, data_path) {
-                rollback_err = Some(err);
-            }
-        }
-        let _ = remove_path_if_exists_and_sync_parent(&staging);
-
-        if let Some(rollback_err) = rollback_err {
-            return Err(TsinkError::Other(format!(
-                "restore activation failed: {activate_err}; rollback failed: {rollback_err}"
-            )));
-        }
-        return Err(activate_err);
-    }
-
-    if let Some(backup_path) = backup {
-        if let Err(cleanup_err) = remove_path_if_exists_and_sync_parent(&backup_path) {
-            return Err(TsinkError::Other(format!(
-                "restore succeeded but failed to remove backup {}: {cleanup_err}",
-                backup_path.display()
-            )));
-        }
-    }
-
-    Ok(())
 }
 
 pub(super) fn merge_loaded_segment_indexes(

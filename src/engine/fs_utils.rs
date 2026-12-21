@@ -191,7 +191,7 @@ pub(crate) fn remove_path_if_exists_and_sync_parent(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn stage_dir_path(target: &Path, purpose: &str) -> Result<PathBuf> {
+pub(crate) fn create_stage_dir(target: &Path, purpose: &str) -> Result<PathBuf> {
     let Some(parent) = target.parent() else {
         return Err(TsinkError::InvalidConfiguration(format!(
             "{purpose} target has no parent directory: {}",
@@ -208,8 +208,15 @@ pub(crate) fn stage_dir_path(target: &Path, purpose: &str) -> Result<PathBuf> {
     for _ in 0..256 {
         let nonce = STAGE_PATH_COUNTER.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".tmp-tsink-{purpose}-{target_name}-{nonce:016x}"));
-        if !path_exists_no_follow(&candidate)? {
-            return Ok(candidate);
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(source) => {
+                return Err(TsinkError::IoWithPath {
+                    path: candidate,
+                    source,
+                })
+            }
         }
     }
 
@@ -219,35 +226,58 @@ pub(crate) fn stage_dir_path(target: &Path, purpose: &str) -> Result<PathBuf> {
     )))
 }
 
-pub(crate) fn copy_dir_recursive(source: &Path, destination: &Path) -> Result<()> {
-    let metadata = std::fs::symlink_metadata(source)?;
-    if !metadata.is_dir() {
-        return Err(TsinkError::InvalidConfiguration(format!(
-            "expected directory while copying {}, found non-directory",
+fn copy_file(source: &Path, destination: &Path) -> Result<()> {
+    let mut input = std::fs::File::open(source).map_err(|source_err| TsinkError::IoWithPath {
+        path: source.into(),
+        source: source_err,
+    })?;
+    let size = input.metadata()?.len();
+    let mut output =
+        std::fs::File::create_new(destination).map_err(|source| TsinkError::IoWithPath {
+            path: destination.into(),
+            source,
+        })?;
+    if std::io::copy(&mut input, &mut output)? != size {
+        return Err(TsinkError::DataCorruption(format!(
+            "size changed while copying {}",
             source.display()
         )));
     }
+    output.sync_all().map_err(|source| TsinkError::IoWithPath {
+        path: destination.into(),
+        source,
+    })
+}
 
-    std::fs::create_dir_all(destination)?;
+fn copy_tree(source: &Path, destination: &Path, depth: usize) -> Result<()> {
+    if depth > 8 || !std::fs::symlink_metadata(source)?.is_dir() {
+        return Err(TsinkError::InvalidConfiguration(format!(
+            "invalid source directory {}",
+            source.display()
+        )));
+    }
     for entry in std::fs::read_dir(source)? {
         let entry = entry?;
-        let entry_type = entry.file_type()?;
-        let entry_source = entry.path();
-        let entry_destination = destination.join(entry.file_name());
-
-        if entry_type.is_dir() {
-            copy_dir_recursive(&entry_source, &entry_destination)?;
-        } else if entry_type.is_file() {
-            std::fs::copy(&entry_source, &entry_destination)?;
+        let kind = entry.file_type()?;
+        if depth == 0 && entry.file_name() == ".tsink.lock" && kind.is_file() {
+            // The destination gets its own lock. Reading a locked file is
+            // forbidden on systems with mandatory locking.
+            continue;
+        }
+        let out = destination.join(entry.file_name());
+        if kind.is_dir() {
+            std::fs::create_dir(&out)?;
+            copy_tree(&entry.path(), &out, depth + 1)?;
+        } else if kind.is_file() {
+            copy_file(&entry.path(), &out)?;
         } else {
             return Err(TsinkError::InvalidConfiguration(format!(
-                "unsupported non-file entry while copying snapshot: {}",
-                entry_source.display()
+                "unsupported file while copying {}",
+                entry.path().display()
             )));
         }
     }
-
-    Ok(())
+    sync_dir(destination)
 }
 
 pub(crate) fn copy_dir_if_exists(source: &Path, destination: &Path) -> Result<()> {
@@ -259,7 +289,8 @@ pub(crate) fn copy_dir_if_exists(source: &Path, destination: &Path) -> Result<()
                     source.display()
                 )));
             }
-            copy_dir_recursive(source, destination)
+            std::fs::create_dir(destination)?;
+            copy_tree(source, destination, 1)
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err.into()),
@@ -267,34 +298,7 @@ pub(crate) fn copy_dir_if_exists(source: &Path, destination: &Path) -> Result<()
 }
 
 pub(crate) fn copy_dir_contents(source: &Path, destination: &Path) -> Result<()> {
-    let metadata = std::fs::symlink_metadata(source)?;
-    if !metadata.is_dir() {
-        return Err(TsinkError::InvalidConfiguration(format!(
-            "snapshot path is not a directory: {}",
-            source.display()
-        )));
-    }
-
-    std::fs::create_dir_all(destination)?;
-    for entry in std::fs::read_dir(source)? {
-        let entry = entry?;
-        let entry_type = entry.file_type()?;
-        let entry_source = entry.path();
-        let entry_destination = destination.join(entry.file_name());
-
-        if entry_type.is_dir() {
-            copy_dir_recursive(&entry_source, &entry_destination)?;
-        } else if entry_type.is_file() {
-            std::fs::copy(&entry_source, &entry_destination)?;
-        } else {
-            return Err(TsinkError::InvalidConfiguration(format!(
-                "unsupported non-file entry while restoring snapshot: {}",
-                entry_source.display()
-            )));
-        }
-    }
-
-    Ok(())
+    copy_tree(source, destination, 0)
 }
 
 pub(crate) fn tmp_path_for(path: &Path) -> Result<PathBuf> {

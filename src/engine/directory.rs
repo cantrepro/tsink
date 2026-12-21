@@ -32,6 +32,18 @@ fn unsupported(path: &Path, why: &str) -> TsinkError {
 }
 
 fn read_identity(root: &Path, precision: TimestampPrecision) -> Result<Option<u8>> {
+    let Some((stored, flags)) = identity(root)? else {
+        return Ok(None);
+    };
+    if stored != precision {
+        return Err(TsinkError::InvalidConfiguration(format!(
+            "database timestamp precision differs from requested {precision:?}"
+        )));
+    }
+    Ok(Some(flags))
+}
+
+pub(super) fn identity(root: &Path) -> Result<Option<(TimestampPrecision, u8)>> {
     let path = root.join(IDENTITY);
     if !path_exists_no_follow(&path)? {
         return Ok(None);
@@ -64,12 +76,24 @@ fn read_identity(root: &Path, precision: TimestampPrecision) -> Result<Option<u8
             ),
         ));
     }
-    if bytes[6] != precision_code(precision) {
-        return Err(TsinkError::InvalidConfiguration(format!(
-            "database timestamp precision differs from requested {precision:?}"
+    let precision = match bytes[6] {
+        0 => TimestampPrecision::Seconds,
+        1 => TimestampPrecision::Milliseconds,
+        2 => TimestampPrecision::Microseconds,
+        _ => TimestampPrecision::Nanoseconds,
+    };
+    Ok(Some((precision, bytes[7])))
+}
+
+pub(super) fn check_copy_flags(root: &Path, expected: u8) -> Result<()> {
+    let required = expected & (HAS_INVENTORY | HAS_DELETIONS);
+    if identity(root)?.is_none_or(|(_, flags)| flags & required != required) {
+        return Err(TsinkError::DataCorruption(format!(
+            "incomplete snapshot in {}",
+            root.display()
         )));
     }
-    Ok(Some(bytes[7]))
+    Ok(())
 }
 
 pub(super) fn write_identity(
@@ -336,6 +360,7 @@ pub(super) fn validate_locked(config: &Config) -> Result<()> {
         )));
     }
     if !config.wal_enabled() && log.is_dir() {
+        crate::engine::wal::require_empty_log(&log)?;
         for entry in fs::read_dir(log)? {
             let entry = entry?;
             if entry.path().extension().is_some_and(|ext| ext == "log")

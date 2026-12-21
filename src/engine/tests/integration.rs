@@ -196,7 +196,7 @@ fn test_snapshot_and_restore_recover_live_data() {
 }
 
 #[test]
-fn test_restore_from_snapshot_replaces_existing_target_contents() {
+fn test_restore_from_snapshot_preserves_existing_target_contents() {
     let temp_dir = TempDir::new().unwrap();
     let source_path = temp_dir.path().join("source");
     let snapshot_path = temp_dir.path().join("snapshot");
@@ -227,6 +227,19 @@ fn test_restore_from_snapshot_replaces_existing_target_contents() {
         storage.close().unwrap();
     }
 
+    let err = Config::restore_from_snapshot(&snapshot_path, &target_path).unwrap_err();
+    assert!(matches!(err, TsinkError::InvalidConfiguration(_)));
+    let existing = Config::new()
+        .with_data_path(&target_path)
+        .with_timestamp_precision(TimestampPrecision::Seconds)
+        .build()
+        .unwrap();
+    assert_eq!(
+        existing.select("old_metric", &[], 0, 10).unwrap(),
+        [DataPoint::new(1, 9.0)]
+    );
+    existing.close().unwrap();
+    let target_path = temp_dir.path().join("fresh");
     Config::restore_from_snapshot(&snapshot_path, &target_path).unwrap();
 
     let restored = Config::new()

@@ -24,7 +24,9 @@ mod codec;
 mod logical;
 mod replay;
 mod segments;
-pub(in crate::engine) use segments::{parse_segment_file_name, read_published_highwater};
+pub(in crate::engine) use segments::{
+    parse_segment_file_name, read_published_highwater, require_empty_log,
+};
 #[cfg(test)]
 mod tests;
 

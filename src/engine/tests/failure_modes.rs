@@ -112,3 +112,40 @@ fn segment_loading_tolerates_random_corruption_without_panics() {
         }
     }
 }
+
+#[test]
+fn snapshot_failure_leaves_no_partial_destination_or_discards_a_completed_one() {
+    use crate::engine::fs_utils::{fail_directory_sync_matching_once, fail_directory_sync_once};
+    let root = tempfile::tempdir().unwrap();
+    let db = crate::Database::open(root.path().join("db")).unwrap();
+    db.insert("v", 5, true).unwrap();
+    let dest = root.path().join("backup");
+    {
+        let base = root.path().to_path_buf();
+        let _guard = fail_directory_sync_matching_once(
+            move |p| {
+                p.starts_with(&base)
+                    && p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with(".tmp-tsink-snapshot-"))
+            },
+            "during copy",
+        );
+        assert!(db.snapshot(&dest).is_err());
+    }
+    assert!(!dest.exists());
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    {
+        let _guard = fail_directory_sync_once(root.path().to_path_buf(), "publishing copy");
+        assert!(matches!(
+            db.snapshot(&dest),
+            Err(crate::TsinkError::CommitUncertain { .. })
+        ));
+    }
+    let copy = crate::Database::open(&dest).unwrap();
+    assert_eq!(
+        copy.query("v").collect().unwrap(),
+        [crate::DataPoint::new(5, true)]
+    );
+    copy.close().unwrap();
+    db.close().unwrap();
+}

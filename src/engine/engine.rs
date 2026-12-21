@@ -25,6 +25,8 @@ use crate::{
 };
 use parking_lot::{Mutex, MutexGuard, RwLock};
 
+#[path = "backup.rs"]
+mod backup;
 #[path = "bootstrap.rs"]
 mod bootstrap;
 #[path = "config.rs"]
@@ -274,104 +276,6 @@ impl ChunkStorage {
         self.observability_snapshot_impl()
     }
 
-    pub fn snapshot(&self, destination: &Path) -> Result<()> {
-        self.ensure_open()?;
-        let _background_maintenance_guard = self.background_maintenance_gate();
-        let write_permits = self
-            .runtime
-            .write_limiter
-            .acquire_all(self.runtime.write_timeout)?;
-        self.ensure_open()?;
-        let _compaction_guard = self.compaction_gate();
-
-        if crate::engine::fs_utils::path_exists_no_follow(destination)? {
-            drop(write_permits);
-            return Err(TsinkError::InvalidConfiguration(format!(
-                "snapshot destination already exists: {}",
-                destination.display()
-            )));
-        }
-
-        let Some(destination_parent) = destination.parent() else {
-            drop(write_permits);
-            return Err(TsinkError::InvalidConfiguration(format!(
-                "snapshot destination has no parent directory: {}",
-                destination.display()
-            )));
-        };
-        std::fs::create_dir_all(destination_parent)?;
-
-        let wal_dir = self
-            .persisted
-            .wal
-            .as_ref()
-            .and_then(|wal| wal.path().parent().map(|path| path.to_path_buf()));
-
-        if self.persisted.numeric_lane_path.is_none()
-            && self.persisted.blob_lane_path.is_none()
-            && wal_dir.is_none()
-        {
-            drop(write_permits);
-            return Err(TsinkError::InvalidConfiguration(
-                "snapshot requires persistent storage (data_path with segments and/or WAL)"
-                    .to_string(),
-            ));
-        }
-
-        let staging = crate::engine::fs_utils::stage_dir_path(destination, "snapshot")?;
-        std::fs::create_dir_all(&staging)?;
-        let snapshot_result = (|| -> Result<()> {
-            if let Some(path) = &self.persisted.numeric_lane_path {
-                crate::engine::fs_utils::copy_dir_if_exists(
-                    path,
-                    &staging.join(NUMERIC_LANE_ROOT),
-                )?;
-            }
-            if let Some(path) = &self.persisted.blob_lane_path {
-                crate::engine::fs_utils::copy_dir_if_exists(path, &staging.join(BLOB_LANE_ROOT))?;
-            }
-            #[cfg(test)]
-            self.invoke_snapshot_pre_wal_copy_hook();
-            if let Some(path) = wal_dir.as_deref() {
-                crate::engine::fs_utils::copy_dir_if_exists(path, &staging.join(WAL_DIR_NAME))?;
-            }
-            directory::write_identity(
-                &staging,
-                self.runtime.timestamp_precision,
-                wal_dir.is_some(),
-            )?;
-            // Persist the current in-memory registry into the snapshot staging directory.
-            // Copying the on-disk index can race with background refresh and capture a stale
-            // mapping that omits series already present in WAL/segments.
-            self.catalog
-                .registry
-                .read()
-                .persist_to_path(&staging.join(SERIES_INDEX_FILE_NAME))?;
-            Ok(())
-        })();
-
-        if let Err(err) = snapshot_result {
-            let _ = crate::engine::fs_utils::remove_path_if_exists_and_sync_parent(&staging);
-            drop(write_permits);
-            return Err(err);
-        }
-
-        if let Err(err) = crate::engine::fs_utils::sync_dir(&staging) {
-            let _ = crate::engine::fs_utils::remove_path_if_exists_and_sync_parent(&staging);
-            drop(write_permits);
-            return Err(err);
-        }
-
-        if let Err(err) = crate::engine::fs_utils::rename_and_sync_parents(&staging, destination) {
-            let _ = crate::engine::fs_utils::remove_path_if_exists_and_sync_parent(&staging);
-            drop(write_permits);
-            return Err(err);
-        }
-
-        drop(write_permits);
-        Ok(())
-    }
-
     pub fn close(&self) -> Result<()> {
         self.close_impl()
     }
@@ -399,7 +303,7 @@ pub fn build_storage(builder: Config) -> Result<Arc<ChunkStorage>> {
 }
 
 pub fn restore_storage_from_snapshot(snapshot_path: &Path, data_path: &Path) -> Result<()> {
-    bootstrap::restore_storage_from_snapshot(snapshot_path, data_path)
+    backup::restore(snapshot_path, data_path)
 }
 
 #[cfg(test)]

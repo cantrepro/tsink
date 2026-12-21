@@ -218,9 +218,10 @@ impl<'a> RetentionMaintenanceContext<'a> {
         .ok_or_else(|| {
             TsinkError::InvalidConfiguration("missing segment lane for retention".into())
         })?;
-        let staging_base =
-            crate::engine::fs_utils::stage_dir_path(source_base, POST_FLUSH_REWRITE_STAGE_PURPOSE)?;
-        std::fs::create_dir_all(&staging_base)?;
+        let staging_base = crate::engine::fs_utils::create_stage_dir(
+            source_base,
+            POST_FLUSH_REWRITE_STAGE_PURPOSE,
+        )?;
         let rewriter = Compactor::new_with_segment_id_allocator(
             &staging_base,
             self.chunk_point_cap,

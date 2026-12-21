@@ -67,6 +67,28 @@ pub(in crate::engine) fn read_published_highwater(path: &Path) -> Result<Option<
     Ok(read_marker(path)?.map(|m| m.last()))
 }
 
+/// Disabling logging must not mask the loss of the last committed file.
+/// File sizes alone cannot establish this when a segment is missing.
+pub(in crate::engine) fn require_empty_log(dir: &Path) -> Result<()> {
+    if let Some(Marker::Current(boundary)) =
+        read_marker(&dir.join(WAL_PUBLISHED_HIGHWATER_FILE_NAME))?
+    {
+        if boundary.bytes != 0 {
+            return Err(TsinkError::InvalidConfiguration("database has a committed log. Open with synchronized durability and close cleanly before disabling it".into()));
+        }
+        let files = collect_wal_segment_files(dir)?;
+        if boundary != Boundary::empty(boundary.last)
+            || !files.iter().any(|f| f.id == boundary.last.segment)
+        {
+            return Err(TsinkError::DataCorruption(format!(
+                "missing or invalid current log in {}",
+                dir.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn publish_marker(dir: &Path, boundary: Boundary) -> Result<()> {
     let path = dir.join(WAL_PUBLISHED_HIGHWATER_FILE_NAME);
     let tmp = dir.join(WAL_PUBLISHED_HIGHWATER_TMP_FILE_NAME);

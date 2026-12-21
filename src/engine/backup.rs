@@ -1,0 +1,230 @@
+//! Sibling-directory publication for snapshots, restores and local upgrades.
+//! Callers must own the source and destination trees. This protocol handles
+//! interruptions and cooperating processes, not hostile directory mutations.
+
+use super::*;
+use crate::engine::fs_utils::{
+    copy_dir_contents, copy_dir_if_exists, create_dir_all_synced, create_stage_dir,
+    path_exists_no_follow, remove_path_if_exists_and_sync_parent, rename_tmp, sync_dir,
+    sync_parent_dir,
+};
+use std::fs;
+
+struct Stage {
+    root: PathBuf,
+    destination: PathBuf,
+    published: bool,
+}
+
+fn require_new(path: &Path) -> Result<()> {
+    if path.file_name().is_none() || path_exists_no_follow(path)? {
+        return Err(TsinkError::InvalidConfiguration(format!(
+            "expected a new destination directory at {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn checked_destination(source: &Path, destination: &Path) -> Result<PathBuf> {
+    require_new(destination)?;
+    let source = source.canonicalize()?;
+    let target = std::path::absolute(destination)?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| TsinkError::InvalidConfiguration("destination has no parent".into()))?;
+    let mut existing = parent;
+    while !existing.try_exists()? {
+        if existing.file_name().is_none() {
+            return Err(TsinkError::InvalidConfiguration(
+                "ambiguous destination path".into(),
+            ));
+        }
+        existing = existing
+            .parent()
+            .ok_or_else(|| TsinkError::InvalidConfiguration("no existing parent".into()))?;
+    }
+    // Check the nearest existing ancestor before creating even an empty
+    // directory. A link in a path prefix may point back into the source.
+    let reject_nested = |base: &Path| -> Result<()> {
+        let real = base.canonicalize()?;
+        if real.starts_with(&source)
+            || real
+                .ancestors()
+                .any(|dir| dir.join(directory::IDENTITY).is_file())
+        {
+            return Err(TsinkError::InvalidConfiguration(format!(
+                "destination is inside a database: {}",
+                target.display()
+            )));
+        }
+        Ok(())
+    };
+    reject_nested(existing)?;
+    create_dir_all_synced(parent)?;
+    reject_nested(parent)?;
+    Ok(target)
+}
+
+impl Stage {
+    fn create(source: &Path, destination: &Path, purpose: &str) -> Result<Self> {
+        let destination = checked_destination(source, destination)?;
+        let root = create_stage_dir(&destination, purpose)?;
+        Ok(Self {
+            root,
+            destination,
+            published: false,
+        })
+    }
+
+    fn publish(mut self) -> Result<()> {
+        sync_dir(&self.root)?;
+        require_new(&self.destination)?;
+        rename_tmp(&self.root, &self.destination)?;
+        self.published = true;
+        sync_parent_dir(&self.destination).map_err(|err| TsinkError::CommitUncertain {
+            path: self.destination.clone(),
+            source: Box::new(err),
+        })
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if !self.published {
+            if let Err(err) = remove_path_if_exists_and_sync_parent(&self.root) {
+                tracing::warn!(error=%err,path=%self.root.display(),"failed to remove incomplete copy");
+            }
+        }
+    }
+}
+
+impl ChunkStorage {
+    /// Freeze admission and both maintenance paths through the copy. WAL
+    /// stores use the synchronized replay boundary. Unlogged stores need
+    /// to flush all active partitions first, before taking the compaction gate.
+    pub fn snapshot(&self, destination: &Path) -> Result<()> {
+        self.ensure_open()?;
+        let source = self
+            .persisted
+            .numeric_lane_path
+            .as_deref()
+            .or(self.persisted.blob_lane_path.as_deref())
+            .and_then(Path::parent)
+            .ok_or_else(|| {
+                TsinkError::InvalidConfiguration("snapshot requires persistent storage".into())
+            })?;
+        let stage = Stage::create(source, destination, "snapshot")?;
+        {
+            let _background = self.background_maintenance_gate();
+            let _permits = self
+                .runtime
+                .write_limiter
+                .acquire_all(self.runtime.write_timeout)?;
+            self.ensure_open()?;
+            self.sync_tombstones()?;
+            let wal = self.persisted.wal.as_ref();
+            if let Some(wal) = wal {
+                wal.sync()?;
+            } else {
+                self.flush_pipeline_once()?;
+            }
+            let _compaction = self.compaction_gate();
+            for (path, lane) in [
+                (&self.persisted.numeric_lane_path, NUMERIC_LANE_ROOT),
+                (&self.persisted.blob_lane_path, BLOB_LANE_ROOT),
+            ] {
+                if let Some(path) = path {
+                    copy_dir_if_exists(path, &stage.root.join(lane))?;
+                }
+            }
+            #[cfg(test)]
+            self.invoke_snapshot_pre_wal_copy_hook();
+            if let Some(wal) = wal {
+                let path = wal.path();
+                let dir = path.parent().ok_or_else(|| {
+                    TsinkError::InvalidConfiguration("missing log directory".into())
+                })?;
+                copy_dir_if_exists(dir, &stage.root.join(WAL_DIR_NAME))?;
+            }
+            // A registry checkpoint on the source can lag new series.
+            self.catalog
+                .registry
+                .read()
+                .persist_to_path(&stage.root.join(SERIES_INDEX_FILE_NAME))?;
+            directory::write_identity(
+                &stage.root,
+                self.runtime.timestamp_precision,
+                wal.is_some(),
+            )?;
+            if let Some((_, flags)) = directory::identity(source)? {
+                directory::check_copy_flags(&stage.root, flags)?;
+            }
+        }
+        // Verification reads only the staging copy. Let the application
+        // resume writing while it runs.
+        validate_copy(&stage.root, self.runtime.timestamp_precision)?;
+        stage.publish()
+    }
+}
+
+pub(super) fn restore(source: &Path, destination: &Path) -> Result<()> {
+    if !fs::symlink_metadata(source)?.is_dir() {
+        return Err(TsinkError::InvalidConfiguration(format!(
+            "expected a snapshot directory at {}",
+            source.display()
+        )));
+    }
+    let _lock = DataPathProcessLock::existing(source)?;
+    directory::check_tree(source)?;
+    let (precision, _) = directory::identity(source)?.ok_or_else(|| {
+        TsinkError::UnsupportedFormat(format!("missing snapshot identity in {}", source.display()))
+    })?;
+    let stage = Stage::create(source, destination, "restore")?;
+    copy_dir_contents(source, &stage.root)?;
+    drop(_lock);
+    validate_copy(&stage.root, precision)?;
+    stage.publish()
+}
+
+/// Only open a private copy. Replay, validation, index repair and checkpoint
+/// writes must never modify the backup.
+fn validate_copy(path: &Path, precision: TimestampPrecision) -> Result<()> {
+    let durability = if path.join(WAL_DIR_NAME).is_dir() {
+        crate::Durability::Sync
+    } else {
+        crate::Durability::NoWal
+    };
+    let config = Config::new()
+        .with_durability(durability)
+        .with_timestamp_precision(precision)
+        .with_data_path(path);
+    let db = bootstrap::open(config, false)?;
+    let ids = db.catalog.registry.read().all_series_ids();
+    for id in ids {
+        let key = db
+            .catalog
+            .registry
+            .read()
+            .decode_series_key(id)
+            .ok_or_else(|| {
+                TsinkError::DataCorruption(format!("missing series {id} while validating backup"))
+            })?;
+        let mut options = crate::QueryOptions::new(i64::MIN, i64::MAX);
+        options.labels = key.labels;
+        for point in db.query_iter(&key.metric, options)? {
+            point?;
+        }
+    }
+    // All staged state was synchronized before validation. Do not flush or
+    // compact the copy on shutdown, which would replace verified files with
+    // unverified outputs and retire the log we just validated.
+    db.start_close_transition()?;
+    db.finish_close_transition(Ok(()))?;
+    drop(db);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path.join(process_lock::DATA_PATH_LOCK_FILE_NAME))?
+        .sync_all()?;
+    Ok(())
+}
