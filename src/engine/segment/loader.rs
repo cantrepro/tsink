@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use crate::engine::chunk::Chunk;
@@ -133,9 +133,9 @@ pub fn load_segment_index_with_series(
 pub(crate) fn load_segment_series_metadata(path: impl AsRef<Path>) -> Result<Vec<PersistedSeries>> {
     let root = path.as_ref();
     let layout = SegmentLayout::from_root(root.to_path_buf());
-    let manifest_bytes = read_required_segment_file(root, &layout.manifest_path)?;
-    let parsed_manifest = parse_manifest(&manifest_bytes)?;
-    let series_bytes = read_required_segment_file(root, &layout.series_path)?;
+    let parsed_manifest = checked_manifest(&layout)?;
+    let series_bytes =
+        read_required_segment_file(root, &layout.series_path, parsed_manifest.files[2].file_len)?;
     verify_file_manifest_entry(&parsed_manifest.files[2], FILE_KIND_SERIES, &series_bytes)?;
     let parsed_series = parse_series_file(&series_bytes)?;
     decode_persisted_series(&parsed_series)
@@ -166,8 +166,7 @@ pub(crate) fn load_segment_indexes_from_dirs_strict_with_series(
 pub fn read_segment_manifest(path: impl AsRef<Path>) -> Result<SegmentManifest> {
     let root = path.as_ref();
     let layout = SegmentLayout::from_root(root.to_path_buf());
-    let manifest_bytes = read_required_segment_file(root, &layout.manifest_path)?;
-    let parsed_manifest = parse_manifest(&manifest_bytes)?;
+    let parsed_manifest = checked_manifest(&layout)?;
     Ok(segment_manifest_from_parsed(&parsed_manifest))
 }
 
@@ -176,8 +175,7 @@ pub(crate) fn read_segment_manifest_fingerprint(
 ) -> Result<SegmentContentFingerprint> {
     let root = path.as_ref();
     let layout = SegmentLayout::from_root(root.to_path_buf());
-    let manifest_bytes = read_required_segment_file(root, &layout.manifest_path)?;
-    let parsed_manifest = parse_manifest(&manifest_bytes)?;
+    let parsed_manifest = checked_manifest(&layout)?;
     Ok(segment_fingerprint_from_parsed_manifest(parsed_manifest))
 }
 
@@ -186,13 +184,22 @@ pub(crate) fn verify_segment_fingerprint(
 ) -> Result<SegmentContentFingerprint> {
     let root = path.as_ref();
     let layout = SegmentLayout::from_root(root.to_path_buf());
-    let manifest_bytes = read_required_segment_file(root, &layout.manifest_path)?;
-    let parsed_manifest = parse_manifest(&manifest_bytes)?;
+    let parsed_manifest = checked_manifest(&layout)?;
 
-    let chunks_bytes = read_required_segment_file(root, &layout.chunks_path)?;
-    let chunk_index_bytes = read_required_segment_file(root, &layout.chunk_index_path)?;
-    let series_bytes = read_required_segment_file(root, &layout.series_path)?;
-    let postings_bytes = read_required_segment_file(root, &layout.postings_path)?;
+    let chunks_bytes =
+        read_required_segment_file(root, &layout.chunks_path, parsed_manifest.files[0].file_len)?;
+    let chunk_index_bytes = read_required_segment_file(
+        root,
+        &layout.chunk_index_path,
+        parsed_manifest.files[1].file_len,
+    )?;
+    let series_bytes =
+        read_required_segment_file(root, &layout.series_path, parsed_manifest.files[2].file_len)?;
+    let postings_bytes = read_required_segment_file(
+        root,
+        &layout.postings_path,
+        parsed_manifest.files[3].file_len,
+    )?;
 
     verify_file_manifest_entry(&parsed_manifest.files[0], FILE_KIND_CHUNKS, &chunks_bytes)?;
     verify_file_manifest_entry(
@@ -383,8 +390,116 @@ fn map_required_segment_file_error(
     }
 }
 
-fn read_required_segment_file(segment_root: &Path, path: &Path) -> Result<Vec<u8>> {
-    fs::read(path).map_err(|err| map_required_segment_file_error(segment_root, path, err))
+fn checked_manifest(layout: &SegmentLayout) -> Result<super::format::ParsedManifest> {
+    let mut bytes = Vec::new();
+    open_required_segment_file(&layout.root, &layout.manifest_path)?
+        .take((super::format::MANIFEST_LEN + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    let manifest = parse_manifest(&bytes)?;
+    if super::segment_location(&layout.root)? != (manifest.level, manifest.segment_id) {
+        return Err(TsinkError::DataCorruption(format!(
+            "segment identity disagrees with path {}",
+            layout.root.display()
+        )));
+    }
+    Ok(manifest)
+}
+
+fn read_required_segment_file(segment_root: &Path, path: &Path, expected: u64) -> Result<Vec<u8>> {
+    let mut file = open_required_segment_file(segment_root, path)?;
+    if file.metadata()?.len() != expected {
+        return Err(TsinkError::DataCorruption(format!(
+            "segment file length mismatch: {}",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn check_manifest_index(
+    manifest: &super::format::ParsedManifest,
+    index: &ChunkIndex,
+) -> Result<()> {
+    let mut points = 0usize;
+    let mut series = 0usize;
+    let mut last = None;
+    let mut min_ts = None;
+    let mut max_ts = None;
+    for entry in &index.entries {
+        if last != Some(entry.series_id) {
+            last = Some(entry.series_id);
+            series += 1;
+        }
+        if entry.level != manifest.level {
+            return Err(TsinkError::DataCorruption(
+                "chunk level disagrees with manifest".into(),
+            ));
+        }
+        points = points
+            .checked_add(entry.point_count as usize)
+            .ok_or_else(|| TsinkError::DataCorruption("segment point count overflow".into()))?;
+        min_ts = Some(entry.min_ts.min(min_ts.unwrap_or(i64::MAX)));
+        max_ts = Some(entry.max_ts.max(max_ts.unwrap_or(i64::MIN)));
+    }
+    if manifest.chunk_count != index.entries.len()
+        || manifest.series_count != series
+        || manifest.point_count != points
+        || manifest.min_ts != min_ts
+        || manifest.max_ts != max_ts
+    {
+        return Err(TsinkError::DataCorruption(
+            "segment manifest disagrees with chunk index".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// A validated registry can reproduce missing secondary metadata. Do not
+/// replace a mismatched file. Only install bytes identical to the original
+/// manifest, including encoding, lengths and content hashes.
+pub(crate) fn restore_missing_indexes(
+    segment: &IndexedSegment,
+    registry: &crate::engine::series::SeriesRegistry,
+) -> Result<()> {
+    use super::format::{build_postings_file, build_series_file, build_series_from_keys};
+    use crate::engine::fs_utils::write_file_atomically_and_sync_parent;
+    let layout = SegmentLayout::from_root(segment.root.clone());
+    let series_missing = !layout.series_path.try_exists()?;
+    let postings_missing = !layout.postings_path.try_exists()?;
+    if !series_missing && !postings_missing {
+        return Ok(());
+    }
+    let manifest = checked_manifest(&layout)?;
+    let entries = segment
+        .chunk_index
+        .entries
+        .chunk_by(|a, b| a.series_id == b.series_id)
+        .map(|group| {
+            let entry = &group[0];
+            let family = registry
+                .series_value_family(entry.series_id)
+                .ok_or_else(|| {
+                    TsinkError::DataCorruption(format!(
+                        "no family for missing series metadata {}",
+                        entry.series_id
+                    ))
+                })?;
+            Ok((entry.series_id, entry.lane, family))
+        });
+    let data = build_series_from_keys(registry, entries)?;
+    let series = build_series_file(&data)?.0;
+    let postings = build_postings_file(&data)?;
+    verify_file_manifest_entry(&manifest.files[2], FILE_KIND_SERIES, &series)?;
+    verify_file_manifest_entry(&manifest.files[3], FILE_KIND_POSTINGS, &postings)?;
+    if series_missing {
+        write_file_atomically_and_sync_parent(&layout.series_path, &series)?;
+    }
+    if postings_missing {
+        write_file_atomically_and_sync_parent(&layout.postings_path, &postings)?;
+    }
+    Ok(())
 }
 
 fn open_required_segment_file(segment_root: &Path, path: &Path) -> Result<File> {
@@ -394,13 +509,22 @@ fn open_required_segment_file(segment_root: &Path, path: &Path) -> Result<File> 
 fn load_segment_dir(path: &Path) -> Result<ParsedSegment> {
     let layout = SegmentLayout::from_root(path.to_path_buf());
 
-    let manifest_bytes = read_required_segment_file(path, &layout.manifest_path)?;
-    let parsed_manifest = parse_manifest(&manifest_bytes)?;
+    let parsed_manifest = checked_manifest(&layout)?;
 
-    let chunks_bytes = read_required_segment_file(path, &layout.chunks_path)?;
-    let chunk_index_bytes = read_required_segment_file(path, &layout.chunk_index_path)?;
-    let series_bytes = read_required_segment_file(path, &layout.series_path)?;
-    let postings_bytes = read_required_segment_file(path, &layout.postings_path)?;
+    let chunks_bytes =
+        read_required_segment_file(path, &layout.chunks_path, parsed_manifest.files[0].file_len)?;
+    let chunk_index_bytes = read_required_segment_file(
+        path,
+        &layout.chunk_index_path,
+        parsed_manifest.files[1].file_len,
+    )?;
+    let series_bytes =
+        read_required_segment_file(path, &layout.series_path, parsed_manifest.files[2].file_len)?;
+    let postings_bytes = read_required_segment_file(
+        path,
+        &layout.postings_path,
+        parsed_manifest.files[3].file_len,
+    )?;
 
     verify_file_manifest_entry(&parsed_manifest.files[0], FILE_KIND_CHUNKS, &chunks_bytes)?;
     verify_file_manifest_entry(
@@ -425,6 +549,7 @@ fn load_segment_dir(path: &Path) -> Result<ParsedSegment> {
     let _parsed_postings = parse_postings_file(&postings_bytes, &parsed_series)?;
 
     let chunk_index = parse_chunk_index_file(&chunk_index_bytes)?;
+    check_manifest_index(&parsed_manifest, &chunk_index)?;
     let chunk_records = parse_chunks_file(&chunks_bytes)?;
     let chunks_by_series =
         rebuild_chunks_by_series(&chunk_index, &chunk_records, &series_value_families)?;
@@ -440,11 +565,19 @@ fn load_segment_dir(path: &Path) -> Result<ParsedSegment> {
 fn load_segment_dir_indexed(path: &Path, load_series: bool) -> Result<ParsedIndexedSegment> {
     let layout = SegmentLayout::from_root(path.to_path_buf());
 
-    let manifest_bytes = read_required_segment_file(path, &layout.manifest_path)?;
-    let parsed_manifest = parse_manifest(&manifest_bytes)?;
-    let chunk_index_bytes = read_required_segment_file(path, &layout.chunk_index_path)?;
+    let parsed_manifest = checked_manifest(&layout)?;
+    let chunk_index_bytes = read_required_segment_file(
+        path,
+        &layout.chunk_index_path,
+        parsed_manifest.files[1].file_len,
+    )?;
 
     let chunks_file = open_required_segment_file(path, &layout.chunks_path)?;
+    if chunks_file.metadata()?.len() != parsed_manifest.files[0].file_len {
+        return Err(TsinkError::DataCorruption(
+            "chunks.bin length mismatch".into(),
+        ));
+    }
     let chunks_mmap = create_mmap(chunks_file).map_err(|err| TsinkError::MemoryMap {
         path: layout.chunks_path.clone(),
         details: err.to_string(),
@@ -463,8 +596,16 @@ fn load_segment_dir_indexed(path: &Path, load_series: bool) -> Result<ParsedInde
 
     let mut postings = SegmentPostingsIndex::default();
     let series = if load_series {
-        let series_bytes = read_required_segment_file(path, &layout.series_path)?;
-        let postings_bytes = read_required_segment_file(path, &layout.postings_path)?;
+        let series_bytes = read_required_segment_file(
+            path,
+            &layout.series_path,
+            parsed_manifest.files[2].file_len,
+        )?;
+        let postings_bytes = read_required_segment_file(
+            path,
+            &layout.postings_path,
+            parsed_manifest.files[3].file_len,
+        )?;
         verify_file_manifest_entry(&parsed_manifest.files[2], FILE_KIND_SERIES, &series_bytes)?;
         verify_file_manifest_entry(
             &parsed_manifest.files[3],
@@ -476,10 +617,31 @@ fn load_segment_dir_indexed(path: &Path, load_series: bool) -> Result<ParsedInde
         postings = parse_postings_file(&postings_bytes, &parsed_series)?;
         decode_persisted_series(&parsed_series)?
     } else {
+        // The fast path avoids rebuilding posting maps. It still checks
+        // every present immutable file and repairs absent secondary files
+        // only after the registry fingerprint has been validated.
+        for (file, kind, entry) in [
+            (
+                &layout.series_path,
+                FILE_KIND_SERIES,
+                &parsed_manifest.files[2],
+            ),
+            (
+                &layout.postings_path,
+                FILE_KIND_POSTINGS,
+                &parsed_manifest.files[3],
+            ),
+        ] {
+            if file.try_exists()? {
+                let bytes = read_required_segment_file(path, file, entry.file_len)?;
+                verify_file_manifest_entry(entry, kind, &bytes)?;
+            }
+        }
         Vec::new()
     };
 
     let chunk_index = parse_chunk_index_file(&chunk_index_bytes)?;
+    check_manifest_index(&parsed_manifest, &chunk_index)?;
     validate_chunk_index_against_chunks_file(chunks_mmap.as_slice(), &chunk_index)?;
     if !load_series {
         postings.series_postings = chunk_index

@@ -70,6 +70,10 @@ pub(super) fn recover(paths: &StoragePathLayout) -> Result<Recovered> {
             warn!(error=%err,"Rebuilding inconsistent registry from segment metadata");
             registry = None;
             segments = load(true)?;
+        } else {
+            for segment in &segments.indexed_segments {
+                crate::engine::segment::restore_missing_indexes(segment, &loaded.registry)?;
+            }
         }
     }
     Ok(Recovered {

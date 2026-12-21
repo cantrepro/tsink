@@ -222,3 +222,24 @@ fn opening_refuses_to_follow_links() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn recovery_removes_abandoned_staging_but_refuses_unknown_files() -> tsink::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = tsink::Database::open(temp.path())?;
+    db.insert("events", 1, 5_i64)?;
+    db.close()?;
+    let abandoned = temp
+        .path()
+        .join("lane_numeric/segments/L0/.tmp-seg-0000000000000002");
+    fs::create_dir_all(&abandoned)?;
+    fs::write(abandoned.join("chunks.bin"), b"partial")?;
+    fs::write(abandoned.join("personal"), b"preserve")?;
+    assert!(tsink::Database::open(temp.path()).is_err());
+    assert_eq!(fs::read(abandoned.join("personal"))?, b"preserve");
+    fs::remove_file(abandoned.join("personal"))?;
+    let reopened = tsink::Database::open(temp.path())?;
+    assert!(!abandoned.exists());
+    assert_eq!(reopened.query("events").collect()?.len(), 1);
+    reopened.close()
+}

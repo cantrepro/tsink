@@ -20,7 +20,7 @@ use super::registry_catalog;
 use super::*;
 use crate::engine::segment::IndexedSegment;
 
-const POST_FLUSH_REWRITE_STAGE_PURPOSE: &str = "post-flush-retention-rewrite";
+pub(super) const POST_FLUSH_REWRITE_STAGE_PURPOSE: &str = "post-flush-retention-rewrite";
 
 struct PersistedRefreshClaim<'a> {
     refresh: PersistedRefreshContext<'a>,

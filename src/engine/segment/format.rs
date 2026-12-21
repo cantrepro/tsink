@@ -42,8 +42,10 @@ pub(super) const CHUNKS_HEADER_LEN: usize = 16;
 const CHUNK_INDEX_HEADER_LEN: usize = 24;
 const SERIES_HEADER_LEN: usize = 28;
 pub(super) const POSTINGS_HEADER_LEN: usize = 16;
-const MANIFEST_HEADER_LEN: usize = 80;
+const MANIFEST_HEADER_LEN: usize = 96;
 const MANIFEST_FILE_ENTRY_LEN: usize = 20;
+pub(super) const MANIFEST_LEN: usize =
+    MANIFEST_HEADER_LEN + MANIFEST_FILE_ENTRY_LEN * MANIFEST_FILE_ENTRY_COUNT + 4;
 pub(super) const MANIFEST_FILE_ENTRY_COUNT: usize = 4;
 
 type BuildChunksAndIndexOutput = (Vec<u8>, ChunkIndex, usize, usize, Option<i64>, Option<i64>);
@@ -288,6 +290,26 @@ pub(super) fn build_segment_series_data<T>(
 where
     T: AsRef<Chunk>,
 {
+    let mut series_ids = chunks_by_series
+        .iter()
+        .filter_map(|(series_id, chunks)| (!chunks.is_empty()).then_some(*series_id))
+        .collect::<Vec<_>>();
+    series_ids.sort_unstable();
+
+    let entries = series_ids.into_iter().map(|id| {
+        Ok((
+            id,
+            infer_series_lane(id, chunks_by_series),
+            infer_series_value_family(registry, id, chunks_by_series)?,
+        ))
+    });
+    build_series_from_keys(registry, entries)
+}
+
+pub(super) fn build_series_from_keys(
+    registry: &SeriesRegistry,
+    series: impl IntoIterator<Item = Result<(SeriesId, ValueLane, SeriesValueFamily)>>,
+) -> Result<BuiltSegmentSeriesData> {
     fn intern_dict(
         map: &mut HashMap<String, u32>,
         values: &mut Vec<String>,
@@ -314,13 +336,9 @@ where
     let mut label_value_values = Vec::<String>::new();
     let mut series_entries = Vec::<SegmentSeriesEntry>::new();
 
-    let mut series_ids = chunks_by_series
-        .iter()
-        .filter_map(|(series_id, chunks)| (!chunks.is_empty()).then_some(*series_id))
-        .collect::<Vec<_>>();
-    series_ids.sort_unstable();
+    for item in series {
+        let (series_id, lane, value_family) = item?;
 
-    for series_id in series_ids {
         let Some(series_key) = registry.decode_series_key(series_id) else {
             return Err(TsinkError::DataCorruption(format!(
                 "missing series definition for id {}",
@@ -329,8 +347,6 @@ where
         };
 
         let metric_id = intern_dict(&mut metric_ids, &mut metric_values, &series_key.metric)?;
-        let lane = infer_series_lane(series_id, chunks_by_series);
-        let value_family = infer_series_value_family(registry, series_id, chunks_by_series)?;
         let mut label_pairs = Vec::with_capacity(series_key.labels.len());
 
         for label in &series_key.labels {
@@ -612,8 +628,7 @@ pub(super) fn build_manifest_file(
 }
 
 pub(super) fn parse_manifest(bytes: &[u8]) -> Result<ParsedManifest> {
-    if bytes.len() < MANIFEST_HEADER_LEN + (MANIFEST_FILE_ENTRY_LEN * MANIFEST_FILE_ENTRY_COUNT) + 4
-    {
+    if bytes.len() < 10 {
         return Err(TsinkError::DataCorruption(
             "manifest.bin is too short".to_string(),
         ));
@@ -642,20 +657,42 @@ pub(super) fn parse_manifest(bytes: &[u8]) -> Result<ParsedManifest> {
         )));
     }
 
-    let _flags = read_u16(bytes, &mut pos)?;
+    if bytes.len() != MANIFEST_LEN {
+        return Err(TsinkError::DataCorruption(format!(
+            "invalid manifest size {}",
+            bytes.len()
+        )));
+    }
+    let flags = read_u16(bytes, &mut pos)?;
     let segment_id = read_u64(bytes, &mut pos)?;
     let level = read_u8(bytes, &mut pos)?;
-    let _reserved0 = read_bytes(bytes, &mut pos, 7)?;
+    let reserved0 = read_bytes(bytes, &mut pos, 7)?;
     let min_ts_raw = read_i64(bytes, &mut pos)?;
     let max_ts_raw = read_i64(bytes, &mut pos)?;
     let _created_unix_ns = read_i64(bytes, &mut pos)?;
-    let series_count = read_u64(bytes, &mut pos)? as usize;
-    let chunk_count = read_u64(bytes, &mut pos)? as usize;
-    let point_count = read_u64(bytes, &mut pos)? as usize;
+    let series_count = usize::try_from(read_u64(bytes, &mut pos)?)
+        .map_err(|_| TsinkError::DataCorruption("series_count exceeds platform range".into()))?;
+    let chunk_count = usize::try_from(read_u64(bytes, &mut pos)?)
+        .map_err(|_| TsinkError::DataCorruption("chunk_count exceeds platform range".into()))?;
+    let point_count = usize::try_from(read_u64(bytes, &mut pos)?)
+        .map_err(|_| TsinkError::DataCorruption("point_count exceeds platform range".into()))?;
     let wal_highwater_segment = read_u64(bytes, &mut pos)?;
     let wal_highwater_frame = read_u64(bytes, &mut pos)?;
     let file_entry_count = read_u32(bytes, &mut pos)? as usize;
-    let _reserved1 = read_u32(bytes, &mut pos)?;
+    let reserved1 = read_u32(bytes, &mut pos)?;
+    if flags != 0 || reserved0 != [0; 7] || reserved1 != 0 || level > 2 {
+        return Err(TsinkError::UnsupportedFormat(
+            "unrecognized segment manifest flags or level".into(),
+        ));
+    }
+    if series_count > chunk_count
+        || chunk_count > point_count
+        || (chunk_count > 0 && (series_count == 0 || min_ts_raw > max_ts_raw))
+    {
+        return Err(TsinkError::DataCorruption(
+            "inconsistent manifest counts or time bounds".into(),
+        ));
+    }
 
     if file_entry_count != MANIFEST_FILE_ENTRY_COUNT {
         return Err(TsinkError::DataCorruption(format!(
@@ -665,10 +702,15 @@ pub(super) fn parse_manifest(bytes: &[u8]) -> Result<ParsedManifest> {
     }
 
     let mut files = Vec::with_capacity(MANIFEST_FILE_ENTRY_COUNT);
-    for _ in 0..MANIFEST_FILE_ENTRY_COUNT {
+    for index in 0..MANIFEST_FILE_ENTRY_COUNT {
         let kind = read_u8(bytes, &mut pos)?;
-        let _compression = read_u8(bytes, &mut pos)?;
-        let _reserved = read_u16(bytes, &mut pos)?;
+        let compression = read_u8(bytes, &mut pos)?;
+        let reserved = read_u16(bytes, &mut pos)?;
+        if compression != 0 || reserved != 0 || usize::from(kind) != index + 1 {
+            return Err(TsinkError::DataCorruption(
+                "invalid manifest file entry".into(),
+            ));
+        }
         let file_len = read_u64(bytes, &mut pos)?;
         let hash64 = read_u64(bytes, &mut pos)?;
         files.push(ManifestFileEntry {
@@ -787,7 +829,8 @@ pub(super) fn parse_series_file(bytes: &[u8]) -> Result<ParsedSeriesFile> {
     let metric_count = read_u32(&bytes, &mut pos)? as usize;
     let label_name_count = read_u32(&bytes, &mut pos)? as usize;
     let label_value_count = read_u32(&bytes, &mut pos)? as usize;
-    let series_count = read_u64(&bytes, &mut pos)? as usize;
+    let series_count = usize::try_from(read_u64(&bytes, &mut pos)?)
+        .map_err(|_| TsinkError::DataCorruption("series_count exceeds platform range".into()))?;
 
     let metrics = parse_dictionary(&bytes, &mut pos, metric_count)?;
     let label_names = parse_dictionary(&bytes, &mut pos, label_name_count)?;
@@ -1067,12 +1110,31 @@ pub(super) fn parse_chunk_index_file(bytes: &[u8]) -> Result<ChunkIndex> {
         )));
     }
 
-    let _flags = read_u16(&bytes, &mut pos)?;
-    let entry_count = read_u64(&bytes, &mut pos)? as usize;
-    let series_table_count = read_u64(&bytes, &mut pos)? as usize;
+    if read_u16(&bytes, &mut pos)? != 0 {
+        return Err(TsinkError::UnsupportedFormat(
+            "unknown chunk index flags".into(),
+        ));
+    }
+    let entry_count = usize::try_from(read_u64(&bytes, &mut pos)?)
+        .map_err(|_| TsinkError::DataCorruption("entry_count exceeds platform range".into()))?;
+    let series_table_count = usize::try_from(read_u64(&bytes, &mut pos)?).map_err(|_| {
+        TsinkError::DataCorruption("series_table_count exceeds platform range".into())
+    })?;
 
+    const ENTRY_SIZE: usize = 42;
+    const SERIES_RANGE_SIZE: usize = 24;
+    if entry_count
+        .checked_mul(ENTRY_SIZE)
+        .and_then(|total| total.checked_add(series_table_count.checked_mul(SERIES_RANGE_SIZE)?))
+        != Some(bytes.len() - pos)
+        || series_table_count > entry_count
+    {
+        return Err(TsinkError::DataCorruption(
+            "invalid chunk index table lengths".into(),
+        ));
+    }
     let mut index = ChunkIndex::default();
-
+    let mut previous = None;
     for _ in 0..entry_count {
         let series_id = read_u64(&bytes, &mut pos)?;
         let min_ts = read_i64(&bytes, &mut pos)?;
@@ -1084,6 +1146,18 @@ pub(super) fn parse_chunk_index_file(bytes: &[u8]) -> Result<ChunkIndex> {
         let ts_codec = decode_ts_codec(read_u8(&bytes, &mut pos)?)?;
         let value_codec = decode_value_codec(read_u8(&bytes, &mut pos)?)?;
         let level = read_u8(&bytes, &mut pos)?;
+        let key = (series_id, min_ts, max_ts, chunk_offset);
+        if series_id == 0
+            || level > 2
+            || point_count == 0
+            || min_ts > max_ts
+            || previous.is_some_and(|p| p >= key)
+        {
+            return Err(TsinkError::DataCorruption(
+                "invalid or unordered chunk index entry".into(),
+            ));
+        }
+        previous = Some(key);
 
         index.add_entry(ChunkIndexEntry {
             series_id,
@@ -1099,25 +1173,39 @@ pub(super) fn parse_chunk_index_file(bytes: &[u8]) -> Result<ChunkIndex> {
         });
     }
 
-    let mut prev_series = 0u64;
-    for idx in 0..series_table_count {
+    let mut start = 0usize;
+    for _ in 0..series_table_count {
         let series_id = read_u64(&bytes, &mut pos)?;
-        let first_entry = read_u64(&bytes, &mut pos)? as usize;
+        let first = read_u64(&bytes, &mut pos)?;
         let count = read_u32(&bytes, &mut pos)? as usize;
-        let _reserved = read_u32(&bytes, &mut pos)?;
-
-        if idx > 0 && series_id < prev_series {
+        let reserved = read_u32(&bytes, &mut pos)?;
+        let end = start
+            .checked_add(count)
+            .filter(|&end| end <= entry_count)
+            .ok_or_else(|| {
+                TsinkError::DataCorruption("chunk series range outside entry table".into())
+            })?;
+        if reserved != 0
+            || count == 0
+            || start as u64 != first
+            || index.entries[start..end]
+                .iter()
+                .any(|e| e.series_id != series_id)
+            || index
+                .entries
+                .get(end)
+                .is_some_and(|e| e.series_id == series_id)
+        {
             return Err(TsinkError::DataCorruption(
-                "chunk index series range table is not sorted".to_string(),
+                "chunk series table disagrees with index entries".into(),
             ));
         }
-        prev_series = series_id;
-
-        if first_entry.saturating_add(count) > entry_count {
-            return Err(TsinkError::DataCorruption(
-                "chunk index series range points outside entry table".to_string(),
-            ));
-        }
+        start = end;
+    }
+    if start != entry_count {
+        return Err(TsinkError::DataCorruption(
+            "incomplete chunk index series table".into(),
+        ));
     }
 
     if pos != bytes.len() {
@@ -1151,8 +1239,13 @@ pub(super) fn parse_chunks_file(bytes: &[u8]) -> Result<BTreeMap<u64, ChunkRecor
         )));
     }
 
-    let _flags = read_u16(bytes, &mut pos)?;
-    let chunk_count = read_u64(bytes, &mut pos)? as usize;
+    if read_u16(bytes, &mut pos)? != 0 {
+        return Err(TsinkError::UnsupportedFormat(
+            "unknown chunks.bin flags".into(),
+        ));
+    }
+    let chunk_count = usize::try_from(read_u64(bytes, &mut pos)?)
+        .map_err(|_| TsinkError::DataCorruption("chunk_count exceeds platform range".into()))?;
 
     let mut records = BTreeMap::new();
 
@@ -1261,8 +1354,13 @@ pub(super) fn validate_chunk_index_against_chunks_file(
         )));
     }
 
-    let _flags = read_u16(bytes, &mut pos)?;
-    let chunk_count = read_u64(bytes, &mut pos)? as usize;
+    if read_u16(bytes, &mut pos)? != 0 {
+        return Err(TsinkError::UnsupportedFormat(
+            "unknown chunks.bin flags".into(),
+        ));
+    }
+    let chunk_count = usize::try_from(read_u64(bytes, &mut pos)?)
+        .map_err(|_| TsinkError::DataCorruption("chunk_count exceeds platform range".into()))?;
 
     if chunk_count != index.entries.len() {
         return Err(TsinkError::DataCorruption(format!(

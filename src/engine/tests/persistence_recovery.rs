@@ -1349,7 +1349,7 @@ fn startup_self_heals_corrupt_registry_checkpoint_after_segment_rebuild() {
 }
 
 #[test]
-fn startup_reopens_from_registry_catalog_without_segment_series_files() {
+fn startup_repairs_missing_segment_indexes_from_verified_registry_catalog() {
     let temp_dir = TempDir::new().unwrap();
     let checkpoint_path = temp_dir.path().join(SERIES_INDEX_FILE_NAME);
     let catalog_path = super::super::registry_catalog::catalog_path(&checkpoint_path);
@@ -1382,6 +1382,8 @@ fn startup_reopens_from_registry_catalog_without_segment_series_files() {
     assert!(checkpoint_path.exists());
     assert!(catalog_path.exists());
 
+    let original_series = std::fs::read(segment_root.join("series.bin")).unwrap();
+    let original_postings = std::fs::read(segment_root.join("postings.bin")).unwrap();
     std::fs::remove_file(segment_root.join("series.bin")).unwrap();
     std::fs::remove_file(segment_root.join("postings.bin")).unwrap();
 
@@ -1409,6 +1411,14 @@ fn startup_reopens_from_registry_catalog_without_segment_series_files() {
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].name, metric);
     assert_eq!(selected[0].labels, labels);
+    assert_eq!(
+        std::fs::read(segment_root.join("series.bin")).unwrap(),
+        original_series
+    );
+    assert_eq!(
+        std::fs::read(segment_root.join("postings.bin")).unwrap(),
+        original_postings
+    );
     reopened.close().unwrap();
 }
 

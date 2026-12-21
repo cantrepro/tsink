@@ -63,6 +63,9 @@ pub(super) fn build_storage(config: Config) -> Result<Arc<ChunkStorage>> {
         storage.replay_from_wal(replay_from)?;
         storage.update_visible_segment_count();
         directory::record_identity(&config)?;
+        if let Some(root) = config.data_path() {
+            directory::clean_staging(root)?;
+        }
 
         let defer_maintenance = background && !config.background_fail_fast;
         if !defer_maintenance {

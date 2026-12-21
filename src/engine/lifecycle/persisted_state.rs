@@ -144,7 +144,7 @@ impl ChunkStorage {
         segment_roots: &[PathBuf],
     ) -> Result<()> {
         for root in segment_roots.iter().rev() {
-            crate::engine::fs_utils::remove_path_if_exists_and_sync_parent(root)?;
+            crate::engine::segment::retire_segment(root)?;
         }
 
         Ok(())

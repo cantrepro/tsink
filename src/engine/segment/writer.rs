@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 use crate::engine::chunk::Chunk;
 use crate::engine::fs_utils::{
-    remove_path_if_exists, rename_tmp, sync_dir, sync_parent_dir, write_tmp_and_sync,
+    create_dir_all_synced, path_exists_no_follow, remove_path_if_exists_and_sync_parent,
+    rename_and_sync_parents, sync_dir,
 };
 use crate::engine::series::{SeriesId, SeriesRegistry};
 use crate::{Result, TsinkError};
@@ -27,6 +29,11 @@ pub struct SegmentWriter {
 
 impl SegmentWriter {
     pub fn new(base: impl AsRef<Path>, level: u8, segment_id: u64) -> Result<Self> {
+        if level > 2 || segment_id == u64::MAX {
+            return Err(TsinkError::InvalidConfiguration(
+                "invalid level or exhausted segment ID".into(),
+            ));
+        }
         let layout = SegmentLayout::new(base, level, segment_id);
         let staging_root = layout
             .root
@@ -69,7 +76,7 @@ impl SegmentWriter {
     where
         T: AsRef<Chunk>,
     {
-        prepare_staging_dir(&self.staging_layout.root)?;
+        ensure_publish_target_clear(&self.layout)?;
 
         let (chunks_bytes, mut chunk_index, chunk_count, point_count, min_ts, max_ts) =
             build_chunks_and_index(self.level, chunks_by_series)?;
@@ -107,15 +114,6 @@ impl SegmentWriter {
             (&self.staging_layout.postings_path, postings_bytes),
         ];
 
-        let mut staged_files = Vec::with_capacity(data_files.len());
-        for (path, bytes) in &data_files {
-            staged_files.push((write_tmp_and_sync(path, bytes)?, *path));
-        }
-
-        for (tmp_path, path) in &staged_files {
-            rename_tmp(tmp_path, path)?;
-        }
-
         let manifest = SegmentManifest {
             segment_id: self.segment_id,
             level: self.level,
@@ -128,64 +126,79 @@ impl SegmentWriter {
         };
 
         let manifest_bytes = build_manifest_file(&manifest, manifest_files)?;
-        let manifest_tmp_path =
-            write_tmp_and_sync(&self.staging_layout.manifest_path, &manifest_bytes)?;
-        rename_tmp(&manifest_tmp_path, &self.staging_layout.manifest_path)?;
+        let staging = &self.staging_layout.root;
+        let parent = staging.parent().ok_or_else(|| {
+            TsinkError::InvalidConfiguration("segment directory has no parent".into())
+        })?;
+        create_dir_all_synced(parent)?;
+        fs::create_dir(staging).map_err(|source| TsinkError::IoWithPath {
+            path: staging.clone(),
+            source,
+        })?;
 
-        sync_dir(&self.staging_layout.root)?;
-        ensure_publish_target_clear(&self.layout)?;
-        fs::rename(&self.staging_layout.root, &self.layout.root)?;
-
-        let publish_sync_result = (|| -> Result<()> {
-            sync_dir(&self.layout.root)?;
-            if let Some(level_root) = self.layout.root.parent() {
-                sync_dir(level_root)?;
+        // The whole directory is private until a single rename. The manifest
+        // is written last. No individual temporary file needs to be published.
+        let result = (|| -> Result<()> {
+            for (path, bytes) in data_files {
+                write_staged(path, &bytes)?;
             }
+            write_staged(&self.staging_layout.manifest_path, &manifest_bytes)?;
+            sync_dir(staging)?;
+            ensure_publish_target_clear(&self.layout)?;
+            fs::rename(staging, &self.layout.root)?;
             Ok(())
         })();
-        if let Err(err) = publish_sync_result {
-            if let Err(rollback_err) = rollback_failed_segment_publish(&self.layout.root) {
+        if let Err(err) = result {
+            remove_path_if_exists_and_sync_parent(staging)?;
+            return Err(err);
+        }
+        if let Err(err) = sync_dir(parent) {
+            if let Err(rollback) = retire_segment(&self.layout.root) {
                 return Err(TsinkError::Other(format!(
-                    "segment publish sync failed and rollback failed: publish={err}, rollback={rollback_err}"
+                    "segment publish sync failed: {err}, rollback failed: {rollback}"
                 )));
             }
             return Err(err);
         }
-
         Ok(manifest)
     }
 }
 
-fn prepare_staging_dir(path: &Path) -> Result<()> {
-    let Some(parent) = path.parent() else {
-        return Err(TsinkError::InvalidConfiguration(
-            "staging directory has no parent".to_string(),
-        ));
-    };
-    fs::create_dir_all(parent)?;
-    remove_path_if_exists(path)?;
-    fs::create_dir_all(path)?;
-    Ok(())
+fn write_staged(path: &Path, bytes: &[u8]) -> Result<()> {
+    (|| {
+        let mut file = fs::File::create_new(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })()
+    .map_err(|source| TsinkError::IoWithPath {
+        path: path.into(),
+        source,
+    })
 }
 
 fn ensure_publish_target_clear(layout: &SegmentLayout) -> Result<()> {
-    if !layout.root.exists() {
-        return Ok(());
+    if path_exists_no_follow(&layout.root)? {
+        return Err(TsinkError::InvalidConfiguration(format!(
+            "segment directory already exists: {}",
+            layout.root.display()
+        )));
     }
-
-    if !layout.manifest_path.exists() {
-        remove_path_if_exists(&layout.root)?;
-        return Ok(());
-    }
-
-    Err(TsinkError::InvalidConfiguration(format!(
-        "segment directory already exists: {}",
-        layout.root.display()
-    )))
+    Ok(())
 }
 
-fn rollback_failed_segment_publish(root: &Path) -> Result<()> {
-    remove_path_if_exists(root)?;
-    sync_parent_dir(root)?;
-    Ok(())
+/// Never recursively remove a discoverable segment. A crash during removal
+/// must leave either a whole input or an ignored staging directory.
+pub(crate) fn retire_segment(root: &Path) -> Result<()> {
+    if !path_exists_no_follow(root)? {
+        return Ok(());
+    }
+    let (level, id) = super::segment_location(root)?;
+    let staging = root.with_file_name(format!(".tmp-seg-{id:016x}"));
+    if path_exists_no_follow(&staging)? {
+        return Err(TsinkError::DataCorruption(format!(
+            "retirement staging directory for L{level}/seg-{id:016x} already exists"
+        )));
+    }
+    rename_and_sync_parents(root, &staging)?;
+    remove_path_if_exists_and_sync_parent(&staging)
 }

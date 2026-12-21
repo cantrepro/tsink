@@ -22,7 +22,38 @@ pub use self::types::{
     IndexedSegment, LoadedSegment, LoadedSegmentIndexes, PersistedSeries, SegmentLayout,
     SegmentManifest,
 };
+pub(crate) use self::writer::retire_segment;
 pub use self::writer::SegmentWriter;
+
+pub(crate) fn segment_location(root: &std::path::Path) -> crate::Result<(u8, u64)> {
+    let invalid =
+        || crate::TsinkError::DataCorruption(format!("invalid segment path {}", root.display()));
+    let level = match root
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+    {
+        Some("L0") => 0,
+        Some("L1") => 1,
+        Some("L2") => 2,
+        _ => return Err(invalid()),
+    };
+    let name = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(invalid)?;
+    let hex = name.strip_prefix("seg-").ok_or_else(invalid)?;
+    let id = u64::from_str_radix(hex, 16).map_err(|_| invalid())?;
+    if name != format!("seg-{id:016x}")
+        || !root
+            .parent()
+            .and_then(|p| p.parent())
+            .is_some_and(|p| p.ends_with("segments"))
+    {
+        return Err(invalid());
+    }
+    Ok((level, id))
+}
 
 pub(crate) use self::format::chunk_payload_from_record;
 #[cfg(test)]
@@ -30,7 +61,8 @@ pub(crate) use self::format::CHUNK_FLAG_PAYLOAD_ZSTD;
 
 pub(crate) use self::loader::{
     load_segment_indexes_from_dirs_strict_with_series, load_segment_series_metadata,
-    load_segments_for_level, read_segment_manifest_fingerprint, verify_segment_fingerprint,
+    load_segments_for_level, read_segment_manifest_fingerprint, restore_missing_indexes,
+    verify_segment_fingerprint,
 };
 pub(crate) use self::validation::{
     is_not_found_error, runtime_refresh_disappearance_error, segment_validation_error,

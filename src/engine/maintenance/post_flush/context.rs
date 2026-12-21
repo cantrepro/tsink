@@ -379,7 +379,7 @@ impl<'a> RetentionMaintenanceContext<'a> {
         let mut removed = 0usize;
         for retired_root in retired_roots {
             let existed = crate::engine::fs_utils::path_exists_no_follow(&retired_root.root)?;
-            crate::engine::fs_utils::remove_path_if_exists_and_sync_parent(&retired_root.root)?;
+            crate::engine::segment::retire_segment(&retired_root.root)?;
             if existed && retired_root.counts_as_expired {
                 removed = removed.saturating_add(1);
                 self.observability

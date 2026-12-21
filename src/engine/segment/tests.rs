@@ -48,7 +48,7 @@ fn segment_writer_defers_final_dir_creation_until_publish() {
 }
 
 #[test]
-fn segment_writer_replaces_stale_root_missing_manifest() {
+fn segment_writer_preserves_existing_root_missing_manifest() {
     let tmp = TempDir::new().unwrap();
     let writer = SegmentWriter::new(tmp.path(), 0, 1).unwrap();
     fs::create_dir_all(&writer.layout().root).unwrap();
@@ -57,12 +57,13 @@ fn segment_writer_replaces_stale_root_missing_manifest() {
     assert!(!writer.layout().manifest_path.exists());
 
     let (registry, chunks_by_series) = sample_segment_input();
-    writer.write_segment(&registry, &chunks_by_series).unwrap();
-
-    assert!(!stale_file.exists());
-    assert!(writer.layout().manifest_path.exists());
-    let loaded = load_segments(tmp.path()).unwrap();
-    assert_eq!(loaded.next_segment_id, 2);
+    assert!(matches!(
+        writer.write_segment(&registry, &chunks_by_series),
+        Err(TsinkError::InvalidConfiguration(_))
+    ));
+    assert_eq!(fs::read(stale_file).unwrap(), b"partial");
+    assert!(!writer.layout().manifest_path.exists());
+    assert!(!writer.staging_layout.root.exists());
 }
 
 #[test]
@@ -496,4 +497,68 @@ fn allocation_never_wraps_at_the_last_id() {
     assert_eq!(super::allocate_id(&ids).unwrap(), u64::MAX - 1);
     assert!(super::allocate_id(&ids).is_err());
     assert!(super::allocate_id(&ids).is_err());
+}
+
+#[test]
+fn manifest_must_match_directory_and_actual_chunk_counts_even_with_valid_crc() {
+    let temp = TempDir::new().unwrap();
+    let writer = SegmentWriter::new(temp.path(), 0, 5).unwrap();
+    let (registry, chunks) = sample_segment_input();
+    writer.write_segment(&registry, &chunks).unwrap();
+    let layout = writer.layout();
+    let original = fs::read(&layout.manifest_path).unwrap();
+    for (offset, value) in [
+        (6, 1),
+        (8, 3),
+        (16, 2),
+        (17, 1),
+        (24, 6),
+        (56, 9),
+        (64, 20),
+        (92, 1),
+        (96, 2),
+        (99, 1),
+    ] {
+        let mut bytes = original.clone();
+        bytes[offset] = value;
+        let end = bytes.len() - 4;
+        let checksum = crate::engine::binio::checksum32(&bytes[..end]);
+        bytes[end..].copy_from_slice(&checksum.to_le_bytes());
+        fs::write(&layout.manifest_path, bytes).unwrap();
+        for series in [true, false] {
+            assert!(
+                load_segment_index_with_series(&layout.root, series).is_err(),
+                "offset {offset}"
+            );
+        }
+        assert!(load_segments(temp.path()).is_err(), "offset {offset}");
+    }
+    fs::write(&layout.manifest_path, original).unwrap();
+    assert_eq!(load_segments(temp.path()).unwrap().series.len(), 1);
+    let wrong_path = layout.root.with_file_name("seg-0000000000000004");
+    fs::rename(&layout.root, &wrong_path).unwrap();
+    assert!(matches!(
+        read_segment_manifest(&wrong_path),
+        Err(TsinkError::DataCorruption(_))
+    ));
+}
+
+#[test]
+fn registry_fast_path_rejects_corrupted_metadata_instead_of_masking_it() {
+    let temp = TempDir::new().unwrap();
+    let writer = SegmentWriter::new(temp.path(), 0, 5).unwrap();
+    let (registry, chunks) = sample_segment_input();
+    writer.write_segment(&registry, &chunks).unwrap();
+    let layout = writer.layout();
+    for path in [&layout.series_path, &layout.postings_path] {
+        let mut bytes = fs::read(path).unwrap();
+        bytes[0] ^= 1;
+        fs::write(path, &bytes).unwrap();
+        assert!(matches!(
+            load_segment_index_with_series(&layout.root, false),
+            Err(TsinkError::DataCorruption(_))
+        ));
+        bytes[0] ^= 1;
+        fs::write(path, bytes).unwrap();
+    }
 }

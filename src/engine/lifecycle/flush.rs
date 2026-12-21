@@ -327,7 +327,6 @@ impl ChunkStorage {
         // Recovery metadata must reach disk before the newly published segment roots are
         // allowed to become the engine's durable view. If this step fails, roll the new
         // roots back rather than exposing data that restart cannot fully recover.
-        let _compaction_guard = self.compaction_gate();
         if publish_ctx.0.load(Ordering::SeqCst) {
             if let Err(err) = self.apply_known_dirty_persisted_refresh_if_pending() {
                 tracing::warn!(
@@ -491,6 +490,9 @@ impl ChunkStorage {
         let started = Instant::now();
 
         let persist_result = (|| -> Result<PersistSegmentOutcome> {
+            // Keep the compactor away from newly renamed roots until the
+            // entire group has been verified and accepted or rolled back.
+            let _compaction_guard = self.compaction_gate();
             let snapshot_ctx = FlushSnapshotContext {
                 chunks: self.chunk_context(),
                 persisted_chunk_watermarks: &self.chunks.persisted_chunk_watermarks,
