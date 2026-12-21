@@ -127,7 +127,11 @@ pub(super) fn publish_marker(dir: &Path, boundary: Boundary) -> Result<()> {
         file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
+        #[cfg(test)]
+        crate::engine::interruption::hit("wal.marker_synced");
         rename_tmp(&tmp, &path)?;
+        #[cfg(test)]
+        crate::engine::interruption::hit("wal.marker_renamed");
         Ok(())
     })();
     if let Err(err) = result {
@@ -435,7 +439,11 @@ impl FramedWal {
         let capacity = writer.file()?.capacity();
         let (active, file) = create_segment(&self.dir, at.segment)?;
         let published = Boundary::empty(at);
+        #[cfg(test)]
+        crate::engine::interruption::hit("reset.created");
         let result = publish_marker(&self.dir, published);
+        #[cfg(test)]
+        crate::engine::interruption::hit("reset.marker");
         if let Err(err) = &result {
             if !matches!(err, TsinkError::CommitUncertain { .. }) {
                 drop(file);
@@ -455,6 +463,8 @@ impl FramedWal {
         for segment in collect_wal_segment_files(&self.dir)? {
             if segment.id < at.segment {
                 remove_file_if_exists(&segment.path)?;
+                #[cfg(test)]
+                crate::engine::interruption::hit("reset.unlinked");
             }
         }
         sync_dir(&self.dir)

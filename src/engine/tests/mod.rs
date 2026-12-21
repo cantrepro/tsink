@@ -58,6 +58,7 @@ pub(in crate::engine::storage_engine::tests) use self::fixtures::{
 
 mod admission_control;
 mod capacity;
+mod crash;
 mod deletion;
 mod failure_modes;
 mod ingest_concurrency;

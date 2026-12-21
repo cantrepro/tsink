@@ -368,6 +368,8 @@ pub(crate) fn write_tmp_and_sync(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
                 source,
             });
         }
+        #[cfg(test)]
+        crate::engine::interruption::hit("flush.metadata_synced");
         return Ok(tmp_path);
     }
 

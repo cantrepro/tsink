@@ -330,6 +330,8 @@ impl ChunkStorage {
             return Err(err);
         }
 
+        #[cfg(test)]
+        crate::engine::interruption::hit("flush.registry");
         // A failed inventory sync leaves valid extra output alongside the
         // WAL. Never retire the WAL or remove a possibly recorded output.
         self.publish_segment_inventory(published_segment_roots, &[])
@@ -360,6 +362,8 @@ impl ChunkStorage {
                     .collect::<Vec<_>>()
             };
             crate::engine::segment::set::publish(lane, &in_lane(added), &in_lane(removed))?;
+            #[cfg(test)]
+            crate::engine::interruption::hit("flush.lane");
         }
         Ok(())
     }
@@ -451,13 +455,19 @@ impl ChunkStorage {
                 wal: self.persisted.wal.as_ref(),
             };
             self.apply_known_dirty_persisted_refresh_if_pending()?;
+            #[cfg(test)]
+            crate::engine::interruption::hit("flush.sealed");
             let Some(staged_flush) = self.stage_flush_segment_publication(snapshot_ctx)? else {
                 return Ok(PersistSegmentOutcome::default());
             };
             let verified_flush = self.verify_flush_segment_publication(staged_flush)?;
             self.persist_flush_recovery_metadata_stage(&verified_flush)?;
+            #[cfg(test)]
+            crate::engine::interruption::hit("flush.inventory");
             let (wal_highwater, outcome) =
                 self.publish_verified_flush_visibility_stage(verified_flush)?;
+            #[cfg(test)]
+            crate::engine::interruption::hit("flush.installed");
             self.reset_flush_wal_stage(snapshot_ctx, wal_highwater)?;
             Ok(outcome)
         })();

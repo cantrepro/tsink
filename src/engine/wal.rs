@@ -198,3 +198,10 @@ impl Boundary {
         Ok(())
     }
 }
+
+#[cfg(test)]
+impl FramedWal {
+    pub(in crate::engine) fn rotate_each_batch(&mut self) {
+        self.segment_max_bytes = 1;
+    }
+}

@@ -73,10 +73,15 @@ impl LogicalWalWrite<'_> {
             .ok_or_else(|| invalid("segment length overflow"))?;
         self.dirty = true;
         let file = self.writer.file()?;
-        if let Err(err) = file
-            .write_all(&header)
-            .and_then(|_| file.write_all(payload))
-        {
+        if let Err(err) = file.write_all(&header).and_then(|_| {
+            #[cfg(test)]
+            crate::engine::interruption::hit(if frame_type == FRAME_TYPE_SAMPLES {
+                "wal.samples_header"
+            } else {
+                "wal.header"
+            });
+            file.write_all(payload)
+        }) {
             return Err(self.failed(err.into()));
         }
         Ok(())
@@ -103,6 +108,8 @@ impl LogicalWalWrite<'_> {
             return Err(invalid("no frames to persist"));
         }
         self.flush_pending()?;
+        #[cfg(test)]
+        crate::engine::interruption::hit("wal.appended");
         let should_sync = match self.wal.sync_mode {
             WalSyncMode::PerAppend => true,
             WalSyncMode::Periodic(interval) => self.writer.last_sync.elapsed() >= interval,
@@ -112,6 +119,8 @@ impl LogicalWalWrite<'_> {
                 return Err(self.failed(err));
             }
             self.synced = true;
+            #[cfg(test)]
+            crate::engine::interruption::hit("wal.synced");
         }
         self.persisted = true;
         Ok(self.pending.last)
@@ -279,8 +288,12 @@ impl FramedWal {
             // A logical write never straddles files. The previous segment
             // must be durable before a later marker may depend on it.
             self.sync_if_pending_locked(&mut writer)?;
+            #[cfg(test)]
+            crate::engine::interruption::hit("wal.rotate_start");
             segment = next_segment_id(segment)?;
             let (active, file) = create_segment(&self.dir, segment)?;
+            #[cfg(test)]
+            crate::engine::interruption::hit("wal.rotated");
             writer.file = Some(BufWriter::with_capacity(capacity, file));
             let mut p = self.progress.lock();
             p.active = active;

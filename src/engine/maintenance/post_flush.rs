@@ -144,6 +144,8 @@ impl ChunkStorage {
             }
         }
         let rewrite = self.prepare_rewrite(plan, cutoff)?;
+        #[cfg(test)]
+        crate::engine::interruption::hit("retention.staged");
         // Deleting the sample that anchored the cutoff can move it backwards.
         // A stale rewrite must leave those now-visible samples in the inputs.
         let deletion = self.visibility.delete_pending_sync.lock();
@@ -166,6 +168,8 @@ impl ChunkStorage {
             .persisted_index_dirty
             .store(true, Ordering::Release);
         self.publish_segment_inventory(&rewrite.outputs, &rewrite.inputs)?;
+        #[cfg(test)]
+        crate::engine::interruption::hit("retention.committed");
         {
             let _visibility = self.visibility_write_fence();
             self.add_persisted_segments_from_loaded(rewrite.loaded)?;
@@ -177,7 +181,10 @@ impl ChunkStorage {
         self.persist_series_registry_index()?;
         self.reconcile_live_metadata_indexes()?;
         for root in &rewrite.inputs {
-            retire_segment(root)?
+            retire_segment(root)?;
+
+            #[cfg(test)]
+            crate::engine::interruption::hit("retention.removed");
         }
         self.persisted
             .persisted_index_dirty

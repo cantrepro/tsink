@@ -82,6 +82,8 @@ impl Stage {
         require_new(&self.destination)?;
         rename_new_path(&self.root, &self.destination)?;
         self.published = true;
+        #[cfg(test)]
+        crate::engine::interruption::hit("snapshot.renamed");
         sync_parent_dir(&self.destination).map_err(|err| TsinkError::CommitUncertain {
             path: self.destination.clone(),
             source: Box::new(err),
@@ -136,6 +138,8 @@ impl ChunkStorage {
             }
             #[cfg(test)]
             self.invoke_snapshot_pre_wal_copy_hook();
+            #[cfg(test)]
+            crate::engine::interruption::hit("snapshot.lanes");
             if let Some(wal) = wal {
                 let path = wal.path();
                 let dir = path.parent().ok_or_else(|| {
@@ -159,7 +163,11 @@ impl ChunkStorage {
         }
         // Verification reads only the staging copy. Let the application
         // resume writing while it runs.
+        #[cfg(test)]
+        crate::engine::interruption::hit("snapshot.copied");
         validate_copy(&stage.root, self.runtime.timestamp_precision)?;
+        #[cfg(test)]
+        crate::engine::interruption::hit("snapshot.verified");
         stage.publish()
     }
 }

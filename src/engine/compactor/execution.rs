@@ -211,9 +211,15 @@ impl Compactor {
         if apply_replacement {
             // An empty result is a real replacement when every input point
             // was deleted. Persist this decision before removing any source.
+            #[cfg(test)]
+            crate::engine::interruption::hit("compact.outputs");
             record_replacement(&self.data_path, &source_roots, &output_roots)?;
+            #[cfg(test)]
+            crate::engine::interruption::hit("compact.committed");
             for root in &source_roots {
                 crate::engine::segment::retire_segment(root)?;
+                #[cfg(test)]
+                crate::engine::interruption::hit("compact.retired");
             }
         }
 

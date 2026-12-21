@@ -58,7 +58,11 @@ impl<'a> WriteCommitter<'a> {
         );
         match result {
             Ok(acknowledgement) => {
+                #[cfg(test)]
+                crate::engine::interruption::hit("wal.before_install");
                 applier.install(applied);
+                #[cfg(test)]
+                crate::engine::interruption::hit("wal.installed");
                 Ok(CommittedWrite { acknowledgement })
             }
             Err(err @ crate::TsinkError::CommitUncertain { .. }) => {

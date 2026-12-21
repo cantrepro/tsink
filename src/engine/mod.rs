@@ -14,6 +14,8 @@ pub mod fs_utils;
 mod identity;
 /// Persisted index and postings lookup helpers.
 pub mod index;
+#[cfg(test)]
+mod interruption;
 mod merge;
 /// Chunk decode and range helpers.
 pub mod query;

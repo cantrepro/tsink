@@ -141,13 +141,23 @@ impl SegmentWriter {
         // The whole directory is private until a single rename. The manifest
         // is written last. No individual temporary file needs to be published.
         let result = (|| -> Result<()> {
+            #[cfg(test)]
+            crate::engine::interruption::hit("flush.created");
             for (path, bytes) in data_files {
                 write_staged(path, &bytes)?;
+                #[cfg(test)]
+                crate::engine::interruption::hit("flush.file_synced");
             }
             write_staged(&self.staging_layout.manifest_path, &manifest_bytes)?;
+            #[cfg(test)]
+            crate::engine::interruption::hit("flush.manifest");
             sync_dir(staging)?;
+            #[cfg(test)]
+            crate::engine::interruption::hit("flush.directory_synced");
             ensure_publish_target_clear(&self.layout)?;
             crate::engine::fs_utils::rename_new_path(staging, &self.layout.root)?;
+            #[cfg(test)]
+            crate::engine::interruption::hit("flush.renamed");
             Ok(())
         })();
         if let Err(err) = result {
@@ -162,6 +172,8 @@ impl SegmentWriter {
             }
             return Err(err);
         }
+        #[cfg(test)]
+        crate::engine::interruption::hit("flush.published");
         Ok(manifest)
     }
 }
@@ -238,5 +250,7 @@ pub(crate) fn retire_segment(root: &Path) -> Result<()> {
         )));
     }
     rename_and_sync_parents(root, &staging)?;
+    #[cfg(test)]
+    crate::engine::interruption::hit("retire.renamed");
     remove_path_if_exists_and_sync_parent(&staging)
 }

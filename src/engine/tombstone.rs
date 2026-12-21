@@ -194,10 +194,14 @@ fn publish(path: &Path, next: &Manifest) -> Result<()> {
     }
     seal(&mut bytes);
     let tmp = write_tmp_and_sync(path, &bytes)?;
+    #[cfg(test)]
+    crate::engine::interruption::hit("delete.synced");
     if let Err(err) = rename_tmp(&tmp, path) {
         let _ = remove_file_if_exists(&tmp);
         return Err(err);
     }
+    #[cfg(test)]
+    crate::engine::interruption::hit("delete.renamed");
     sync_parent_dir(path).map_err(|err| TsinkError::CommitUncertain {
         path: path.into(),
         source: Box::new(err),
