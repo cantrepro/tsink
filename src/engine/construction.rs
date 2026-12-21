@@ -26,6 +26,16 @@ impl PendingPersistedSegmentDiff {
         }
     }
 
+    /// A dirty catalog with no known diff requires a full scan. A later,
+    /// successful compaction can only describe its own changes. Do not let
+    /// it turn the earlier unknown change back into an incremental update.
+    pub(super) fn record_compaction(&mut self, dirty: &AtomicBool, changes: Self) {
+        if !dirty.load(Ordering::Acquire) || !self.is_empty() {
+            self.merge(changes);
+        }
+        dirty.store(true, Ordering::Release);
+    }
+
     pub(super) fn merge(&mut self, other: Self) {
         self.record_changes(other.added_roots, other.removed_roots);
     }
@@ -79,7 +89,6 @@ impl ChunkStorage {
                 pending_persisted_segment_diff: Arc::new(Mutex::new(
                     PendingPersistedSegmentDiff::default(),
                 )),
-                persisted_refresh_in_progress: AtomicBool::new(false),
                 numeric_compactor: numeric_lane_path.as_ref().map(compactor),
                 blob_compactor: blob_lane_path.as_ref().map(compactor),
                 numeric_lane_path,

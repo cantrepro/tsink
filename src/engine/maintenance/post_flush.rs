@@ -1,13 +1,27 @@
-#[path = "post_flush/context.rs"]
-mod context;
-
+//! Retention uses the segment writer's normal staging and inventory commit.
+//! Complete outputs are safe overlaps until the new inventory is durable.
+use super::super::inventory::{
+    RetentionPlan, SegmentInventory, SegmentInventoryEntry, SegmentLaneFamily,
+};
 use super::super::*;
-use super::*;
+use crate::engine::segment::{
+    load_segment_index, retire_segment, IndexedSegment, SegmentValidationContext,
+};
+
+struct Rewrite {
+    outputs: Vec<PathBuf>,
+    inputs: Vec<PathBuf>,
+    loaded: Vec<IndexedSegment>,
+    expired: usize,
+}
 
 impl ChunkStorage {
     pub(in super::super) fn active_retention_cutoff(&self) -> Option<i64> {
-        self.retention_maintenance_context()
-            .active_retention_cutoff(self.retention_recency_reference_timestamp())
+        if !self.runtime.retention_enforced {
+            return None;
+        }
+        self.retention_recency_reference_timestamp()
+            .map(|r| r.saturating_sub(self.runtime.retention_window))
     }
 
     #[cfg(test)]
@@ -29,167 +43,195 @@ impl ChunkStorage {
             .write() = None;
     }
 
-    pub(in super::super) fn run_post_flush_maintenance_if_pending(&self) -> Result<bool> {
-        let workflow = self.post_flush_workflow_context();
-        let work = workflow.claim_pending_work();
-        if !work.any() {
-            return Ok(false);
-        }
-
-        if work.run_post_flush {
-            if let Err(err) = self.sweep_expired_persisted_segments() {
-                workflow.restore_post_flush_pending();
-                if work.run_metadata_reconcile {
-                    workflow.restore_startup_metadata_reconcile_pending();
-                }
-                return Err(err);
-            }
-        }
-
-        if work.run_metadata_reconcile {
-            if let Err(err) = self.reconcile_live_metadata_indexes() {
-                workflow.restore_startup_metadata_reconcile_pending();
-                return Err(err);
-            }
-        }
-
-        Ok(true)
-    }
-
-    pub(in super::super) fn schedule_post_flush_maintenance(&self) -> Result<()> {
-        let workflow = self.post_flush_workflow_context();
-        if !workflow.retention().enabled() {
-            return Ok(());
-        }
-
-        workflow.mark_post_flush_pending();
-        if self.has_persisted_refresh_thread() {
-            self.notify_persisted_refresh_thread();
-            return Ok(());
-        }
-
-        self.run_post_flush_maintenance_if_pending()?;
-        Ok(())
+    fn retention_enabled(&self) -> bool {
+        self.runtime.retention_enforced
+            && (self.persisted.numeric_lane_path.is_some()
+                || self.persisted.blob_lane_path.is_some())
     }
 
     pub(in super::super) fn schedule_startup_maintenance(&self) {
-        self.post_flush_workflow_context()
-            .schedule_startup_maintenance();
+        self.coordination
+            .startup_metadata_reconcile_pending
+            .store(true, Ordering::Release);
+        if self.retention_enabled() {
+            self.coordination
+                .post_flush_maintenance_pending
+                .store(true, Ordering::Release);
+        }
+    }
+
+    pub(in super::super) fn schedule_post_flush_maintenance(&self) -> Result<()> {
+        if self.retention_enabled() {
+            self.coordination
+                .post_flush_maintenance_pending
+                .store(true, Ordering::Release);
+            if self.has_persisted_refresh_thread() {
+                self.notify_persisted_refresh_thread();
+            } else {
+                self.run_post_flush_maintenance_if_pending()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(in super::super) fn run_post_flush_maintenance_if_pending(&self) -> Result<bool> {
+        let pending = &self.coordination.post_flush_maintenance_pending;
+        let reconcile = &self.coordination.startup_metadata_reconcile_pending;
+        let sweep = pending.swap(false, Ordering::AcqRel);
+        if sweep {
+            self.sweep_expired_persisted_segments()
+                .inspect_err(|_| pending.store(true, Ordering::Release))?;
+        }
+        if reconcile.swap(false, Ordering::AcqRel) {
+            self.reconcile_live_metadata_indexes()
+                .inspect_err(|_| reconcile.store(true, Ordering::Release))?;
+            return Ok(true);
+        }
+        Ok(sweep)
+    }
+
+    fn retention_plan(&self, cutoff: i64) -> RetentionPlan {
+        let entries = self
+            .persisted
+            .persisted_index
+            .read()
+            .segments_by_root
+            .iter()
+            .map(|(root, state)| SegmentInventoryEntry {
+                lane: state.lane,
+                root: root.clone(),
+                manifest: state.manifest.clone(),
+            })
+            .collect();
+        SegmentInventory::from_entries(entries).retention_plan(cutoff)
     }
 
     pub(in super::super) fn sweep_expired_persisted_segments(&self) -> Result<usize> {
-        let retention = self.retention_maintenance_context();
-        if !retention.has_persisted_lane_paths() {
+        if !self.retention_enabled() {
             return Ok(0);
         }
-
-        let recency_reference = self.retention_recency_reference_timestamp();
-        let Some(cutoff) = retention.active_retention_cutoff(recency_reference) else {
+        let _compaction = self.compaction_gate();
+        self.apply_known_dirty_persisted_refresh_if_pending()?;
+        let Some(cutoff) = self.active_retention_cutoff() else {
             return Ok(0);
         };
-
-        let _compaction_guard = self.compaction_gate();
-        if retention.catalog_requires_refresh() {
-            // Apply any known root diffs before maintenance decides whether it can reuse the
-            // published catalog or must fall back to a full inventory scan.
-            self.apply_known_dirty_persisted_refresh_if_pending()?;
-        }
-        let (inventory, inventory_source) = retention.post_flush_maintenance_inventory()?;
-        let mut plan = inventory.retention_plan(cutoff);
-        if plan.is_empty() {
-            let publication = self.begin_persisted_catalog_publication();
-            match publication.publish_transition(
-                retention.plan_noop_inventory_transition(&inventory, inventory_source),
-            )? {
-                PersistedCatalogRefreshApply::Applied => return Ok(0),
-                PersistedCatalogRefreshApply::SkippedStaleVisibleState => unreachable!(
-                    "post-flush maintenance no-op publication should not use a visibility fence"
-                ),
-            }
-        }
-
-        let inventory = if inventory_source == MaintenanceInventorySource::PersistedState {
-            let loaded = self.load_scanned_catalog_refresh()?;
-            let scanned_inventory = loaded.inventory;
-            plan = scanned_inventory.retention_plan(cutoff);
-            if plan.is_empty() {
-                let publication = self.begin_persisted_catalog_publication();
-                match publication.publish_transition(retention.plan_noop_inventory_transition(
-                    &scanned_inventory,
-                    MaintenanceInventorySource::Scanned,
-                ))? {
-                    PersistedCatalogRefreshApply::Applied => return Ok(0),
-                    PersistedCatalogRefreshApply::SkippedStaleVisibleState => unreachable!(
-                        "post-flush maintenance no-op publication should not use a visibility fence"
-                    ),
-                }
-            }
-            scanned_inventory
-        } else {
-            inventory
-        };
-
-        let staged = retention.stage_post_flush_maintenance(&inventory, plan, cutoff)?;
-        let StagedPostFlushMaintenance {
-            final_inventory,
-            promotions,
-            staging_cleanup_paths,
-            loaded_segments,
-            removed_roots,
-            retired_roots,
-        } = staged;
-        let transition = retention.plan_inventory_publication_transition(
-            final_inventory,
-            loaded_segments,
-            removed_roots,
-        );
-
+        if !self.persisted.persisted_index_dirty.load(Ordering::Acquire)
+            && self.retention_plan(cutoff).is_empty()
         {
-            // Publish staged retention outputs before retiring old roots so queries never
-            // observe a window where superseded data disappeared before its replacement became
-            // visible.
-            let publication = self.begin_persisted_catalog_publication();
-            let mut promoted_roots: Vec<PathBuf> = Vec::new();
-            for promotion in &promotions {
-                if let Err(err) = retention.promote_staged_segment_for_publish(promotion) {
-                    drop(publication);
-                    let _ = self.rollback_published_segment_roots(&promoted_roots);
-                    retention.cleanup_staged_post_flush_paths(&promotions, &staging_cleanup_paths);
-                    return Err(err);
-                }
-                promoted_roots.push(promotion.final_root.clone());
+            return Ok(0);
+        }
+        // Only rescan the tree before destructive work or when recovering an
+        // unknown change. Reconcile overlapping roots before planning removals.
+        if !self.refresh_inventory_under_gate(SegmentValidationContext::Maintenance)? {
+            self.coordination
+                .post_flush_maintenance_pending
+                .store(true, Ordering::Release);
+            return Ok(0);
+        }
+        let plan = self.retention_plan(cutoff);
+        if plan.is_empty() {
+            return Ok(0);
+        }
+        #[cfg(test)]
+        {
+            let hook = self
+                .persist_test_hooks
+                .post_flush_maintenance_stage_hook
+                .read()
+                .clone();
+            if let Some(hook) = hook {
+                hook()
             }
-
-            if let Err(err) = publication.publish_transition(transition) {
-                drop(publication);
-                let rollback_result = self.rollback_published_segment_roots(&promoted_roots);
-                retention.cleanup_staged_post_flush_paths(&promotions, &staging_cleanup_paths);
-                return match rollback_result {
-                    Ok(()) => Err(err),
-                    Err(rollback_err) => Err(TsinkError::Other(format!(
-                        "post-flush publication failed and rollback failed: publish={err}, rollback={rollback_err}"
-                    ))),
-                };
+        }
+        let rewrite = self.prepare_rewrite(plan, cutoff)?;
+        // Deleting the sample that anchored the cutoff can move it backwards.
+        // A stale rewrite must leave those now-visible samples in the inputs.
+        let deletion = self.visibility.delete_pending_sync.lock();
+        if self
+            .active_retention_cutoff()
+            .is_none_or(|now| now < cutoff)
+        {
+            drop(deletion);
+            for root in rewrite.outputs {
+                retire_segment(&root)?
             }
+            self.coordination
+                .post_flush_maintenance_pending
+                .store(true, Ordering::Release);
+            return Ok(0);
+        }
+        // From the first inventory rename onwards a recovery may depend on an
+        // output, even if syncing the directory or updating the other lane fails.
+        self.persisted
+            .persisted_index_dirty
+            .store(true, Ordering::Release);
+        self.publish_segment_inventory(&rewrite.outputs, &rewrite.inputs)?;
+        {
+            let _visibility = self.visibility_write_fence();
+            self.add_persisted_segments_from_loaded(rewrite.loaded)?;
+            self.remove_persisted_segment_roots(&rewrite.inputs)?;
+            self.update_visible_segment_count();
             self.evict_persisted_sealed_chunks();
         }
-
-        self.publish_segment_inventory(
-            &promotions
-                .iter()
-                .map(|p| p.final_root.clone())
-                .collect::<Vec<_>>(),
-            &retired_roots
-                .iter()
-                .map(|r| r.root.clone())
-                .collect::<Vec<_>>(),
-        )?;
+        drop(deletion);
+        self.persist_series_registry_index()?;
         self.reconcile_live_metadata_indexes()?;
-
-        for path in &staging_cleanup_paths {
-            crate::engine::fs_utils::remove_path_if_exists_and_sync_parent(path)?;
+        for root in &rewrite.inputs {
+            retire_segment(root)?
         }
+        self.persisted
+            .persisted_index_dirty
+            .store(false, Ordering::Release);
+        self.observability
+            .flush
+            .expired_segments_total
+            .fetch_add(rewrite.expired as u64, Ordering::Relaxed);
+        Ok(rewrite.expired)
+    }
 
-        retention.finalize_retired_roots(&retired_roots)
+    fn prepare_rewrite(&self, plan: RetentionPlan, cutoff: i64) -> Result<Rewrite> {
+        let mut rewrite = Rewrite {
+            expired: plan.expired_actions.len(),
+            inputs: plan.expired_actions.into_iter().map(|e| e.root).collect(),
+            outputs: Vec::new(),
+            loaded: Vec::new(),
+        };
+        let prepare = (|| -> Result<()> {
+            for entry in plan.rewrite_actions {
+                let compactor = match entry.lane {
+                    SegmentLaneFamily::Numeric => self.persisted.numeric_compactor.as_ref(),
+                    SegmentLaneFamily::Blob => self.persisted.blob_compactor.as_ref(),
+                }
+                .ok_or_else(|| {
+                    TsinkError::InvalidConfiguration("missing segment lane for retention".into())
+                })?;
+                let segment = load_segment_index(&entry.root)?;
+                if segment.manifest != entry.manifest {
+                    return Err(TsinkError::DataCorruption(format!(
+                        "retention input changed at {}",
+                        entry.root.display()
+                    )));
+                }
+                let outcome = compactor.stage_segment_rewrite_with_retention(&segment, cutoff)?;
+                rewrite.outputs.extend(outcome.output_roots);
+                rewrite.inputs.push(entry.root);
+            }
+            for root in &rewrite.outputs {
+                rewrite.loaded.push(load_segment_index(root)?);
+            }
+            Ok(())
+        })();
+        if let Err(error) = prepare {
+            for root in &rewrite.outputs {
+                retire_segment(root).map_err(|cleanup| {
+                    TsinkError::Other(format!(
+                        "retention rewrite failed ({error}), could not remove {} ({cleanup})",
+                        root.display()
+                    ))
+                })?;
+            }
+            return Err(error);
+        }
+        Ok(rewrite)
     }
 }

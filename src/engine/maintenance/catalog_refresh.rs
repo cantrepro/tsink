@@ -1,104 +1,161 @@
-use super::super::{ChunkStorage, HashSet, Result};
-use super::*;
-
-mod context;
-mod pipeline;
-mod publication;
-
-use self::context::CatalogRefreshContext;
+//! Flush, compaction, refresh and retention serialize root changes under
+//! the compaction gate. Acquire the visibility fence only to install a view.
+//! The registry catalog accelerates open and is always reconstructible.
+use super::super::inventory;
+use super::super::*;
+use crate::engine::segment::{
+    is_not_found_error, runtime_refresh_disappearance_error, segment_validation_error,
+    segment_validation_error_message, IndexedSegment, SegmentValidationContext,
+};
 
 impl ChunkStorage {
-    pub(in super::super) fn load_scanned_catalog_refresh(
-        &self,
-    ) -> Result<LoadedInventoryCatalogRefresh> {
-        self.catalog_refresh_context()
-            .load_scanned_catalog_refresh_phase()
+    pub(in crate::engine::storage_engine) fn update_visible_segment_count(&self) {
+        self.observability.flush.segments_visible.store(
+            self.persisted.persisted_index.read().segments_by_root.len() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
-    pub(in super::super) fn plan_known_dirty_catalog_refresh(
-        &self,
-    ) -> Result<Option<PlannedPersistedCatalogRefresh>> {
-        let ctx = self.catalog_refresh_context();
-        let diff = ctx.take_known_persisted_segment_changes();
-        if diff.is_empty() {
-            return Ok(None);
-        }
-
-        match ctx.load_known_dirty_catalog_refresh_segments_phase(&diff) {
-            Ok(loaded_segments) => Ok(Some(PlannedPersistedCatalogRefresh::KnownDirty(
-                PlannedKnownDirtyCatalogRefresh {
-                    diff,
-                    loaded_segments,
-                },
-            ))),
-            Err(err) => {
-                ctx.restore_known_persisted_segment_changes(diff);
-                Err(err)
-            }
-        }
+    pub(in super::super) fn has_known_persisted_segment_changes(&self) -> bool {
+        !self
+            .persisted
+            .pending_persisted_segment_diff
+            .lock()
+            .is_empty()
     }
 
     pub(in super::super) fn apply_known_dirty_persisted_refresh_if_pending(&self) -> Result<bool> {
-        let ctx = self.catalog_refresh_context();
-        let Some(planned) = self.plan_known_dirty_catalog_refresh()? else {
+        let diff = std::mem::take(&mut *self.persisted.pending_persisted_segment_diff.lock());
+        if diff.is_empty() {
             return Ok(false);
-        };
-
-        let restore_diff = planned.restore_known_dirty_diff();
-        let publication = self.begin_persisted_catalog_publication();
-        let apply_result = match publication.apply_planned_refresh(planned) {
-            Ok(result) => result,
-            Err(err) => {
-                if let Some(restore_diff) = restore_diff {
-                    ctx.restore_known_persisted_segment_changes(restore_diff);
-                }
-                ctx.set_persisted_index_dirty(true);
-                return Err(err);
-            }
-        };
-        if !apply_result.is_applied() {
-            unreachable!("known dirty catalog refresh should not use a visibility fence");
         }
+        let result = self.install_root_changes(&diff, None);
+        if result.is_err() {
+            *self.persisted.pending_persisted_segment_diff.lock() = diff;
+            self.persisted
+                .persisted_index_dirty
+                .store(true, Ordering::Release);
+        }
+        result
+    }
 
-        ctx.set_persisted_index_dirty(ctx.has_known_persisted_segment_changes());
+    fn install_root_changes(
+        &self,
+        diff: &PendingPersistedSegmentDiff,
+        generation: Option<u64>,
+    ) -> Result<bool> {
+        let segments = diff
+            .added_roots
+            .iter()
+            .map(|path| Self::load_segment_index_for_runtime_refresh(path))
+            .collect::<Result<Vec<_>>>()?;
+        let removed = diff.removed_roots.iter().cloned().collect::<Vec<_>>();
+        {
+            let _visibility = self.visibility_write_fence();
+            // A concurrent delete can invalidate the visibility summaries
+            // used to plan a full scan. Keep that request pending for retry.
+            if generation.is_some_and(|g| g != self.visibility_state_generation()) {
+                self.persisted
+                    .persisted_index_dirty
+                    .store(true, Ordering::Release);
+                return Ok(false);
+            }
+            self.add_persisted_segments_from_loaded(segments)?;
+            self.remove_persisted_segment_roots(&removed)?;
+            self.update_visible_segment_count();
+        }
+        self.persist_series_registry_index()?;
+        self.persisted
+            .persisted_index_dirty
+            .store(false, Ordering::Release);
         Ok(true)
     }
 
-    pub(in super::super) fn refresh_dirty_persisted_segments_claimed(&self) -> Result<()> {
-        if self.apply_known_dirty_persisted_refresh_if_pending()? {
+    pub(super) fn refresh_inventory_under_gate(
+        &self,
+        context: SegmentValidationContext,
+    ) -> Result<bool> {
+        let numeric = self.persisted.numeric_lane_path.as_deref();
+        let blob = self.persisted.blob_lane_path.as_deref();
+        for lane in [numeric, blob].into_iter().flatten() {
+            crate::engine::segment::set::finish_retirements(lane)?;
+        }
+        let generation = self.visibility_state_generation();
+        let visible = self
+            .persisted
+            .persisted_index
+            .read()
+            .segments_by_root
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        #[cfg(test)]
+        {
+            let hook = self
+                .persist_test_hooks
+                .full_inventory_scan_hook
+                .read()
+                .clone();
+            if let Some(hook) = hook {
+                hook()
+            }
+        }
+        let current =
+            inventory::build_segment_inventory_fail_on_invalid(numeric, blob, context)?.root_set();
+        let diff = PendingPersistedSegmentDiff {
+            added_roots: current.difference(&visible).cloned().collect(),
+            removed_roots: visible.difference(&current).cloned().collect(),
+        };
+        self.install_root_changes(&diff, Some(generation))
+    }
+
+    pub(in super::super) fn sync_persisted_segments_from_disk_if_dirty(&self) -> Result<()> {
+        if !self.persisted.persisted_index_dirty.load(Ordering::Acquire)
+            && !self.has_known_persisted_segment_changes()
+        {
             return Ok(());
         }
-
-        let _compaction_guard = self.compaction_gate();
-        if self.apply_known_dirty_persisted_refresh_if_pending()? {
-            return Ok(());
-        }
-
-        let loaded = self.load_scanned_catalog_refresh()?;
-        let planned = self
-            .catalog_refresh_context()
-            .plan_loaded_inventory_catalog_refresh_phase(loaded)?;
-        let publication = self.begin_persisted_catalog_publication();
-        if publication.apply_planned_refresh(planned)?.is_applied() {
-            self.catalog_refresh_context()
-                .set_persisted_index_dirty(false);
+        let _compaction = self.compaction_gate();
+        if !self.apply_known_dirty_persisted_refresh_if_pending()?
+            && self.persisted.persisted_index_dirty.load(Ordering::Acquire)
+        {
+            self.refresh_inventory_under_gate(SegmentValidationContext::RuntimeRefresh)?;
         }
         Ok(())
     }
 
-    pub(in super::super) fn sync_persisted_segments_from_disk_if_dirty(&self) -> Result<()> {
-        let ctx = self.catalog_refresh_context();
-        if !ctx.persisted_index_dirty() {
-            return Ok(());
-        }
+    #[cfg(test)]
+    pub(in crate::engine::storage_engine) fn set_full_inventory_scan_hook<F>(&self, hook: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        *self.persist_test_hooks.full_inventory_scan_hook.write() = Some(Arc::new(hook));
+    }
 
-        let Some(_refresh_claim) = ctx.try_claim_persisted_refresh() else {
-            return Ok(());
-        };
-        if !ctx.persisted_index_dirty() {
-            return Ok(());
-        }
+    #[cfg(test)]
+    pub(in crate::engine::storage_engine) fn clear_full_inventory_scan_hook(&self) {
+        *self.persist_test_hooks.full_inventory_scan_hook.write() = None;
+    }
 
-        self.refresh_dirty_persisted_segments_claimed()
+    pub(in crate::engine::storage_engine) fn load_segment_index_for_runtime_refresh(
+        root: &Path,
+    ) -> Result<IndexedSegment> {
+        match crate::engine::segment::load_segment_index(root) {
+            Ok(segment) => Ok(segment),
+            Err(err) if is_not_found_error(&err) => {
+                Err(runtime_refresh_disappearance_error(root, &err))
+            }
+            Err(err) => {
+                if let Some(details) = segment_validation_error_message(&err) {
+                    Err(segment_validation_error(
+                        root,
+                        SegmentValidationContext::RuntimeRefresh,
+                        &details,
+                    ))
+                } else {
+                    Err(err)
+                }
+            }
+        }
     }
 }

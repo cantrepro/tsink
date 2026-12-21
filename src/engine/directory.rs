@@ -447,28 +447,6 @@ pub(super) fn clean_staging(root: &Path) -> Result<()> {
                 remove_path_if_exists_and_sync_parent(&entry.path())?;
             }
         }
-        let prefix = format!(
-            ".tmp-tsink-{}-{lane}-",
-            super::maintenance::POST_FLUSH_REWRITE_STAGE_PURPOSE
-        );
-        for entry in fs::read_dir(root)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir()
-                && has_counter_suffix(&entry.file_name().to_string_lossy(), &prefix)
-            {
-                // Only a segments/ tree can ever be created by a rewrite.
-                for child in fs::read_dir(entry.path())? {
-                    let child = child?;
-                    if child.file_name() != "segments" || !child.file_type()?.is_dir() {
-                        return Err(unsupported(
-                            &child.path(),
-                            "unknown retention staging content",
-                        ));
-                    }
-                }
-                remove_path_if_exists_and_sync_parent(&entry.path())?;
-            }
-        }
     }
     Ok(())
 }

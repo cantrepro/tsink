@@ -14,7 +14,7 @@ pub use crate::engine::durability::WalHighWatermark;
 #[cfg(test)]
 pub(crate) use self::loader::{
     collect_expired_segment_dirs, load_segment_index_with_series, load_segment_indexes,
-    load_segments, load_segments_for_level,
+    load_segments, load_segments_for_level, verify_segment_fingerprint,
 };
 pub(crate) use self::loader::{list_segment_dirs, load_segment_index, read_segment_manifest};
 pub(crate) use self::postings::SegmentPostingsIndex;
@@ -62,7 +62,7 @@ pub(crate) use self::format::CHUNK_FLAG_PAYLOAD_ZSTD;
 
 pub(crate) use self::loader::{
     load_segment_indexes_from_dirs_strict_with_series, load_segment_series_metadata,
-    read_segment_manifest_fingerprint, restore_missing_indexes, verify_segment_fingerprint,
+    read_segment_manifest_fingerprint, restore_missing_indexes,
 };
 pub(crate) use self::validation::{
     is_not_found_error, runtime_refresh_disappearance_error, segment_validation_error,

@@ -140,6 +140,7 @@ pub(crate) fn read_segment_manifest_fingerprint(
     Ok(segment_fingerprint_from_parsed_manifest(parsed_manifest))
 }
 
+#[cfg(test)]
 pub(crate) fn verify_segment_fingerprint(
     path: impl AsRef<Path>,
 ) -> Result<SegmentContentFingerprint> {

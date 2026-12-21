@@ -2,7 +2,7 @@ use super::*;
 
 impl Compactor {
     pub(in crate::engine) fn compact_once_with_changes(&self) -> Result<CompactionOutcome> {
-        crate::engine::segment::set::recover(&self.data_path)?;
+        crate::engine::segment::set::finish_retirements(&self.data_path)?;
         // The working set is chosen from manifests. Only map files and build
         // indexes for inputs that this pass will actually merge.
         let roots = list_segment_dirs(&self.data_path)?;

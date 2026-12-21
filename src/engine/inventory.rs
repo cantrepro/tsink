@@ -108,6 +108,7 @@ fn segment_roots(
     Ok(roots)
 }
 
+#[cfg(test)]
 pub(super) fn build_segment_inventory_runtime_strict(
     numeric: Option<&Path>,
     blob: Option<&Path>,

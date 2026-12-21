@@ -179,9 +179,27 @@ pub(in crate::engine) fn recover(base: &Path) -> Result<()> {
     let Some(set) = read(base)? else {
         return Ok(());
     };
-    let retired = check(base, &set)?;
+    recover_inventory(base, &set)
+}
+
+/// Called under the compaction gate before planning a new pass or scanning
+/// the on-disk view after an error. A clean pass need not reread L2 manifests.
+pub(in crate::engine) fn finish_retirements(base: &Path) -> Result<()> {
+    let Some(set) = read(base)? else {
+        return Ok(());
+    };
+    for (&key, record) in &set {
+        if record.retired && path_exists_no_follow(&path(base, key))? {
+            return recover_inventory(base, &set);
+        }
+    }
+    Ok(())
+}
+
+fn recover_inventory(base: &Path, set: &Inventory) -> Result<()> {
+    let retired = check(base, set)?;
     if !retired.is_empty() {
-        for (&key, entry) in &set {
+        for (&key, entry) in set {
             if !entry.retired {
                 load_segment_index(path(base, key))?;
             }

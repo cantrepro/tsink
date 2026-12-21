@@ -3192,3 +3192,24 @@ fn close_waits_for_inflight_background_refresh_before_final_persist() {
     close_thread.join().unwrap();
     assert!(scan_calls.load(Ordering::SeqCst) >= 1);
 }
+
+#[test]
+fn unknown_catalog_changes_still_need_a_scan_after_successful_compaction() {
+    use super::super::PendingPersistedSegmentDiff;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut pending = PendingPersistedSegmentDiff::default();
+    let dirty = AtomicBool::new(false);
+    let mut changes = PendingPersistedSegmentDiff::default();
+    changes.record_changes(
+        [std::path::PathBuf::from("new")],
+        [std::path::PathBuf::from("old")],
+    );
+    pending.record_compaction(&dirty, changes.clone());
+    assert!(!pending.is_empty());
+    assert!(dirty.load(Ordering::Acquire));
+    // An inventory failure clears the partial diff but leaves the dirty flag set.
+    let mut unknown = PendingPersistedSegmentDiff::default();
+    unknown.record_compaction(&dirty, changes);
+    assert!(unknown.is_empty());
+    assert!(dirty.load(Ordering::Acquire));
+}

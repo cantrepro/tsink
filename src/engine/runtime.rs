@@ -230,8 +230,9 @@ impl ChunkStorage {
                                     Some(observability.as_ref()),
                                 ) {
                                     Ok(changes) if !changes.is_empty() => {
-                                        pending_persisted_segment_diff.lock().merge(changes);
-                                        persisted_index_dirty.store(true, Ordering::SeqCst);
+                                        pending_persisted_segment_diff
+                                            .lock()
+                                            .record_compaction(&persisted_index_dirty, changes);
                                     }
                                     Ok(_) => {}
                                     Err(err) => {

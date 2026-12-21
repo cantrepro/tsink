@@ -45,8 +45,9 @@ impl<'a> LifecycleShutdownContext<'a> {
             if changes.is_empty() {
                 break;
             }
-            self.pending_persisted_segment_diff.lock().merge(changes);
-            self.persisted_index_dirty.store(true, Ordering::SeqCst);
+            self.pending_persisted_segment_diff
+                .lock()
+                .record_compaction(self.persisted_index_dirty, changes);
             passes = passes.saturating_add(1);
         }
         Ok(passes)
@@ -136,7 +137,7 @@ impl ChunkStorage {
         }
         shutdown.compact_until_settled(CLOSE_COMPACTION_MAX_PASSES)?;
         if shutdown.persisted_index_dirty() || self.has_known_persisted_segment_changes() {
-            if let Err(err) = self.refresh_dirty_persisted_segments_claimed() {
+            if let Err(err) = self.sync_persisted_segments_from_disk_if_dirty() {
                 if Self::close_should_defer_dirty_refresh_error(&err) {
                     shutdown.record_deferred_dirty_refresh(&err);
                     tracing::warn!(

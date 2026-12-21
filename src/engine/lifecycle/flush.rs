@@ -1,6 +1,5 @@
-use super::super::maintenance::{PersistedCatalogTransition, PlannedPersistedCatalogRefresh};
 use super::*;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicU64;
 
 use parking_lot::RwLock;
 
@@ -56,9 +55,6 @@ struct FlushSnapshotContext<'a> {
     blob_lane_path: Option<&'a Path>,
     wal: Option<&'a crate::engine::wal::FramedWal>,
 }
-
-#[derive(Clone, Copy)]
-struct FlushPublishContext<'a>(&'a AtomicBool);
 
 impl ChunkStorage {
     fn collect_flush_persist_snapshot(
@@ -321,21 +317,10 @@ impl ChunkStorage {
 
     fn persist_flush_recovery_metadata_stage(
         &self,
-        publish_ctx: FlushPublishContext<'_>,
         published_segment_roots: &[PathBuf],
     ) -> Result<()> {
-        // Recovery metadata must reach disk before the newly published segment roots are
-        // allowed to become the engine's durable view. If this step fails, roll the new
-        // roots back rather than exposing data that restart cannot fully recover.
-        if publish_ctx.0.load(Ordering::SeqCst) {
-            if let Err(err) = self.apply_known_dirty_persisted_refresh_if_pending() {
-                tracing::warn!(
-                    error = %err,
-                    "Failed to apply known dirty persisted refresh before flush registry persistence; deferring reconcile"
-                );
-            }
-        }
-
+        // Do not advance the WAL before the published roots are verified
+        // and the registry and inventory are durable.
         let registry_catalog_sources = self
             .persisted_registry_catalog_sources_with_root_changes(published_segment_roots, &[])?;
         if let Err(err) =
@@ -354,6 +339,11 @@ impl ChunkStorage {
         // A failed inventory sync leaves valid extra output alongside the
         // WAL. Never retire the WAL or remove a possibly recorded output.
         self.publish_segment_inventory(published_segment_roots, &[])
+            .inspect_err(|_| {
+                self.persisted
+                    .persisted_index_dirty
+                    .store(true, Ordering::Release);
+            })
     }
 
     pub(in super::super) fn publish_segment_inventory(
@@ -380,34 +370,12 @@ impl ChunkStorage {
         Ok(())
     }
 
-    fn plan_flush_dirty_refresh_stage(
-        &self,
-        publish_ctx: FlushPublishContext<'_>,
-    ) -> Option<PlannedPersistedCatalogRefresh> {
-        if !publish_ctx.0.load(Ordering::SeqCst) {
-            return None;
-        }
-
-        match self.plan_known_dirty_catalog_refresh() {
-            Ok(planned) => planned,
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "Failed to plan dirty persisted refresh after flush publish; deferring reconcile"
-                );
-                None
-            }
-        }
-    }
-
     fn publish_verified_flush_visibility_stage(
         &self,
-        publish_ctx: FlushPublishContext<'_>,
         verified: VerifiedFlushPublish,
-        planned_dirty_refresh: Option<PlannedPersistedCatalogRefresh>,
     ) -> Result<(WalHighWatermark, PersistSegmentOutcome)> {
         let VerifiedFlushPublish {
-            published_segment_roots,
+            published_segment_roots: _,
             loaded_segments,
             flushed_watermarks,
             wal_highwater,
@@ -416,61 +384,22 @@ impl ChunkStorage {
 
         // Publish the new persisted view as one visibility transition: install segment
         // indexes, refresh catalog/caches, and only then consider trimming WAL state.
-        let publication = self.begin_persisted_catalog_publication();
-        let flush_transition = PersistedCatalogTransition {
-            visibility_fence: None,
-            loaded_segments,
-            removed_roots: Vec::new(),
-            registry_catalog_sources: None,
-        };
-        if let Err(err) = publication.publish_transition(flush_transition) {
-            drop(publication);
-            if let Err(rollback_err) =
-                self.rollback_published_segment_roots(&published_segment_roots)
-            {
-                return Err(TsinkError::Other(format!(
-                    "flush publication failed and rollback failed: publish={err}, rollback={rollback_err}"
-                )));
-            }
-            if let Err(registry_err) = self.persist_series_registry_index() {
-                return Err(TsinkError::Other(format!(
-                    "flush publication failed and registry rollback failed: publish={err}, registry={registry_err}"
-                )));
-            }
-            return Err(err);
-        }
+        let _visibility = self.visibility_write_fence();
+        // After inventory publication a reader or recovery can depend on
+        // these files. Leave the WAL and sealed data intact on failure.
+        self.add_persisted_segments_from_loaded(loaded_segments)
+            .inspect_err(|_| {
+                self.persisted
+                    .persisted_index_dirty
+                    .store(true, Ordering::Release);
+            })?;
+        self.update_visible_segment_count();
         self.mark_persisted_chunk_watermarks(&flushed_watermarks);
         let evicted = self.evict_persisted_sealed_chunks();
         self.observability
             .flush
             .evicted_sealed_chunks_total
             .fetch_add(saturating_u64_from_usize(evicted), Ordering::Relaxed);
-
-        if let Some(planned_dirty_refresh) = planned_dirty_refresh {
-            let restore_diff = planned_dirty_refresh.restore_known_dirty_diff();
-            match publication.apply_planned_refresh(planned_dirty_refresh) {
-                Ok(result) if result.is_applied() => {
-                    publish_ctx
-                        .0
-                        .store(self.has_known_persisted_segment_changes(), Ordering::SeqCst);
-                }
-                Ok(_) => {
-                    unreachable!("flush should only preplan known dirty catalog refreshes");
-                }
-                Err(err) => {
-                    if let Some(restore_diff) = restore_diff {
-                        self.restore_known_persisted_segment_changes(restore_diff);
-                    }
-                    publish_ctx.0.store(true, Ordering::SeqCst);
-                    tracing::warn!(
-                        error = %err,
-                        "Failed to apply known dirty persisted refresh during flush; serving the last visible catalog until retry"
-                    );
-                }
-            }
-        }
-
-        drop(publication);
 
         Ok((wal_highwater, outcome))
     }
@@ -527,22 +456,14 @@ impl ChunkStorage {
                 blob_lane_path: self.persisted.blob_lane_path.as_deref(),
                 wal: self.persisted.wal.as_ref(),
             };
-            let publish_ctx = FlushPublishContext(&self.persisted.persisted_index_dirty);
+            self.apply_known_dirty_persisted_refresh_if_pending()?;
             let Some(staged_flush) = self.stage_flush_segment_publication(snapshot_ctx)? else {
                 return Ok(PersistSegmentOutcome::default());
             };
             let verified_flush = self.verify_flush_segment_publication(staged_flush)?;
-            self.persist_flush_recovery_metadata_stage(
-                publish_ctx,
-                &verified_flush.published_segment_roots,
-            )?;
-
-            let planned_dirty_refresh = self.plan_flush_dirty_refresh_stage(publish_ctx);
-            let (wal_highwater, outcome) = self.publish_verified_flush_visibility_stage(
-                publish_ctx,
-                verified_flush,
-                planned_dirty_refresh,
-            )?;
+            self.persist_flush_recovery_metadata_stage(&verified_flush.published_segment_roots)?;
+            let (wal_highwater, outcome) =
+                self.publish_verified_flush_visibility_stage(verified_flush)?;
             self.reset_flush_wal_stage(snapshot_ctx, wal_highwater)?;
             Ok(outcome)
         })();

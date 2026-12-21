@@ -979,3 +979,99 @@ fn persisted_timestamps_for_series(
         })
         .collect()
 }
+
+fn open_without_workers(root: &Path, now: i64) -> Arc<ChunkStorage> {
+    super::super::bootstrap::open(
+        builder_at_time(now)
+            .with_timestamp_precision(TimestampPrecision::Seconds)
+            .with_retention(Duration::from_secs(10))
+            .with_data_path(root),
+        false,
+    )
+    .unwrap()
+}
+
+#[test]
+fn retention_retries_inventory_and_catalog_sync_without_losing_outputs() {
+    use crate::engine::fs_utils::fail_directory_sync_once;
+    use crate::engine::segment::list_segment_dirs;
+    for catalog in [false, true] {
+        let temp = TempDir::new().unwrap();
+        let db = open_without_workers(temp.path(), 100);
+        let lane = temp.path().join(NUMERIC_LANE_ROOT);
+        db.insert_rows(&[95, 100, 105].map(|ts| Row::new("sample", DataPoint::new(ts, ts))))
+            .unwrap();
+        db.flush_pipeline_once().unwrap();
+        let initial = list_segment_dirs(&lane).unwrap();
+        assert_eq!(initial.len(), 1);
+        db.set_current_time_override(110);
+        let target = if catalog {
+            temp.path().to_owned()
+        } else {
+            lane.clone()
+        };
+        let fault = fail_directory_sync_once(target, "injected retention sync");
+        let err = db.sweep_expired_persisted_segments().unwrap_err();
+        drop(fault);
+        assert!(err.to_string().contains("injected retention sync"), "{err}");
+        let during = list_segment_dirs(&lane).unwrap();
+        assert_eq!(
+            during.len(),
+            2,
+            "both generations must survive an uncertain publication"
+        );
+        assert!(initial[0].is_dir());
+        let expected = vec![DataPoint::new(100, 100_i64), DataPoint::new(105, 105_i64)];
+        assert_eq!(db.select("sample", &[], 0, 200).unwrap(), expected);
+        db.sweep_expired_persisted_segments().unwrap();
+        assert_eq!(list_segment_dirs(&lane).unwrap().len(), 1);
+        assert!(!initial[0].exists());
+        assert_eq!(db.select("sample", &[], 0, 200).unwrap(), expected);
+        db.close().unwrap();
+        // With retention off, a forgotten input would resurrect its old point.
+        let db = Config::new()
+            .with_timestamp_precision(TimestampPrecision::Seconds)
+            .open(temp.path())
+            .unwrap();
+        assert_eq!(db.query("sample").collect().unwrap(), expected);
+        db.close().unwrap();
+    }
+}
+
+#[test]
+fn deleting_a_future_anchor_while_staging_cancels_a_stale_retention_plan() {
+    use std::sync::{mpsc, Mutex};
+    let temp = TempDir::new().unwrap();
+    let db = open_without_workers(temp.path(), 100);
+    db.insert_rows(&[92, 100].map(|ts| Row::new("sample", DataPoint::new(ts, ts))))
+        .unwrap();
+    db.flush_pipeline_once().unwrap();
+    db.insert_rows(&[Row::new("anchor", DataPoint::new(105, true))])
+        .unwrap();
+    assert_eq!(db.active_retention_cutoff(), Some(95));
+    let (tx, ready) = mpsc::sync_channel(1);
+    let (resume, rx) = mpsc::sync_channel(1);
+    let rx = Mutex::new(rx);
+    db.set_post_flush_maintenance_stage_hook(move || {
+        tx.send(()).unwrap();
+        rx.lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+    });
+    let worker = Arc::clone(&db);
+    let handle = std::thread::spawn(move || worker.sweep_expired_persisted_segments());
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    db.delete_series(&SeriesSelection::new().with_metric("anchor"))
+        .unwrap();
+    assert_eq!(db.active_retention_cutoff(), Some(90));
+    resume.send(()).unwrap();
+    assert_eq!(handle.join().unwrap().unwrap(), 0);
+    db.clear_post_flush_maintenance_stage_hook();
+    let expected = vec![DataPoint::new(92, 92_i64), DataPoint::new(100, 100_i64)];
+    assert_eq!(db.select("sample", &[], 0, 200).unwrap(), expected);
+    db.close().unwrap();
+    let db = open_without_workers(temp.path(), 100);
+    assert_eq!(db.select("sample", &[], 0, 200).unwrap(), expected);
+    db.close().unwrap();
+}

@@ -5,7 +5,7 @@
 //! encoded across those owners rather than reasoning about one module in
 //! isolation.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -80,13 +80,12 @@ pub(in crate::engine::storage_engine) use construction::PendingPersistedSegmentD
 pub(in crate::engine::storage_engine) use core_impl::{
     duration_to_timestamp_units, elapsed_nanos_u64, lane_for_value, partition_id_for_timestamp,
     persisted_chunk_payload, saturating_u64_from_usize, value_heap_bytes, CatalogContext,
-    ChunkContext, LifecyclePublicationContext, MemoryDeltaBytes, PersistedRefreshContext,
-    WriteAdmissionControlContext, WriteApplyContext, WriteApplyMemoryAccountingContext,
-    WriteApplyPublicationContext, WriteApplyRegistryContext, WriteApplyShardMutationContext,
-    WriteApplyWalContext, WriteCommitContext, WriteCommitStageContext,
-    WriteCommitWalCompletionContext, WritePrepareContext, WritePrepareMemoryBudgetContext,
-    WritePrepareVisibilityContext, WritePrepareWalContext, WriteResolveContext,
-    WriteSeriesValidationContext,
+    ChunkContext, LifecyclePublicationContext, MemoryDeltaBytes, WriteAdmissionControlContext,
+    WriteApplyContext, WriteApplyMemoryAccountingContext, WriteApplyPublicationContext,
+    WriteApplyRegistryContext, WriteApplyShardMutationContext, WriteApplyWalContext,
+    WriteCommitContext, WriteCommitStageContext, WriteCommitWalCompletionContext,
+    WritePrepareContext, WritePrepareMemoryBudgetContext, WritePrepareVisibilityContext,
+    WritePrepareWalContext, WriteResolveContext, WriteSeriesValidationContext,
 };
 use metrics::StorageObservabilityCounters;
 use process_lock::DataPathProcessLock;
@@ -120,7 +119,7 @@ type SealedChunkShard = RwLock<HashMap<SeriesId, SealedChunkSeriesMap>>;
 // Coordination notes:
 // - Use `background_maintenance_gate()` and `compaction_gate()` for the outer
 //   lifecycle locks. Do not wait on them after taking `flush_visibility_lock`.
-// - Use `begin_persisted_catalog_publication()` for persisted-view swaps. Stage
+// - Use `visibility_write_fence()` for persisted-view swaps. Stage
 //   file work before acquiring that fence and keep the critical section short.
 // - `write_txn_shards` are ingest-only identity fences; they must not be held
 //   across background maintenance or persisted publication.
@@ -178,7 +177,6 @@ struct PersistedStorageState {
     blob_compactor: Option<Compactor>,
     wal: Option<FramedWal>,
     pending_persisted_segment_diff: Arc<Mutex<PendingPersistedSegmentDiff>>,
-    persisted_refresh_in_progress: AtomicBool,
 }
 
 /// Runtime configuration that is fixed for the life of one storage instance.

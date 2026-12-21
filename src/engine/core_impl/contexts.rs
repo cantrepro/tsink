@@ -23,11 +23,6 @@ pub(in crate::engine::storage_engine) struct CoordinationContext<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::engine::storage_engine) struct PersistedRefreshContext<'a> {
-    pub(in crate::engine::storage_engine) persisted_refresh_in_progress: &'a AtomicBool,
-}
-
-#[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct WriteSeriesValidationContext<'a> {
     pub(in crate::engine::storage_engine) chunks: ChunkContext<'a>,
     pub(in crate::engine::storage_engine) registry: &'a RwLock<SeriesRegistry>,
@@ -92,14 +87,6 @@ impl ChunkStorage {
         CoordinationContext {
             lifecycle: self.coordination.lifecycle.as_ref(),
             background_fail_fast: self.background.fail_fast_enabled,
-        }
-    }
-
-    pub(in crate::engine::storage_engine) fn persisted_refresh_context(
-        &self,
-    ) -> PersistedRefreshContext<'_> {
-        PersistedRefreshContext {
-            persisted_refresh_in_progress: &self.persisted.persisted_refresh_in_progress,
         }
     }
 
