@@ -13,7 +13,6 @@ pub(super) struct PendingPoint {
     pub(super) lane: ValueLane,
     pub(super) ts: i64,
     pub(super) value: Value,
-    pub(super) wal_highwater: WalHighWatermark,
 }
 
 #[derive(Debug)]

@@ -1,6 +1,4 @@
-use super::super::{
-    saturating_u64_from_usize, ChunkStorage, Result, Row, SamplesBatchFrame, WalHighWatermark,
-};
+use super::super::{saturating_u64_from_usize, ChunkStorage, Result, Row, SamplesBatchFrame};
 use crate::WriteResult;
 
 #[path = "ingest_pipeline/apply.rs"]
@@ -86,7 +84,6 @@ impl<'a> IngestPipeline<'a> {
     pub(super) fn replay_wal_sample_batches(
         &self,
         sample_batches: Vec<SamplesBatchFrame>,
-        wal_highwater: WalHighWatermark,
     ) -> Result<u64> {
         if sample_batches.is_empty() {
             return Ok(0);
@@ -104,7 +101,6 @@ impl<'a> IngestPipeline<'a> {
                 lane,
                 ts: point.ts,
                 value: point.value,
-                wal_highwater,
             }));
         }
 

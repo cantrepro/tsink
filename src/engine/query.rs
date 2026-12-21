@@ -160,7 +160,6 @@ mod tests {
         Chunk, ChunkHeader, ChunkPoint, TimestampCodecId, ValueCodecId, ValueLane,
     };
     use crate::engine::encoder::Encoder;
-    use crate::engine::segment::WalHighWatermark;
     use crate::engine::series::SeriesValueFamily;
 
     #[test]
@@ -213,7 +212,6 @@ mod tests {
             },
             points: Vec::new(),
             encoded_payload: encoded.payload,
-            wal_highwater: WalHighWatermark::default(),
         };
 
         let decoded = decode_chunk_points_in_range(&chunk, 2, 4).unwrap();
@@ -239,7 +237,6 @@ mod tests {
                 value: Value::F64(1.0),
             }],
             encoded_payload: Vec::new(),
-            wal_highwater: WalHighWatermark::default(),
         }
     }
 }

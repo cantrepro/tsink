@@ -15,10 +15,10 @@ impl<'a> WriteCommitter<'a> {
 
     pub(super) fn stage_prepared_write(
         &self,
-        mut prepared: PreparedWrite,
+        prepared: PreparedWrite,
     ) -> std::result::Result<StagedWrite<'a>, StagePreparedWriteError> {
         let staged_wal = match self.engine.stage.stage_wal_write(
-            &mut prepared.resolved.pending_points,
+            &prepared.resolved.pending_points,
             prepared.prepared_wal.as_ref(),
         ) {
             Ok(staged_wal) => staged_wal,

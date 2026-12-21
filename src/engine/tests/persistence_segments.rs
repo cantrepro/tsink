@@ -521,3 +521,55 @@ fn background_flush_seals_rotated_partition_before_reaching_chunk_cap() {
     let active = storage.chunks.active_builders[ChunkStorage::series_shard_idx(series_id)].read();
     assert_eq!(active.get(&series_id).unwrap().point_count(), 1);
 }
+
+#[test]
+fn partial_flush_keeps_wal_until_older_active_rows_in_other_lane_are_persisted() {
+    let root = TempDir::new().unwrap();
+    let lane = root.path().join(NUMERIC_LANE_ROOT);
+    let blobs = root.path().join(BLOB_LANE_ROOT);
+    let wal = FramedWal::open(root.path().join(WAL_DIR_NAME), WalSyncMode::PerAppend).unwrap();
+    let storage = ChunkStorage::new_with_data_path_and_options(
+        2,
+        Some(wal),
+        Some(lane.clone()),
+        Some(blobs),
+        1,
+        ChunkStorageOptions {
+            retention_enforced: false,
+            background_threads_enabled: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    storage
+        .insert_rows(&[
+            Row::new("s", DataPoint::new(0, "earliest".to_string())),
+            Row::new("n", DataPoint::new(1, 2_i64)),
+        ])
+        .unwrap();
+    storage
+        .insert_rows(&[Row::new("n", DataPoint::new(2, 3_i64))])
+        .unwrap();
+    assert!(storage.persist_segment().unwrap());
+    let wal = storage.persisted.wal.as_ref().unwrap();
+    assert_eq!(wal.replay_committed_writes().unwrap().len(), 2);
+    let segments = load_segments_for_level(&lane, 0).unwrap();
+    assert_eq!(segments.len(), 1);
+    assert_eq!(
+        segments[0].manifest.wal_highwater,
+        WalHighWatermark::default()
+    );
+    storage.flush().unwrap();
+    assert_eq!(wal.total_size_bytes().unwrap(), 0);
+    storage.close().unwrap();
+    let reopened = Config::default().open(root.path()).unwrap();
+    assert_eq!(
+        reopened.query("n").collect().unwrap(),
+        [DataPoint::new(1, 2_i64), DataPoint::new(2, 3_i64)]
+    );
+    assert_eq!(
+        reopened.query("s").collect().unwrap(),
+        [DataPoint::new(0, "earliest".to_string())]
+    );
+    reopened.close().unwrap();
+}

@@ -61,45 +61,31 @@ struct FlushSnapshotContext<'a> {
 struct FlushPublishContext<'a>(&'a AtomicBool);
 
 impl ChunkStorage {
-    fn previous_wal_highwater(highwater: WalHighWatermark) -> WalHighWatermark {
-        if highwater.frame > 0 {
-            return WalHighWatermark {
-                segment: highwater.segment,
-                frame: highwater.frame - 1,
-            };
-        }
-
-        if highwater.segment > 0 {
-            return WalHighWatermark {
-                segment: highwater.segment - 1,
-                frame: u64::MAX,
-            };
-        }
-
-        WalHighWatermark::default()
-    }
-
     fn collect_flush_persist_snapshot(
         snapshot_ctx: FlushSnapshotContext<'_>,
     ) -> Result<FlushPersistSnapshot> {
         let _batches = snapshot_ctx.chunks.batch_gate.write();
         let persisted = snapshot_ctx.persisted_chunk_watermarks.read();
-        let active_wal_floor = snapshot_ctx.wal.and_then(|_| {
-            snapshot_ctx
-                .chunks
-                .active_builders
-                .iter()
-                .filter_map(|shard| {
-                    let active = shard.read();
-                    active
-                        .values()
-                        .filter_map(ActiveSeriesState::min_wal_highwater)
-                        .min()
-                })
-                .min()
-        });
-        let mut snapshot = FlushPersistSnapshot::default();
-        let mut max_chunk_wal_highwater = WalHighWatermark::default();
+        // A replay position is always a complete logical write. Deriving it
+        // from the largest sealed sample could skip an older active partition
+        // or land between series definitions and their samples. Partial
+        // flushes can persist useful chunks but retain the entire WAL group.
+        let wal_highwater = snapshot_ctx
+            .wal
+            .filter(|_| {
+                snapshot_ctx
+                    .chunks
+                    .active_builders
+                    .iter()
+                    .all(|shard| shard.read().values().all(|series| !series.has_points()))
+            })
+            .map_or_else(WalHighWatermark::default, |wal| {
+                wal.current_published_highwater()
+            });
+        let mut snapshot = FlushPersistSnapshot {
+            wal_highwater,
+            ..Default::default()
+        };
 
         for shard in snapshot_ctx.chunks.sealed_chunks {
             let sealed = shard.read();
@@ -128,7 +114,6 @@ impl ChunkStorage {
 
                     max_sequence = max_sequence.max(key.sequence);
                     point_count = point_count.saturating_add(chunk.header.point_count as usize);
-                    max_chunk_wal_highwater = max_chunk_wal_highwater.max(chunk.wal_highwater);
                     snapshot_chunks.push(Arc::clone(chunk));
                 }
 
@@ -152,12 +137,6 @@ impl ChunkStorage {
                 }
             }
         }
-
-        snapshot.wal_highwater = active_wal_floor
-            .map(Self::previous_wal_highwater)
-            .map_or(max_chunk_wal_highwater, |floor| {
-                max_chunk_wal_highwater.min(floor)
-            });
 
         Ok(snapshot)
     }
@@ -208,6 +187,11 @@ impl ChunkStorage {
 
         let flush_snapshot = Self::collect_flush_persist_snapshot(snapshot_ctx)?;
         if flush_snapshot.is_empty() {
+            // A previous reset could have failed after installing the segment
+            // view. Retry retirement even when no new chunks have arrived.
+            if flush_snapshot.wal_highwater != WalHighWatermark::default() {
+                self.reset_flush_wal_stage(snapshot_ctx, flush_snapshot.wal_highwater)?;
+            }
             return Ok(None);
         }
 

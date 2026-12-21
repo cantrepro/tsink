@@ -536,7 +536,6 @@ fn encode_compacted_chunk(
         },
         points,
         encoded_payload: encoded.payload,
-        wal_highwater: WalHighWatermark::default(),
     })
 }
 

@@ -244,3 +244,19 @@ fn excessive_label_count_rejected_without_registering_series() -> Result<()> {
     assert_eq!(db.stats().series, 0);
     Ok(())
 }
+
+#[test]
+fn no_wal_close_drains_later_partitions_after_a_full_head() -> Result<()> {
+    let root = tempdir()?;
+    let config = Config::new()
+        .with_chunk_points(2)
+        .with_partition_duration(Duration::from_nanos(10))
+        .with_durability(Durability::NoWal);
+    let db = config.clone().open(root.path())?;
+    let points = [1, 2, 12, 21, 22, 33].map(|ts| DataPoint::new(ts, ts));
+    db.insert_batch(&points.clone().map(|p| Row::new("events", p)))?;
+    db.close()?;
+    let recovered = config.open(root.path())?;
+    assert_eq!(recovered.query("events").collect()?, points);
+    recovered.close()
+}

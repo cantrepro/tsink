@@ -15,6 +15,7 @@ pub struct WalReplayStream {
 pub struct CommittedWalReplayStream {
     raw: WalReplayStream,
     pending_series_definitions: Vec<SeriesDefinitionFrame>,
+    replay_after: WalHighWatermark,
     published_highwater: WalHighWatermark,
     finished: bool,
 }
@@ -117,10 +118,15 @@ pub(super) fn read_frame(
 }
 
 impl CommittedWalReplayStream {
-    fn new(raw: WalReplayStream, published_highwater: WalHighWatermark) -> Self {
+    fn new(
+        raw: WalReplayStream,
+        replay_after: WalHighWatermark,
+        published_highwater: WalHighWatermark,
+    ) -> Self {
         Self {
             raw,
             pending_series_definitions: Vec::new(),
+            replay_after,
             published_highwater,
             finished: false,
         }
@@ -144,6 +150,12 @@ impl CommittedWalReplayStream {
                     self.pending_series_definitions.push(definition);
                 }
                 Some(ReplayFrame::Samples(sample_batches)) => {
+                    // A historical checkpoint may point inside a batch.
+                    // Consume all definitions before deciding to skip it.
+                    if self.raw.last_frame_highwater <= self.replay_after {
+                        self.pending_series_definitions.clear();
+                        continue;
+                    }
                     let committed_series_ids = sample_batches
                         .iter()
                         .map(|batch| batch.series_id)
@@ -246,7 +258,8 @@ impl FramedWal {
         replay_highwater: WalHighWatermark,
     ) -> Result<CommittedWalReplayStream> {
         Ok(CommittedWalReplayStream::new(
-            self.replay_stream_after(replay_highwater)?,
+            self.replay_stream_after(WalHighWatermark::default())?,
+            replay_highwater,
             self.current_published_highwater(),
         ))
     }

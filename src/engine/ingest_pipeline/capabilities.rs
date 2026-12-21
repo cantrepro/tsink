@@ -4,10 +4,10 @@ use std::sync::atomic::Ordering;
 
 use super::super::super::{
     ActiveSeriesState, Chunk, ChunkStorage, MemoryDeltaBytes, Result, SeriesId, SeriesRegistry,
-    SeriesResolution, SeriesValueFamily, TsinkError, ValueLane, WalHighWatermark,
-    WriteApplyMemoryAccountingContext, WriteApplyPublicationContext, WriteApplyRegistryContext,
-    WriteApplyShardMutationContext, WriteApplyWalContext, WriteCommitStageContext,
-    WriteCommitWalCompletionContext, WriteSeriesValidationContext, IN_MEMORY_SHARD_COUNT,
+    SeriesResolution, SeriesValueFamily, TsinkError, ValueLane, WriteApplyMemoryAccountingContext,
+    WriteApplyPublicationContext, WriteApplyRegistryContext, WriteApplyShardMutationContext,
+    WriteApplyWalContext, WriteCommitStageContext, WriteCommitWalCompletionContext,
+    WriteSeriesValidationContext, IN_MEMORY_SHARD_COUNT,
 };
 use super::super::lane_name;
 use super::phases::{PendingPoint, PreparedShard, PreparedWalWrite, StagedWalWrite};
@@ -349,7 +349,7 @@ impl<'a> WriteApplyShardMutationContext<'a> {
                 if let Some(chunk) = evicted {
                     finalized.push((id, chunk));
                 }
-                state.append_point(point.ts, point.value, point.wal_highwater);
+                state.append_point(point.ts, point.value);
                 timestamps.push((id, point.ts));
                 if let Some(chunk) = state.rotate_full_if_needed()? {
                     finalized.push((id, chunk));
@@ -442,7 +442,7 @@ impl<'a> WriteCommitStageContext<'a> {
 
     pub(super) fn stage_wal_write(
         self,
-        points: &mut [PendingPoint],
+        points: &[PendingPoint],
         prepared_wal: Option<&PreparedWalWrite>,
     ) -> Result<Option<StagedWalWrite<'a>>> {
         let Some(prepared_wal) = prepared_wal else {
@@ -492,12 +492,6 @@ impl<'a> WriteCommitStageContext<'a> {
                 return Err(err);
             }
         };
-
-        if committed_highwater > WalHighWatermark::default() {
-            for point in points {
-                point.wal_highwater = committed_highwater;
-            }
-        }
 
         Ok(Some(StagedWalWrite {
             wal_write,

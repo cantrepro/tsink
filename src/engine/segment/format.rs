@@ -1222,7 +1222,6 @@ pub(super) fn parse_chunks_file(bytes: &[u8]) -> Result<BTreeMap<u64, ChunkRecor
                     },
                     points: Vec::new(),
                     encoded_payload: payload,
-                    wal_highwater: WalHighWatermark::default(),
                 },
             },
         );

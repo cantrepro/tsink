@@ -1618,3 +1618,25 @@ fn interrupted_reset_keeps_old_log_until_new_empty_boundary_is_durable() {
     reopened.append_series_definition(&definition(2)).unwrap();
     assert_eq!(reopened.replay_frames().unwrap().len(), 1);
 }
+
+#[test]
+fn legacy_checkpoint_in_a_write_preserves_definitions_needed_by_later_samples() {
+    let root = TempDir::new().unwrap();
+    let wal = FramedWal::open(root.path(), WalSyncMode::PerAppend).unwrap();
+    wal.append_series_definition(&definition(1)).unwrap();
+    let checkpoint = wal.current_highwater();
+    let batch = SamplesBatchFrame::from_points(
+        1,
+        ValueLane::Numeric,
+        &[ChunkPoint {
+            ts: 1,
+            value: Value::I64(2),
+        }],
+    )
+    .unwrap();
+    wal.append_samples(&[batch]).unwrap();
+    let writes = wal.replay_committed_writes_after(checkpoint).unwrap();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].series_definitions.len(), 1);
+    assert_eq!(writes[0].series_definitions[0].series_id, 1);
+}

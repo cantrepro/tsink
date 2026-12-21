@@ -1,4 +1,4 @@
-use super::{ChunkStorage, Result, Row, SamplesBatchFrame, ValueLane, WalHighWatermark};
+use super::{ChunkStorage, Result, Row, SamplesBatchFrame, ValueLane};
 use crate::WriteResult;
 
 #[path = "ingest_pipeline.rs"]
@@ -16,10 +16,9 @@ impl ChunkStorage {
     pub(super) fn replay_wal_sample_batches(
         &self,
         sample_batches: Vec<SamplesBatchFrame>,
-        wal_highwater: WalHighWatermark,
     ) -> Result<u64> {
         self.ingest_pipeline()
-            .replay_wal_sample_batches(sample_batches, wal_highwater)
+            .replay_wal_sample_batches(sample_batches)
     }
 }
 

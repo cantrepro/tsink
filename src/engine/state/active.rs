@@ -16,8 +16,6 @@ pub(in crate::engine::storage_engine) struct ActiveSeriesState {
 pub(in crate::engine::storage_engine) struct ActivePartitionHead {
     pub(in crate::engine::storage_engine) builder: ChunkBuilder,
     pub(in crate::engine::storage_engine) builder_value_heap_bytes: usize,
-    pub(in crate::engine::storage_engine) min_wal_highwater: Option<WalHighWatermark>,
-    pub(in crate::engine::storage_engine) max_wal_highwater: WalHighWatermark,
 }
 
 pub(in crate::engine::storage_engine) enum PartitionHeadOpenAction {
@@ -77,8 +75,6 @@ impl ActivePartitionHead {
         Self {
             builder: ChunkBuilder::new(series_id, lane, point_cap),
             builder_value_heap_bytes: 0,
-            min_wal_highwater: None,
-            max_wal_highwater: WalHighWatermark::default(),
         }
     }
 
@@ -92,13 +88,9 @@ impl ActivePartitionHead {
             ChunkBuilder::new(series_id, lane, point_cap),
         );
         let builder_value_heap_bytes = std::mem::take(&mut self.builder_value_heap_bytes);
-        let min_wal_highwater = self.min_wal_highwater.take();
-        let max_wal_highwater = std::mem::take(&mut self.max_wal_highwater);
         Self {
             builder,
             builder_value_heap_bytes,
-            min_wal_highwater,
-            max_wal_highwater,
         }
     }
 }
@@ -118,12 +110,7 @@ impl ActiveSeriesState {
         }
     }
 
-    pub(in crate::engine::storage_engine) fn append_point(
-        &mut self,
-        ts: i64,
-        value: Value,
-        wal_highwater: WalHighWatermark,
-    ) {
+    pub(in crate::engine::storage_engine) fn append_point(&mut self, ts: i64, value: Value) {
         let partition_id = self
             .current_partition_id
             .expect("rotate_partition_if_needed must run before append_point");
@@ -135,11 +122,6 @@ impl ActiveSeriesState {
             .builder_value_heap_bytes
             .saturating_add(super::super::value_heap_bytes(&value));
         head.builder.append(ts, value);
-        head.min_wal_highwater = Some(
-            head.min_wal_highwater
-                .map_or(wal_highwater, |current| current.min(wal_highwater)),
-        );
-        head.max_wal_highwater = head.max_wal_highwater.max(wal_highwater);
     }
 
     pub(in crate::engine::storage_engine) fn rotate_partition_if_needed(
@@ -192,10 +174,12 @@ impl ActiveSeriesState {
     }
 
     pub(in crate::engine::storage_engine) fn flush_partial(&mut self) -> Result<Option<Chunk>> {
-        let Some(partition_id) = self.partition_heads.keys().next().copied() else {
-            return Ok(None);
-        };
-        self.finalize_partition_head(partition_id)
+        while let Some(partition_id) = self.partition_heads.keys().next().copied() {
+            if let Some(chunk) = self.finalize_partition_head(partition_id)? {
+                return Ok(Some(chunk));
+            }
+        }
+        Ok(None)
     }
 
     pub(in crate::engine::storage_engine) fn flush_background_eligible_partial(
@@ -203,15 +187,23 @@ impl ActiveSeriesState {
     ) -> Result<Option<Chunk>> {
         // Background-eligible flushes keep the current head open so callers like admission
         // pressure relief can persist older work without fragmenting the live head.
-        let Some(partition_id) = self
+        while let Some(partition_id) = self
             .partition_heads
             .keys()
             .copied()
             .find(|partition_id| Some(*partition_id) != self.current_partition_id)
-        else {
-            return Ok(None);
-        };
-        self.finalize_partition_head(partition_id)
+        {
+            if let Some(chunk) = self.finalize_partition_head(partition_id)? {
+                return Ok(Some(chunk));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(in crate::engine::storage_engine) fn has_points(&self) -> bool {
+        self.partition_heads
+            .values()
+            .any(|head| !head.builder.is_empty())
     }
 
     pub(in crate::engine::storage_engine) fn flush_current_partial(
@@ -291,22 +283,18 @@ impl ActiveSeriesState {
             .flat_map(|head| head.builder.iter_points())
     }
 
-    pub(in crate::engine::storage_engine) fn min_wal_highwater(&self) -> Option<WalHighWatermark> {
-        self.partition_heads
-            .values()
-            .filter_map(|head| head.min_wal_highwater)
-            .min()
-    }
-
     fn finalize_partition_head(&mut self, partition_id: i64) -> Result<Option<Chunk>> {
-        let Some(head) = self.partition_heads.remove(&partition_id) else {
+        let Some(head) = self.partition_heads.get(&partition_id) else {
             return Ok(None);
         };
+        // A failed encoder must leave the original head available to retry.
+        let chunk = self.finalize_head_chunk(head.clone())?;
+        self.partition_heads.remove(&partition_id);
         if self.current_partition_id == Some(partition_id) {
             self.current_partition_id = self.partition_heads.keys().next_back().copied();
         }
 
-        self.finalize_head_chunk(head)
+        Ok(chunk)
     }
 
     fn finalize_full_partition_chunk(&mut self, partition_id: i64) -> Result<Option<Chunk>> {
@@ -346,7 +334,6 @@ impl ActiveSeriesState {
             self.lane,
         )?);
         chunk.encoded_payload = encoded.payload;
-        chunk.wal_highwater = head.max_wal_highwater;
 
         Ok(Some(chunk))
     }
@@ -362,7 +349,7 @@ mod tests {
         let mut state = ActiveSeriesState::new(1, ValueLane::Numeric, 8);
         for ts in [1, 2, 12, 17, 22] {
             state.rotate_partition_if_needed(ts, 10, 8).unwrap();
-            state.append_point(ts, Value::I64(ts), WalHighWatermark::default());
+            state.append_point(ts, Value::I64(ts));
         }
 
         let points = state

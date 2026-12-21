@@ -85,7 +85,6 @@ fn unsorted_chunk(series_id: SeriesId, points: &[(i64, f64)]) -> Arc<Chunk> {
         },
         points: chunk_points,
         encoded_payload: Vec::new(),
-        wal_highwater: WalHighWatermark::default(),
     })
 }
 

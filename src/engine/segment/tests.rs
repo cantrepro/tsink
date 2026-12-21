@@ -180,7 +180,6 @@ fn segment_writer_compresses_chunk_payloads_with_zstd() {
         },
         points: Vec::new(),
         encoded_payload: original_payload.clone(),
-        wal_highwater: WalHighWatermark::default(),
     };
 
     let mut chunks_by_series = HashMap::new();
@@ -458,7 +457,6 @@ fn sample_segment_input() -> (SeriesRegistry, HashMap<u64, Vec<Chunk>>) {
         },
         points,
         encoded_payload: encoded.payload,
-        wal_highwater: WalHighWatermark::default(),
     };
 
     let mut chunks_by_series = HashMap::new();
@@ -489,7 +487,6 @@ fn make_numeric_chunk(series_id: u64, points: &[(i64, f64)]) -> Chunk {
         },
         points,
         encoded_payload: encoded.payload,
-        wal_highwater: WalHighWatermark::default(),
     }
 }
 

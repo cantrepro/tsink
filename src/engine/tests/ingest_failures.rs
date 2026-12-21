@@ -751,7 +751,7 @@ fn failed_ingest_does_not_append_wal_samples() {
                 storage.runtime.max_active_partition_heads_per_series,
             )
             .unwrap();
-        state.append_point(2, Value::I64(2), WalHighWatermark::default());
+        state.append_point(2, Value::I64(2));
     }
 
     let err = storage
@@ -998,7 +998,6 @@ fn incremental_persisted_segment_adoption_rejects_family_drift() {
         },
         points: conflicting_points,
         encoded_payload: encoded.payload,
-        wal_highwater: WalHighWatermark::default(),
     };
     let mut conflicting_chunks = HashMap::new();
     conflicting_chunks.insert(series_id, vec![conflicting_chunk]);

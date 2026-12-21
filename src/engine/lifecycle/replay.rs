@@ -131,7 +131,14 @@ impl ChunkStorage {
                     .sample_batches
                     .saturating_add(saturating_u64_from_usize(write.sample_batches.len()));
                 replay_stats.points = replay_stats.points.saturating_add(
-                    self.replay_wal_sample_batches(write.sample_batches, write.highwater)?,
+                    self.replay_wal_sample_batches(write.sample_batches)
+                        .map_err(|err| match err {
+                            TsinkError::DataCorruption(err) => TsinkError::DataCorruption(format!(
+                                "WAL segment {}, frame {} cannot be applied: {err}",
+                                write.highwater.segment, write.highwater.frame
+                            )),
+                            other => other,
+                        })?,
                 );
             }
 

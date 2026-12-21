@@ -8,9 +8,7 @@ use tempfile::TempDir;
 use super::{execution, finalize_pending_compaction_replacements, Compactor};
 use crate::engine::chunk::{Chunk, ChunkHeader, ChunkPoint, ValueLane};
 use crate::engine::encoder::Encoder;
-use crate::engine::segment::{
-    load_segments, load_segments_for_level, SegmentWriter, WalHighWatermark,
-};
+use crate::engine::segment::{load_segments, load_segments_for_level, SegmentWriter};
 use crate::engine::series::{SeriesRegistry, SeriesValueFamily};
 use crate::engine::tombstone::{persist_tombstones, TombstoneRange, TOMBSTONES_FILE_NAME};
 use crate::{
@@ -447,7 +445,6 @@ fn make_numeric_chunk(series_id: u64, points: &[(i64, f64)]) -> Chunk {
         },
         points,
         encoded_payload: encoded.payload,
-        wal_highwater: WalHighWatermark::default(),
     }
 }
 
@@ -476,6 +473,5 @@ fn make_histogram_chunk(series_id: u64, timestamps: &[i64]) -> Chunk {
         },
         points,
         encoded_payload: encoded.payload,
-        wal_highwater: WalHighWatermark::default(),
     }
 }

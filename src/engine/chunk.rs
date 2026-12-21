@@ -2,8 +2,6 @@ use std::sync::Arc;
 
 use crate::{value::Value, Result};
 
-use crate::engine::durability::WalHighWatermark;
-
 use super::encoder::Encoder;
 use super::series::SeriesId;
 use super::series::SeriesValueFamily;
@@ -59,7 +57,6 @@ pub struct Chunk {
     pub header: ChunkHeader,
     pub points: Vec<ChunkPoint>,
     pub encoded_payload: Vec<u8>,
-    pub wal_highwater: WalHighWatermark,
 }
 
 impl Clone for Chunk {
@@ -71,7 +68,6 @@ impl Clone for Chunk {
             header: self.header.clone(),
             points: self.points.clone(),
             encoded_payload: self.encoded_payload.clone(),
-            wal_highwater: self.wal_highwater,
         }
     }
 }
@@ -440,7 +436,6 @@ impl ChunkBuilder {
             },
             points,
             encoded_payload: Vec::new(),
-            wal_highwater: WalHighWatermark::default(),
         })
     }
 
@@ -452,7 +447,6 @@ impl ChunkBuilder {
         let mut frozen = Vec::with_capacity(self.point_block_max_points);
         std::mem::swap(&mut frozen, &mut self.tail_points);
         self.frozen_point_blocks.push(FrozenPointBlock::new(frozen));
-        self.tail_points = Vec::with_capacity(self.point_block_max_points);
     }
 
     fn into_points(self) -> Vec<ChunkPoint> {

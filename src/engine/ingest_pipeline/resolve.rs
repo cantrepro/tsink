@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 
 use super::super::super::{
     lane_for_value, Label, Result, Row, SeriesDefinitionFrame, SeriesRegistry, SeriesResolution,
-    TsinkError, WalHighWatermark, WriteResolveContext,
+    TsinkError, WriteResolveContext,
 };
 use super::phases::{PendingPoint, ResolvedWrite};
 use crate::engine::series::SeriesKey;
@@ -124,7 +124,6 @@ impl<'a> WriteResolver<'a> {
                         lane,
                         ts: data_point.timestamp,
                         value: data_point.value.clone(),
-                        wal_highwater: WalHighWatermark::default(),
                     });
                     continue;
                 }
@@ -148,7 +147,6 @@ impl<'a> WriteResolver<'a> {
                     lane,
                     ts: data_point.timestamp,
                     value: data_point.value.clone(),
-                    wal_highwater: WalHighWatermark::default(),
                 });
                 pending_new_point_refs.push((point_idx, plan_idx));
             }
