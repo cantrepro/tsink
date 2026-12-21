@@ -453,10 +453,6 @@ pub(crate) fn persist_tombstone_updates(path: &Path, updates: &TombstoneMap) -> 
     cleanup_replaced_shards(path, &previous_manifest.shards, &next_manifest.shards)
 }
 
-#[cfg(test)]
-pub(crate) fn tombstone_store_sidecar_path(path: &Path) -> PathBuf {
-    tombstone_store_dir(path)
-}
 
 #[cfg(test)]
 pub(crate) fn referenced_tombstone_shard_files(path: &Path) -> Result<Vec<Option<String>>> {

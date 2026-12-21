@@ -2,34 +2,18 @@ use std::path::Path;
 
 use super::*;
 use crate::engine::tombstone::{
-    referenced_tombstone_shard_files, tombstone_store_sidecar_path, TombstoneRange,
-    TOMBSTONES_FILE_NAME,
+    referenced_tombstone_shard_files, TombstoneRange, TOMBSTONES_FILE_NAME,
 };
 
 fn clear_persisted_segments_but_keep_tombstones(data_path: &Path) {
-    for lane_root in [NUMERIC_LANE_ROOT, BLOB_LANE_ROOT] {
-        let lane_path = data_path.join(lane_root);
-        let tombstone_store_name =
-            tombstone_store_sidecar_path(&lane_path.join(TOMBSTONES_FILE_NAME))
-                .file_name()
-                .unwrap()
-                .to_os_string();
-        let Ok(entries) = std::fs::read_dir(&lane_path) else {
-            continue;
-        };
-        for entry in entries {
-            let entry = entry.unwrap();
-            if entry.file_name() == std::ffi::OsStr::new(TOMBSTONES_FILE_NAME)
-                || entry.file_name() == tombstone_store_name
-            {
-                continue;
-            }
-            let path = entry.path();
-            if path.is_dir() {
-                std::fs::remove_dir_all(path).unwrap();
-            } else {
-                std::fs::remove_file(path).unwrap();
-            }
+    // Model a successful physical purge. A missing committed segment or
+    // inventory is now corruption and is tested separately on public open.
+    for lane in [NUMERIC_LANE_ROOT, BLOB_LANE_ROOT] {
+        let base = data_path.join(lane);
+        let roots = crate::engine::segment::list_segment_dirs(&base).unwrap();
+        crate::engine::segment::set::publish(&base, &[], &roots).unwrap();
+        for root in roots {
+            crate::engine::segment::retire_segment(&root).unwrap();
         }
     }
 }

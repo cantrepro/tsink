@@ -36,7 +36,12 @@ impl<'a> LifecycleShutdownContext<'a> {
                 self.numeric_compactor,
                 self.blob_compactor,
                 Some(self.observability),
-            )?;
+            )
+            .inspect_err(|_| {
+                *self.pending_persisted_segment_diff.lock() =
+                    PendingPersistedSegmentDiff::default();
+                self.persisted_index_dirty.store(true, Ordering::SeqCst);
+            })?;
             if changes.is_empty() {
                 break;
             }

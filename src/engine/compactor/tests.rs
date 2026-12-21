@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use tempfile::TempDir;
 
-use super::{execution, finalize_pending_compaction_replacements, Compactor};
+use super::{execution, Compactor};
 use crate::engine::chunk::{Chunk, ChunkHeader, ChunkPoint, ValueLane};
 use crate::engine::encoder::Encoder;
 use crate::engine::segment::{load_segments, load_segments_for_level, SegmentWriter};
@@ -400,25 +400,25 @@ fn finalize_pending_replacements_removes_marked_source_segments() {
 
     let source_root = l0[0].root.clone();
     let output_root = l1[0].root.clone();
-    let marker_path = execution::write_compaction_replacement_marker(
+    execution::record_replacement(
         temp_dir.path(),
         std::slice::from_ref(&source_root),
         std::slice::from_ref(&output_root),
     )
     .unwrap();
-    assert!(marker_path.exists());
-
-    finalize_pending_compaction_replacements(temp_dir.path()).unwrap();
+    assert!(source_root.exists());
+    crate::engine::segment::set::recover(temp_dir.path()).unwrap();
+    crate::engine::segment::set::recover(temp_dir.path()).unwrap();
 
     assert!(!source_root.exists(), "source segment should be removed");
     assert!(
         output_root.exists(),
         "replacement output should be preserved"
     );
-    assert!(
-        !marker_path.exists(),
-        "replacement marker should be removed after apply"
-    );
+    assert!(temp_dir
+        .path()
+        .join(crate::engine::segment::set::FILE_NAME)
+        .exists());
 }
 
 fn make_numeric_chunk(series_id: u64, points: &[(i64, f64)]) -> Chunk {
@@ -474,4 +474,94 @@ fn make_histogram_chunk(series_id: u64, timestamps: &[i64]) -> Chunk {
         points,
         encoded_payload: encoded.payload,
     }
+}
+
+#[test]
+fn failed_inventory_sync_preserves_sources_and_recovery_checks_outputs_first() {
+    use crate::engine::segment::set;
+    let temp = TempDir::new().unwrap();
+    let base = temp.path();
+    let registry = SeriesRegistry::new();
+    let id = registry.resolve_or_insert("cpu", &[]).unwrap().series_id;
+    let chunks = HashMap::from([(id, vec![make_numeric_chunk(id, &[(1, 1.0)])])]);
+    let make = |level, id| {
+        let writer = SegmentWriter::new(base, level, id).unwrap();
+        writer.write_segment(&registry, &chunks).unwrap();
+        writer.layout().root.clone()
+    };
+    let source = make(0, 1);
+    set::initialize(base).unwrap();
+    let output = make(1, 2);
+    let fault = crate::engine::fs_utils::fail_directory_sync_once(
+        base.to_path_buf(),
+        "failed inventory sync",
+    );
+    let result = execution::record_replacement(
+        base,
+        std::slice::from_ref(&source),
+        std::slice::from_ref(&output),
+    );
+    drop(fault);
+    assert!(result.is_err());
+    assert!(source.is_dir());
+    assert!(output.is_dir());
+    let path = output.join("chunks.bin");
+    let bytes = fs::read(&path).unwrap();
+    fs::write(&path, b"damaged output").unwrap();
+    for _ in 0..2 {
+        assert!(set::recover(base).is_err());
+        assert!(source.is_dir());
+        assert_eq!(fs::read(source.join("chunks.bin")).unwrap(), bytes);
+    }
+    fs::write(path, bytes).unwrap();
+    set::recover(base).unwrap();
+    assert!(!source.exists());
+    assert!(output.is_dir());
+    assert_eq!(load_segments(base).unwrap().chunks_by_series[&id].len(), 1);
+}
+
+#[test]
+fn legacy_marker_paths_cannot_remove_other_files() {
+    let temp = TempDir::new().unwrap();
+    let base = temp.path();
+    let dir = base.join(super::COMPACTION_REPLACEMENT_DIR);
+    fs::create_dir(&dir).unwrap();
+    let other = base.join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("manifest.bin"), b"unrelated").unwrap();
+    for candidate in [
+        "other",
+        ".",
+        "../other",
+        "segments/L0/../other",
+        "/tmp/segments/L1/seg-0000000000000001",
+    ] {
+        fs::write(dir.join("replace-01.json"),
+            serde_json::to_vec(&serde_json::json!({"version":1,"source_segments":[candidate],"output_segments":["other"]})).unwrap()
+        ).unwrap();
+        assert!(super::finalize_pending_compaction_replacements(base).is_err());
+        assert_eq!(fs::read(other.join("manifest.bin")).unwrap(), b"unrelated");
+    }
+}
+
+#[test]
+fn fully_tombstoned_compaction_retires_inputs_once() {
+    let temp = TempDir::new().unwrap();
+    let base = temp.path();
+    let registry = SeriesRegistry::new();
+    let id = registry.resolve_or_insert("cpu", &[]).unwrap().series_id;
+    let chunks = HashMap::from([(id, vec![make_numeric_chunk(id, &[(1, 1.0)])])]);
+    for n in 1..=4 {
+        SegmentWriter::new(base, 0, n)
+            .unwrap()
+            .write_segment(&registry, &chunks)
+            .unwrap();
+    }
+    crate::engine::segment::set::initialize(base).unwrap();
+    let deletes = HashMap::from([(id, vec![TombstoneRange { start: 0, end: 2 }])]);
+    persist_tombstones(&base.join(TOMBSTONES_FILE_NAME), &deletes).unwrap();
+    let compactor = Compactor::new(base, 64);
+    assert!(compactor.compact_once().unwrap());
+    assert!(!compactor.compact_once().unwrap());
+    assert!(load_segments(base).unwrap().chunks_by_series.is_empty());
 }

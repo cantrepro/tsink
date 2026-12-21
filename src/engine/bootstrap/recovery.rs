@@ -21,6 +21,7 @@ pub(super) fn recover(paths: &StoragePathLayout) -> Result<Recovered> {
     let blob = paths.blob_lane_path.as_deref();
     for lane in [numeric, blob].into_iter().flatten() {
         crate::engine::compactor::finalize_pending_compaction_replacements(lane)?;
+        crate::engine::segment::set::recover(lane)?;
     }
     let inventory =
         build_segment_inventory_fail_on_invalid(numeric, blob, SegmentValidationContext::Startup)?;

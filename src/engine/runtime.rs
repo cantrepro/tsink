@@ -234,7 +234,14 @@ impl ChunkStorage {
                                         persisted_index_dirty.store(true, Ordering::SeqCst);
                                     }
                                     Ok(_) => {}
-                                    Err(err) => return Err(err),
+                                    Err(err) => {
+                                        // Either lane might already have published roots.
+                                        // A partial diff cannot describe this pass.
+                                        *pending_persisted_segment_diff.lock() =
+                                            super::PendingPersistedSegmentDiff::default();
+                                        persisted_index_dirty.store(true, Ordering::SeqCst);
+                                        return Err(err);
+                                    }
                                 }
                                 Ok(())
                             },

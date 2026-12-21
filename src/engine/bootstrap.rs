@@ -62,6 +62,15 @@ pub(super) fn build_storage(config: Config) -> Result<Arc<ChunkStorage>> {
         storage.apply_loaded_segment_indexes(recovered.segments, reconcile)?;
         storage.replay_from_wal(replay_from)?;
         storage.update_visible_segment_count();
+        for lane in [
+            storage.persisted.numeric_lane_path.as_deref(),
+            storage.persisted.blob_lane_path.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            crate::engine::segment::set::initialize(lane)?;
+        }
         directory::record_identity(&config)?;
         if let Some(root) = config.data_path() {
             directory::clean_staging(root)?;

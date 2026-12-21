@@ -1,6 +1,7 @@
 mod format;
 mod loader;
 mod postings;
+pub(in crate::engine) mod set;
 #[cfg(test)]
 mod tests;
 mod types;

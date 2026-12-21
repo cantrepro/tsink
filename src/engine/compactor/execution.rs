@@ -1,192 +1,83 @@
 use super::*;
 
-fn compaction_replacement_dir(data_path: &Path) -> PathBuf {
-    data_path.join(COMPACTION_REPLACEMENT_DIR)
-}
-
-fn validate_relative_segment_path(path: &str) -> Result<&Path> {
-    let candidate = Path::new(path);
-    if candidate.is_absolute()
-        || candidate
-            .components()
-            .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err(TsinkError::DataCorruption(format!(
-            "invalid compaction replacement path: {path}"
-        )));
+// Version 0.10 used unchecksummed JSON replacement markers. Never delete
+// an input on the authority of such a path. Validate outputs and keep any
+// surviving whole inputs, which the exact-point merge handles as overlap.
+pub(in crate::engine) fn finalize_pending_compaction_replacements(data_path: &Path) -> Result<()> {
+    use crate::engine::fs_utils::remove_path_if_exists_and_sync_parent;
+    use std::io::Read;
+    let dir = data_path.join(COMPACTION_REPLACEMENT_DIR);
+    if !dir.try_exists()? {
+        return Ok(());
     }
-    Ok(candidate)
-}
-
-fn segment_rel_path(data_path: &Path, segment_root: &Path) -> Result<String> {
-    let relative = segment_root.strip_prefix(data_path).map_err(|_| {
-        TsinkError::InvalidConfiguration(format!(
-            "segment root {} is outside compactor data path {}",
-            segment_root.display(),
-            data_path.display()
-        ))
-    })?;
-
-    Ok(relative.to_string_lossy().into_owned())
-}
-
-fn replacement_marker_path(data_path: &Path) -> PathBuf {
-    let ts_nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos() as u64)
-        .unwrap_or(0);
-    let nonce = COMPACTION_REPLACEMENT_COUNTER.fetch_add(1, Ordering::Relaxed);
-    compaction_replacement_dir(data_path).join(format!("replace-{ts_nanos:016x}-{nonce:016x}.json"))
-}
-
-pub(super) fn write_compaction_replacement_marker(
-    data_path: &Path,
-    source_segments: &[PathBuf],
-    output_segments: &[PathBuf],
-) -> Result<PathBuf> {
-    if source_segments.is_empty() || output_segments.is_empty() {
-        return Err(TsinkError::InvalidConfiguration(
-            "compaction replacement marker requires source and output segments".to_string(),
-        ));
-    }
-
-    let source_segments = source_segments
-        .iter()
-        .map(|path| segment_rel_path(data_path, path))
-        .collect::<Result<Vec<_>>>()?;
-    let output_segments = output_segments
-        .iter()
-        .map(|path| segment_rel_path(data_path, path))
-        .collect::<Result<Vec<_>>>()?;
-    let marker = CompactionReplacementMarker {
-        version: COMPACTION_REPLACEMENT_VERSION,
-        source_segments,
-        output_segments,
-    };
-
-    let marker_dir = compaction_replacement_dir(data_path);
-    fs::create_dir_all(&marker_dir)?;
-    let marker_path = replacement_marker_path(data_path);
-    let payload = serde_json::to_vec(&marker).map_err(TsinkError::encode)?;
-    write_file_atomically_and_sync_parent(&marker_path, &payload)?;
-    Ok(marker_path)
-}
-
-fn parse_compaction_replacement_marker(path: &Path) -> Result<CompactionReplacementMarker> {
-    let bytes = fs::read(path)?;
-    let marker: CompactionReplacementMarker =
-        serde_json::from_slice(&bytes).map_err(TsinkError::decode)?;
-    if marker.version != COMPACTION_REPLACEMENT_VERSION {
-        return Err(TsinkError::DataCorruption(format!(
-            "unsupported compaction replacement marker version {}",
-            marker.version
-        )));
-    }
-    if marker.source_segments.is_empty() || marker.output_segments.is_empty() {
-        return Err(TsinkError::DataCorruption(
-            "compaction replacement marker has empty segment sets".to_string(),
-        ));
-    }
-    Ok(marker)
-}
-
-fn apply_compaction_replacement_marker(data_path: &Path, marker_path: &Path) -> Result<()> {
-    let marker = parse_compaction_replacement_marker(marker_path)?;
-
-    let output_segments = marker
-        .output_segments
-        .iter()
-        .map(|path| {
-            let relative = validate_relative_segment_path(path)?;
-            Ok(data_path.join(relative))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let source_segments = marker
-        .source_segments
-        .iter()
-        .map(|path| {
-            let relative = validate_relative_segment_path(path)?;
-            Ok(data_path.join(relative))
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    for output in &output_segments {
-        if !output.join("manifest.bin").exists() {
-            return Err(TsinkError::DataCorruption(format!(
-                "compaction replacement output segment missing manifest: {}",
-                output.display()
-            )));
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !entry.file_type()?.is_file() || name.starts_with('.') {
+            continue;
         }
-    }
-
-    for source in &source_segments {
-        remove_dir_if_exists(source).map_err(|err| TsinkError::IoWithPath {
-            path: source.clone(),
-            source: err,
-        })?;
-    }
-
-    match fs::remove_file(marker_path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(TsinkError::IoWithPath {
-                path: marker_path.to_path_buf(),
-                source: err,
-            });
+        let invalid = || {
+            TsinkError::DataCorruption(format!(
+                "invalid replacement marker {}",
+                entry.path().display()
+            ))
+        };
+        if !name.starts_with("replace-") || !name.ends_with(".json") {
+            return Err(invalid());
         }
+        let mut bytes = Vec::new();
+        fs::File::open(entry.path())?
+            .take(1024 * 1024 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > 1024 * 1024 {
+            return Err(invalid());
+        }
+        let marker: CompactionReplacementMarker =
+            serde_json::from_slice(&bytes).map_err(TsinkError::decode)?;
+        if marker.version != COMPACTION_REPLACEMENT_VERSION
+            || marker.source_segments.is_empty()
+            || marker.output_segments.is_empty()
+        {
+            return Err(invalid());
+        }
+        let mut keys = std::collections::BTreeSet::new();
+        for (root, output) in marker
+            .source_segments
+            .iter()
+            .map(|s| (s, false))
+            .chain(marker.output_segments.iter().map(|s| (s, true)))
+        {
+            let key = crate::engine::segment::segment_location(Path::new(root))?;
+            let expected = crate::engine::segment::SegmentLayout::new("", key.0, key.1).root;
+            if Path::new(root) != expected || !keys.insert(key) {
+                return Err(invalid());
+            }
+            if output {
+                crate::engine::segment::load_segment_index(data_path.join(expected))?;
+            }
+        }
+        remove_path_if_exists_and_sync_parent(&entry.path())?;
     }
-
     Ok(())
 }
 
 fn rollback_output_segments(output_segments: &[PathBuf]) -> Result<()> {
-    for segment in output_segments.iter().rev() {
-        remove_dir_if_exists(segment).map_err(|err| TsinkError::IoWithPath {
-            path: segment.clone(),
-            source: err,
-        })?;
+    for root in output_segments.iter().rev() {
+        crate::engine::segment::retire_segment(root)?
     }
     Ok(())
 }
 
-pub(in crate::engine) fn finalize_pending_compaction_replacements(data_path: &Path) -> Result<()> {
-    let marker_dir = compaction_replacement_dir(data_path);
-    let read_dir = match fs::read_dir(&marker_dir) {
-        Ok(read_dir) => read_dir,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(TsinkError::IoWithPath {
-                path: marker_dir,
-                source: err,
-            });
-        }
-    };
-
-    let mut marker_paths = Vec::new();
-    for entry in read_dir {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                return Err(TsinkError::IoWithPath {
-                    path: marker_dir.clone(),
-                    source: err,
-                });
-            }
-        };
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        marker_paths.push(entry.path());
+pub(super) fn record_replacement(
+    data_path: &Path,
+    inputs: &[PathBuf],
+    outputs: &[PathBuf],
+) -> Result<()> {
+    for output in outputs {
+        crate::engine::segment::load_segment_index(output)?;
     }
-    marker_paths.sort();
-
-    for marker_path in marker_paths {
-        apply_compaction_replacement_marker(data_path, &marker_path)?;
-    }
-
-    Ok(())
+    crate::engine::segment::set::publish(data_path, outputs, inputs)
 }
 
 impl Compactor {
@@ -339,28 +230,13 @@ impl Compactor {
             return Err(err);
         }
 
-        if emitted_segments == 0 {
-            return Ok(CompactionOutcome {
-                stats: CompactionRunStats {
-                    compacted: false,
-                    source_level: None,
-                    target_level: Some(target_level),
-                    source_segments,
-                    output_segments: emitted_segments,
-                    source_chunks,
-                    output_chunks: emitted_chunks,
-                    source_points,
-                    output_points: emitted_points,
-                },
-                source_roots,
-                output_roots,
-            });
-        }
-
         if apply_replacement {
-            let replacement_marker_path =
-                write_compaction_replacement_marker(&self.data_path, &source_roots, &output_roots)?;
-            apply_compaction_replacement_marker(&self.data_path, &replacement_marker_path)?;
+            // An empty result is a real replacement when every input point
+            // was deleted. Persist this decision before removing any source.
+            record_replacement(&self.data_path, &source_roots, &output_roots)?;
+            for root in &source_roots {
+                crate::engine::segment::retire_segment(root)?;
+            }
         }
 
         Ok(CompactionOutcome {

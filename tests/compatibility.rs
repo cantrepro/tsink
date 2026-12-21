@@ -243,3 +243,36 @@ fn recovery_removes_abandoned_staging_but_refuses_unknown_files() -> tsink::Resu
     assert_eq!(reopened.query("events").collect()?.len(), 1);
     reopened.close()
 }
+
+#[test]
+fn missing_committed_roots_and_damaged_inventories_cannot_reopen_as_empty() -> Result<()> {
+    for case in 0..4 {
+        let temp = TempDir::new()?;
+        let path = temp.path();
+        let db = Database::open(path)?;
+        db.insert("cpu", 1, 1_i64)?;
+        db.insert("load", 1, "one".to_owned())?;
+        db.close()?;
+        let lane = path.join("lane_numeric");
+        let catalog = lane.join("segments.current");
+        match case {
+            0 => fs::remove_dir_all(lane.join("segments"))?,
+            1 => fs::remove_file(catalog)?,
+            2 => fs::remove_dir_all(lane)?,
+            _ => {
+                let mut bytes = fs::read(&catalog)?;
+                bytes[8] ^= 0x40;
+                fs::write(catalog, bytes)?;
+            }
+        }
+        let damaged = files(path);
+        for _ in 0..2 {
+            assert!(
+                matches!(Database::open(path), Err(TsinkError::DataCorruption(_))),
+                "case {case}"
+            );
+            assert_eq!(files(path), damaged);
+        }
+    }
+    Ok(())
+}

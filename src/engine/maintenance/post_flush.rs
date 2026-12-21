@@ -174,6 +174,16 @@ impl ChunkStorage {
             self.evict_persisted_sealed_chunks();
         }
 
+        self.publish_segment_inventory(
+            &promotions
+                .iter()
+                .map(|p| p.final_root.clone())
+                .collect::<Vec<_>>(),
+            &retired_roots
+                .iter()
+                .map(|r| r.root.clone())
+                .collect::<Vec<_>>(),
+        )?;
         self.reconcile_live_metadata_indexes()?;
 
         for path in &staging_cleanup_paths {

@@ -144,7 +144,7 @@ impl ChunkStorage {
         segment_roots: &[PathBuf],
     ) -> Result<()> {
         for root in segment_roots.iter().rev() {
-            crate::engine::segment::retire_segment(root)?;
+            crate::engine::segment::set::rollback(root)?;
         }
 
         Ok(())

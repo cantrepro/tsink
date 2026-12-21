@@ -351,6 +351,32 @@ impl ChunkStorage {
             return Err(err);
         }
 
+        // A failed inventory sync leaves valid extra output alongside the
+        // WAL. Never retire the WAL or remove a possibly recorded output.
+        self.publish_segment_inventory(published_segment_roots, &[])
+    }
+
+    pub(in super::super) fn publish_segment_inventory(
+        &self,
+        added: &[PathBuf],
+        removed: &[PathBuf],
+    ) -> Result<()> {
+        for lane in [
+            self.persisted.numeric_lane_path.as_deref(),
+            self.persisted.blob_lane_path.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let in_lane = |roots: &[PathBuf]| {
+                roots
+                    .iter()
+                    .filter(|path| path.starts_with(lane))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            crate::engine::segment::set::publish(lane, &in_lane(added), &in_lane(removed))?;
+        }
         Ok(())
     }
 

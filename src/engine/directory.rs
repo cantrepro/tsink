@@ -15,6 +15,7 @@ const MAGIC: &[u8; 4] = b"TSDB";
 const VERSION: u16 = 1;
 const SIZE: usize = 12;
 const HAS_LOG: u8 = 1;
+const HAS_INVENTORY: u8 = 2;
 
 fn precision_code(precision: TimestampPrecision) -> u8 {
     match precision {
@@ -50,7 +51,7 @@ fn read_identity(root: &Path, precision: TimestampPrecision) -> Result<Option<u8
         )));
     }
     let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-    if version != VERSION || bytes[7] & !HAS_LOG != 0 || bytes[6] > 3 {
+    if version != VERSION || bytes[7] & !(HAS_LOG | HAS_INVENTORY) != 0 || bytes[6] > 3 {
         return Err(unsupported(
             &path,
             &format!(
@@ -77,6 +78,13 @@ pub(super) fn write_identity(
     bytes[4..6].copy_from_slice(&VERSION.to_le_bytes());
     bytes[6] = precision_code(precision);
     bytes[7] = if has_log { HAS_LOG } else { 0 };
+    if [NUMERIC_LANE_ROOT, BLOB_LANE_ROOT].iter().all(|lane| {
+        root.join(lane)
+            .join(crate::engine::segment::set::FILE_NAME)
+            .is_file()
+    }) {
+        bytes[7] |= HAS_INVENTORY;
+    }
     let crc = crc32fast::hash(&bytes[..8]);
     bytes[8..].copy_from_slice(&crc.to_le_bytes());
     write_file_atomically_and_sync_parent(&root.join(IDENTITY), &bytes)
@@ -287,6 +295,17 @@ pub(super) fn validate_locked(config: &Config) -> Result<()> {
         check_segment_layout(path)?;
         check_log(path)?;
     }
+    if flags.is_some_and(|flags| flags & HAS_INVENTORY != 0) {
+        for lane in [NUMERIC_LANE_ROOT, BLOB_LANE_ROOT] {
+            let set = path.join(lane).join(crate::engine::segment::set::FILE_NAME);
+            if !set.is_file() {
+                return Err(TsinkError::DataCorruption(format!(
+                    "missing segment inventory {}",
+                    set.display()
+                )));
+            }
+        }
+    }
     let log = path.join(WAL_DIR_NAME);
     if flags.is_some_and(|value| value & HAS_LOG != 0) && !log.join("wal.published").is_file() {
         return Err(TsinkError::DataCorruption(format!(
@@ -315,7 +334,7 @@ pub(super) fn record_identity(config: &Config) -> Result<()> {
     if let Some(root) = config.data_path() {
         let previous = read_identity(root, config.timestamp_precision)?;
         let logged = config.wal_enabled() || previous.is_some_and(|flags| flags & HAS_LOG != 0);
-        if previous != Some(u8::from(logged)) {
+        if previous != Some(u8::from(logged) | HAS_INVENTORY) {
             write_identity(root, config.timestamp_precision, logged)?;
         }
     }

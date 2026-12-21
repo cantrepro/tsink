@@ -1,15 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::Component;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::engine::chunk::{Chunk, ChunkHeader, ChunkPoint, ValueLane};
 use crate::engine::durability::WalHighWatermark;
 use crate::engine::encoder::Encoder;
-use crate::engine::fs_utils::{remove_dir_if_exists, write_file_atomically_and_sync_parent};
 use crate::engine::segment::{
     is_not_found_error, list_segment_dirs, load_segments_for_level, read_segment_manifest,
     segment_validation_error, LoadedSegment, PersistedSeries, SegmentValidationContext,
@@ -20,7 +17,7 @@ use crate::engine::tombstone::{
     load_tombstones, timestamp_is_tombstoned, TombstoneMap, TombstoneRange, TOMBSTONES_FILE_NAME,
 };
 use crate::{Result, TsinkError};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 #[path = "compactor/execution.rs"]
 mod execution;
@@ -35,12 +32,12 @@ const DEFAULT_SOURCE_WINDOW_SEGMENTS: usize = 8;
 const DEFAULT_OUTPUT_SEGMENT_CHUNK_MULTIPLIER: usize = 512;
 const COMPACTION_REPLACEMENT_DIR: &str = ".compaction-replacements";
 const COMPACTION_REPLACEMENT_VERSION: u16 = 1;
-static COMPACTION_REPLACEMENT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 type SeriesChunkRefs<'a> = HashMap<SeriesId, Vec<&'a Chunk>>;
 type MergeSegmentsOutput<'a> = (Vec<PersistedSeries>, SeriesChunkRefs<'a>);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CompactionReplacementMarker {
     version: u16,
     source_segments: Vec<String>,
