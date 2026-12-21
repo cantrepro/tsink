@@ -29,7 +29,7 @@ use planning::StartupPlanningPhase;
 use recovery::StartupRecoveryPhase;
 use wal_open::StartupWalOpenPhase;
 
-pub(super) fn build_storage(builder: StorageBuilder) -> Result<Arc<ChunkStorage>> {
+pub(super) fn build_storage(builder: Config) -> Result<Arc<ChunkStorage>> {
     let plan = StartupPlanningPhase::prepare(&builder)?;
     let discovered = StartupDiscoveryPhase::discover(&plan)?;
     let recovered = StartupRecoveryPhase::recover(&plan, discovered)?;

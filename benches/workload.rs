@@ -15,12 +15,9 @@ use std::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tempfile::TempDir;
-use tsink::engine::chunk::{ChunkPoint, ValueLane};
-use tsink::engine::engine::ChunkStorage;
-use tsink::engine::wal::{FramedWal, SamplesBatchFrame, SeriesDefinitionFrame};
 use tsink::{
-    DataPoint, Label, Row, SeriesMatcher, SeriesSelection, StorageBuilder, TimestampPrecision,
-    TsinkError, Value, WalSyncMode, DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+    Config, DataPoint, Database, Label, Row, SeriesMatcher, SeriesSelection, TimestampPrecision,
+    TsinkError, Value, DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
 };
 
 const SUITE_ACTIVE_SERIES_TARGET: usize = 1_000_000;
@@ -65,9 +62,6 @@ struct WorkloadConfig {
     ingest_latency_memory_limit_bytes: usize,
     ingest_latency_chunk_points: usize,
     ingest_latency_batch_size: usize,
-    wal_append_bench: bool,
-    wal_append_duration_secs: u64,
-    wal_append_batch_points: usize,
 }
 
 impl WorkloadConfig {
@@ -124,9 +118,6 @@ impl WorkloadConfig {
             ),
             ingest_latency_chunk_points: parse_env("TSINK_INGEST_LATENCY_CHUNK_POINTS", 16usize),
             ingest_latency_batch_size: parse_env("TSINK_INGEST_LATENCY_BATCH_SIZE", 32usize),
-            wal_append_bench: parse_env_bool("TSINK_WAL_APPEND_BENCH", false),
-            wal_append_duration_secs: parse_env("TSINK_WAL_APPEND_DURATION_SECS", 5u64),
-            wal_append_batch_points: parse_env("TSINK_WAL_APPEND_BATCH_POINTS", 32usize),
         }
     }
 }
@@ -242,21 +233,8 @@ struct IngestLatencyRunResult {
     p95_ms: f64,
     p99_ms: f64,
     max_ms: f64,
-    flush_pipeline_runs: u64,
-    persist_runs: u64,
-    pipeline_timeouts: u64,
-    wal_resets: u64,
-}
-
-#[derive(Debug, Clone)]
-struct WalAppendRunResult {
-    frames: u64,
-    points: u64,
-    size_bytes: u64,
-    segment_count: u64,
-    elapsed: Duration,
-    frames_per_sec: f64,
-    points_per_sec: f64,
+    segments: usize,
+    wal_bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -581,10 +559,10 @@ fn sample_from_range(rng: &mut XorShift64, range: &Range<usize>) -> usize {
 }
 
 fn insert_rows_with_late_write_retry(
-    storage: &ChunkStorage,
+    storage: &Database,
     rows: &[Row],
 ) -> Result<BenchInsertOutcome, String> {
-    match storage.insert_rows(rows) {
+    match storage.insert_batch(rows) {
         Ok(()) => Ok(BenchInsertOutcome {
             accepted_points: rows.len() as u64,
             late_rejected_points: 0,
@@ -623,13 +601,12 @@ fn run_once(cfg: &WorkloadConfig, run_id: usize) -> Result<RunResult, String> {
         .map_err(|e| format!("failed to create data path {}: {e}", data_path.display()))?;
 
     let base_ts = current_unix_seconds().saturating_sub(3600);
-    let storage = StorageBuilder::new()
-        .with_data_path(&data_path)
+    let storage = Config::new()
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_retention(Duration::from_secs(cfg.retention_seconds))
         .with_partition_duration(Duration::from_secs(cfg.partition_seconds))
         .with_max_active_partition_heads_per_series(cfg.max_active_partition_heads_per_series)
-        .build()
+        .open(&data_path)
         .map_err(|e| format!("storage build failed: {e}"))?;
 
     let mut generator = WorkloadGenerator::new(cfg.clone(), run_id, base_ts);
@@ -637,19 +614,19 @@ fn run_once(cfg: &WorkloadConfig, run_id: usize) -> Result<RunResult, String> {
     let mut retained_points = 0u64;
     let mut late_rejected_points = 0u64;
     retained_points += generator.prime_all_series(|rows| {
-        insert_rows_with_late_write_retry(storage.as_ref(), rows)
+        insert_rows_with_late_write_retry(&storage, rows)
             .map_err(|e| format!("prime insert failed: {e}"))
     })?;
 
     let warmup_outcome = generator.ingest_points(cfg.warmup_points, false, |rows| {
-        insert_rows_with_late_write_retry(storage.as_ref(), rows)
+        insert_rows_with_late_write_retry(&storage, rows)
             .map_err(|e| format!("warmup insert failed: {e}"))
     })?;
     retained_points = retained_points.saturating_add(warmup_outcome.accepted_points);
     late_rejected_points = late_rejected_points.saturating_add(warmup_outcome.late_rejected_points);
 
     let measured_outcome = generator.ingest_points(cfg.measured_points, true, |rows| {
-        insert_rows_with_late_write_retry(storage.as_ref(), rows)
+        insert_rows_with_late_write_retry(&storage, rows)
             .map_err(|e| format!("measure insert failed: {e}"))
     })?;
     retained_points = retained_points.saturating_add(measured_outcome.accepted_points);
@@ -685,10 +662,7 @@ fn run_once(cfg: &WorkloadConfig, run_id: usize) -> Result<RunResult, String> {
     })
 }
 
-fn prime_missing_label_cache(
-    storage: &ChunkStorage,
-    cached_label_names: usize,
-) -> Result<(), String> {
+fn prime_missing_label_cache(storage: &Database, cached_label_names: usize) -> Result<(), String> {
     if cached_label_names == 0 {
         return Ok(());
     }
@@ -708,7 +682,7 @@ fn prime_missing_label_cache(
         })
         .collect::<Vec<_>>();
     storage
-        .insert_rows(&rows)
+        .insert_batch(&rows)
         .map_err(|e| format!("missing-label cache seed insert failed: {e}"))?;
 
     for idx in 0..cached_label_names {
@@ -716,7 +690,7 @@ fn prime_missing_label_cache(
             .with_metric(metric)
             .with_matcher(SeriesMatcher::equal(format!("cached_label_{idx:04}"), ""));
         storage
-            .select_series(&selection)
+            .series(&selection)
             .map_err(|e| format!("missing-label cache seed query failed: {e}"))?;
     }
 
@@ -740,17 +714,16 @@ fn run_parallel_new_series_once(
     fs::create_dir_all(&data_path)
         .map_err(|e| format!("failed to create data path {}: {e}", data_path.display()))?;
 
-    let storage = StorageBuilder::new()
-        .with_data_path(&data_path)
+    let storage = Config::new()
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_retention(Duration::from_secs(cfg.retention_seconds))
         .with_partition_duration(Duration::from_secs(cfg.partition_seconds))
         .with_max_active_partition_heads_per_series(cfg.max_active_partition_heads_per_series)
         .with_max_writers(cfg.new_series_writer_threads.max(1))
-        .build()
+        .open(&data_path)
         .map_err(|e| format!("storage build failed: {e}"))?;
 
-    prime_missing_label_cache(storage.as_ref(), cfg.new_series_cached_missing_label_names)?;
+    prime_missing_label_cache(&storage, cfg.new_series_cached_missing_label_names)?;
 
     let writer_count = cfg.new_series_writer_threads.max(1);
     let series_per_writer = cfg.new_series_series_per_writer;
@@ -759,7 +732,7 @@ fn run_parallel_new_series_once(
     let mut handles = Vec::with_capacity(writer_count);
 
     for writer_id in 0..writer_count {
-        let writer_storage = Arc::clone(&storage);
+        let writer_storage = storage.clone();
         let writer_start = Arc::clone(&start_barrier);
         let shared_metric_names = cfg.new_series_shared_metric_names;
         handles.push(thread::spawn(move || -> Result<f64, String> {
@@ -784,7 +757,7 @@ fn run_parallel_new_series_once(
             writer_start.wait();
             let started = Instant::now();
             writer_storage
-                .insert_rows(&rows)
+                .insert_batch(&rows)
                 .map_err(|e| format!("parallel new-series insert failed: {e}"))?;
             Ok(started.elapsed().as_secs_f64() * 1000.0)
         }));
@@ -847,8 +820,7 @@ fn run_ingest_latency_once(
     fs::create_dir_all(&data_path)
         .map_err(|e| format!("failed to create data path {}: {e}", data_path.display()))?;
 
-    let storage = StorageBuilder::new()
-        .with_data_path(&data_path)
+    let storage = Config::new()
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_retention(Duration::from_secs(cfg.retention_seconds))
         .with_partition_duration(Duration::from_secs(cfg.partition_seconds))
@@ -857,7 +829,7 @@ fn run_ingest_latency_once(
         .with_max_writers(cfg.ingest_latency_writer_threads.max(1))
         .with_write_timeout(Duration::from_secs(2))
         .with_memory_limit(cfg.ingest_latency_memory_limit_bytes)
-        .build()
+        .open(&data_path)
         .map_err(|e| format!("storage build failed: {e}"))?;
 
     let writer_count = cfg.ingest_latency_writer_threads.max(1);
@@ -868,7 +840,7 @@ fn run_ingest_latency_once(
     let mut handles = Vec::with_capacity(writer_count);
 
     for writer_id in 0..writer_count {
-        let writer_storage = Arc::clone(&storage);
+        let writer_storage = storage.clone();
         let writer_start = Arc::clone(&start_barrier);
         handles.push(thread::spawn(
             move || -> Result<(Vec<f64>, usize), String> {
@@ -896,7 +868,7 @@ fn run_ingest_latency_once(
                         .collect::<Vec<_>>();
                     let started = Instant::now();
                     writer_storage
-                        .insert_rows(&rows)
+                        .insert_batch(&rows)
                         .map_err(|e| format!("ingest latency insert failed: {e}"))?;
                     latencies_ms.push(started.elapsed().as_secs_f64() * 1000.0);
                     total_points = total_points.saturating_add(rows.len());
@@ -924,7 +896,7 @@ fn run_ingest_latency_once(
         return Err("ingest latency benchmark recorded no batches".to_string());
     }
 
-    let snapshot = storage.observability_snapshot();
+    let snapshot = storage.stats();
     storage
         .close()
         .map_err(|e| format!("storage close failed: {e}"))?;
@@ -932,6 +904,8 @@ fn run_ingest_latency_once(
     let _temp_guard = temp_dir;
     Ok(IngestLatencyRunResult {
         batches: latencies_ms.len(),
+        segments: snapshot.segments,
+        wal_bytes: snapshot.wal_bytes,
         points: total_points,
         p50_ms: percentile(latencies_ms.clone(), 0.50),
         p95_ms: percentile(latencies_ms.clone(), 0.95),
@@ -940,77 +914,6 @@ fn run_ingest_latency_once(
             .iter()
             .copied()
             .fold(0.0f64, |current, value| current.max(value)),
-        flush_pipeline_runs: snapshot.flush.pipeline_runs_total,
-        persist_runs: snapshot.flush.persist_runs_total,
-        pipeline_timeouts: snapshot.flush.pipeline_timeout_total,
-        wal_resets: snapshot.wal.resets_total,
-    })
-}
-
-fn run_wal_append_once(cfg: &WorkloadConfig, run_id: usize) -> Result<WalAppendRunResult, String> {
-    let keep_root = env::var("TSINK_BPP_KEEP_DIR").ok();
-    let mut temp_dir: Option<TempDir> = None;
-    let data_path = if let Some(root) = keep_root {
-        PathBuf::from(root).join(format!("wal-append-run-{run_id:02}"))
-    } else {
-        let created = TempDir::new().map_err(|e| format!("tempdir create failed: {e}"))?;
-        let path = created.path().join(format!("wal-append-run-{run_id:02}"));
-        temp_dir = Some(created);
-        path
-    };
-    let wal_path = data_path.join("wal");
-    fs::create_dir_all(&wal_path)
-        .map_err(|e| format!("failed to create WAL path {}: {e}", wal_path.display()))?;
-
-    let wal = FramedWal::open(&wal_path, WalSyncMode::Periodic(Duration::from_secs(3600)))
-        .map_err(|e| format!("wal open failed: {e}"))?;
-
-    wal.append_series_definition(&SeriesDefinitionFrame {
-        series_id: 1,
-        metric: "bench_wal_append_metric".to_string(),
-        labels: vec![Label::new("run", format!("r{run_id}"))],
-    })
-    .map_err(|e| format!("wal series definition append failed: {e}"))?;
-
-    let batch_points = cfg.wal_append_batch_points.max(1);
-    let points = (0..batch_points)
-        .map(|idx| ChunkPoint {
-            ts: idx as i64,
-            value: Value::F64(idx as f64),
-        })
-        .collect::<Vec<_>>();
-    let batch = SamplesBatchFrame::from_points(1, ValueLane::Numeric, &points)
-        .map_err(|e| format!("wal batch build failed: {e}"))?;
-
-    let started = Instant::now();
-    let deadline = started + Duration::from_secs(cfg.wal_append_duration_secs.max(1));
-    let mut frames = 0u64;
-    let mut total_points = 0u64;
-    while Instant::now() < deadline {
-        wal.append_samples(std::slice::from_ref(&batch))
-            .map_err(|e| format!("wal samples append failed: {e}"))?;
-        frames = frames.saturating_add(1);
-        total_points = total_points.saturating_add(batch.point_count as u64);
-    }
-
-    let elapsed = started.elapsed();
-    let elapsed_secs = elapsed.as_secs_f64().max(f64::MIN_POSITIVE);
-    let size_bytes = wal
-        .total_size_bytes()
-        .map_err(|e| format!("wal size read failed: {e}"))?;
-    let segment_count = wal
-        .segment_count()
-        .map_err(|e| format!("wal segment count read failed: {e}"))?;
-
-    let _temp_guard = temp_dir;
-    Ok(WalAppendRunResult {
-        frames,
-        points: total_points,
-        size_bytes,
-        segment_count,
-        elapsed,
-        frames_per_sec: frames as f64 / elapsed_secs,
-        points_per_sec: total_points as f64 / elapsed_secs,
     })
 }
 
@@ -1033,14 +936,13 @@ fn run_metadata_selector_once(
     fs::create_dir_all(&data_path)
         .map_err(|e| format!("failed to create data path {}: {e}", data_path.display()))?;
 
-    let storage = StorageBuilder::new()
-        .with_data_path(&data_path)
+    let storage = Config::new()
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_retention(Duration::from_secs(cfg.retention_seconds))
         .with_partition_duration(Duration::from_secs(cfg.partition_seconds))
         .with_max_active_partition_heads_per_series(cfg.max_active_partition_heads_per_series)
         .with_max_writers(2)
-        .build()
+        .open(&data_path)
         .map_err(|e| format!("storage build failed: {e}"))?;
 
     let write_ts = current_unix_seconds();
@@ -1061,7 +963,7 @@ fn run_metadata_selector_once(
         ));
     }
     storage
-        .insert_rows(&rows)
+        .insert_batch(&rows)
         .map_err(|e| format!("metadata selector insert failed: {e}"))?;
 
     let exact = SeriesSelection::new()
@@ -1078,62 +980,62 @@ fn run_metadata_selector_once(
         SeriesSelection::new().with_matcher(SeriesMatcher::regex_no_match("job", "job-(003|004)"));
 
     storage
-        .select_series(&broad_regex)
+        .series(&broad_regex)
         .map_err(|e| format!("metadata selector broad regex warmup failed: {e}"))?;
     storage
-        .select_series(&exact)
+        .series(&exact)
         .map_err(|e| format!("metadata selector exact warmup failed: {e}"))?;
     storage
-        .select_series(&missing)
+        .series(&missing)
         .map_err(|e| format!("metadata selector missing warmup failed: {e}"))?;
     storage
-        .select_series(&broad_present_label)
+        .series(&broad_present_label)
         .map_err(|e| format!("metadata selector broad present-label warmup failed: {e}"))?;
     storage
-        .select_series(&broad_empty_regex)
+        .series(&broad_empty_regex)
         .map_err(|e| format!("metadata selector empty regex warmup failed: {e}"))?;
     storage
-        .select_series(&broad_negative_regex)
+        .series(&broad_negative_regex)
         .map_err(|e| format!("metadata selector negative regex warmup failed: {e}"))?;
 
     let started = Instant::now();
     let exact_count = storage
-        .select_series(&exact)
+        .series(&exact)
         .map_err(|e| format!("metadata selector exact failed: {e}"))?
         .len();
     let exact_elapsed = started.elapsed();
 
     let started = Instant::now();
     let missing_count = storage
-        .select_series(&missing)
+        .series(&missing)
         .map_err(|e| format!("metadata selector missing failed: {e}"))?
         .len();
     let missing_elapsed = started.elapsed();
 
     let started = Instant::now();
     let broad_present_label_count = storage
-        .select_series(&broad_present_label)
+        .series(&broad_present_label)
         .map_err(|e| format!("metadata selector broad present-label failed: {e}"))?
         .len();
     let broad_present_label_elapsed = started.elapsed();
 
     let started = Instant::now();
     let broad_regex_count = storage
-        .select_series(&broad_regex)
+        .series(&broad_regex)
         .map_err(|e| format!("metadata selector broad regex failed: {e}"))?
         .len();
     let broad_regex_elapsed = started.elapsed();
 
     let started = Instant::now();
     let broad_empty_regex_count = storage
-        .select_series(&broad_empty_regex)
+        .series(&broad_empty_regex)
         .map_err(|e| format!("metadata selector empty regex failed: {e}"))?
         .len();
     let broad_empty_regex_elapsed = started.elapsed();
 
     let started = Instant::now();
     let broad_negative_regex_count = storage
-        .select_series(&broad_negative_regex)
+        .series(&broad_negative_regex)
         .map_err(|e| format!("metadata selector negative regex failed: {e}"))?
         .len();
     let broad_negative_regex_elapsed = started.elapsed();
@@ -1287,7 +1189,7 @@ fn main() {
             match run_ingest_latency_once(&cfg, run_id) {
                 Ok(result) => {
                     println!(
-                        "INGEST_LATENCY_RESULT run={} batches={} points={} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} max_ms={:.3} flush_pipeline_runs={} persist_runs={} pipeline_timeouts={} wal_resets={}",
+                        "INGEST_LATENCY_RESULT run={} batches={} points={} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} max_ms={:.3} segments={} wal_bytes={}",
                         run_id + 1,
                         result.batches,
                         result.points,
@@ -1295,10 +1197,8 @@ fn main() {
                         result.p95_ms,
                         result.p99_ms,
                         result.max_ms,
-                        result.flush_pipeline_runs,
-                        result.persist_runs,
-                        result.pipeline_timeouts,
-                        result.wal_resets,
+                        result.segments,
+                        result.wal_bytes,
                     );
                     p95s.push(result.p95_ms);
                 }
@@ -1320,53 +1220,6 @@ fn main() {
             failures,
             percentile(p95s.clone(), 0.50),
             percentile(p95s, 0.95),
-        );
-        return;
-    }
-
-    if cfg.wal_append_bench {
-        println!("workload: starting WAL append benchmark");
-        println!(
-            "workload: runs={} duration_secs={} batch_points={} sync_mode=periodic",
-            cfg.runs, cfg.wal_append_duration_secs, cfg.wal_append_batch_points
-        );
-
-        let mut frames_per_sec = Vec::with_capacity(cfg.runs);
-        let mut failures = 0usize;
-        for run_id in 0..cfg.runs {
-            match run_wal_append_once(&cfg, run_id) {
-                Ok(result) => {
-                    println!(
-                        "WAL_APPEND_RESULT run={} frames={} points={} elapsed_ms={} frames_per_sec={:.1} points_per_sec={:.1} size_bytes={} segments={}",
-                        run_id + 1,
-                        result.frames,
-                        result.points,
-                        result.elapsed.as_millis(),
-                        result.frames_per_sec,
-                        result.points_per_sec,
-                        result.size_bytes,
-                        result.segment_count,
-                    );
-                    frames_per_sec.push(result.frames_per_sec);
-                }
-                Err(err) => {
-                    failures += 1;
-                    eprintln!("WAL_APPEND_RESULT run={} ERROR {}", run_id + 1, err);
-                }
-            }
-        }
-
-        if frames_per_sec.is_empty() {
-            eprintln!("workload: all WAL append runs failed");
-            std::process::exit(1);
-        }
-
-        println!(
-            "WAL_APPEND_SUITE_RESULT runs={} failures={} p50_frames_per_sec={:.1} p95_frames_per_sec={:.1}",
-            frames_per_sec.len(),
-            failures,
-            percentile(frames_per_sec.clone(), 0.50),
-            percentile(frames_per_sec, 0.95),
         );
         return;
     }

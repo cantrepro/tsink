@@ -28,7 +28,7 @@ fn memory_required_for_rejected_write(storage: &ChunkStorage, rows: &[Row]) -> u
 
 #[test]
 fn timestamp_precision_changes_retention_unit_conversion() {
-    let seconds_storage = StorageBuilder::new()
+    let seconds_storage = Config::new()
         .with_retention(Duration::from_secs(1))
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_current_time_override_for_tests(0)
@@ -43,7 +43,7 @@ fn timestamp_precision_changes_retention_unit_conversion() {
     let seconds_points = seconds_storage.select("seconds", &[], 0, 10).unwrap();
     assert_eq!(seconds_points, vec![DataPoint::new(2, 2.0)]);
 
-    let millis_storage = StorageBuilder::new()
+    let millis_storage = Config::new()
         .with_retention(Duration::from_secs(1))
         .with_timestamp_precision(TimestampPrecision::Milliseconds)
         .with_current_time_override_for_tests(0)

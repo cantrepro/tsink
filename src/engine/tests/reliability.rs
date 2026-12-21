@@ -124,15 +124,12 @@ fn write_numeric_segment_to_path(
 fn data_path_lock_rejects_second_open_while_first_is_alive() {
     let temp_dir = TempDir::new().unwrap();
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();
 
-    let err = match StorageBuilder::new()
-        .with_data_path(temp_dir.path())
-        .build()
-    {
+    let err = match Config::new().with_data_path(temp_dir.path()).build() {
         Ok(_) => panic!("expected second open to fail due to held data-path lock"),
         Err(err) => err,
     };
@@ -148,13 +145,13 @@ fn data_path_lock_rejects_second_open_while_first_is_alive() {
 fn data_path_lock_releases_on_close_and_allows_reopen() {
     let temp_dir = TempDir::new().unwrap();
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();
     storage.close().unwrap();
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();
@@ -188,7 +185,7 @@ fn background_flush_failures_only_degrade_when_fail_fast_is_opted_out() {
     let temp_dir = TempDir::new().unwrap();
     let numeric_root = temp_dir.path().join(NUMERIC_LANE_ROOT);
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .with_chunk_points(1)
         .with_background_fail_fast(false)
@@ -228,7 +225,7 @@ fn background_flush_failures_fence_new_work_by_default() {
     let temp_dir = TempDir::new().unwrap();
     let numeric_root = temp_dir.path().join(NUMERIC_LANE_ROOT);
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .with_chunk_points(1)
         .build()

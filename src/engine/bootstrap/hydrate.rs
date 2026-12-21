@@ -26,7 +26,7 @@ impl StartupHydrationPhase {
 
     pub(super) fn hydrate(
         storage: &ChunkStorage,
-        builder: &StorageBuilder,
+        builder: &Config,
         recovered: StartupRecoveryState,
         data_path_process_lock: Option<DataPathProcessLock>,
     ) -> Result<()> {

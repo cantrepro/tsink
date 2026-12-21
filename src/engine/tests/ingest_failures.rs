@@ -26,7 +26,7 @@ fn replace_numeric_lane_with_file(root: &Path) {
 
 #[test]
 fn rejects_mixed_numeric_insert_when_wal_is_disabled() {
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_wal_enabled(false)
         .with_chunk_points(8)
         .build()
@@ -48,7 +48,7 @@ fn rejects_mixed_numeric_insert_when_wal_is_disabled() {
 
 #[test]
 fn rejects_mixed_numeric_insert_across_calls_when_wal_is_disabled() {
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_wal_enabled(false)
         .with_chunk_points(8)
         .build()
@@ -153,7 +153,7 @@ fn failed_mixed_numeric_insert_does_not_resurrect_series_after_reopen() {
     let labels = vec![Label::new("host", "a")];
 
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(temp_dir.path())
             .with_timestamp_precision(TimestampPrecision::Seconds)
             .with_chunk_points(2)
@@ -171,7 +171,7 @@ fn failed_mixed_numeric_insert_does_not_resurrect_series_after_reopen() {
         storage.close().unwrap();
     }
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
@@ -195,7 +195,7 @@ fn wal_append_failure_does_not_ingest_points_or_survive_reopen() {
     let oversized_value = vec![0xAB; (64 * 1024 * 1024) + 1];
 
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(temp_dir.path())
             .with_timestamp_precision(TimestampPrecision::Seconds)
             .with_chunk_points(2)
@@ -220,7 +220,7 @@ fn wal_append_failure_does_not_ingest_points_or_survive_reopen() {
         storage.close().unwrap();
     }
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
@@ -305,7 +305,7 @@ fn wal_sync_failure_does_not_ingest_points_or_survive_reopen() {
         storage.close().unwrap();
     }
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
@@ -422,7 +422,7 @@ fn committed_write_survives_post_commit_memory_pressure_failure() {
     std::fs::remove_file(&numeric_root).unwrap();
     std::fs::create_dir_all(&numeric_root).unwrap();
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
@@ -526,7 +526,7 @@ fn post_wal_append_failure_aborts_staged_frames_and_does_not_survive_reopen() {
         storage.close().unwrap();
     }
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
@@ -598,7 +598,7 @@ fn crash_after_wal_persist_before_memory_ingest_does_not_resurrect_write() {
         );
     }
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
@@ -685,7 +685,7 @@ fn crash_after_memory_ingest_before_wal_publish_does_not_resurrect_write() {
         );
     }
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)

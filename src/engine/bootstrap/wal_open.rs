@@ -6,7 +6,7 @@ pub(super) struct StartupWalOpenPhase;
 
 impl StartupWalOpenPhase {
     pub(super) fn open(
-        builder: &StorageBuilder,
+        builder: &Config,
         plan: &StartupPlan,
         replay_highwater: WalHighWatermark,
     ) -> Result<Option<FramedWal>> {

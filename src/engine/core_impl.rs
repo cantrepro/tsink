@@ -49,7 +49,62 @@ impl ChunkStorage {
 
     pub fn flush(&self) -> Result<()> {
         self.ensure_open()?;
+        let _maintenance = self.background_maintenance_gate();
+        let _permits = self
+            .runtime
+            .write_limiter
+            .acquire_all(self.runtime.write_timeout)?;
+        self.ensure_open()?;
         self.flush_pipeline_once()
+    }
+
+    pub(crate) fn sync(&self) -> Result<()> {
+        let Some(wal) = &self.persisted.wal else {
+            return self.flush();
+        };
+        self.ensure_open()?;
+        let _permit = self
+            .runtime
+            .write_limiter
+            .try_acquire_for(self.runtime.write_timeout)?;
+        self.ensure_open()?;
+        wal.sync()
+    }
+
+    pub(crate) fn stats(&self) -> crate::Stats {
+        let memory = self.memory_observability_snapshot();
+        let series = self.catalog.registry.read().series_count();
+        let segments = self.persisted.persisted_index.read().segments_by_root.len();
+        let retention_cutoff = self.active_retention_cutoff();
+        crate::Stats {
+            series,
+            segments,
+            retention_cutoff,
+            memory_bytes: memory.budgeted_bytes,
+            mapped_bytes: memory.persisted_mmap_bytes,
+            wal_bytes: self
+                .persisted
+                .wal
+                .as_ref()
+                .map_or(0, |wal| wal.total_size_bytes().unwrap_or_default()),
+            compactions: self
+                .observability
+                .compaction
+                .success_total
+                .load(Ordering::Relaxed),
+            background_error: self
+                .observability
+                .health
+                .last_background_error
+                .read()
+                .clone(),
+            maintenance_error: self
+                .observability
+                .health
+                .last_maintenance_error
+                .read()
+                .clone(),
+        }
     }
 
     pub(super) fn metric_series_for_ids<I>(&self, series_ids: I) -> Vec<MetricSeries>

@@ -171,10 +171,7 @@ fn reduced_hot_chunk_state_fits_previous_spill_budget() {
 
 #[test]
 fn memory_budget_stats_reflect_builder_configuration() {
-    let storage = StorageBuilder::new()
-        .with_memory_limit(1234)
-        .build()
-        .unwrap();
+    let storage = Config::new().with_memory_limit(1234).build().unwrap();
     let snapshot = storage.observability_snapshot();
 
     assert_eq!(storage.memory_budget(), 1234);
@@ -184,7 +181,7 @@ fn memory_budget_stats_reflect_builder_configuration() {
 
 #[test]
 fn memory_budget_guard_rejects_writes_when_in_memory_budget_cannot_be_relaxed() {
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_wal_enabled(false)
         .with_memory_limit(1)
         .with_write_timeout(Duration::ZERO)
@@ -364,7 +361,7 @@ fn restart_memory_reconciliation_counts_persisted_registry_and_index_state() {
     let temp_dir = TempDir::new().unwrap();
 
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(temp_dir.path())
             .with_chunk_points(1)
             .with_wal_enabled(false)
@@ -388,7 +385,7 @@ fn restart_memory_reconciliation_counts_persisted_registry_and_index_state() {
         storage.close().unwrap();
     }
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_wal_enabled(false)
         .with_memory_limit(1_000_000)
@@ -417,7 +414,7 @@ fn restart_memory_reconciliation_counts_persisted_registry_and_index_state() {
     let tightened_budget = 1;
     reopened.close().unwrap();
 
-    let over_budget = StorageBuilder::new()
+    let over_budget = Config::new()
         .with_data_path(temp_dir.path())
         .with_wal_enabled(false)
         .with_memory_limit(tightened_budget)
@@ -437,7 +434,7 @@ fn restart_query_budget_counts_persisted_mmap_and_rejects_new_writes() {
     let labels = vec![Label::new("host", "a")];
 
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(temp_dir.path())
             .with_chunk_points(1)
             .with_wal_enabled(false)
@@ -463,7 +460,7 @@ fn restart_query_budget_counts_persisted_mmap_and_rejects_new_writes() {
         storage.close().unwrap();
     }
 
-    let baseline = StorageBuilder::new()
+    let baseline = Config::new()
         .with_data_path(temp_dir.path())
         .with_wal_enabled(false)
         .with_memory_limit(1_000_000)
@@ -478,7 +475,7 @@ fn restart_query_budget_counts_persisted_mmap_and_rejects_new_writes() {
     let tightened_budget = baseline.memory_used().saturating_sub(1).max(1);
     baseline.close().unwrap();
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_wal_enabled(false)
         .with_memory_limit(tightened_budget)
@@ -529,7 +526,7 @@ fn runtime_persisted_segment_load_updates_memory_budget_accounting() {
     let temp_dir = TempDir::new().unwrap();
 
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(temp_dir.path())
             .with_chunk_points(1)
             .with_wal_enabled(false)
@@ -641,7 +638,7 @@ fn delete_series_tombstone_accounting_reconciles_with_full_refresh() {
 
 #[test]
 fn cardinality_limit_rejects_new_series_beyond_limit() {
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_cardinality_limit(1)
         .with_current_time_override_for_tests(0)
         .build()

@@ -12,8 +12,8 @@ use super::wal_open::StartupWalOpenPhase;
 use super::*;
 use crate::engine::segment::{QuarantinedSegmentRoot, SegmentManifest, StartupQuarantinedSegment};
 
-fn startup_builder(data_path: &Path) -> StorageBuilder {
-    StorageBuilder::new()
+fn startup_builder(data_path: &Path) -> Config {
+    Config::new()
         .with_data_path(data_path)
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
@@ -108,7 +108,7 @@ fn try_new_with_data_path_rejects_preexisting_data_path() {
     assert!(matches!(
         err,
         TsinkError::InvalidConfiguration(message)
-            if message.contains("StorageBuilder::build()")
+            if message.contains("Config::build()")
     ));
 }
 

@@ -43,7 +43,7 @@ impl ChunkStorage {
         )
     }
 
-    // Public callers should go through StorageBuilder::build so durable startup
+    // Public callers should go through Config::build so durable startup
     // always runs recovery and returns structured initialization errors.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(chunk_point_cap: usize, wal: Option<FramedWal>) -> Self {
@@ -124,7 +124,7 @@ impl ChunkStorage {
 
     fn existing_storage_requires_builder_error() -> TsinkError {
         TsinkError::InvalidConfiguration(
-            "opening existing on-disk ChunkStorage state requires StorageBuilder::build() so startup recovery can run"
+            "opening existing on-disk ChunkStorage state requires Config::build() so startup recovery can run"
                 .to_string(),
         )
     }

@@ -23,8 +23,7 @@ use tsink::engine::series::{SeriesRegistry, SeriesValueFamily};
 use tsink::engine::wal::FramedWal;
 use tsink::wal::WalSyncMode;
 use tsink::{
-    DataPoint, Label, Row, SeriesMatcher, SeriesSelection, StorageBuilder, TimestampPrecision,
-    Value,
+    Config, DataPoint, Label, Row, SeriesMatcher, SeriesSelection, TimestampPrecision, Value,
 };
 
 const LARGE_SELECT_SIZE: usize = 1_000_000;
@@ -154,7 +153,7 @@ fn base_ts_nanos() -> i64 {
 }
 
 fn build_storage() -> Arc<ChunkStorage> {
-    StorageBuilder::new()
+    Config::new()
         .with_timestamp_precision(TimestampPrecision::Seconds)
         // Keep all generated points in one partition to reduce cross-partition variance.
         .with_partition_duration(Duration::from_secs(10 * 365 * 24 * 60 * 60))
@@ -164,7 +163,7 @@ fn build_storage() -> Arc<ChunkStorage> {
 }
 
 fn build_live_head_storage(chunk_points: usize) -> Arc<ChunkStorage> {
-    StorageBuilder::new()
+    Config::new()
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(chunk_points)
         // Keep all generated points in one partition to reduce cross-partition variance.
@@ -455,7 +454,7 @@ fn prepare_concurrent_storage() -> Arc<ChunkStorage> {
 }
 
 fn prepare_hot_metric_fanout_storage(max_writers: usize) -> Arc<ChunkStorage> {
-    StorageBuilder::new()
+    Config::new()
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_partition_duration(Duration::from_secs(10 * 365 * 24 * 60 * 60))
         .with_wal_enabled(false)
@@ -491,7 +490,7 @@ fn prepare_incremental_refresh_storage(history_segments: usize) -> IncrementalRe
 }
 
 fn build_retained_close_storage(path: &Path) -> Arc<ChunkStorage> {
-    StorageBuilder::new()
+    Config::new()
         .with_data_path(path)
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(1)
@@ -597,7 +596,7 @@ fn prepare_persisted_startup_harness(
             .unwrap();
     }
 
-    let primed = StorageBuilder::new()
+    let primed = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
@@ -631,7 +630,7 @@ fn prepare_persisted_metadata_segment_scaling_harness(
             "host",
             "startup-series-(0003|0007|0011)",
         ));
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(startup.fixture_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
@@ -770,7 +769,7 @@ fn prepare_metadata_overlap_time_range_harness() -> MetadataOverlapTimeRangeHarn
 }
 
 fn build_persisted_metadata_time_range_storage(path: &Path) -> Arc<ChunkStorage> {
-    StorageBuilder::new()
+    Config::new()
         .with_data_path(path)
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(1)
@@ -906,7 +905,7 @@ fn prepare_metadata_matcher_harness() -> MetadataMatcherHarness {
 
 fn prepare_metadata_matcher_harness_with_series(series_count: usize) -> MetadataMatcherHarness {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_partition_duration(Duration::from_secs(10 * 365 * 24 * 60 * 60))
@@ -987,7 +986,7 @@ fn prepare_persisted_metadata_matcher_harness_with_series(
 ) -> PersistedMetadataMatcherHarness {
     let temp_dir = TempDir::new().unwrap();
     let builder = || {
-        StorageBuilder::new()
+        Config::new()
             .with_data_path(temp_dir.path())
             .with_timestamp_precision(TimestampPrecision::Seconds)
             .with_partition_duration(Duration::from_secs(10 * 365 * 24 * 60 * 60))
@@ -1705,7 +1704,7 @@ fn bench_startup_persisted_segments(c: &mut Criterion) {
                         replay_dir
                     },
                     |replay_dir| {
-                        let storage = StorageBuilder::new()
+                        let storage = Config::new()
                             .with_data_path(replay_dir.path())
                             .with_timestamp_precision(TimestampPrecision::Seconds)
                             .with_chunk_points(2)
@@ -1776,7 +1775,7 @@ fn bench_startup_wal_replay(c: &mut Criterion) {
                         replay_dir
                     },
                     |replay_dir| {
-                        let storage = StorageBuilder::new()
+                        let storage = Config::new()
                             .with_data_path(replay_dir.path())
                             .with_timestamp_precision(TimestampPrecision::Seconds)
                             .with_chunk_points(WAL_REPLAY_CHUNK_POINTS)

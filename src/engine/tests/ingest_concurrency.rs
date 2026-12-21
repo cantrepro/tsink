@@ -2246,7 +2246,7 @@ fn concurrent_new_series_writers_wait_for_logical_wal_commit_before_reopen() {
     storage.close().unwrap();
     drop(storage);
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_chunk_points(8)
         .with_retention_enforced(false)
@@ -2388,7 +2388,7 @@ fn def_only_wal_series_stays_hidden_across_reopen() {
     }
 
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(temp_dir.path())
             .with_timestamp_precision(TimestampPrecision::Seconds)
             .with_chunk_points(2)
@@ -2412,7 +2412,7 @@ fn def_only_wal_series_stays_hidden_across_reopen() {
         storage.close().unwrap();
     }
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)

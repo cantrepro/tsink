@@ -33,7 +33,7 @@ fn reenable_wal_after_wal_disabled_run_ignores_stale_wal_generation() {
     drop(wal);
 
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(temp_dir.path())
             .with_wal_enabled(false)
             .with_timestamp_precision(TimestampPrecision::Seconds)
@@ -51,7 +51,7 @@ fn reenable_wal_after_wal_disabled_run_ignores_stale_wal_generation() {
         storage.close().unwrap();
     }
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
@@ -72,7 +72,7 @@ fn reopens_from_segment_files_without_wal() {
     let labels = vec![Label::new("host", "a")];
 
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(temp_dir.path())
             .with_wal_enabled(false)
             .with_timestamp_precision(TimestampPrecision::Seconds)
@@ -90,7 +90,7 @@ fn reopens_from_segment_files_without_wal() {
         storage.close().unwrap();
     }
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_wal_enabled(false)
         .with_timestamp_precision(TimestampPrecision::Seconds)
@@ -178,7 +178,7 @@ fn reopen_rejects_registry_snapshot_that_conflicts_with_segment_series_metadata(
         .unwrap();
     let conflicting_checkpoint_bytes = std::fs::read(&checkpoint_path).unwrap();
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_wal_enabled(false)
         .with_timestamp_precision(TimestampPrecision::Seconds)
@@ -214,7 +214,7 @@ fn isolates_numeric_and_blob_segments_and_merges_in_queries() {
     let blob_labels = vec![Label::new("kind", "blob")];
 
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(temp_dir.path())
             .with_wal_enabled(false)
             .with_timestamp_precision(TimestampPrecision::Seconds)
@@ -233,7 +233,7 @@ fn isolates_numeric_and_blob_segments_and_merges_in_queries() {
         storage.close().unwrap();
     }
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_wal_enabled(false)
         .with_timestamp_precision(TimestampPrecision::Seconds)

@@ -1,7 +1,7 @@
 use super::super::*;
 
-pub(in crate::engine::storage_engine::tests) fn builder_at_time(now: i64) -> StorageBuilder {
-    StorageBuilder::new().with_current_time_override_for_tests(now)
+pub(in crate::engine::storage_engine::tests) fn builder_at_time(now: i64) -> Config {
+    Config::new().with_current_time_override_for_tests(now)
 }
 
 pub(in crate::engine::storage_engine::tests) fn default_future_skew_window(

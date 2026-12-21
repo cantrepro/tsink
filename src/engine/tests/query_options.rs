@@ -1,12 +1,12 @@
-use tempfile::TempDir;
-use tsink::{
-    Aggregation, Aggregator, Codec, DataPoint, QueryOptions, Row, StorageBuilder, TsinkError, Value,
+use crate::{
+    Aggregation, Aggregator, Codec, Config, DataPoint, QueryOptions, Row, TsinkError, Value,
 };
+use tempfile::TempDir;
 
 #[test]
 fn test_downsample_average() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();
@@ -19,7 +19,7 @@ fn test_downsample_average() {
     ];
     storage.insert_rows(&rows).unwrap();
 
-    let opts = QueryOptions::new(1_000, 5_000).with_downsample(2_000, Aggregation::Avg);
+    let opts = QueryOptions::new(1_000, 5_000).with_downsample(2_000, Aggregation::Mean);
     let points = storage.select_with_options("ds", opts).unwrap();
 
     assert_eq!(points.len(), 2);
@@ -32,7 +32,7 @@ fn test_downsample_average() {
 #[test]
 fn test_aggregation_sum_whole_series() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();
@@ -55,7 +55,7 @@ fn test_aggregation_sum_whole_series() {
 #[test]
 fn test_limit_and_offset() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();
@@ -78,7 +78,7 @@ fn test_limit_and_offset() {
 #[test]
 fn test_downsample_fast_forward_aligns_to_query_start() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();
@@ -89,7 +89,7 @@ fn test_downsample_fast_forward_aligns_to_query_start() {
     ];
     storage.insert_rows(&rows).unwrap();
 
-    let opts = QueryOptions::new(1_000, 7_000).with_downsample(2_000, Aggregation::Avg);
+    let opts = QueryOptions::new(1_000, 7_000).with_downsample(2_000, Aggregation::Mean);
     let points = storage.select_with_options("ds_align", opts).unwrap();
 
     assert_eq!(points.len(), 2);
@@ -102,7 +102,7 @@ fn test_downsample_fast_forward_aligns_to_query_start() {
 #[test]
 fn test_min_max_aggregation_ignores_nan_when_possible() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();
@@ -136,7 +136,7 @@ fn test_min_max_aggregation_ignores_nan_when_possible() {
 #[test]
 fn test_sum_avg_aggregation_ignores_nan_when_possible() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();
@@ -161,7 +161,7 @@ fn test_sum_avg_aggregation_ignores_nan_when_possible() {
     let avg_points = storage
         .select_with_options(
             "nan_sum_avg",
-            QueryOptions::new(0, 4_000).with_aggregation(Aggregation::Avg),
+            QueryOptions::new(0, 4_000).with_aggregation(Aggregation::Mean),
         )
         .unwrap();
     assert_eq!(avg_points.len(), 1);
@@ -172,7 +172,7 @@ fn test_sum_avg_aggregation_ignores_nan_when_possible() {
 #[test]
 fn test_downsample_sum_avg_ignores_nan_when_possible() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();
@@ -197,7 +197,7 @@ fn test_downsample_sum_avg_ignores_nan_when_possible() {
     let avg_points = storage
         .select_with_options(
             "nan_downsample_sum_avg",
-            QueryOptions::new(1_000, 3_000).with_downsample(2_000, Aggregation::Avg),
+            QueryOptions::new(1_000, 3_000).with_downsample(2_000, Aggregation::Mean),
         )
         .unwrap();
     assert_eq!(avg_points.len(), 1);
@@ -208,7 +208,7 @@ fn test_downsample_sum_avg_ignores_nan_when_possible() {
 #[test]
 fn test_aggregation_first_whole_series() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();
@@ -235,7 +235,7 @@ fn test_aggregation_first_whole_series() {
 #[test]
 fn test_aggregation_count_median_whole_series_ignore_nan() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();
@@ -272,7 +272,7 @@ fn test_aggregation_count_median_whole_series_ignore_nan() {
 #[test]
 fn test_downsample_first_last_count_median() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();
@@ -331,7 +331,7 @@ fn test_downsample_first_last_count_median() {
 #[test]
 fn test_aggregation_range_variance_stddev_whole_series_ignore_nan() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();
@@ -380,7 +380,7 @@ fn test_aggregation_range_variance_stddev_whole_series_ignore_nan() {
 #[test]
 fn test_downsample_range_variance_stddev() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();
@@ -463,7 +463,7 @@ fn test_custom_bytes_aggregation_with_codec_and_aggregator() {
     }
 
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();

@@ -948,7 +948,7 @@ fn background_flush_persists_sealed_and_live_series_together() {
 
     drop(storage);
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_retention_enforced(false)
         .with_chunk_points(2)
@@ -2261,7 +2261,7 @@ fn flush_snapshot_waits_for_active_to_sealed_publication() {
 
     storage.close().unwrap();
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_chunk_points(2)
         .with_timestamp_precision(TimestampPrecision::Seconds)
@@ -2345,8 +2345,8 @@ fn snapshot_fences_background_flush_before_copying_wal_state() {
     drop(snapshot_wal);
     let _ = std::fs::remove_dir_all(snapshot_path.join(NUMERIC_LANE_ROOT));
 
-    StorageBuilder::restore_from_snapshot(&snapshot_path, &restore_path).unwrap();
-    let restored = StorageBuilder::new()
+    Config::restore_from_snapshot(&snapshot_path, &restore_path).unwrap();
+    let restored = Config::new()
         .with_data_path(&restore_path)
         .with_chunk_points(4_096)
         .with_timestamp_precision(TimestampPrecision::Seconds)
@@ -2932,7 +2932,7 @@ fn wal_disabled_persistent_storage_still_runs_background_flush() {
     let labels = vec![Label::new("host", "a")];
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .with_retention_enforced(false)
         .with_wal_enabled(false)

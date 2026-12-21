@@ -716,7 +716,7 @@ fn wal_replay_policy_strict_vs_salvage_applies_later_valid_frames_after_checksum
 
     let strict_startup_dir = TempDir::new().unwrap();
     seed_corrupt_wal(strict_startup_dir.path());
-    let startup_err = match StorageBuilder::new()
+    let startup_err = match Config::new()
         .with_data_path(strict_startup_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(8)
@@ -770,7 +770,7 @@ fn wal_replay_policy_strict_vs_salvage_applies_later_valid_frames_after_checksum
 
     let salvage_startup_dir = TempDir::new().unwrap();
     seed_corrupt_wal(salvage_startup_dir.path());
-    let salvaged = StorageBuilder::new()
+    let salvaged = Config::new()
         .with_data_path(salvage_startup_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(8)
@@ -790,7 +790,7 @@ fn wal_replay_policy_strict_vs_salvage_applies_later_valid_frames_after_checksum
         .unwrap();
     salvaged.close().unwrap();
 
-    let salvaged_reopened = StorageBuilder::new()
+    let salvaged_reopened = Config::new()
         .with_data_path(salvage_startup_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(8)
@@ -1128,7 +1128,7 @@ fn startup_replays_only_logically_published_wal_writes() {
 
     // Invariant: restart recovery only replays writes that crossed the logical WAL
     // publish boundary, even if later writes already persisted their bytes.
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(8)
@@ -1305,7 +1305,7 @@ fn startup_quarantines_manifest_corruption_and_serves_healthy_data() {
     );
     flip_first_byte(&segment_root.join("manifest.bin"));
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
@@ -1334,7 +1334,7 @@ fn startup_quarantines_chunk_index_corruption_and_serves_healthy_data() {
         write_runtime_refresh_segment(temp_dir.path(), "startup_index_corrupt", 2, 2, &[(3, 3.0)]);
     flip_first_byte(&segment_root.join("chunk_index.bin"));
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
@@ -1363,7 +1363,7 @@ fn startup_quarantines_chunk_payload_corruption_and_serves_healthy_data() {
         write_runtime_refresh_segment(temp_dir.path(), "startup_chunk_corrupt", 2, 2, &[(3, 3.0)]);
     flip_last_byte(&segment_root.join("chunks.bin"));
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
@@ -1390,7 +1390,7 @@ fn startup_loads_persisted_metadata_without_decoding_chunk_payloads() {
     let segment_root = write_startup_persisted_segment(temp_dir.path(), metric);
     replace_first_chunk_payload_with_invalid_encoded_payload(&segment_root);
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
@@ -1588,7 +1588,7 @@ fn startup_reopens_from_registry_catalog_without_segment_series_files() {
     let expected_points = vec![DataPoint::new(1, 1.0), DataPoint::new(2, 2.0)];
 
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(temp_dir.path())
             .with_timestamp_precision(TimestampPrecision::Seconds)
             .with_chunk_points(2)
@@ -1615,7 +1615,7 @@ fn startup_reopens_from_registry_catalog_without_segment_series_files() {
     std::fs::remove_file(segment_root.join("series.bin")).unwrap();
     std::fs::remove_file(segment_root.join("postings.bin")).unwrap();
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
@@ -1834,7 +1834,7 @@ fn applying_loaded_segment_indexes_reconciles_stale_registry_series_out_of_mater
     let checkpoint_path = temp_dir.path().join(SERIES_INDEX_FILE_NAME);
 
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(temp_dir.path())
             .with_timestamp_precision(TimestampPrecision::Seconds)
             .with_chunk_points(2)

@@ -1,5 +1,11 @@
 //! Integration tests for tsink.
 
+use crate::engine::wal::{FramedWal, SeriesDefinitionFrame};
+use crate::{
+    Config, DataPoint, HistogramBucketSpan, HistogramCount, HistogramResetHint, Label,
+    MetricSeries, NativeHistogram, QueryOptions, Row, SeriesMatcher, SeriesSelection,
+    TimestampPrecision, TsinkError, Value, WalSyncMode, WriteAcknowledgement,
+};
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
@@ -7,12 +13,6 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use tempfile::TempDir;
-use tsink::engine::wal::{FramedWal, SeriesDefinitionFrame};
-use tsink::{
-    DataPoint, HistogramBucketSpan, HistogramCount, HistogramResetHint, Label, MetricSeries,
-    NativeHistogram, QueryOptions, Row, SeriesMatcher, SeriesSelection, StorageBuilder,
-    TimestampPrecision, TsinkError, Value, WalSyncMode, WriteAcknowledgement,
-};
 
 fn sample_histogram() -> NativeHistogram {
     NativeHistogram {
@@ -37,7 +37,7 @@ fn sample_histogram() -> NativeHistogram {
 
 #[test]
 fn test_basic_insert_and_select() {
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .build()
         .unwrap();
@@ -59,7 +59,7 @@ fn test_basic_insert_and_select() {
 
 #[test]
 fn test_labeled_metrics() {
-    let storage = StorageBuilder::new().build().unwrap();
+    let storage = Config::new().build().unwrap();
 
     let labels1 = vec![Label::new("host", "server1")];
     let labels2 = vec![Label::new("host", "server2")];
@@ -82,7 +82,7 @@ fn test_labeled_metrics() {
 
 #[test]
 fn test_no_data_points_error() {
-    let storage = StorageBuilder::new().build().unwrap();
+    let storage = Config::new().build().unwrap();
 
     let result = storage.select("nonexistent", &[], 1000, 2000);
     assert!(result.is_ok());
@@ -91,7 +91,7 @@ fn test_no_data_points_error() {
 
 #[test]
 fn test_invalid_time_range() {
-    let storage = StorageBuilder::new().build().unwrap();
+    let storage = Config::new().build().unwrap();
 
     let result = storage.select("metric", &[], 2000, 1000);
     assert!(matches!(result, Err(TsinkError::InvalidTimeRange { .. })));
@@ -99,7 +99,7 @@ fn test_invalid_time_range() {
 
 #[test]
 fn test_empty_metric_name() {
-    let storage = StorageBuilder::new().build().unwrap();
+    let storage = Config::new().build().unwrap();
 
     let result = storage.select("", &[], 1000, 2000);
     assert!(matches!(result, Err(TsinkError::MetricRequired)));
@@ -107,7 +107,7 @@ fn test_empty_metric_name() {
 
 #[test]
 fn test_insert_rejects_empty_metric_name() {
-    let storage = StorageBuilder::new().build().unwrap();
+    let storage = Config::new().build().unwrap();
 
     let result = storage.insert_rows(&[Row::new("", DataPoint::new(1000, 1.0))]);
     assert!(matches!(result, Err(TsinkError::MetricRequired)));
@@ -115,7 +115,7 @@ fn test_insert_rejects_empty_metric_name() {
 
 #[test]
 fn test_insert_rejects_overlong_metric_name() {
-    let storage = StorageBuilder::new().build().unwrap();
+    let storage = Config::new().build().unwrap();
     let metric = "m".repeat(u16::MAX as usize + 1);
 
     let result = storage.insert_rows(&[Row::new(metric.clone(), DataPoint::new(1000, 1.0))]);
@@ -131,10 +131,7 @@ fn test_persistence() {
     let data_path = temp_dir.path();
 
     {
-        let storage = StorageBuilder::new()
-            .with_data_path(data_path)
-            .build()
-            .unwrap();
+        let storage = Config::new().with_data_path(data_path).build().unwrap();
 
         let rows = vec![
             Row::new("persistent_metric", DataPoint::new(1000, 100.0)),
@@ -146,10 +143,7 @@ fn test_persistence() {
     }
 
     {
-        let storage = StorageBuilder::new()
-            .with_data_path(data_path)
-            .build()
-            .unwrap();
+        let storage = Config::new().with_data_path(data_path).build().unwrap();
 
         let points = storage.select("persistent_metric", &[], 999, 1002).unwrap();
         assert_eq!(points.len(), 2);
@@ -166,7 +160,7 @@ fn test_snapshot_and_restore_recover_live_data() {
     let restore_path = temp_dir.path().join("restore");
 
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(&source_path)
             .with_chunk_points(4096)
             .with_timestamp_precision(TimestampPrecision::Seconds)
@@ -184,9 +178,9 @@ fn test_snapshot_and_restore_recover_live_data() {
         storage.close().unwrap();
     }
 
-    StorageBuilder::restore_from_snapshot(&snapshot_path, &restore_path).unwrap();
+    Config::restore_from_snapshot(&snapshot_path, &restore_path).unwrap();
 
-    let restored = StorageBuilder::new()
+    let restored = Config::new()
         .with_data_path(&restore_path)
         .with_chunk_points(4096)
         .with_timestamp_precision(TimestampPrecision::Seconds)
@@ -209,7 +203,7 @@ fn test_restore_from_snapshot_replaces_existing_target_contents() {
     let target_path = temp_dir.path().join("target");
 
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(&source_path)
             .with_timestamp_precision(TimestampPrecision::Seconds)
             .build()
@@ -222,7 +216,7 @@ fn test_restore_from_snapshot_replaces_existing_target_contents() {
     }
 
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(&target_path)
             .with_timestamp_precision(TimestampPrecision::Seconds)
             .build()
@@ -233,9 +227,9 @@ fn test_restore_from_snapshot_replaces_existing_target_contents() {
         storage.close().unwrap();
     }
 
-    StorageBuilder::restore_from_snapshot(&snapshot_path, &target_path).unwrap();
+    Config::restore_from_snapshot(&snapshot_path, &target_path).unwrap();
 
-    let restored = StorageBuilder::new()
+    let restored = Config::new()
         .with_data_path(&target_path)
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .build()
@@ -257,7 +251,7 @@ fn test_snapshot_and_restore_preserve_histogram_values() {
     let restore_path = temp_dir.path().join("restore");
 
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(&source_path)
             .with_timestamp_precision(TimestampPrecision::Seconds)
             .build()
@@ -280,9 +274,9 @@ fn test_snapshot_and_restore_preserve_histogram_values() {
         storage.close().unwrap();
     }
 
-    StorageBuilder::restore_from_snapshot(&snapshot_path, &restore_path).unwrap();
+    Config::restore_from_snapshot(&snapshot_path, &restore_path).unwrap();
 
-    let restored = StorageBuilder::new()
+    let restored = Config::new()
         .with_data_path(&restore_path)
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .build()
@@ -301,7 +295,7 @@ fn test_snapshot_and_restore_preserve_histogram_values() {
 
 #[test]
 fn test_snapshot_requires_persistent_storage() {
-    let storage = StorageBuilder::new().build().unwrap();
+    let storage = Config::new().build().unwrap();
     let temp_dir = TempDir::new().unwrap();
     let snapshot_path = temp_dir.path().join("snapshot");
 
@@ -321,10 +315,7 @@ fn test_snapshot_rejects_dangling_symlink_destination() {
     )
     .unwrap();
 
-    let storage = StorageBuilder::new()
-        .with_data_path(&data_path)
-        .build()
-        .unwrap();
+    let storage = Config::new().with_data_path(&data_path).build().unwrap();
     let err = storage.snapshot(&snapshot_path).unwrap_err();
 
     assert!(matches!(err, TsinkError::InvalidConfiguration(_)));
@@ -341,14 +332,14 @@ fn test_restore_rejects_symlink_snapshot_path() {
     fs::create_dir_all(&real_snapshot).unwrap();
     symlink(&real_snapshot, &snapshot_link).unwrap();
 
-    let err = StorageBuilder::restore_from_snapshot(&snapshot_link, &restore_path).unwrap_err();
+    let err = Config::restore_from_snapshot(&snapshot_link, &restore_path).unwrap_err();
 
     assert!(matches!(err, TsinkError::InvalidConfiguration(_)));
 }
 
 #[test]
 fn test_out_of_order_inserts() {
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .build()
         .unwrap();
@@ -371,7 +362,7 @@ fn test_out_of_order_inserts() {
 
 #[test]
 fn test_future_data_is_not_expired_by_partition_age() {
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_retention(Duration::from_secs(1))
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .build()
@@ -395,7 +386,7 @@ fn test_future_data_is_not_expired_by_partition_age() {
 
 #[test]
 fn test_far_future_write_does_not_reject_current_data_or_hide_history() {
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_retention(Duration::from_secs(12 * 3600))
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .build()
@@ -442,7 +433,7 @@ fn test_far_future_write_does_not_reject_current_data_or_hide_history() {
 
 #[test]
 fn test_full_delete_recomputes_retention_reference_across_series() {
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_retention(Duration::from_secs(60))
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .build()
@@ -527,7 +518,7 @@ fn test_full_delete_recomputes_retention_reference_across_series() {
 #[test]
 fn test_concurrent_writes() {
     let storage = Arc::new(
-        StorageBuilder::new()
+        Config::new()
             .with_timestamp_precision(TimestampPrecision::Seconds)
             .build()
             .unwrap(),
@@ -589,7 +580,7 @@ fn test_concurrent_writes() {
 
 #[test]
 fn test_with_max_writers_zero_allows_writes() {
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_max_writers(0)
         .with_write_timeout(Duration::from_millis(5))
         .build()
@@ -604,7 +595,7 @@ fn test_with_max_writers_zero_allows_writes() {
 
 #[test]
 fn test_operations_after_close_return_storage_closed() {
-    let storage = StorageBuilder::new().build().unwrap();
+    let storage = Config::new().build().unwrap();
     storage
         .insert_rows(&[Row::new("closed_metric", DataPoint::new(1, 1.0))])
         .unwrap();
@@ -635,7 +626,7 @@ fn test_operations_after_close_return_storage_closed() {
 
 #[test]
 fn test_select_returns_sorted_points() {
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_partition_duration(Duration::from_secs(2))
         .with_wal_enabled(false)
@@ -663,7 +654,7 @@ fn test_persistence_with_existing_partitions_still_allows_writes() {
     let temp_dir = TempDir::new().unwrap();
 
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(temp_dir.path())
             .with_timestamp_precision(TimestampPrecision::Seconds)
             .with_partition_duration(Duration::from_secs(1))
@@ -679,7 +670,7 @@ fn test_persistence_with_existing_partitions_still_allows_writes() {
         storage.close().unwrap();
     }
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_partition_duration(Duration::from_secs(1))
@@ -701,7 +692,7 @@ fn test_persistence_with_existing_partitions_still_allows_writes() {
     );
     storage.close().unwrap();
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_partition_duration(Duration::from_secs(1))
@@ -723,7 +714,7 @@ fn test_list_metrics_deduplicates_across_disk_memory_and_wal() {
     let temp_dir = TempDir::new().unwrap();
 
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(temp_dir.path())
             .with_timestamp_precision(TimestampPrecision::Seconds)
             .with_partition_duration(Duration::from_secs(1))
@@ -743,7 +734,7 @@ fn test_list_metrics_deduplicates_across_disk_memory_and_wal() {
         storage.close().unwrap();
     }
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_partition_duration(Duration::from_secs(1))
@@ -797,7 +788,7 @@ fn test_list_metrics_ignores_runtime_wal_only_series() {
         .unwrap();
     }
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_partition_duration(Duration::from_secs(1))
@@ -827,7 +818,7 @@ fn test_list_metrics_with_wal_ignores_uncommitted_series_definitions() {
         .unwrap();
     }
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_partition_duration(Duration::from_secs(1))
@@ -846,7 +837,7 @@ fn test_build_with_new_data_path_and_wal_disabled() {
     let temp_dir = TempDir::new().unwrap();
     let data_path = temp_dir.path().join("fresh-data-path");
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(&data_path)
         .with_wal_enabled(false)
         .build()
@@ -866,7 +857,7 @@ fn test_wal_disabled_does_not_replay_stale_segments() {
     fs::create_dir_all(&wal_dir).unwrap();
     fs::write(wal_dir.join("wal.log"), [0xFF, 0x00, 0x13, 0x37]).unwrap();
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .with_wal_enabled(false)
         .build()
@@ -878,7 +869,7 @@ fn test_wal_disabled_does_not_replay_stale_segments() {
     assert!(storage.list_metrics().unwrap().is_empty());
     storage.close().unwrap();
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .with_wal_enabled(false)
         .build()
@@ -898,7 +889,7 @@ fn test_wal_disabled_cleans_stale_segments_before_reenable() {
     fs::create_dir_all(&wal_dir).unwrap();
     fs::write(wal_dir.join("wal.log"), [0xAA, 0xBB, 0xCC]).unwrap();
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .with_wal_enabled(false)
         .build()
@@ -908,7 +899,7 @@ fn test_wal_disabled_cleans_stale_segments_before_reenable() {
         .unwrap();
     storage.close().unwrap();
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_wal_enabled(true)
         .build()
@@ -926,10 +917,10 @@ fn test_wal_disabled_cleans_stale_segments_before_reenable() {
 
 #[test]
 fn test_insert_rejects_oversized_labels_even_with_struct_literal() {
-    let storage = StorageBuilder::new().build().unwrap();
+    let storage = Config::new().build().unwrap();
     let oversized = Label {
         name: "k".to_string(),
-        value: "x".repeat(tsink::label::MAX_LABEL_VALUE_LEN + 1),
+        value: "x".repeat(crate::label::MAX_LABEL_VALUE_LEN + 1),
     };
 
     let err = storage
@@ -947,7 +938,7 @@ fn test_wal_buffer_size_zero_still_recovers() {
     let temp_dir = TempDir::new().unwrap();
 
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(temp_dir.path())
             .with_wal_enabled(true)
             .with_wal_buffer_size(0)
@@ -959,7 +950,7 @@ fn test_wal_buffer_size_zero_still_recovers() {
             .unwrap();
     }
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .with_wal_enabled(true)
         .with_wal_buffer_size(0)
@@ -977,7 +968,7 @@ fn test_drop_without_close_persists_when_wal_disabled() {
     let temp_dir = TempDir::new().unwrap();
 
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(temp_dir.path())
             .with_wal_enabled(false)
             .build()
@@ -988,7 +979,7 @@ fn test_drop_without_close_persists_when_wal_disabled() {
             .unwrap();
     }
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .with_wal_enabled(false)
         .build()
@@ -1010,7 +1001,7 @@ fn test_wal_sync_mode_can_be_switched() {
         let temp_dir = TempDir::new().unwrap();
 
         {
-            let storage = StorageBuilder::new()
+            let storage = Config::new()
                 .with_data_path(temp_dir.path())
                 .with_wal_enabled(true)
                 .with_wal_sync_mode(mode)
@@ -1023,7 +1014,7 @@ fn test_wal_sync_mode_can_be_switched() {
             storage.close().unwrap();
         }
 
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(temp_dir.path())
             .with_wal_enabled(true)
             .with_wal_sync_mode(mode)
@@ -1040,7 +1031,7 @@ fn test_wal_sync_mode_can_be_switched() {
 #[test]
 fn write_result_reports_volatile_without_wal() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .with_wal_enabled(false)
         .build()
@@ -1064,7 +1055,7 @@ fn write_result_reports_wal_acknowledgement_level() {
         ),
     ] {
         let temp_dir = TempDir::new().unwrap();
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(temp_dir.path())
             .with_wal_enabled(true)
             .with_wal_sync_mode(mode)
@@ -1083,7 +1074,7 @@ fn write_result_reports_wal_acknowledgement_level() {
 #[test]
 fn test_close_handles_partition_name_conflict() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();
@@ -1100,7 +1091,7 @@ fn test_close_handles_partition_name_conflict() {
 #[test]
 fn test_close_failure_can_be_retried_on_same_handle() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();
@@ -1125,7 +1116,7 @@ fn test_close_failure_can_be_retried_on_same_handle() {
     fs::remove_file(&numeric_lane_root).unwrap();
     storage.close().unwrap();
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();
@@ -1137,7 +1128,7 @@ fn test_close_failure_can_be_retried_on_same_handle() {
 fn test_select_across_multiple_partitions_persistent() {
     let temp_dir = TempDir::new().unwrap();
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_partition_duration(Duration::from_secs(2))
         .with_data_path(temp_dir.path())
@@ -1152,7 +1143,7 @@ fn test_select_across_multiple_partitions_persistent() {
     storage.insert_rows(&rows).unwrap();
     storage.close().unwrap();
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_partition_duration(Duration::from_secs(2))
         .with_data_path(temp_dir.path())
@@ -1174,7 +1165,7 @@ fn test_close_persists_partitions_with_same_time_bounds_without_overwrite() {
     let temp_dir = TempDir::new().unwrap();
 
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(temp_dir.path())
             .with_timestamp_precision(TimestampPrecision::Seconds)
             .with_partition_duration(Duration::from_secs(1))
@@ -1223,7 +1214,7 @@ fn test_close_persists_partitions_with_same_time_bounds_without_overwrite() {
         "expected at least one segment directory across levels, got {segment_dirs} (L0={l0_segment_dirs}, L1={l1_segment_dirs}, L2={l2_segment_dirs})"
     );
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_partition_duration(Duration::from_secs(1))

@@ -16,7 +16,7 @@ pub(super) struct StartupRuntimeInputs {
 pub(super) struct StartupPlanningPhase;
 
 impl StartupPlanningPhase {
-    pub(super) fn prepare(builder: &StorageBuilder) -> Result<StartupPlan> {
+    pub(super) fn prepare(builder: &Config) -> Result<StartupPlan> {
         let storage_options = ChunkStorageOptions::from(builder);
         Ok(StartupPlan {
             wal_enabled: builder.wal_enabled(),
@@ -56,9 +56,7 @@ impl StartupPlan {
     }
 }
 
-fn acquire_startup_data_path_process_lock(
-    builder: &StorageBuilder,
-) -> Result<Option<DataPathProcessLock>> {
+fn acquire_startup_data_path_process_lock(builder: &Config) -> Result<Option<DataPathProcessLock>> {
     builder
         .data_path()
         .map(process_lock::DataPathProcessLock::acquire)

@@ -66,8 +66,8 @@ pub(super) struct StoragePathLayout {
     pub(super) wal_path: Option<PathBuf>,
 }
 
-impl From<&StorageBuilder> for StoragePathLayout {
-    fn from(builder: &StorageBuilder) -> Self {
+impl From<&Config> for StoragePathLayout {
+    fn from(builder: &Config) -> Self {
         let base_data_path = builder.data_path();
         let (numeric_lane_path, blob_lane_path) = if let Some(base_path) = &base_data_path {
             (
@@ -94,8 +94,8 @@ impl From<&StorageBuilder> for StoragePathLayout {
     }
 }
 
-impl From<&StorageBuilder> for ChunkStorageOptions {
-    fn from(builder: &StorageBuilder) -> Self {
+impl From<&Config> for ChunkStorageOptions {
+    fn from(builder: &Config) -> Self {
         let timestamp_precision = builder.timestamp_precision();
         let has_data_path = builder.data_path().is_some();
         Self {

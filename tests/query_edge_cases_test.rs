@@ -1,26 +1,23 @@
 use tempfile::TempDir;
-use tsink::{DataPoint, Label, Row, StorageBuilder, TsinkError};
+use tsink::{Config, DataPoint, Label, Row, TsinkError};
 
 #[test]
 fn test_query_empty_database() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
-        .with_data_path(temp_dir.path())
-        .build()
-        .unwrap();
+    let storage = Config::new().open(temp_dir.path()).unwrap();
 
-    let points = storage.select("nonexistent", &[], 1, 1000).unwrap();
+    let points = storage
+        .query("nonexistent")
+        .range(1..1000)
+        .collect()
+        .unwrap();
     assert_eq!(points.len(), 0);
 }
 
 #[test]
 fn test_query_with_extreme_timestamps() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
-        .with_data_path(temp_dir.path())
-        .with_retention_enforced(false)
-        .build()
-        .unwrap();
+    let storage = Config::new().open(temp_dir.path()).unwrap();
 
     let rows = vec![
         Row::new("extreme", DataPoint::new(i64::MIN + 1, 1.0)),
@@ -28,19 +25,27 @@ fn test_query_with_extreme_timestamps() {
         Row::new("extreme", DataPoint::new(i64::MAX - 1, 3.0)),
     ];
     for row in rows {
-        storage.insert_rows(&[row]).unwrap();
+        storage.insert_batch(&[row]).unwrap();
     }
 
-    let points = storage.select("extreme", &[], i64::MIN, i64::MAX).unwrap();
+    let points = storage
+        .query("extreme")
+        .range(i64::MIN..i64::MAX)
+        .collect()
+        .unwrap();
     assert_eq!(points.len(), 3);
 
     let points = storage
-        .select("extreme", &[], i64::MIN, i64::MIN + 2)
+        .query("extreme")
+        .range(i64::MIN..i64::MIN + 2)
+        .collect()
         .unwrap();
     assert_eq!(points.len(), 1);
 
     let points = storage
-        .select("extreme", &[], i64::MAX - 2, i64::MAX)
+        .query("extreme")
+        .range(i64::MAX - 2..i64::MAX)
+        .collect()
         .unwrap();
     assert_eq!(points.len(), 1);
 }
@@ -48,40 +53,34 @@ fn test_query_with_extreme_timestamps() {
 #[test]
 fn test_query_boundary_conditions() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
-        .with_data_path(temp_dir.path())
-        .build()
-        .unwrap();
+    let storage = Config::new().open(temp_dir.path()).unwrap();
 
     let rows = vec![
         Row::new("boundary", DataPoint::new(100, 1.0)),
         Row::new("boundary", DataPoint::new(200, 2.0)),
         Row::new("boundary", DataPoint::new(300, 3.0)),
     ];
-    storage.insert_rows(&rows).unwrap();
+    storage.insert_batch(&rows).unwrap();
 
-    let points = storage.select("boundary", &[], 100, 200).unwrap();
+    let points = storage.query("boundary").range(100..200).collect().unwrap();
     assert_eq!(points.len(), 1);
     assert_eq!(points[0].timestamp, 100);
 
-    let points = storage.select("boundary", &[], 200, 301).unwrap();
+    let points = storage.query("boundary").range(200..301).collect().unwrap();
     assert_eq!(points.len(), 2);
 
-    let points = storage.select("boundary", &[], 200, 201).unwrap();
+    let points = storage.query("boundary").range(200..201).collect().unwrap();
     assert_eq!(points.len(), 1);
     assert_eq!(points[0].timestamp, 200);
 
-    let points = storage.select("boundary", &[], 201, 299).unwrap();
+    let points = storage.query("boundary").range(201..299).collect().unwrap();
     assert_eq!(points.len(), 0);
 }
 
 #[test]
 fn test_query_with_nan_and_infinity() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
-        .with_data_path(temp_dir.path())
-        .build()
-        .unwrap();
+    let storage = Config::new().open(temp_dir.path()).unwrap();
 
     let rows = vec![
         Row::new("special", DataPoint::new(100, f64::NAN)),
@@ -90,9 +89,9 @@ fn test_query_with_nan_and_infinity() {
         Row::new("special", DataPoint::new(400, 0.0)),
         Row::new("special", DataPoint::new(500, -0.0)),
     ];
-    storage.insert_rows(&rows).unwrap();
+    storage.insert_batch(&rows).unwrap();
 
-    let points = storage.select("special", &[], 1, 1000).unwrap();
+    let points = storage.query("special").range(1..1000).collect().unwrap();
     assert_eq!(points.len(), 5);
 
     assert!(points[0].value_as_f64().unwrap_or(f64::NAN).is_nan());
@@ -109,10 +108,7 @@ fn test_query_with_nan_and_infinity() {
 #[test]
 fn test_query_with_duplicate_timestamps() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
-        .with_data_path(temp_dir.path())
-        .build()
-        .unwrap();
+    let storage = Config::new().open(temp_dir.path()).unwrap();
 
     let rows = vec![
         Row::new("duplicates", DataPoint::new(100, 1.0)),
@@ -120,9 +116,13 @@ fn test_query_with_duplicate_timestamps() {
         Row::new("duplicates", DataPoint::new(100, 3.0)),
         Row::new("duplicates", DataPoint::new(200, 4.0)),
     ];
-    storage.insert_rows(&rows).unwrap();
+    storage.insert_batch(&rows).unwrap();
 
-    let points = storage.select("duplicates", &[], 100, 201).unwrap();
+    let points = storage
+        .query("duplicates")
+        .range(100..201)
+        .collect()
+        .unwrap();
     assert_eq!(points.len(), 4);
 
     let count_100 = points.iter().filter(|p| p.timestamp == 100).count();
@@ -132,10 +132,9 @@ fn test_query_with_duplicate_timestamps() {
 #[test]
 fn test_query_after_partition_rotation() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
-        .with_data_path(temp_dir.path())
+    let storage = Config::new()
         .with_partition_duration(std::time::Duration::from_millis(100))
-        .build()
+        .open(temp_dir.path())
         .unwrap();
 
     for i in 0..50 {
@@ -143,10 +142,10 @@ fn test_query_after_partition_rotation() {
             "rotation",
             DataPoint::new((i + 1) as i64 * 1000, i as f64),
         )];
-        storage.insert_rows(&rows).unwrap();
+        storage.insert_batch(&rows).unwrap();
     }
 
-    let points = storage.select("rotation", &[], 1, 51000).unwrap();
+    let points = storage.query("rotation").range(1..51000).collect().unwrap();
     assert_eq!(points.len(), 50);
 
     for i in 0..49 {
@@ -157,10 +156,7 @@ fn test_query_after_partition_rotation() {
 #[test]
 fn test_query_with_complex_labels() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
-        .with_data_path(temp_dir.path())
-        .build()
-        .unwrap();
+    let storage = Config::new().open(temp_dir.path()).unwrap();
 
     let labels_sets = [
         vec![Label::new("key", "value with spaces")],
@@ -181,11 +177,16 @@ fn test_query_with_complex_labels() {
             labels.clone(),
             DataPoint::new((i + 1) as i64, i as f64),
         )];
-        storage.insert_rows(&rows).unwrap();
+        storage.insert_batch(&rows).unwrap();
     }
 
     for (i, labels) in labels_sets.iter().enumerate() {
-        let points = storage.select("labeled", labels, 1, 100).unwrap();
+        let points = storage
+            .query("labeled")
+            .labels(labels)
+            .range(1..100)
+            .collect()
+            .unwrap();
         assert!(
             !points.is_empty(),
             "Failed to find data for label set {}",
@@ -197,13 +198,10 @@ fn test_query_with_complex_labels() {
 #[test]
 fn test_query_rejects_invalid_labels() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
-        .with_data_path(temp_dir.path())
-        .build()
-        .unwrap();
+    let storage = Config::new().open(temp_dir.path()).unwrap();
 
     let err = storage
-        .insert_rows(&[Row::with_labels(
+        .insert_batch(&[Row::with_labels(
             "invalid_label_insert",
             vec![Label::new("", "value")],
             DataPoint::new(1, 1.0),
@@ -212,33 +210,37 @@ fn test_query_rejects_invalid_labels() {
     assert!(matches!(err, TsinkError::InvalidLabel(_)));
 
     let err = storage
-        .select(
-            "invalid_label_select",
-            &[Label::new("", "value")],
-            1,
-            i64::MAX,
-        )
+        .query("invalid_label_select")
+        .labels(&[Label::new("", "value")])
+        .range(1..i64::MAX)
+        .collect()
         .unwrap_err();
     assert!(matches!(err, TsinkError::InvalidLabel(_)));
 
     storage
-        .insert_rows(&[Row::with_labels(
+        .insert_batch(&[Row::with_labels(
             "empty_label_value",
             vec![Label::new("key", "")],
             DataPoint::new(1, 1.0),
         )])
         .unwrap();
     let points = storage
-        .select("empty_label_value", &[Label::new("key", "")], 1, 2)
+        .query("empty_label_value")
+        .labels(&[Label::new("key", "")])
+        .range(1..2)
+        .collect()
         .unwrap();
     assert_eq!(points, vec![DataPoint::new(1, 1.0)]);
 
     let oversized = Label {
         name: "key".to_string(),
-        value: "x".repeat(tsink::label::MAX_LABEL_VALUE_LEN + 1),
+        value: "x".repeat((16 * 1024) + 1),
     };
     let err = storage
-        .select("invalid_label_select", &[oversized], 1, i64::MAX)
+        .query("invalid_label_select")
+        .labels(&[oversized])
+        .range(1..i64::MAX)
+        .collect()
         .unwrap_err();
     assert!(matches!(err, TsinkError::InvalidLabel(_)));
 }
@@ -246,25 +248,30 @@ fn test_query_rejects_invalid_labels() {
 #[test]
 fn test_query_range_completely_outside_data() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
-        .with_data_path(temp_dir.path())
-        .build()
-        .unwrap();
+    let storage = Config::new().open(temp_dir.path()).unwrap();
 
     for i in 10..20 {
         let rows = vec![Row::new(
             "range_test",
             DataPoint::new(i as i64 * 100, i as f64),
         )];
-        storage.insert_rows(&rows).unwrap();
+        storage.insert_batch(&rows).unwrap();
     }
 
-    let points = storage.select("range_test", &[], 1, 900).unwrap();
+    let points = storage.query("range_test").range(1..900).collect().unwrap();
     assert_eq!(points.len(), 0);
 
-    let points = storage.select("range_test", &[], 2100, 3000).unwrap();
+    let points = storage
+        .query("range_test")
+        .range(2100..3000)
+        .collect()
+        .unwrap();
     assert_eq!(points.len(), 0);
 
-    let points = storage.select("range_test", &[], 1, 3000).unwrap();
+    let points = storage
+        .query("range_test")
+        .range(1..3000)
+        .collect()
+        .unwrap();
     assert_eq!(points.len(), 10);
 }

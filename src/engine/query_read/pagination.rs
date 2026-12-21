@@ -60,7 +60,12 @@ impl<'a> SortedSeriesPageCollector<'a> {
             skip_remaining: pagination.offset,
             take_remaining: pagination.limit,
             final_rows_seen: 0,
-            points: Vec::with_capacity(pagination.limit.unwrap_or(0)),
+            points: Vec::with_capacity(
+                pagination
+                    .limit
+                    .unwrap_or(0)
+                    .min(crate::storage::DEFAULT_CHUNK_POINTS),
+            ),
             pending: None,
         }
     }

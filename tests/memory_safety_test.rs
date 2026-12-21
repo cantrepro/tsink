@@ -1,22 +1,19 @@
 use std::fs;
 use tempfile::TempDir;
-use tsink::{DataPoint, Row, StorageBuilder};
+use tsink::{Config, DataPoint, Row};
 
 #[test]
 fn test_memory_mapped_bounds_checking() {
     let temp_dir = TempDir::new().unwrap();
     {
-        let storage = StorageBuilder::new()
-            .with_data_path(temp_dir.path())
-            .build()
-            .unwrap();
+        let storage = Config::new().open(temp_dir.path()).unwrap();
 
         let rows = vec![
             Row::new("test_metric", DataPoint::new(1000, 1.0)),
             Row::new("test_metric", DataPoint::new(2000, 2.0)),
             Row::new("test_metric", DataPoint::new(3000, 3.0)),
         ];
-        storage.insert_rows(&rows).unwrap();
+        storage.insert_batch(&rows).unwrap();
         storage.close().unwrap();
     }
 
@@ -42,14 +39,13 @@ fn test_memory_mapped_bounds_checking() {
     let chunks_file = segment_dir.join("chunks.bin");
     fs::write(&chunks_file, vec![0u8; 1]).unwrap();
 
-    let storage = StorageBuilder::new()
-        .with_data_path(temp_dir.path())
-        .build()
-        .unwrap();
+    let storage = Config::new().open(temp_dir.path()).unwrap();
 
     assert!(
         storage
-            .select("test_metric", &[], 0, 4000)
+            .query("test_metric")
+            .range(0..4000)
+            .collect()
             .unwrap()
             .is_empty(),
         "corrupted startup segment should be quarantined instead of remaining queryable"
@@ -81,10 +77,9 @@ fn test_memory_mapped_bounds_checking() {
 #[test]
 fn test_large_offset_bounds_check() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
-        .with_data_path(temp_dir.path())
+    let storage = Config::new()
         .with_partition_duration(std::time::Duration::from_secs(1))
-        .build()
+        .open(temp_dir.path())
         .unwrap();
 
     let mut rows = Vec::new();
@@ -94,9 +89,12 @@ fn test_large_offset_bounds_check() {
             DataPoint::new(i as i64 * 1000, i as f64),
         ));
     }
-    storage.insert_rows(&rows).unwrap();
+    storage.insert_batch(&rows).unwrap();
 
-    let result = storage.select("metric_0", &[], i64::MIN, i64::MAX);
+    let result = storage
+        .query("metric_0")
+        .range(i64::MIN..i64::MAX)
+        .collect();
     assert!(result.is_ok());
 }
 
@@ -118,12 +116,9 @@ fn test_empty_partition_handling() {
     }"#;
     fs::write(data_dir.join("meta.json"), meta).unwrap();
 
-    let storage = StorageBuilder::new()
-        .with_data_path(temp_dir.path())
-        .build()
-        .unwrap();
+    let storage = Config::new().open(temp_dir.path()).unwrap();
 
-    let result = storage.select("any_metric", &[], 1, 2000);
+    let result = storage.query("any_metric").range(1..2000).collect();
     match result {
         Ok(points) => assert_eq!(points.len(), 0),
         Err(e) => panic!("Query failed with error: {:?}", e),
@@ -139,9 +134,7 @@ fn test_malformed_metadata_handling() {
     fs::write(data_dir.join("meta.json"), b"not valid json").unwrap();
     fs::write(data_dir.join("data"), vec![0u8; 100]).unwrap();
 
-    let storage = StorageBuilder::new()
-        .with_data_path(temp_dir.path())
-        .build();
+    let storage = Config::new().open(temp_dir.path());
 
     assert!(
         storage.is_ok(),

@@ -22,7 +22,7 @@ use crate::mmap::PlatformMmap;
 use crate::storage::{SeriesSelection, TimestampPrecision};
 use crate::validation::{validate_labels, validate_metric};
 use crate::{
-    DataPoint, DeleteSeriesResult, Label, MetricSeries, Result, Row, StorageBuilder,
+    Config, DataPoint, DeleteSeriesResult, Label, MetricSeries, Result, Row,
     StorageObservabilitySnapshot, TsinkError, Value, WriteResult,
 };
 use parking_lot::{Mutex, MutexGuard, RwLock};
@@ -386,7 +386,7 @@ impl Drop for ChunkStorage {
     }
 }
 
-pub fn build_storage(builder: StorageBuilder) -> Result<Arc<ChunkStorage>> {
+pub fn build_storage(builder: Config) -> Result<Arc<ChunkStorage>> {
     bootstrap::build_storage(builder)
 }
 

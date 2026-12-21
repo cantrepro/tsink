@@ -1,0 +1,248 @@
+//! Synchronous access to one in-memory store or one database directory.
+
+use std::ops::Range;
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::engine::storage_engine::ChunkStorage;
+use crate::storage::QueryOptions;
+use crate::{
+    Aggregation, Config, DataPoint, DeleteSeriesResult, Label, MetricSeries, Result, Row,
+    SeriesPoints, SeriesSelection, Value,
+};
+
+/// A thread-safe connection to a single database.
+///
+/// Clones share the write buffers, directory lock and background workers. Calling
+/// [`close`](Self::close) on any clone closes them all. The final handle attempts a
+/// best-effort shutdown. Close explicitly to receive any errors.
+///
+/// ```
+/// # fn main() -> tsink::Result<()> {
+/// let db = tsink::Database::in_memory()?;
+/// db.insert("voltage", 10, 3.3)?;
+/// let points = db.query("voltage").range(0..20).collect()?;
+/// assert_eq!(points[0].value.as_f64(), Some(3.3));
+/// db.close()
+/// # }
+/// ```
+#[derive(Clone)]
+pub struct Database {
+    pub(crate) inner: Arc<ChunkStorage>,
+}
+
+impl Database {
+    /// Open or create an exclusive local database with synchronized writes.
+    ///
+    /// Use [`Config::open`] to change timestamp precision, retention or durability.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Config::default().open(path)
+    }
+
+    /// Create an empty database without files or background workers.
+    pub fn in_memory() -> Result<Self> {
+        Config::default().in_memory()
+    }
+
+    /// Insert a point into the unlabeled series for `metric`.
+    pub fn insert(&self, metric: &str, timestamp: i64, value: impl Into<Value>) -> Result<()> {
+        self.insert_batch(&[Row::new(metric, DataPoint::new(timestamp, value))])
+    }
+
+    /// Insert a point identified by a metric and an unordered set of labels.
+    ///
+    /// Duplicate label names and empty names are rejected.
+    pub fn insert_labeled(
+        &self,
+        metric: &str,
+        labels: &[Label],
+        timestamp: i64,
+        value: impl Into<Value>,
+    ) -> Result<()> {
+        self.insert_batch(&[Row::with_labels(
+            metric,
+            labels.to_vec(),
+            DataPoint::new(timestamp, value),
+        )])
+    }
+
+    /// Write rows together in one logical log entry. Validation applies to the
+    /// entire batch. A storage error can leave the outcome of a write uncertain.
+    ///
+    /// ```
+    /// # fn main() -> tsink::Result<()> {
+    /// use tsink::{DataPoint, Database, Row};
+    /// let db = Database::in_memory()?;
+    /// db.insert_batch(&[
+    ///     Row::new("packets", DataPoint::new(0, 10_u64)),
+    ///     Row::new("packets", DataPoint::new(1, 15_u64)),
+    /// ])?;
+    /// # Ok(()) }
+    /// ```
+    pub fn insert_batch(&self, rows: &[Row]) -> Result<()> {
+        self.inner.insert_rows(rows)
+    }
+
+    /// Start an exact-series query. With no labels, only unlabeled points match.
+    pub fn query<'a>(&'a self, metric: &'a str) -> Query<'a> {
+        Query {
+            db: self,
+            metric,
+            options: QueryOptions::new(i64::MIN, i64::MAX),
+        }
+    }
+
+    /// List the identities of live series, optionally restricted by metric, labels or time.
+    pub fn series(&self, selection: &SeriesSelection) -> Result<Vec<MetricSeries>> {
+        self.inner.select_series(selection)
+    }
+
+    /// Read one half-open time range for each supplied series in input order.
+    /// Each series is read independently, so concurrent writes can be visible
+    /// between series. A missing series has an empty points vector.
+    pub fn read_many(
+        &self,
+        series: &[MetricSeries],
+        range: Range<i64>,
+    ) -> Result<Vec<SeriesPoints>> {
+        self.inner.select_many(series, range.start, range.end)
+    }
+
+    /// Hide matching points with persistent deletion ranges. An unrestricted
+    /// selection covers every series. Deletions also hide later writes into a
+    /// deleted range of the same series.
+    pub fn delete(&self, selection: &SeriesSelection) -> Result<DeleteSeriesResult> {
+        self.inner.delete_series(selection)
+    }
+
+    /// Finish pending writes and publish their immutable segments.
+    /// An in-memory database has no files to flush.
+    pub fn flush(&self) -> Result<()> {
+        self.inner.flush()
+    }
+
+    /// Synchronize the log and its commit marker. Without a log, flush the
+    /// segments. An in-memory database has no persistent state.
+    pub fn sync(&self) -> Result<()> {
+        self.inner.sync()
+    }
+
+    /// Capture a self-contained persistent database in a new directory.
+    pub fn snapshot(&self, destination: impl AsRef<Path>) -> Result<()> {
+        self.inner.snapshot(destination.as_ref())
+    }
+
+    /// Copy a local snapshot into a new database directory.
+    pub fn restore(snapshot: impl AsRef<Path>, destination: impl AsRef<Path>) -> Result<()> {
+        crate::engine::restore_storage_from_snapshot(snapshot.as_ref(), destination.as_ref())
+    }
+
+    /// Get approximate counts and memory usage. A full memory estimate can walk
+    /// the registry and chunk indexes. Fields may reflect slightly different instants.
+    pub fn stats(&self) -> Stats {
+        self.inner.stats()
+    }
+
+    /// Stop admitting work, persist buffered points, stop background workers and
+    /// release the directory lock. Reports I/O errors to the caller.
+    pub fn close(&self) -> Result<()> {
+        self.inner.close()
+    }
+}
+
+/// A read of one metric and exact label set, in ascending timestamp order.
+///
+/// ```
+/// # fn main() -> tsink::Result<()> {
+/// use tsink::{Aggregation, Database, Label};
+/// let db = Database::in_memory()?;
+/// let room = [Label::new("room", "lab")];
+/// db.insert_labeled("temperature", &room, -1, 20.0)?;
+/// db.insert_labeled("temperature", &room, 0, 22.0)?;
+/// let q = db.query("temperature").labels(&room).range(-1..1);
+/// assert_eq!(q.clone().latest()?.unwrap().timestamp, 0);
+/// assert_eq!(q.aggregate(Aggregation::Mean)?.unwrap().value.as_f64(), Some(21.0));
+/// # Ok(()) }
+/// ```
+#[must_use = "a query runs when collected or reduced"]
+#[derive(Clone)]
+pub struct Query<'a> {
+    db: &'a Database,
+    metric: &'a str,
+    options: QueryOptions,
+}
+
+impl Query<'_> {
+    /// Match exactly these labels, in any order.
+    pub fn labels(mut self, labels: &[Label]) -> Self {
+        self.options.labels = labels.to_vec();
+        self
+    }
+
+    /// Include `start` and exclude `end`. Empty and reversed ranges return an error.
+    pub fn range(mut self, range: Range<i64>) -> Self {
+        self.options.start = range.start;
+        self.options.end = range.end;
+        self
+    }
+
+    /// Return at most this many output points or windows.
+    pub fn limit(mut self, limit: usize) -> Self {
+        self.options.limit = Some(limit);
+        self
+    }
+
+    /// Skip this many output points or windows before applying the limit.
+    pub fn offset(mut self, offset: usize) -> Self {
+        self.options.offset = offset;
+        self
+    }
+
+    /// Read matching points. No matches produce an empty vector.
+    pub fn collect(self) -> Result<Vec<DataPoint>> {
+        self.db.inner.select_with_options(self.metric, self.options)
+    }
+
+    /// Read the last point in the range, if any.
+    pub fn latest(self) -> Result<Option<DataPoint>> {
+        self.aggregate(Aggregation::Last)
+    }
+
+    /// Reduce the range to one point. Pagination applies to the result.
+    pub fn aggregate(mut self, aggregation: Aggregation) -> Result<Option<DataPoint>> {
+        self.options.aggregation = aggregation;
+        Ok(self.collect()?.pop())
+    }
+
+    /// Reduce each non-empty window to a point at its start. The interval is
+    /// positive and measured in timestamp units. Windows start at the query's
+    /// lower bound. The final window can be shorter.
+    pub fn downsample(mut self, interval: i64, aggregation: Aggregation) -> Result<Vec<DataPoint>> {
+        self.options = self.options.with_downsample(interval, aggregation);
+        self.collect()
+    }
+}
+
+/// A point-in-time estimate of local resources and maintenance progress.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Stats {
+    /// Number of allocated series identities, including those hidden by retention.
+    pub series: usize,
+    /// Immutable segments currently visible to queries.
+    pub segments: usize,
+    /// Estimated memory charged to the configured budget, in bytes.
+    pub memory_bytes: usize,
+    /// Bytes mapped from segment files. This is virtual size, not resident memory.
+    pub mapped_bytes: usize,
+    /// Current size of log segments in bytes.
+    pub wal_bytes: u64,
+    /// Successful compactions since opening this handle.
+    pub compactions: u64,
+    /// Points older than this timestamp are invisible when retention is enabled.
+    pub retention_cutoff: Option<i64>,
+    /// Most recently recorded background failure, if any.
+    pub background_error: Option<String>,
+    /// Most recently recorded maintenance failure, if any.
+    pub maintenance_error: Option<String>,
+}

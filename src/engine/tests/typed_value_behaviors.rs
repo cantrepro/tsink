@@ -1,8 +1,8 @@
-use tempfile::TempDir;
-use tsink::{
-    Aggregation, Aggregator, Codec, DataPoint, HistogramBucketSpan, HistogramCount,
-    HistogramResetHint, NativeHistogram, QueryOptions, Row, StorageBuilder, TsinkError, Value,
+use crate::{
+    Aggregation, Aggregator, Codec, Config, DataPoint, HistogramBucketSpan, HistogramCount,
+    HistogramResetHint, NativeHistogram, QueryOptions, Row, TsinkError, Value,
 };
+use tempfile::TempDir;
 
 #[derive(Clone)]
 struct U32Codec;
@@ -62,7 +62,7 @@ fn sample_histogram() -> NativeHistogram {
 #[test]
 fn rejects_mixed_numeric_types_within_series() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();
@@ -80,7 +80,7 @@ fn rejects_mixed_numeric_types_within_series() {
 fn typed_values_roundtrip_after_persistence() {
     let temp_dir = TempDir::new().unwrap();
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(temp_dir.path())
             .build()
             .unwrap();
@@ -101,7 +101,7 @@ fn typed_values_roundtrip_after_persistence() {
         storage.close().unwrap();
     }
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();
@@ -140,7 +140,7 @@ fn typed_values_roundtrip_after_persistence() {
 fn blob_family_survives_restart_but_rejects_histograms() {
     let temp_dir = TempDir::new().unwrap();
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(temp_dir.path())
             .build()
             .unwrap();
@@ -153,7 +153,7 @@ fn blob_family_survives_restart_but_rejects_histograms() {
         storage.close().unwrap();
     }
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();
@@ -184,7 +184,7 @@ fn blob_family_survives_restart_but_rejects_histograms() {
 #[test]
 fn typed_aggregations_cover_integer_bool_and_string_rules() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();
@@ -213,7 +213,7 @@ fn typed_aggregations_cover_integer_bool_and_string_rules() {
     let avg_i64 = storage
         .select_with_options(
             "ints",
-            QueryOptions::new(0, 10).with_aggregation(Aggregation::Avg),
+            QueryOptions::new(0, 10).with_aggregation(Aggregation::Mean),
         )
         .unwrap();
     assert_eq!(avg_i64[0].value, Value::F64(1.0));
@@ -260,7 +260,7 @@ fn typed_aggregations_cover_integer_bool_and_string_rules() {
 #[test]
 fn unsupported_and_mixed_type_aggregations_return_errors() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();
@@ -311,7 +311,7 @@ fn unsupported_and_mixed_type_aggregations_return_errors() {
 #[test]
 fn custom_bytes_aggregation_supports_downsampling() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();
@@ -353,7 +353,7 @@ fn custom_bytes_aggregation_supports_downsampling() {
 #[test]
 fn custom_bytes_aggregation_rejects_non_bytes_streams() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();

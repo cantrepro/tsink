@@ -1,6 +1,10 @@
 //! Embedded time-series storage.
 
 pub(crate) mod concurrency;
+mod config;
+mod database;
+pub use config::{Config, Durability};
+pub use database::{Database, Query, Stats};
 #[doc(hidden)]
 pub mod engine;
 pub mod error;
@@ -20,7 +24,7 @@ pub use storage::{
     FlushObservabilitySnapshot, MemoryObservabilitySnapshot, MetricSeries,
     QueryObservabilitySnapshot, QueryOptions, QueryRowsPage, QueryRowsScanOptions,
     RetentionObservabilitySnapshot, SeriesMatcher, SeriesMatcherOp, SeriesPoints, SeriesSelection,
-    StorageBuilder, StorageObservabilitySnapshot, TimestampPrecision, WalObservabilitySnapshot,
+    StorageObservabilitySnapshot, TimestampPrecision, WalObservabilitySnapshot,
     WriteAcknowledgement, WriteResult, DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
 };
 pub use value::{

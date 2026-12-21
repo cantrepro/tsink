@@ -68,7 +68,7 @@ fn wal_size_limit_rejects_writes_that_cannot_fit_new_frames() {
 #[test]
 fn chunk_storage_default_retention_enforcement_matches_builder_default() {
     let chunk_defaults = ChunkStorageOptions::default();
-    let builder_default = StorageBuilder::new();
+    let builder_default = Config::new();
     assert_eq!(
         chunk_defaults.retention_enforced,
         builder_default.retention_enforced()
@@ -171,7 +171,7 @@ fn explicitly_setting_default_retention_rejects_out_of_window_writes() {
 
 #[test]
 fn disabling_retention_enforcement_never_expires_or_rejects_points() {
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_retention(Duration::from_secs(1))
         .with_retention_enforced(false)
         .with_timestamp_precision(TimestampPrecision::Seconds)
@@ -393,7 +393,7 @@ fn retention_sweeper_is_disabled_when_retention_enforcement_is_off() {
         .write_segment(&registry, &chunks)
         .unwrap();
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .with_wal_enabled(false)
         .with_retention(Duration::from_secs(1))

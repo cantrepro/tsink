@@ -2358,7 +2358,7 @@ fn persisted_merged_postings_update_across_segment_removal_and_re_adoption() {
 fn select_series_time_range_uses_chunk_indexes() {
     let temp_dir = TempDir::new().unwrap();
     let now = 1_000;
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_current_time_override_for_tests(now)
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
@@ -2382,7 +2382,7 @@ fn select_series_time_range_uses_chunk_indexes() {
         .unwrap();
     storage.close().unwrap();
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_current_time_override_for_tests(now)
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
@@ -2786,7 +2786,7 @@ fn select_series_time_range_respects_retention_cutoff_exactly() {
     let temp_dir = TempDir::new().unwrap();
 
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_current_time_override_for_tests(ingest_now)
             .with_data_path(temp_dir.path())
             .with_timestamp_precision(TimestampPrecision::Seconds)
@@ -2810,7 +2810,7 @@ fn select_series_time_range_respects_retention_cutoff_exactly() {
             .unwrap();
     }
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_current_time_override_for_tests(query_now)
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)

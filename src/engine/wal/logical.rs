@@ -364,6 +364,19 @@ impl FramedWal {
         })
     }
 
+    pub(crate) fn sync(&self) -> Result<()> {
+        // Rotation synchronizes the outgoing log. The writer lock protects the
+        // active file and marker as a pair until both have reached storage.
+        let mut writer = self.writer.lock();
+        writer.flush()?;
+        writer.get_mut().sync_all()?;
+        let highwater = self.current_published_highwater();
+        self.persist_published_highwater(highwater, true)?;
+        self.mark_durable_through(highwater);
+        *self.last_sync.lock() = Instant::now();
+        Ok(())
+    }
+
     pub fn current_highwater(&self) -> WalHighWatermark {
         self.current_appended_highwater()
     }

@@ -15,7 +15,7 @@ fn aggregation_name(aggregation: Aggregation) -> &'static str {
         Aggregation::Sum => "sum",
         Aggregation::Min => "min",
         Aggregation::Max => "max",
-        Aggregation::Avg => "avg",
+        Aggregation::Mean => "avg",
         Aggregation::First => "first",
         Aggregation::Last => "last",
         Aggregation::Count => "count",
@@ -307,7 +307,7 @@ fn sum_numeric(points: &[DataPoint]) -> Result<Option<Value>> {
 }
 
 fn average_numeric(points: &[DataPoint]) -> Result<Option<Value>> {
-    let values = numeric_values_f64(points, Aggregation::Avg)?;
+    let values = numeric_values_f64(points, Aggregation::Mean)?;
     if values.is_empty() {
         return Ok(None);
     }
@@ -494,7 +494,7 @@ pub(crate) fn aggregate_series(
             ),
         )),
         Aggregation::Sum => sum_numeric(points)?.map(|value| DataPoint::new(last.timestamp, value)),
-        Aggregation::Avg => {
+        Aggregation::Mean => {
             average_numeric(points)?.map(|value| DataPoint::new(last.timestamp, value))
         }
         Aggregation::Min => min_point(points)?,
@@ -546,7 +546,7 @@ fn aggregate_bucket(
             ),
         )),
         Aggregation::Sum => sum_numeric(points)?.map(|value| DataPoint::new(bucket_start, value)),
-        Aggregation::Avg => {
+        Aggregation::Mean => {
             average_numeric(points)?.map(|value| DataPoint::new(bucket_start, value))
         }
         Aggregation::Min => {
@@ -791,7 +791,7 @@ mod tests {
 
         for aggregation in [
             Aggregation::Sum,
-            Aggregation::Avg,
+            Aggregation::Mean,
             Aggregation::Min,
             Aggregation::Max,
             Aggregation::Median,
@@ -812,7 +812,7 @@ mod tests {
 
         for aggregation in [
             Aggregation::Sum,
-            Aggregation::Avg,
+            Aggregation::Mean,
             Aggregation::Min,
             Aggregation::Max,
             Aggregation::Median,

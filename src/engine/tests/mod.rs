@@ -40,8 +40,8 @@ pub(super) use crate::engine::wal::{
 };
 pub(super) use crate::wal::{WalReplayMode, WalSyncMode};
 pub(super) use crate::{
-    DataPoint, Label, MetricSeries, Row, SeriesMatcher, SeriesPoints, SeriesSelection,
-    StorageBuilder, TimestampPrecision, TsinkError, Value,
+    Config, DataPoint, Label, MetricSeries, Row, SeriesMatcher, SeriesPoints, SeriesSelection,
+    TimestampPrecision, TsinkError, Value,
 };
 
 #[path = "fixtures/mod.rs"]
@@ -63,12 +63,15 @@ mod failure_modes;
 mod ingest_concurrency;
 mod ingest_core;
 mod ingest_failures;
+mod integration;
 mod persistence_background;
 mod persistence_recovery;
 mod persistence_segments;
+mod query_options;
 mod reliability;
 mod retention_policy;
 mod series_selection;
+mod typed_value_behaviors;
 
 pub(crate) fn assert_engine_memory_usage_reconciled(storage: &ChunkStorage) {
     if !storage.memory.accounting_enabled {
