@@ -17,12 +17,6 @@ pub(in crate::engine::storage_engine) struct ChunkContext<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::engine::storage_engine) struct CoordinationContext<'a> {
-    pub(in crate::engine::storage_engine) lifecycle: &'a AtomicU8,
-    pub(in crate::engine::storage_engine) background_fail_fast: bool,
-}
-
-#[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct WriteSeriesValidationContext<'a> {
     pub(in crate::engine::storage_engine) chunks: ChunkContext<'a>,
     pub(in crate::engine::storage_engine) registry: &'a RwLock<SeriesRegistry>,
@@ -78,15 +72,6 @@ impl ChunkStorage {
             visibility: &self.visibility.flush_visibility_lock,
             active_builders: &self.chunks.active_builders,
             sealed_chunks: &self.chunks.sealed_chunks,
-        }
-    }
-
-    pub(in crate::engine::storage_engine) fn coordination_context(
-        &self,
-    ) -> CoordinationContext<'_> {
-        CoordinationContext {
-            lifecycle: self.coordination.lifecycle.as_ref(),
-            background_fail_fast: self.background.fail_fast_enabled,
         }
     }
 

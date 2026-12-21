@@ -63,6 +63,13 @@ pub enum TsinkError {
     #[error("Storage is shutting down")]
     StorageShuttingDown,
 
+    /// A background thread unwound. Shutdown joined all workers and released the lock.
+    #[error("{worker} worker panicked: {details}")]
+    WorkerPanicked {
+        worker: &'static str,
+        details: String,
+    },
+
     #[error("Storage already closed")]
     StorageClosed,
 

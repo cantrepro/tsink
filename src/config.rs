@@ -74,16 +74,12 @@ impl Default for Config {
 impl Config {
     /// Create or open a persistent database using these settings.
     pub fn open(self, path: impl AsRef<Path>) -> Result<Database> {
-        Ok(Database {
-            inner: self.with_data_path(path).build()?,
-        })
+        Ok(Database::from_storage(self.with_data_path(path).build()?))
     }
 
     /// Create an independent in-memory store. Log settings do not apply.
     pub fn in_memory(self) -> Result<Database> {
-        Ok(Database {
-            inner: self.build()?,
-        })
+        Ok(Database::from_storage(self.build()?))
     }
 
     /// Set the write durability policy for a persistent database.

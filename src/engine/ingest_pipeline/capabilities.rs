@@ -153,7 +153,7 @@ impl<'a> WriteApplyWalContext<'a> {
         self.test_hooks.invoke_post_samples_append_hook();
         if self.crash_after_samples_persisted.load(Ordering::SeqCst) {
             if let Some(staged_wal) = staged_wal.take() {
-                std::mem::forget(staged_wal.wal_write);
+                staged_wal.wal_write.abandon();
             }
             panic!("simulated crash after WAL persistence before in-memory ingest");
         }
@@ -509,7 +509,7 @@ impl<'a> WriteCommitWalCompletionContext<'a> {
         #[cfg(test)]
         if self.crash_before_publish_persisted.load(Ordering::SeqCst) {
             if let Some(staged) = staged_wal.take() {
-                std::mem::forget(staged.wal_write);
+                staged.wal_write.abandon();
             }
             panic!("simulated crash after staging before WAL publish");
         }

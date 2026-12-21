@@ -161,6 +161,19 @@ impl ChunkStorage {
         self.coordination.data_path_process_lock.lock().take();
     }
 
+    /// Drain before pausing workers. A writer awaiting admission may rely on
+    /// background maintenance to free space and return its permit.
+    pub(in crate::engine::storage_engine) fn drain_writers_and_maintenance(
+        &self,
+    ) -> Result<(MutexGuard<'_, ()>, crate::concurrency::SemaphoreGuard<'_>)> {
+        let writers = self
+            .runtime
+            .write_limiter
+            .acquire_all(self.runtime.write_timeout)?;
+        let maintenance = self.background_maintenance_gate();
+        Ok((maintenance, writers))
+    }
+
     pub(in crate::engine::storage_engine) fn background_maintenance_gate(
         &self,
     ) -> MutexGuard<'_, ()> {

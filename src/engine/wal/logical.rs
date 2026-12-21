@@ -149,6 +149,15 @@ impl LogicalWalWrite<'_> {
         result.map(|()| self.pending.last)
     }
 
+    /// Simulate process death with unpublished bytes still on disk. Unlike
+    /// forgetting the transaction, this releases its in-process writer lock.
+    #[cfg(test)]
+    pub(in crate::engine) fn abandon(mut self) {
+        assert!(self.persisted && !self.closed);
+        self.closed = true;
+        self.writer.file.take();
+    }
+
     #[cfg(test)]
     pub(in crate::engine) fn publish_persisted(mut self) -> Result<WalHighWatermark> {
         self.publish()

@@ -868,3 +868,230 @@ fn flush_worker_shutdown_skips_self_join_panics() {
         .store(super::super::STORAGE_CLOSED, Ordering::SeqCst);
     std::thread::sleep(Duration::from_millis(25));
 }
+
+#[test]
+fn final_handle_stops_engine_even_when_a_worker_holds_a_reference() {
+    let dir = TempDir::new().unwrap();
+    let engine = Config::new().with_data_path(dir.path()).build().unwrap();
+    let db = crate::Database::from_storage(engine.clone());
+    let last = db.clone();
+    db.insert("test", 1, 2_i64).unwrap();
+    drop(db);
+    assert_eq!(
+        engine.coordination.lifecycle.load(Ordering::Acquire),
+        super::super::STORAGE_OPEN
+    );
+    drop(last);
+    assert_eq!(
+        engine.coordination.lifecycle.load(Ordering::Acquire),
+        super::super::STORAGE_CLOSED
+    );
+    assert!(engine.background.flush_thread.lock().is_none());
+    assert!(engine.background.persisted_refresh_thread.lock().is_none());
+    assert!(engine.background.compaction_thread.lock().is_none());
+    assert!(engine.persisted.wal.as_ref().unwrap().sync().is_err());
+    let other = crate::Database::open(dir.path()).unwrap();
+    assert_eq!(
+        other.query("test").collect().unwrap(),
+        [DataPoint::new(1, 2_i64)]
+    );
+    other.close().unwrap();
+}
+
+#[test]
+fn worker_panic_does_not_skip_later_joins_or_unlock_early() {
+    let dir = TempDir::new().unwrap();
+    let storage =
+        super::super::bootstrap::open(Config::new().with_data_path(dir.path()), false).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(
+            dir.path()
+                .join(super::super::process_lock::DATA_PATH_LOCK_FILE_NAME),
+        )
+        .unwrap();
+    let (release, wait) = mpsc::channel();
+    *storage.background.compaction_thread.lock() =
+        Some(std::thread::spawn(|| panic!("compaction fault")));
+    *storage.background.flush_thread.lock() = Some(std::thread::spawn(move || {
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    }));
+    let db = crate::Database::from_storage(storage.clone());
+    let closing = std::thread::spawn(move || db.close());
+    assert!(wait_for_condition(
+        Duration::from_secs(2),
+        Duration::from_millis(10),
+        || storage.background.flush_thread.lock().is_none()
+    ));
+    assert!(matches!(
+        lock.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    release.send(()).unwrap();
+    let error = closing.join().unwrap().unwrap_err();
+    assert!(matches!(
+        error,
+        TsinkError::WorkerPanicked {
+            worker: "compaction",
+            ..
+        }
+    ));
+    lock.try_lock().unwrap();
+}
+
+#[test]
+fn final_drop_contains_panics_during_best_effort_flush() {
+    let dir = TempDir::new().unwrap();
+    let storage =
+        super::super::bootstrap::open(Config::new().with_data_path(dir.path()), false).unwrap();
+    let db = crate::Database::from_storage(storage.clone());
+    db.insert("test", 1, 2_i64).unwrap();
+    storage.set_persist_post_publish_hook(|_| panic!("fault during shutdown"));
+    drop(db);
+    assert_eq!(
+        storage.coordination.lifecycle.load(Ordering::Acquire),
+        super::super::STORAGE_CLOSED
+    );
+    let other = crate::Database::open(dir.path()).unwrap();
+    assert_eq!(
+        other.query("test").collect().unwrap(),
+        [DataPoint::new(1, 2_i64)]
+    );
+    other.close().unwrap();
+}
+
+#[test]
+fn close_can_retry_dirty_refresh_after_repair() {
+    let dir = TempDir::new().unwrap();
+    let config = Config::new().with_data_path(dir.path());
+    let db = super::super::bootstrap::open(config, false).unwrap();
+    let root = write_runtime_refresh_segment(dir.path(), "external");
+    let manifest = root.join("manifest.bin");
+    flip_first_byte(&manifest);
+    db.persisted
+        .persisted_index_dirty
+        .store(true, Ordering::Release);
+    assert!(matches!(db.close(), Err(TsinkError::DataCorruption(_))));
+    assert!(db.coordination.data_path_process_lock.lock().is_some());
+    assert!(db.persisted.persisted_index_dirty.load(Ordering::Acquire));
+    flip_first_byte(&manifest);
+    db.close().unwrap();
+    let reopened = crate::Database::open(dir.path()).unwrap();
+    assert_eq!(reopened.read_metric("external", 0..10).unwrap().len(), 1);
+    reopened.close().unwrap();
+}
+
+#[test]
+fn background_panic_fences_writes_and_is_reported_on_close() {
+    let dir = TempDir::new().unwrap();
+    let storage =
+        super::super::bootstrap::open(Config::new().with_data_path(dir.path()), false).unwrap();
+    storage.set_persist_post_publish_hook(|_| panic!("injected flush failure"));
+    let db = crate::Database::from_storage(storage.clone());
+    db.insert("test", 1, 2_i64).unwrap();
+    storage
+        .start_background_flush_thread(Duration::from_millis(10))
+        .unwrap();
+    assert!(wait_for_condition(
+        Duration::from_secs(5),
+        Duration::from_millis(10),
+        || storage
+            .observability
+            .health
+            .fail_fast_triggered
+            .load(Ordering::Acquire)
+    ));
+    storage.clear_persist_post_publish_hook();
+    assert!(db
+        .stats()
+        .background_error
+        .unwrap()
+        .contains("injected flush failure"));
+    assert!(matches!(
+        db.insert("test", 2, 3_i64),
+        Err(TsinkError::StorageShuttingDown)
+    ));
+    assert!(matches!(
+        db.close(),
+        Err(TsinkError::WorkerPanicked {
+            worker: "flush",
+            ..
+        })
+    ));
+    let reopened = crate::Database::open(dir.path()).unwrap();
+    assert_eq!(
+        reopened.query("test").collect().unwrap(),
+        [DataPoint::new(1, 2_i64)]
+    );
+    reopened.close().unwrap();
+}
+
+#[test]
+fn exclusive_flush_leaves_maintenance_available_while_waiting_for_writers() {
+    let storage = Config::new()
+        .with_max_writers(2)
+        .with_write_timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let permits = &storage.runtime.write_limiter;
+    let writer = permits.acquire();
+    let db = storage.clone();
+    let flushing = std::thread::spawn(move || db.flush());
+    assert!(wait_for_condition(
+        Duration::from_secs(2),
+        Duration::from_millis(5),
+        || permits.try_acquire().is_none()
+    ));
+    assert!(storage
+        .coordination
+        .background_maintenance_lock
+        .try_lock()
+        .is_some());
+    drop(writer);
+    flushing.join().unwrap().unwrap();
+}
+
+#[test]
+fn pressure_relief_keeps_the_write_permit_through_disk_publication() {
+    use std::sync::atomic::AtomicBool;
+    let dir = TempDir::new().unwrap();
+    let db = super::super::bootstrap::open(
+        Config::new()
+            .with_max_writers(1)
+            .with_memory_limit(1_000_000)
+            .with_data_path(dir.path()),
+        false,
+    )
+    .unwrap();
+    let storage = Arc::downgrade(&db);
+    db.set_ingest_post_samples_hook(move || {
+        storage
+            .upgrade()
+            .unwrap()
+            .memory
+            .budget_bytes
+            .store(1, Ordering::Release);
+    });
+    let checked = Arc::new(AtomicBool::new(false));
+    let storage = Arc::downgrade(&db);
+    let entered = checked.clone();
+    db.set_persist_post_publish_hook(move |_| {
+        assert_eq!(
+            storage
+                .upgrade()
+                .unwrap()
+                .runtime
+                .write_limiter
+                .available_permits(),
+            0
+        );
+        entered.store(true, Ordering::Release);
+    });
+    db.insert_rows(&[Row::new("pressure", DataPoint::new(1, 1.0))])
+        .unwrap();
+    assert!(checked.load(Ordering::Acquire));
+    db.clear_ingest_post_samples_hook();
+    db.clear_persist_post_publish_hook();
+    db.close().unwrap();
+}

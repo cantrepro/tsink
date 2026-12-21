@@ -117,8 +117,9 @@ type SealedChunkShard = RwLock<HashMap<SeriesId, SealedChunkSeriesMap>>;
 // state bucket. Keep the lock boundaries below aligned with those owners.
 //
 // Coordination notes:
-// - Use `background_maintenance_gate()` and `compaction_gate()` for the outer
-//   lifecycle locks. Do not wait on them after taking `flush_visibility_lock`.
+// - A foreground drain acquires all writer permits, then pauses background
+//   flush/refresh, then takes the compaction gate as needed. Never wait for
+//   any of these while holding `flush_visibility_lock`.
 // - Use `visibility_write_fence()` for persisted-view swaps. Stage
 //   file work before acquiring that fence and keep the critical section short.
 // - `write_txn_shards` are ingest-only identity fences; they must not be held
@@ -282,18 +283,8 @@ impl ChunkStorage {
 
 impl Drop for ChunkStorage {
     fn drop(&mut self) {
-        if self.coordination.lifecycle.load(Ordering::SeqCst) != STORAGE_OPEN {
-            return;
-        }
-
-        // Best-effort shutdown to avoid losing in-memory active chunks on last Arc drop.
-        let _ = self.close();
-        self.coordination
-            .lifecycle
-            .store(STORAGE_CLOSED, Ordering::SeqCst);
-        self.notify_background_threads();
-        let _ = self.join_background_threads();
-        self.release_data_path_process_lock();
+        // Also covers internal engines used without a Database handle.
+        self.shutdown_on_drop();
     }
 }
 

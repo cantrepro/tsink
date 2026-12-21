@@ -857,7 +857,7 @@ fn startup_replays_only_logically_published_wal_writes() {
         staged_highwater > published_highwater,
         "the staged write should occupy a later WAL position than the published write",
     );
-    std::mem::forget(staged);
+    staged.abandon();
     drop(wal);
 
     // Invariant: restart recovery only replays writes that crossed the logical WAL

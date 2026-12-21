@@ -28,10 +28,29 @@ use crate::{
 /// ```
 #[derive(Clone)]
 pub struct Database {
-    pub(crate) inner: Arc<ChunkStorage>,
+    handle: Arc<Handle>,
+}
+
+// Workers borrow the engine by upgrading a Weak<ChunkStorage>. Only user
+// handles own this outer Arc so the last caller can synchronously shut down
+// and join workers even while a background pass has the engine pinned.
+struct Handle {
+    storage: Arc<ChunkStorage>,
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.storage.shutdown_on_drop();
+    }
 }
 
 impl Database {
+    pub(crate) fn from_storage(storage: Arc<ChunkStorage>) -> Self {
+        Self {
+            handle: Arc::new(Handle { storage }),
+        }
+    }
+
     /// Open or create an exclusive local database with synchronized writes.
     ///
     /// Use [`Config::open`] to change timestamp precision, retention or durability.
@@ -80,7 +99,7 @@ impl Database {
     /// # Ok(()) }
     /// ```
     pub fn insert_batch(&self, rows: &[Row]) -> Result<()> {
-        self.inner.insert_rows(rows)
+        self.handle.storage.insert_rows(rows)
     }
 
     /// Start an exact-series query. With no labels, only unlabeled points match.
@@ -95,9 +114,9 @@ impl Database {
     /// List the identities of live series, optionally restricted by metric, labels or time.
     pub fn series(&self, selection: &SeriesSelection) -> Result<Vec<MetricSeries>> {
         if selection == &SeriesSelection::default() {
-            self.inner.list_metrics()
+            self.handle.storage.list_metrics()
         } else {
-            self.inner.select_series(selection)
+            self.handle.storage.select_series(selection)
         }
     }
 
@@ -109,12 +128,15 @@ impl Database {
         series: &[MetricSeries],
         range: Range<i64>,
     ) -> Result<Vec<SeriesPoints>> {
-        self.inner.select_many(series, range.start, range.end)
+        self.handle
+            .storage
+            .select_many(series, range.start, range.end)
     }
 
     /// Read every series for one metric, sorted by label set, omitting empty results.
     pub fn read_metric(&self, metric: &str, range: Range<i64>) -> Result<Vec<SeriesPoints>> {
-        self.inner
+        self.handle
+            .storage
             .select_all(metric, range.start, range.end)
             .map(|series| {
                 series
@@ -140,7 +162,7 @@ impl Database {
         offset: u64,
         limit: usize,
     ) -> Result<crate::QueryRowsPage> {
-        self.inner.scan_series_rows(
+        self.handle.storage.scan_series_rows(
             series,
             range.start,
             range.end,
@@ -155,24 +177,24 @@ impl Database {
     /// selection covers every series. Deletions also hide later writes into a
     /// deleted range of the same series.
     pub fn delete(&self, selection: &SeriesSelection) -> Result<DeleteSeriesResult> {
-        self.inner.delete_series(selection)
+        self.handle.storage.delete_series(selection)
     }
 
     /// Finish pending writes and publish their immutable segments.
     /// An in-memory database has no files to flush.
     pub fn flush(&self) -> Result<()> {
-        self.inner.flush()
+        self.handle.storage.flush()
     }
 
     /// Synchronize the log and its commit marker. Without a log, flush the
     /// segments. An in-memory database has no persistent state.
     pub fn sync(&self) -> Result<()> {
-        self.inner.sync()
+        self.handle.storage.sync()
     }
 
     /// Capture a self-contained persistent database in a new directory.
     pub fn snapshot(&self, destination: impl AsRef<Path>) -> Result<()> {
-        self.inner.snapshot(destination.as_ref())
+        self.handle.storage.snapshot(destination.as_ref())
     }
 
     /// Copy a local snapshot into a new database directory.
@@ -196,13 +218,15 @@ impl Database {
     /// Get approximate counts and memory usage. A full memory estimate can walk
     /// the registry and chunk indexes. Fields may reflect slightly different instants.
     pub fn stats(&self) -> Stats {
-        self.inner.stats()
+        self.handle.storage.stats()
     }
 
     /// Stop admitting work, persist buffered points, stop background workers and
-    /// release the directory lock. Reports I/O errors to the caller.
+    /// release the directory lock. A failed flush or checkpoint leaves the
+    /// directory locked so you can fix the problem and retry. A worker panic
+    /// reported during the final join leaves the database closed.
     pub fn close(&self) -> Result<()> {
-        self.inner.close()
+        self.handle.storage.close()
     }
 }
 
@@ -270,7 +294,7 @@ impl Query<'_> {
     /// # Ok(()) }
     /// ```
     pub fn iter(self) -> Result<impl Iterator<Item = Result<DataPoint>> + Send + use<>> {
-        self.db.inner.query_iter(self.metric, self.options)
+        self.db.handle.storage.query_iter(self.metric, self.options)
     }
 
     /// Read matching points. No matches produce an empty vector.
@@ -279,21 +303,24 @@ impl Query<'_> {
             && self.options.limit.is_none()
             && self.options.aggregation.is_none()
         {
-            self.db.inner.select(
+            self.db.handle.storage.select(
                 self.metric,
                 &self.options.labels,
                 self.options.start,
                 self.options.end,
             )
         } else {
-            self.db.inner.select_with_options(self.metric, self.options)
+            self.db
+                .handle
+                .storage
+                .select_with_options(self.metric, self.options)
         }
     }
 
     /// Replace the contents of a reusable output buffer.
     pub fn collect_into(self, out: &mut Vec<DataPoint>) -> Result<()> {
         if self.options.offset == 0 && self.options.limit.is_none() {
-            self.db.inner.select_into(
+            self.db.handle.storage.select_into(
                 self.metric,
                 &self.options.labels,
                 self.options.start,

@@ -111,12 +111,7 @@ pub(super) fn open(config: Config, start_workers: bool) -> Result<Arc<ChunkStora
     })();
     if let Err(err) = opened {
         // Drop must never checkpoint a partially hydrated view over the original.
-        storage
-            .coordination
-            .lifecycle
-            .store(STORAGE_CLOSED, Ordering::SeqCst);
-        storage.notify_background_threads();
-        storage.join_background_threads()?;
+        storage.stop_workers_and_release()?;
         return Err(err);
     }
     Ok(storage)

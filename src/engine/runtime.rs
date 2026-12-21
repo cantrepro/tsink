@@ -49,11 +49,10 @@ impl<'a> BackgroundWorkerControl<'a> {
     }
 
     fn for_storage(storage: &'a ChunkStorage) -> Self {
-        let coordination = storage.coordination_context();
         Self::new(
-            coordination.lifecycle,
+            &storage.coordination.lifecycle,
             storage.observability.as_ref(),
-            coordination.background_fail_fast,
+            storage.background.fail_fast_enabled,
         )
     }
 
@@ -204,9 +203,9 @@ impl ChunkStorage {
                     return Ok(None);
                 }
 
-                let handle = std::thread::Builder::new()
-                    .name("tsink-compaction".to_string())
-                    .spawn(move || loop {
+                let handle = BackgroundThreadKind::Compaction.spawn(
+                    Arc::clone(&observability),
+                    move || loop {
                         std::thread::park_timeout(compaction_interval);
 
                         let Some(lifecycle) = lifecycle.upgrade() else {
@@ -250,7 +249,8 @@ impl ChunkStorage {
                             BackgroundWorkerFlow::Continue | BackgroundWorkerFlow::Pause(_) => {}
                             BackgroundWorkerFlow::Exit => break,
                         }
-                    })?;
+                    },
+                )?;
 
                 Ok(Some(handle))
             })
@@ -258,51 +258,37 @@ impl ChunkStorage {
 
     fn spawn_background_flush_thread(
         storage: std::sync::Weak<Self>,
+        observability: Arc<StorageObservabilityCounters>,
         flush_interval: Duration,
     ) -> Result<Option<std::thread::JoinHandle<()>>> {
-        let handle = std::thread::Builder::new()
-            .name("tsink-flush".to_string())
-            .spawn(move || {
-                let mut schedule = FlushWorkerSchedule::new(flush_interval);
-                loop {
-                    schedule.park_until_due();
+        let handle = BackgroundThreadKind::Flush.spawn(observability, move || {
+            let mut schedule = FlushWorkerSchedule::new(flush_interval);
+            loop {
+                schedule.park_until_due();
 
-                    let Some(storage) = storage.upgrade() else {
-                        break;
-                    };
+                let Some(storage) = storage.upgrade() else {
+                    break;
+                };
 
-                    let explicit_wakeup = storage.background.take_flush_wakeup_request();
-                    let Some(policy) = schedule.next_policy(Instant::now(), explicit_wakeup) else {
-                        continue;
-                    };
+                let explicit_wakeup = storage.background.take_flush_wakeup_request();
+                let Some(policy) = schedule.next_policy(Instant::now(), explicit_wakeup) else {
+                    continue;
+                };
 
-                    let control = BackgroundWorkerControl::for_storage(storage.as_ref());
-                    let flush_result = match policy {
-                        FlushPipelinePolicy::BackgroundBounded => Self::run_background_worker_pass(
-                            &control,
-                            "flush",
-                            flush_interval,
-                            || storage.background_maintenance_gate(),
-                            || storage.background_flush_pipeline_once(),
-                        ),
-                        FlushPipelinePolicy::BackgroundEligibleOnly => {
-                            Self::run_background_worker_pass(
-                                &control,
-                                "flush",
-                                flush_interval,
-                                || storage.background_maintenance_gate(),
-                                || storage.background_flush_eligible_pipeline_once(),
-                            )
-                        }
-                        FlushPipelinePolicy::Foreground => unreachable!(),
-                    };
-
-                    match flush_result {
-                        BackgroundWorkerFlow::Continue | BackgroundWorkerFlow::Pause(_) => {}
-                        BackgroundWorkerFlow::Exit => break,
-                    }
+                let control = BackgroundWorkerControl::for_storage(storage.as_ref());
+                let flush_result = Self::run_background_worker_pass(
+                    &control,
+                    "flush",
+                    flush_interval,
+                    || storage.background_maintenance_gate(),
+                    || storage.flush_pipeline_once_with_policy(policy),
+                );
+                match flush_result {
+                    BackgroundWorkerFlow::Continue | BackgroundWorkerFlow::Pause(_) => {}
+                    BackgroundWorkerFlow::Exit => break,
                 }
-            })?;
+            }
+        })?;
 
         Ok(Some(handle))
     }
@@ -317,66 +303,69 @@ impl ChunkStorage {
 
         self.background
             .install_thread(BackgroundThreadKind::Flush, || {
-                Self::spawn_background_flush_thread(Arc::downgrade(self), flush_interval)
+                Self::spawn_background_flush_thread(
+                    Arc::downgrade(self),
+                    Arc::clone(&self.observability),
+                    flush_interval,
+                )
             })
     }
 
     fn spawn_background_persisted_refresh_thread(
         storage: std::sync::Weak<Self>,
+        observability: Arc<StorageObservabilityCounters>,
     ) -> Result<Option<std::thread::JoinHandle<()>>> {
-        let handle = std::thread::Builder::new()
-            .name("tsink-persisted-refresh".to_string())
-            .spawn(move || loop {
-                let Some(storage) = storage.upgrade() else {
-                    break;
+        let handle = BackgroundThreadKind::PersistedRefresh.spawn(observability, move || loop {
+            let Some(storage) = storage.upgrade() else {
+                break;
+            };
+
+            let interval = DEFAULT_FLUSH_INTERVAL;
+            let park_duration = 'pass: {
+                let control = BackgroundWorkerControl::for_storage(storage.as_ref());
+                let maintenance_pass =
+                    Self::begin_background_worker_pass(&control, interval, || {
+                        storage.background_maintenance_gate()
+                    });
+                let maintenance_guard = match maintenance_pass {
+                    BackgroundWorkerPass::Ready(guard) => guard,
+                    BackgroundWorkerPass::Pause(duration) => break 'pass Some(duration),
+                    BackgroundWorkerPass::Exit => break 'pass None,
                 };
 
-                let interval = DEFAULT_FLUSH_INTERVAL;
-                let park_duration = 'pass: {
-                    let control = BackgroundWorkerControl::for_storage(storage.as_ref());
-                    let maintenance_pass =
-                        Self::begin_background_worker_pass(&control, interval, || {
-                            storage.background_maintenance_gate()
-                        });
-                    let maintenance_guard = match maintenance_pass {
-                        BackgroundWorkerPass::Ready(guard) => guard,
-                        BackgroundWorkerPass::Pause(duration) => break 'pass Some(duration),
-                        BackgroundWorkerPass::Exit => break 'pass None,
-                    };
-
-                    match control.handle_result(
-                        "flush_maintenance",
-                        storage.run_post_flush_maintenance_if_pending(),
-                    ) {
-                        BackgroundWorkerFlow::Continue => {}
-                        BackgroundWorkerFlow::Pause(duration) => {
-                            drop(maintenance_guard);
-                            break 'pass Some(duration);
-                        }
-                        BackgroundWorkerFlow::Exit => {
-                            drop(maintenance_guard);
-                            break 'pass None;
-                        }
+                match control.handle_result(
+                    "flush_maintenance",
+                    storage.run_post_flush_maintenance_if_pending(),
+                ) {
+                    BackgroundWorkerFlow::Continue => {}
+                    BackgroundWorkerFlow::Pause(duration) => {
+                        drop(maintenance_guard);
+                        break 'pass Some(duration);
                     }
+                    BackgroundWorkerFlow::Exit => {
+                        drop(maintenance_guard);
+                        break 'pass None;
+                    }
+                }
 
-                    let park_duration = match control.handle_result(
-                        "persisted_refresh",
-                        storage.sync_persisted_segments_from_disk_if_dirty(),
-                    ) {
-                        BackgroundWorkerFlow::Continue => Some(interval),
-                        BackgroundWorkerFlow::Pause(duration) => Some(duration),
-                        BackgroundWorkerFlow::Exit => None,
-                    };
-                    drop(maintenance_guard);
-                    park_duration
+                let park_duration = match control.handle_result(
+                    "persisted_refresh",
+                    storage.sync_persisted_segments_from_disk_if_dirty(),
+                ) {
+                    BackgroundWorkerFlow::Continue => Some(interval),
+                    BackgroundWorkerFlow::Pause(duration) => Some(duration),
+                    BackgroundWorkerFlow::Exit => None,
                 };
+                drop(maintenance_guard);
+                park_duration
+            };
 
-                drop(storage);
-                let Some(park_duration) = park_duration else {
-                    break;
-                };
-                std::thread::park_timeout(park_duration);
-            })?;
+            drop(storage);
+            let Some(park_duration) = park_duration else {
+                break;
+            };
+            std::thread::park_timeout(park_duration);
+        })?;
 
         Ok(Some(handle))
     }
@@ -388,7 +377,10 @@ impl ChunkStorage {
 
         self.background
             .install_thread(BackgroundThreadKind::PersistedRefresh, || {
-                Self::spawn_background_persisted_refresh_thread(Arc::downgrade(self))
+                Self::spawn_background_persisted_refresh_thread(
+                    Arc::downgrade(self),
+                    Arc::clone(&self.observability),
+                )
             })
     }
 
@@ -411,83 +403,42 @@ impl ChunkStorage {
         self.flush_pipeline_once_with_policy(FlushPipelinePolicy::Foreground)
     }
 
+    #[cfg(test)]
     pub(super) fn background_flush_pipeline_once(&self) -> Result<()> {
         self.flush_pipeline_once_with_policy(FlushPipelinePolicy::BackgroundBounded)
     }
 
-    fn background_flush_eligible_pipeline_once(&self) -> Result<()> {
-        self.flush_pipeline_once_with_policy(FlushPipelinePolicy::BackgroundEligibleOnly)
+    fn flush_pipeline_once_with_policy(&self, policy: FlushPipelinePolicy) -> Result<()> {
+        let metrics = &self.observability.flush;
+        metrics.pipeline_runs_total.fetch_add(1, Ordering::Relaxed);
+        let started = Instant::now();
+        let result = self.run_flush(policy);
+        let outcome = if result.is_ok() {
+            &metrics.pipeline_success_total
+        } else {
+            &metrics.pipeline_errors_total
+        };
+        outcome.fetch_add(1, Ordering::Relaxed);
+        metrics
+            .pipeline_duration_nanos_total
+            .fetch_add(elapsed_nanos_u64(started), Ordering::Relaxed);
+        result
     }
 
-    fn flush_pipeline_once_with_policy(&self, policy: FlushPipelinePolicy) -> Result<()> {
-        self.observability
-            .flush
-            .pipeline_runs_total
-            .fetch_add(1, Ordering::Relaxed);
-        let started = Instant::now();
-
+    fn run_flush(&self, policy: FlushPipelinePolicy) -> Result<()> {
         if self.persisted.numeric_lane_path.is_none() && self.persisted.blob_lane_path.is_none() {
-            self.observability
-                .flush
-                .pipeline_success_total
-                .fetch_add(1, Ordering::Relaxed);
-            self.observability
-                .flush
-                .pipeline_duration_nanos_total
-                .fetch_add(elapsed_nanos_u64(started), Ordering::Relaxed);
             return Ok(());
         }
-
-        let flush_result = match policy {
+        match policy {
             FlushPipelinePolicy::Foreground => self.flush_all_active(),
             FlushPipelinePolicy::BackgroundEligibleOnly => self.flush_background_eligible_active(),
             FlushPipelinePolicy::BackgroundBounded => self.flush_background_bounded_active(),
-        };
-        if let Err(err) = flush_result {
-            self.observability
-                .flush
-                .pipeline_errors_total
-                .fetch_add(1, Ordering::Relaxed);
-            self.observability
-                .flush
-                .pipeline_duration_nanos_total
-                .fetch_add(elapsed_nanos_u64(started), Ordering::Relaxed);
-            return Err(err);
-        }
-
-        if let Err(err) = self.persist_segment_with_outcome() {
-            self.observability
-                .flush
-                .pipeline_errors_total
-                .fetch_add(1, Ordering::Relaxed);
-            self.observability
-                .flush
-                .pipeline_duration_nanos_total
-                .fetch_add(elapsed_nanos_u64(started), Ordering::Relaxed);
-            return Err(err);
-        }
-        if let Err(err) = self.schedule_post_flush_maintenance() {
-            self.observability
-                .flush
-                .pipeline_errors_total
-                .fetch_add(1, Ordering::Relaxed);
-            self.observability
-                .flush
-                .pipeline_duration_nanos_total
-                .fetch_add(elapsed_nanos_u64(started), Ordering::Relaxed);
-            return Err(err);
-        }
-        if self.persisted.persisted_index_dirty.load(Ordering::SeqCst) {
+        }?;
+        self.persist_segment_with_outcome()?;
+        self.schedule_post_flush_maintenance()?;
+        if self.persisted.persisted_index_dirty.load(Ordering::Acquire) {
             self.notify_persisted_refresh_thread();
         }
-        self.observability
-            .flush
-            .pipeline_success_total
-            .fetch_add(1, Ordering::Relaxed);
-        self.observability
-            .flush
-            .pipeline_duration_nanos_total
-            .fetch_add(elapsed_nanos_u64(started), Ordering::Relaxed);
         Ok(())
     }
 }

@@ -495,13 +495,7 @@ fn wal_admission_backpressure_rejects_without_flushing_current_head() {
         .unwrap()
         .series_id;
     let before = storage.observability_snapshot();
-    let wal_size_limit = storage
-        .persisted
-        .wal
-        .as_ref()
-        .unwrap()
-        .total_size_bytes()
-        .unwrap();
+    let wal_size_limit = storage.persisted.wal.as_ref().unwrap().total_size_bytes();
     storage.runtime.wal_size_limit_bytes = wal_size_limit;
 
     let err = storage
@@ -574,8 +568,8 @@ fn wal_size_limit_rejects_writes_against_many_segment_wals() {
         .unwrap();
     }
 
-    let wal_size_limit = wal.total_size_bytes().unwrap();
-    let wal_segment_count = wal.segment_count().unwrap();
+    let wal_size_limit = wal.total_size_bytes();
+    let wal_segment_count = wal.segment_count();
     assert!(wal_segment_count >= 32);
 
     let storage = ChunkStorage::new_with_data_path_and_options(

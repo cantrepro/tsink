@@ -1,81 +1,30 @@
 use super::*;
-use parking_lot::{Mutex, MutexGuard};
-use std::sync::atomic::AtomicBool;
 
-#[derive(Clone, Copy)]
-struct LifecycleShutdownContext<'a> {
-    background_maintenance_lock: &'a Mutex<()>,
-    compaction_lock: &'a Mutex<()>,
-    write_limiter: &'a crate::concurrency::Semaphore,
-    write_timeout: std::time::Duration,
-    numeric_compactor: Option<&'a Compactor>,
-    blob_compactor: Option<&'a Compactor>,
-    pending_persisted_segment_diff: &'a Mutex<PendingPersistedSegmentDiff>,
-    persisted_index_dirty: &'a AtomicBool,
-    observability: &'a StorageObservabilityCounters,
-}
-
-impl<'a> LifecycleShutdownContext<'a> {
-    fn background_maintenance_gate(self) -> MutexGuard<'a, ()> {
-        self.background_maintenance_lock.lock()
-    }
-
-    fn compaction_gate(self) -> MutexGuard<'a, ()> {
-        self.compaction_lock.lock()
-    }
-
-    fn acquire_close_write_permits(self) -> Result<crate::concurrency::SemaphoreGuard<'a>> {
-        self.write_limiter.acquire_all(self.write_timeout)
-    }
-
-    fn compact_until_settled(self, max_passes: usize) -> Result<usize> {
-        let _compaction_guard = self.compaction_gate();
-        let mut passes = 0usize;
-        for _ in 0..max_passes.max(1) {
-            let changes = ChunkStorage::compact_compactors_with_changes(
-                self.numeric_compactor,
-                self.blob_compactor,
-                Some(self.observability),
+impl ChunkStorage {
+    fn compact_until_settled(&self) -> Result<()> {
+        let _compaction = self.compaction_gate();
+        for _ in 0..CLOSE_COMPACTION_MAX_PASSES {
+            let changes = Self::compact_compactors_with_changes(
+                self.persisted.numeric_compactor.as_ref(),
+                self.persisted.blob_compactor.as_ref(),
+                Some(&self.observability),
             )
             .inspect_err(|_| {
-                *self.pending_persisted_segment_diff.lock() =
+                *self.persisted.pending_persisted_segment_diff.lock() =
                     PendingPersistedSegmentDiff::default();
-                self.persisted_index_dirty.store(true, Ordering::SeqCst);
+                self.persisted
+                    .persisted_index_dirty
+                    .store(true, Ordering::Release);
             })?;
             if changes.is_empty() {
                 break;
             }
-            self.pending_persisted_segment_diff
+            self.persisted
+                .pending_persisted_segment_diff
                 .lock()
-                .record_compaction(self.persisted_index_dirty, changes);
-            passes = passes.saturating_add(1);
+                .record_compaction(&self.persisted.persisted_index_dirty, changes);
         }
-        Ok(passes)
-    }
-
-    fn persisted_index_dirty(self) -> bool {
-        self.persisted_index_dirty.load(Ordering::SeqCst)
-    }
-
-    fn record_deferred_dirty_refresh(self, err: &TsinkError) {
-        self.observability
-            .record_maintenance_error("close dirty persisted refresh", err);
-    }
-}
-
-impl ChunkStorage {
-    fn lifecycle_shutdown_context(&self) -> LifecycleShutdownContext<'_> {
-        LifecycleShutdownContext {
-            background_maintenance_lock: &self.coordination.background_maintenance_lock,
-            compaction_lock: self.coordination.compaction_lock.as_ref(),
-            write_limiter: &self.runtime.write_limiter,
-            write_timeout: self.runtime.write_timeout,
-            numeric_compactor: self.persisted.numeric_compactor.as_ref(),
-            blob_compactor: self.persisted.blob_compactor.as_ref(),
-            pending_persisted_segment_diff: &self.persisted.pending_persisted_segment_diff,
-            persisted_index_dirty: self.persisted.persisted_index_dirty.as_ref(),
-            observability: self.observability.as_ref(),
-        }
+        Ok(())
     }
 
     pub(in super::super) fn compact_compactors_with_changes(
@@ -119,44 +68,18 @@ impl ChunkStorage {
         }
     }
 
-    fn close_should_defer_dirty_refresh_error(err: &TsinkError) -> bool {
-        crate::engine::segment::segment_validation_error_message(err).is_some()
-            || matches!(err, TsinkError::Other(message) if message.contains("during runtime refresh"))
-    }
-
     fn execute_close_pipeline(&self) -> Result<()> {
-        let shutdown = self.lifecycle_shutdown_context();
-        let _background_maintenance_guard = shutdown.background_maintenance_gate();
-        let mut deferred_dirty_refresh = false;
-        let _write_permits = shutdown.acquire_close_write_permits()?;
+        let _drain = self.drain_writers_and_maintenance()?;
         self.flush_all_active()?;
         self.persist_segment()?;
         self.sweep_expired_persisted_segments()?;
         if self.memory_budget_value() != usize::MAX {
             self.refresh_memory_usage();
         }
-        shutdown.compact_until_settled(CLOSE_COMPACTION_MAX_PASSES)?;
-        if shutdown.persisted_index_dirty() || self.has_known_persisted_segment_changes() {
-            if let Err(err) = self.sync_persisted_segments_from_disk_if_dirty() {
-                if Self::close_should_defer_dirty_refresh_error(&err) {
-                    shutdown.record_deferred_dirty_refresh(&err);
-                    tracing::warn!(
-                        error = %err,
-                        "Close deferred dirty persisted refresh and kept the last visible catalog"
-                    );
-                    deferred_dirty_refresh = true;
-                } else {
-                    return Err(err);
-                }
-            }
-        }
+        self.compact_until_settled()?;
+        self.sync_persisted_segments_from_disk_if_dirty()?;
         self.sync_tombstones()?;
-        if deferred_dirty_refresh {
-            self.checkpoint_series_registry_index_allow_invalid_catalog()?;
-        } else {
-            self.checkpoint_series_registry_index()?;
-        }
-        Ok(())
+        self.checkpoint_series_registry_index()
     }
 
     pub(in super::super) fn close_impl(&self) -> Result<()> {

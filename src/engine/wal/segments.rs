@@ -400,8 +400,14 @@ impl FramedWal {
         self.progress.lock().active.path.clone()
     }
 
-    pub fn total_size_bytes(&self) -> Result<u64> {
-        Ok(self.progress.lock().published.bytes)
+    // The shutdown barrier excludes active appends and syncs. Drop the
+    // descriptor before unlocking the directory even if a closed clone lives on.
+    pub(in crate::engine) fn close_writer(&self) {
+        self.writer.lock().file.take();
+    }
+
+    pub fn total_size_bytes(&self) -> u64 {
+        self.progress.lock().published.bytes
     }
 
     #[cfg(test)]
@@ -415,12 +421,12 @@ impl FramedWal {
     }
 
     #[cfg(test)]
-    pub fn segment_count(&self) -> Result<u64> {
+    pub fn segment_count(&self) -> u64 {
         let p = self.progress.lock();
-        Ok(p.active
+        p.active
             .id
             .saturating_sub(p.published.first_segment)
-            .saturating_add(1))
+            .saturating_add(1)
     }
 
     // Install an empty boundary before reclaiming any old bytes. The writer

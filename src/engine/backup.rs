@@ -116,11 +116,7 @@ impl ChunkStorage {
             })?;
         let stage = Stage::create(source, destination, "snapshot")?;
         {
-            let _background = self.background_maintenance_gate();
-            let _permits = self
-                .runtime
-                .write_limiter
-                .acquire_all(self.runtime.write_timeout)?;
+            let _drain = self.drain_writers_and_maintenance()?;
             self.ensure_open()?;
             self.sync_tombstones()?;
             let wal = self.persisted.wal.as_ref();

@@ -790,7 +790,7 @@ fn background_flush_persists_current_partial_head_and_resets_wal() {
         "background flush should persist both the previously sealed chunk and the current partial head",
     );
     assert_eq!(
-        wal.total_size_bytes().unwrap(),
+        wal.total_size_bytes(),
         0,
         "background flush should reset the WAL once it durably publishes the current head",
     );
@@ -817,7 +817,7 @@ fn background_flush_persists_current_partial_head_and_resets_wal() {
         "explicit flush should be a no-op once background flush has already published the current head",
     );
     assert_eq!(
-        wal.total_size_bytes().unwrap(),
+        wal.total_size_bytes(),
         0,
         "WAL should stay reset once the current head has already been durably published",
     );
@@ -940,7 +940,7 @@ fn background_flush_persists_sealed_and_live_series_together() {
         "background flush should write a persisted segment without waiting for close",
     );
     assert_eq!(
-        storage.persisted.wal.as_ref().unwrap().total_size_bytes().unwrap(),
+        storage.persisted.wal.as_ref().unwrap().total_size_bytes(),
         0,
         "background flush should reset the WAL once both the sealed series and the live head are durably published",
     );
@@ -2134,14 +2134,7 @@ fn flush_stage_keeps_staged_segments_and_wal_behind_visibility_publish_boundary(
         "staged flush roots must stay hidden until the visibility swap publishes them",
     );
     assert!(
-        storage
-            .persisted
-            .wal
-            .as_ref()
-            .unwrap()
-            .total_size_bytes()
-            .unwrap()
-            > 0,
+        storage.persisted.wal.as_ref().unwrap().total_size_bytes() > 0,
         "WAL reset must wait until the flush visibility publication commits",
     );
     assert!(
@@ -2163,13 +2156,7 @@ fn flush_stage_keeps_staged_segments_and_wal_behind_visibility_publish_boundary(
         .segments_by_root
         .contains_key(&staged_root));
     assert_eq!(
-        storage
-            .persisted
-            .wal
-            .as_ref()
-            .unwrap()
-            .total_size_bytes()
-            .unwrap(),
+        storage.persisted.wal.as_ref().unwrap().total_size_bytes(),
         0,
         "WAL reset should only happen after the new persisted view is published",
     );
@@ -2351,7 +2338,7 @@ fn snapshot_fences_background_flush_before_copying_wal_state() {
     let snapshot_wal =
         FramedWal::open(snapshot_path.join(WAL_DIR_NAME), WalSyncMode::PerAppend).unwrap();
     assert!(
-        snapshot_wal.total_size_bytes().unwrap() > 0,
+        snapshot_wal.total_size_bytes() > 0,
         "snapshot should keep WAL-backed writes when a background flush races the staging copy",
     );
     drop(snapshot_wal);
@@ -2437,7 +2424,7 @@ fn flush_pipeline_skips_wal_reset_when_a_new_write_commits_after_publish() {
 
     let wal = storage.persisted.wal.as_ref().unwrap();
     assert!(
-        wal.total_size_bytes().unwrap() > 0,
+        wal.total_size_bytes() > 0,
         "WAL reset should be skipped once a newer write lands after publish",
     );
     assert_eq!(

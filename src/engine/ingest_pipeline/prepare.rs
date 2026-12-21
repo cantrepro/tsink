@@ -223,7 +223,7 @@ impl<'a> WritePrepareWalContext<'a> {
             return Ok(Some((limit, estimated_growth_bytes)));
         }
 
-        let current = wal.total_size_bytes()?;
+        let current = wal.total_size_bytes();
         let required = current.saturating_add(estimated_growth_bytes);
         Ok((required > limit).then_some((limit, required)))
     }

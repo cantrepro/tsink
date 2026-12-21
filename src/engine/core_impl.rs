@@ -49,11 +49,7 @@ impl ChunkStorage {
 
     pub fn flush(&self) -> Result<()> {
         self.ensure_open()?;
-        let _maintenance = self.background_maintenance_gate();
-        let _permits = self
-            .runtime
-            .write_limiter
-            .acquire_all(self.runtime.write_timeout)?;
+        let _drain = self.drain_writers_and_maintenance()?;
         self.ensure_open()?;
         self.sync_tombstones()?;
         self.flush_pipeline_once()
@@ -88,7 +84,7 @@ impl ChunkStorage {
                 .persisted
                 .wal
                 .as_ref()
-                .map_or(0, |wal| wal.total_size_bytes().unwrap_or_default()),
+                .map_or(0, |wal| wal.total_size_bytes()),
             compactions: self
                 .observability
                 .compaction

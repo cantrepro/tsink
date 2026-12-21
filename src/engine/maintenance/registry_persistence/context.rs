@@ -1,5 +1,4 @@
 use super::super::super::*;
-use crate::engine::segment::segment_validation_error_message;
 
 #[derive(Clone, Copy)]
 pub(super) struct RegistryPersistenceContext<'a> {
@@ -133,7 +132,6 @@ impl<'a> RegistryPersistenceContext<'a> {
         checkpoint_path: &Path,
         delta_path: &Path,
         delta_dir_path: &Path,
-        allow_invalid_catalog: bool,
         persist_catalog_index: PersistCatalog,
     ) -> Result<()>
     where
@@ -144,17 +142,7 @@ impl<'a> RegistryPersistenceContext<'a> {
         crate::engine::fs_utils::remove_path_if_exists_and_sync_parent(delta_dir_path)?;
         self.clear_pending_series_ids();
         self.set_delta_series_count(0);
-        if let Err(err) = persist_catalog_index(checkpoint_path) {
-            if allow_invalid_catalog && segment_validation_error_message(&err).is_some() {
-                tracing::warn!(
-                    error = %err,
-                    "Skipped persisted registry catalog checkpoint because a visible segment failed validation"
-                );
-            } else {
-                return Err(err);
-            }
-        }
-        Ok(())
+        persist_catalog_index(checkpoint_path)
     }
 
     pub(super) fn replace_registry_from_persisted_state(
@@ -177,7 +165,6 @@ impl<'a> RegistryPersistenceContext<'a> {
         checkpoint_path: &Path,
         delta_path: &Path,
         delta_dir_path: &Path,
-        allow_invalid_catalog: bool,
         persist_catalog_index: PersistCatalog,
     ) -> Result<()>
     where
@@ -188,7 +175,6 @@ impl<'a> RegistryPersistenceContext<'a> {
             checkpoint_path,
             delta_path,
             delta_dir_path,
-            allow_invalid_catalog,
             persist_catalog_index,
         )
     }
@@ -227,7 +213,6 @@ impl<'a> RegistryPersistenceContext<'a> {
                 checkpoint_path,
                 delta_path,
                 delta_dir_path,
-                false,
                 |checkpoint_path| persist_catalog_index(checkpoint_path, sources),
             );
         }
@@ -239,7 +224,6 @@ impl<'a> RegistryPersistenceContext<'a> {
                         checkpoint_path,
                         delta_path,
                         delta_dir_path,
-                        false,
                         |checkpoint_path| persist_catalog_index(checkpoint_path, sources),
                     ),
                 _ => Err(err),

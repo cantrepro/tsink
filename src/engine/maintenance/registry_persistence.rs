@@ -79,10 +79,7 @@ impl ChunkStorage {
         self.persist_series_registry_catalog_index_with_sources(checkpoint_path, &sources)
     }
 
-    fn checkpoint_series_registry_index_with_policy(
-        &self,
-        allow_invalid_catalog: bool,
-    ) -> Result<()> {
+    pub(in super::super) fn checkpoint_series_registry_index(&self) -> Result<()> {
         let Some(checkpoint_path) = &self.persisted.series_index_path else {
             return Ok(());
         };
@@ -93,19 +90,8 @@ impl ChunkStorage {
                 checkpoint_path,
                 &delta_path,
                 &delta_dir_path,
-                allow_invalid_catalog,
                 |checkpoint_path| self.persist_series_registry_catalog_index(checkpoint_path),
             )
-    }
-
-    pub(in super::super) fn checkpoint_series_registry_index(&self) -> Result<()> {
-        self.checkpoint_series_registry_index_with_policy(false)
-    }
-
-    pub(in super::super) fn checkpoint_series_registry_index_allow_invalid_catalog(
-        &self,
-    ) -> Result<()> {
-        self.checkpoint_series_registry_index_with_policy(true)
     }
 
     pub(in super::super) fn persist_series_registry_index(&self) -> Result<()> {

@@ -35,7 +35,9 @@ impl<'a> IngestPipeline<'a> {
         if rows.is_empty() {
             return Ok(WriteResult::durable());
         }
-        let write_permit = self
+        // Keep the permit through post-commit pressure relief. It may still
+        // publish segments and must finish before close releases the lock.
+        let _write_permit = self
             .storage
             .runtime
             .write_limiter
@@ -65,7 +67,6 @@ impl<'a> IngestPipeline<'a> {
         };
 
         if self.storage.memory_budget_value() != usize::MAX {
-            drop(write_permit);
             if let Err(err) = self.storage.enforce_memory_budget_if_needed() {
                 self.storage
                     .observability

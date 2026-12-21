@@ -563,7 +563,7 @@ fn partial_flush_keeps_wal_until_older_active_rows_in_other_lane_are_persisted()
         WalHighWatermark::default()
     );
     storage.flush().unwrap();
-    assert_eq!(wal.total_size_bytes().unwrap(), 0);
+    assert_eq!(wal.total_size_bytes(), 0);
     storage.close().unwrap();
     let reopened = Config::default().open(root.path()).unwrap();
     assert_eq!(

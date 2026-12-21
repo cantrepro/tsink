@@ -72,8 +72,8 @@ fn actual_active_wal_segment_size_bytes(path: &Path) -> u64 {
 }
 
 fn assert_runtime_accounting_matches_disk(wal: &FramedWal, dir: &Path) {
-    assert_eq!(wal.total_size_bytes().unwrap(), actual_wal_size_bytes(dir));
-    assert_eq!(wal.segment_count().unwrap(), actual_wal_segment_count(dir));
+    assert_eq!(wal.total_size_bytes(), actual_wal_size_bytes(dir));
+    assert_eq!(wal.segment_count(), actual_wal_segment_count(dir));
     assert_eq!(
         wal.active_segment_size_bytes(),
         actual_active_wal_segment_size_bytes(&wal.path())
@@ -250,7 +250,7 @@ fn wal_reopen_discards_persisted_writes_that_never_crossed_publish_boundary() {
             frame: 2,
         }
     );
-    std::mem::forget(logical);
+    logical.abandon();
     drop(wal);
 
     let reopened = FramedWal::open(temp_dir.path(), WalSyncMode::PerAppend).unwrap();
@@ -357,7 +357,7 @@ fn wal_reopen_discards_unpublished_frames_from_a_later_segment() {
     abandoned.append_samples_payload(&samples_payload).unwrap();
     let abandoned_highwater = abandoned.persist_pending().unwrap();
     assert!(abandoned_highwater.segment > published_highwater.segment);
-    std::mem::forget(abandoned);
+    abandoned.abandon();
     drop(wal);
 
     let reopened = FramedWal::open_with_options(
@@ -705,8 +705,8 @@ fn wal_runtime_accounting_tracks_rotation_and_reset() {
     .unwrap();
 
     assert_runtime_accounting_matches_disk(&wal, temp_dir.path());
-    assert_eq!(wal.total_size_bytes().unwrap(), 0);
-    assert_eq!(wal.segment_count().unwrap(), 1);
+    assert_eq!(wal.total_size_bytes(), 0);
+    assert_eq!(wal.segment_count(), 1);
 
     for series_id in 1..=10 {
         wal.append_series_definition(&SeriesDefinitionFrame {
@@ -718,14 +718,14 @@ fn wal_runtime_accounting_tracks_rotation_and_reset() {
     }
 
     assert_runtime_accounting_matches_disk(&wal, temp_dir.path());
-    assert!(wal.segment_count().unwrap() >= 2);
-    assert!(wal.total_size_bytes().unwrap() > 0);
+    assert!(wal.segment_count() >= 2);
+    assert!(wal.total_size_bytes() > 0);
 
     wal.reset().unwrap();
 
     assert_runtime_accounting_matches_disk(&wal, temp_dir.path());
-    assert_eq!(wal.total_size_bytes().unwrap(), 0);
-    assert_eq!(wal.segment_count().unwrap(), 1);
+    assert_eq!(wal.total_size_bytes(), 0);
+    assert_eq!(wal.segment_count(), 1);
 }
 
 #[test]
@@ -902,8 +902,8 @@ fn wal_reopen_and_highwater_floor_bootstrap_runtime_accounting() {
     let reopened = FramedWal::open(temp_dir.path(), WalSyncMode::PerAppend).unwrap();
     assert_runtime_accounting_matches_disk(&reopened, temp_dir.path());
 
-    let size_before = reopened.total_size_bytes().unwrap();
-    let count_before = reopened.segment_count().unwrap();
+    let size_before = reopened.total_size_bytes();
+    let count_before = reopened.segment_count();
     reopened
         .ensure_min_highwater(WalHighWatermark {
             segment: reopened.active_segment().saturating_add(3),
@@ -912,8 +912,8 @@ fn wal_reopen_and_highwater_floor_bootstrap_runtime_accounting() {
         .unwrap_err();
 
     assert_runtime_accounting_matches_disk(&reopened, temp_dir.path());
-    assert_eq!(reopened.total_size_bytes().unwrap(), size_before);
-    assert_eq!(reopened.segment_count().unwrap(), count_before);
+    assert_eq!(reopened.total_size_bytes(), size_before);
+    assert_eq!(reopened.segment_count(), count_before);
 
     drop(reopened);
 
