@@ -24,7 +24,7 @@ impl<'a> LifecycleShutdownContext<'a> {
         self.compaction_lock.lock()
     }
 
-    fn acquire_close_write_permits(self) -> Result<Vec<crate::concurrency::SemaphoreGuard<'a>>> {
+    fn acquire_close_write_permits(self) -> Result<crate::concurrency::SemaphoreGuard<'a>> {
         self.write_limiter.acquire_all(self.write_timeout)
     }
 

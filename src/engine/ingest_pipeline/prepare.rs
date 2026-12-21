@@ -318,7 +318,13 @@ impl<'a> WriteAdmissionControlContext<'a> {
         estimated_memory_growth_bytes: usize,
         estimated_wal_growth_bytes: u64,
     ) -> Result<()> {
-        let deadline = Instant::now() + self.write_timeout;
+        let deadline = Instant::now()
+            .checked_add(self.write_timeout)
+            .ok_or_else(|| {
+                TsinkError::InvalidConfiguration(
+                    "write timeout exceeds the system clock range".into(),
+                )
+            })?;
         let mut relief_requested = false;
 
         loop {
