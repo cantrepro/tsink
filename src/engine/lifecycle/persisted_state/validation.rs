@@ -205,12 +205,9 @@ impl ChunkStorage {
 
     pub(super) fn validate_loaded_segment_indexes(
         loaded: &LoadedSegmentIndexes,
-        reconcile_registry_with_persisted: bool,
+        has_registry: bool,
     ) -> Result<()> {
-        if loaded.series.is_empty()
-            && !reconcile_registry_with_persisted
-            && !loaded.indexed_segments.is_empty()
-        {
+        if loaded.series.is_empty() && !has_registry && !loaded.indexed_segments.is_empty() {
             return Err(TsinkError::DataCorruption(
                 "persisted segment indexes loaded without series metadata and no persisted registry snapshot is available"
                     .to_string(),

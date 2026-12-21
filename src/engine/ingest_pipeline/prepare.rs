@@ -230,7 +230,7 @@ impl<'a> WritePrepareWalContext<'a> {
 
     fn prepare_wal_write(
         self,
-        new_series_defs: &[SeriesDefinitionFrame],
+        registry: &parking_lot::RwLock<SeriesRegistry>,
         points: &[PendingPoint],
         grouped: &BTreeMap<SeriesId, (ValueLane, Vec<usize>)>,
     ) -> Result<Option<PreparedWalWrite>> {
@@ -238,15 +238,30 @@ impl<'a> WritePrepareWalContext<'a> {
             return Ok(None);
         };
 
-        let mut encoded_series_definition_payloads = Vec::with_capacity(new_series_defs.len());
+        let mut encoded_series_definition_payloads = Vec::with_capacity(grouped.len());
         let mut encoded_bytes = 0u64;
-        for definition in new_series_defs {
-            let payload = FramedWal::encode_series_definition_frame_payload(definition)?;
+        // A later retention pass may retire the final segment for any of
+        // these series before the log is replayed. Make each logical batch
+        // independent of older segments, registry checkpoints and log files.
+        let registry = registry.read();
+        for &series_id in grouped.keys() {
+            let key = registry.decode_series_key(series_id).ok_or_else(|| {
+                TsinkError::DataCorruption(format!(
+                    "missing series {series_id} during WAL preparation"
+                ))
+            })?;
+            let payload =
+                FramedWal::encode_series_definition_frame_payload(&SeriesDefinitionFrame {
+                    series_id,
+                    metric: key.metric,
+                    labels: key.labels,
+                })?;
             encoded_bytes = encoded_bytes
                 .saturating_add(FramedWal::frame_size_bytes_for_payload_len(payload.len()));
             encoded_series_definition_payloads.push(payload);
         }
 
+        drop(registry);
         let mut encoded_samples_payload = None;
         let mut sample_batch_count = 0usize;
         let mut sample_point_count = 0usize;
@@ -485,7 +500,7 @@ impl<'a> WritePreparer<'a> {
             return Err(Box::new((resolved, err)));
         }
         let prepared_wal = match self.engine.wal.prepare_wal_write(
-            &resolved.new_series_defs,
+            self.engine.series_validation.registry,
             &resolved.pending_points,
             &grouped_points,
         ) {

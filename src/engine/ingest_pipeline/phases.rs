@@ -1,8 +1,7 @@
 use std::collections::BTreeMap;
 
 use super::super::super::{
-    SeriesDefinitionFrame, SeriesId, SeriesResolution, SeriesValueFamily, TsinkError, Value,
-    ValueLane, WalHighWatermark,
+    SeriesId, SeriesResolution, SeriesValueFamily, TsinkError, Value, ValueLane, WalHighWatermark,
 };
 use crate::engine::wal::LogicalWalWrite;
 use crate::WriteAcknowledgement;
@@ -27,7 +26,6 @@ pub(super) struct PreparedWalWrite {
 #[derive(Debug)]
 pub(super) struct ResolvedWrite {
     pub(super) pending_points: Vec<PendingPoint>,
-    pub(super) new_series_defs: Vec<SeriesDefinitionFrame>,
     pub(super) created_series: Vec<SeriesResolution>,
 }
 

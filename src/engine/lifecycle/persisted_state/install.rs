@@ -175,8 +175,16 @@ impl ChunkStorage {
         })
     }
 
-    pub(super) fn reconcile_registry_with_persisted_series_ids(&self, series_ids: &[SeriesId]) {
-        let mut keep = series_ids.iter().copied().collect::<BTreeSet<_>>();
+    // Older log frames may contain a value for a registry ID whose last
+    // segment expired. Only prune unused definitions after log replay.
+    pub(in crate::engine::storage_engine) fn retain_recovered_series(&self) {
+        let mut keep = self
+            .visibility
+            .materialized_series
+            .read()
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>();
         keep.extend(self.visibility.tombstones.read().keys().copied());
         self.lifecycle_publication_context()
             .mutate_registry(|registry| registry.retain_series_ids(&keep));

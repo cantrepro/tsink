@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 use super::super::super::{
-    lane_for_value, Label, Result, Row, SeriesDefinitionFrame, SeriesRegistry, SeriesResolution,
-    TsinkError, WriteResolveContext,
+    lane_for_value, Label, Result, Row, SeriesRegistry, SeriesResolution, TsinkError,
+    WriteResolveContext,
 };
 use super::phases::{PendingPoint, ResolvedWrite};
 use crate::engine::series::SeriesKey;
@@ -107,7 +107,6 @@ impl<'a> WriteResolver<'a> {
 
     pub(super) fn resolve_write_rows(&self, rows: &[Row]) -> Result<ResolvedWrite> {
         let mut pending_points = Vec::with_capacity(rows.len());
-        let mut new_series_defs = Vec::new();
         let mut created_series = Vec::<SeriesResolution>::new();
         let mut pending_new_series = HashMap::<RawSeriesKey, usize>::new();
         let mut pending_new_series_plans = Vec::<PendingNewSeriesPlan>::new();
@@ -170,7 +169,6 @@ impl<'a> WriteResolver<'a> {
         if !pending_new_series_plans.is_empty() {
             let mut pending_plan_series_ids = vec![0; pending_new_series_plans.len()];
             let mut newly_created_series = Vec::<SeriesResolution>::new();
-            let mut created_plan_indexes = Vec::<usize>::new();
             let mut reserved_capacity = 0usize;
 
             if let Err(err) = self.engine.with_registry(|registry| -> Result<()> {
@@ -208,7 +206,6 @@ impl<'a> WriteResolver<'a> {
                     pending_plan_series_ids[plan_idx] = resolution.series_id;
 
                     if resolution.created {
-                        created_plan_indexes.push(plan_idx);
                         newly_created_series.push(resolution);
                     }
                 }
@@ -225,15 +222,6 @@ impl<'a> WriteResolver<'a> {
                 self.engine.sync_registry_memory_usage();
             }
             created_series.extend(newly_created_series.iter().cloned());
-            for plan_idx in created_plan_indexes {
-                let plan = &pending_new_series_plans[plan_idx];
-                new_series_defs.push(SeriesDefinitionFrame {
-                    series_id: pending_plan_series_ids[plan_idx],
-                    metric: plan.metric.clone(),
-                    labels: plan.labels.clone(),
-                });
-            }
-
             for (point_idx, plan_idx) in pending_new_point_refs {
                 pending_points[point_idx].series_id = pending_plan_series_ids[plan_idx];
             }
@@ -241,7 +229,6 @@ impl<'a> WriteResolver<'a> {
 
         Ok(ResolvedWrite {
             pending_points,
-            new_series_defs,
             created_series,
         })
     }

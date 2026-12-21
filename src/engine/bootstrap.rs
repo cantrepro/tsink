@@ -62,6 +62,9 @@ pub(super) fn open(config: Config, start_workers: bool) -> Result<Arc<ChunkStora
         storage.load_tombstones_index()?;
         storage.apply_loaded_segment_indexes(recovered.segments, reconcile)?;
         storage.replay_from_wal(replay_from)?;
+        if reconcile {
+            storage.retain_recovered_series();
+        }
         storage.update_visible_segment_count();
         for lane in [
             storage.persisted.numeric_lane_path.as_deref(),

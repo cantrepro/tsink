@@ -1075,3 +1075,102 @@ fn deleting_a_future_anchor_while_staging_cancels_a_stale_retention_plan() {
     assert_eq!(db.select("sample", &[], 0, 200).unwrap(), expected);
     db.close().unwrap();
 }
+
+#[test]
+fn a_log_batch_after_retiring_the_final_segment_keeps_its_series_identity() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let db = open_without_workers(dir, 100);
+    db.insert_rows(&[Row::new("sensor", DataPoint::new(100, 10_i64))])
+        .unwrap();
+    db.flush_pipeline_once().unwrap();
+    db.set_current_time_override(120);
+    assert_eq!(db.sweep_expired_persisted_segments().unwrap(), 1);
+    db.insert_rows(&[Row::new("sensor", DataPoint::new(120, 20_i64))])
+        .unwrap();
+    // Stop before flushing. Only the committed WAL and registry remain.
+    db.stop_workers_and_release().unwrap();
+    drop(db);
+    let reopened = open_without_workers(dir, 120);
+    assert_eq!(
+        reopened.select("sensor", &[], 0, 150).unwrap(),
+        [DataPoint::new(120, 20_i64)]
+    );
+    reopened.close().unwrap();
+}
+
+#[test]
+fn a_new_batch_recovers_after_retention_even_without_registry_files() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let db = open_without_workers(dir, 100);
+    let labels = [Label::new("host", "lab")];
+    let row = |t| Row::with_labels("sensor", labels.to_vec(), DataPoint::new(t, t));
+    db.insert_rows(&[row(100)]).unwrap();
+    db.flush_pipeline_once().unwrap();
+    db.set_current_time_override(120);
+    assert_eq!(db.sweep_expired_persisted_segments().unwrap(), 1);
+    db.insert_rows(&[row(120), row(121)]).unwrap();
+    let writes = db
+        .persisted
+        .wal
+        .as_ref()
+        .unwrap()
+        .replay_committed_writes()
+        .unwrap();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].series_definitions.len(), 1);
+    db.stop_workers_and_release().unwrap();
+    drop(db);
+    let checkpoint = dir.join(SERIES_INDEX_FILE_NAME);
+    std::fs::remove_file(&checkpoint).unwrap();
+    std::fs::remove_dir_all(SeriesRegistry::incremental_dir(&checkpoint)).unwrap();
+    let reopened = open_without_workers(dir, 120);
+    assert_eq!(
+        reopened.select("sensor", &labels, 0, 150).unwrap(),
+        [DataPoint::new(120, 120_i64), DataPoint::new(121, 121_i64)]
+    );
+    reopened.close().unwrap();
+}
+
+#[test]
+fn a_legacy_samples_only_log_resolves_keys_before_registry_pruning() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let db = open_without_workers(dir, 100);
+    db.insert_rows(&[Row::new("sensor", DataPoint::new(100, 10_i64))])
+        .unwrap();
+    db.flush_pipeline_once().unwrap();
+    db.set_current_time_override(120);
+    assert_eq!(db.sweep_expired_persisted_segments().unwrap(), 1);
+    let id = db
+        .catalog
+        .registry
+        .read()
+        .resolve_existing("sensor", &[])
+        .unwrap()
+        .series_id;
+    let sample = SamplesBatchFrame::from_points(
+        id,
+        ValueLane::Numeric,
+        &[ChunkPoint {
+            ts: 120,
+            value: Value::I64(20),
+        }],
+    )
+    .unwrap();
+    db.persisted
+        .wal
+        .as_ref()
+        .unwrap()
+        .append_samples(&[sample])
+        .unwrap();
+    db.stop_workers_and_release().unwrap();
+    drop(db);
+    let reopened = open_without_workers(dir, 120);
+    assert_eq!(
+        reopened.select("sensor", &[], 0, 150).unwrap(),
+        [DataPoint::new(120, 20_i64)]
+    );
+    reopened.close().unwrap();
+}

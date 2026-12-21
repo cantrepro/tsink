@@ -93,9 +93,9 @@ impl ChunkStorage {
     pub(in super::super) fn apply_loaded_segment_indexes(
         &self,
         loaded: LoadedSegmentIndexes,
-        reconcile_registry_with_persisted: bool,
+        has_registry: bool,
     ) -> Result<()> {
-        Self::validate_loaded_segment_indexes(&loaded, reconcile_registry_with_persisted)?;
+        Self::validate_loaded_segment_indexes(&loaded, has_registry)?;
         if !loaded.series.is_empty() {
             self.register_persisted_series_and_value_families(
                 &loaded.series,
@@ -104,12 +104,6 @@ impl ChunkStorage {
         }
 
         let mut prepared_install = self.prepare_persisted_index_install(loaded)?;
-        if reconcile_registry_with_persisted {
-            self.reconcile_registry_with_persisted_series_ids(
-                &prepared_install.persisted_series_ids,
-            );
-        }
-
         self.rebuild_merged_postings_from_registry(&mut prepared_install.persisted_index)?;
         self.install_persisted_index_rebuild(prepared_install)
     }
