@@ -209,6 +209,9 @@ pub(crate) fn migrate(
             crate::engine::segment::legacy::upgrade(&root)?;
         }
     }
+    // The old JSON catalog is only an acceleration index. Derive the new
+    // cache from the checked files in the private copy.
+    crate::engine::fs_utils::remove_file_if_exists(&stage.root.join("series_index.catalog.json"))?;
     directory::write_identity(&stage.root, precision, false)?;
     validate_copy(&stage.root, precision)?;
     stage.publish()

@@ -50,23 +50,7 @@ fn identify(base: &Path, root: &Path) -> Result<(Key, u64)> {
             root.display()
         )));
     }
-    let manifest = root.join("manifest.bin");
-    let mut bytes = Vec::new();
-    File::open(&manifest)
-        .map_err(|source| TsinkError::IoWithPath {
-            path: manifest,
-            source,
-        })?
-        .take((super::format::MANIFEST_LEN + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    let parsed = super::format::parse_manifest(&bytes)?;
-    if key != (parsed.level, parsed.segment_id) {
-        return Err(TsinkError::DataCorruption(format!(
-            "mismatched manifest {}",
-            root.display()
-        )));
-    }
-    Ok((key, super::format::hash64(&bytes)))
+    Ok((key, super::read_segment_manifest(root)?.content_hash))
 }
 
 fn read(base: &Path) -> Result<Option<Inventory>> {

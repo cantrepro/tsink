@@ -217,3 +217,53 @@ fn foreign_files_in_the_incremental_registry_are_never_cleaned_up() {
     ));
     assert_eq!(std::fs::read(&foreign).unwrap(), b"keep");
 }
+
+#[test]
+fn registry_cache_checks_value_families_and_heals_bad_cache_files() {
+    let dir = TempDir::new().unwrap();
+    let cfg = startup_builder(dir.path());
+    let index = dir.path().join(SERIES_INDEX_FILE_NAME);
+    let cache = registry_catalog::catalog_path(&index);
+    let db = cfg.clone().build().unwrap();
+    db.insert_rows(&[Row::new("a", DataPoint::new(1, 2_i64))])
+        .unwrap();
+    let id = db
+        .catalog
+        .registry
+        .read()
+        .resolve_existing("a", &[])
+        .unwrap()
+        .series_id;
+    db.close().unwrap();
+    let original_cache = std::fs::read(&cache).unwrap();
+    assert_eq!(original_cache.len(), 28);
+
+    // A valid checkpoint with the right ID and key, but a different family.
+    let wrong = SeriesRegistry::new();
+    wrong.register_series_with_id(id, "a", &[]).unwrap();
+    wrong
+        .record_series_value_family(id, SeriesValueFamily::Bool)
+        .unwrap();
+    wrong.persist_to_path(&index).unwrap();
+    let db = cfg.clone().build().unwrap();
+    assert_eq!(
+        db.catalog.registry.read().series_value_family(id),
+        Some(SeriesValueFamily::I64)
+    );
+    assert_eq!(
+        db.select("a", &[], 0, 10).unwrap(),
+        [DataPoint::new(1, 2_i64)]
+    );
+    db.close().unwrap();
+
+    for broken in [&b"invalid"[..], &original_cache[..27], &[0; 28], &[0; 29]] {
+        std::fs::write(&cache, broken).unwrap();
+        let db = cfg.clone().build().unwrap();
+        assert_eq!(
+            db.select("a", &[], 0, 10).unwrap(),
+            [DataPoint::new(1, 2_i64)]
+        );
+        assert_eq!(std::fs::read(&cache).unwrap(), original_cache);
+        db.close().unwrap();
+    }
+}

@@ -61,6 +61,7 @@ pub(super) struct ManifestFileEntry {
 
 #[derive(Debug, Clone)]
 pub(super) struct ParsedManifest {
+    pub(super) content_hash: u64,
     pub(super) segment_id: u64,
     pub(super) level: u8,
     pub(super) chunk_count: usize,
@@ -735,6 +736,7 @@ pub(super) fn parse_manifest_version(bytes: &[u8], expected: u16) -> Result<Pars
         .map_err(|_| TsinkError::DataCorruption("manifest file entries malformed".to_string()))?;
 
     Ok(ParsedManifest {
+        content_hash: hash64(bytes),
         segment_id,
         level,
         chunk_count,
@@ -760,6 +762,7 @@ pub(super) fn parse_manifest_version(bytes: &[u8], expected: u16) -> Result<Pars
 
 pub(super) fn segment_manifest_from_parsed(parsed_manifest: &ParsedManifest) -> SegmentManifest {
     SegmentManifest {
+        content_hash: parsed_manifest.content_hash,
         segment_id: parsed_manifest.segment_id,
         level: parsed_manifest.level,
         chunk_count: parsed_manifest.chunk_count,

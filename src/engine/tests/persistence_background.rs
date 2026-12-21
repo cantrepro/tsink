@@ -1654,12 +1654,18 @@ fn flush_pipeline_writes_incremental_registry_sidecar_without_rewriting_checkpoi
     let visible_inventory =
         super::super::inventory::build_segment_inventory_runtime_strict(Some(&lane_path), None)
             .unwrap();
-    assert!(super::super::registry_catalog::validate_registry_catalog(
+    let cache = super::super::registry_catalog::Catalog::for_inventory(
         &checkpoint_path,
-        &super::super::registry_catalog::inventory_sources(&visible_inventory),
+        &visible_inventory,
     )
     .unwrap()
-    .is_some());
+    .expect("catalog should match the visible segment inventory");
+    assert!(cache
+        .matches_registry(
+            &loaded_registry.registry,
+            &load_segment_indexes(&lane_path).unwrap().indexed_segments
+        )
+        .unwrap());
 }
 
 #[test]
@@ -1746,12 +1752,18 @@ fn dirty_reconcile_writes_incremental_registry_sidecar_without_rewriting_checkpo
     let visible_inventory =
         super::super::inventory::build_segment_inventory_runtime_strict(Some(&lane_path), None)
             .unwrap();
-    assert!(super::super::registry_catalog::validate_registry_catalog(
+    let cache = super::super::registry_catalog::Catalog::for_inventory(
         &checkpoint_path,
-        &super::super::registry_catalog::inventory_sources(&visible_inventory),
+        &visible_inventory,
     )
     .unwrap()
-    .is_some());
+    .expect("catalog should match the visible segment inventory");
+    assert!(cache
+        .matches_registry(
+            &loaded_registry.registry,
+            &load_segment_indexes(&lane_path).unwrap().indexed_segments
+        )
+        .unwrap());
 }
 
 #[test]
@@ -3199,4 +3211,77 @@ fn unknown_catalog_changes_still_need_a_scan_after_successful_compaction() {
     unknown.record_compaction(&dirty, changes);
     assert!(unknown.is_empty());
     assert!(dirty.load(Ordering::Acquire));
+}
+
+#[test]
+fn registry_checkpoint_does_not_clear_a_concurrent_new_series() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Mutex};
+    let dir = TempDir::new().unwrap();
+    let config = Config::new().with_data_path(dir.path());
+    let storage = super::super::bootstrap::open(config, false).unwrap();
+    storage
+        .insert_rows(&[Row::new("before", DataPoint::new(1, 1_i64))])
+        .unwrap();
+    let (ready, entered) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let parent = dir.path().to_owned();
+    let first = AtomicBool::new(true);
+    let guard = crate::engine::fs_utils::fail_directory_sync_matching_once(
+        move |path| {
+            if path == parent && first.swap(false, Ordering::SeqCst) {
+                ready.send(()).unwrap();
+                wait.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }
+            false
+        },
+        "unreachable failure",
+    );
+    let worker = storage.clone();
+    let join = std::thread::spawn(move || {
+        let _gate = worker.compaction_gate();
+        worker.checkpoint_series_registry_index()
+    });
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    storage
+        .insert_rows(&[Row::new("during", DataPoint::new(2, 2_i64))])
+        .unwrap();
+    resume.send(()).unwrap();
+    join.join().unwrap().unwrap();
+    drop(guard);
+    let id = storage
+        .catalog
+        .registry
+        .read()
+        .resolve_existing("during", &[])
+        .unwrap()
+        .series_id;
+    assert_eq!(
+        storage
+            .catalog
+            .pending_series_ids
+            .read()
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        [id]
+    );
+    storage.flush_pipeline_once().unwrap();
+    let state = SeriesRegistry::load_persisted_state(&dir.path().join(SERIES_INDEX_FILE_NAME))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state
+            .registry
+            .resolve_existing("during", &[])
+            .unwrap()
+            .series_id,
+        id
+    );
+    assert!(storage.catalog.pending_series_ids.read().is_empty());
+    storage.close().unwrap();
 }

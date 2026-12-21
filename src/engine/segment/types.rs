@@ -46,6 +46,8 @@ impl SegmentLayout {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SegmentManifest {
+    /// Hash of the complete on-disk manifest including all four file hashes.
+    pub(crate) content_hash: u64,
     pub segment_id: u64,
     pub level: u8,
     pub chunk_count: usize,
@@ -56,12 +58,14 @@ pub struct SegmentManifest {
     pub wal_highwater: WalHighWatermark,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SegmentContentFingerprint {
     pub(crate) manifest: SegmentManifest,
     pub(crate) files: [SegmentFileFingerprint; super::format::MANIFEST_FILE_ENTRY_COUNT],
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SegmentFileFingerprint {
     pub(crate) kind: u8,

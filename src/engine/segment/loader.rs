@@ -20,11 +20,12 @@ use super::format::{
 };
 use super::postings::SegmentPostingsIndex;
 use super::types::{
-    IndexedSegment, LoadedSegmentIndexes, PersistedSeries, SegmentContentFingerprint,
-    SegmentFileFingerprint, SegmentLayout, SegmentManifest,
+    IndexedSegment, LoadedSegmentIndexes, PersistedSeries, SegmentLayout, SegmentManifest,
 };
 #[cfg(test)]
-use super::types::{LoadedSegment, LoadedSegments};
+use super::types::{
+    LoadedSegment, LoadedSegments, SegmentContentFingerprint, SegmentFileFingerprint,
+};
 use super::validation::{
     segment_validation_error, segment_validation_error_message, SegmentValidationContext,
 };
@@ -91,6 +92,7 @@ pub fn load_segment_index(path: impl AsRef<Path>) -> Result<IndexedSegment> {
     load_segment_index_with_series(path, true)
 }
 
+#[cfg(test)]
 pub(crate) fn load_segment_series_metadata(path: impl AsRef<Path>) -> Result<Vec<PersistedSeries>> {
     let root = path.as_ref();
     let layout = SegmentLayout::from_root(root.to_path_buf());
@@ -131,6 +133,7 @@ pub fn read_segment_manifest(path: impl AsRef<Path>) -> Result<SegmentManifest> 
     Ok(segment_manifest_from_parsed(&parsed_manifest))
 }
 
+#[cfg(test)]
 pub(crate) fn read_segment_manifest_fingerprint(
     path: impl AsRef<Path>,
 ) -> Result<SegmentContentFingerprint> {
@@ -615,6 +618,7 @@ fn sort_chunks_by_time(chunks: &mut [Chunk]) {
     });
 }
 
+#[cfg(test)]
 fn segment_fingerprint_from_parsed_manifest(
     parsed_manifest: super::format::ParsedManifest,
 ) -> SegmentContentFingerprint {

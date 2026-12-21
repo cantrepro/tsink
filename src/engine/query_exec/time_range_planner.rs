@@ -162,6 +162,7 @@ mod tests {
             segment_slot: slot,
             lane: SegmentLaneFamily::Numeric,
             manifest: SegmentManifest {
+                content_hash: 0,
                 segment_id: slot as u64,
                 level: 0,
                 chunk_count: chunk_refs_by_series.values().map(Vec::len).sum(),

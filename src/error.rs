@@ -146,10 +146,6 @@ impl TsinkError {
     pub(crate) fn decode(err: impl std::fmt::Display) -> Self {
         Self::DataCorruption(err.to_string())
     }
-
-    pub(crate) fn encode(err: impl std::fmt::Display) -> Self {
-        Self::Codec(err.to_string())
-    }
 }
 
 impl From<std::string::FromUtf8Error> for TsinkError {

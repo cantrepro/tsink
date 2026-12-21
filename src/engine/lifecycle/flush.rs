@@ -315,17 +315,11 @@ impl ChunkStorage {
         })
     }
 
-    fn persist_flush_recovery_metadata_stage(
-        &self,
-        published_segment_roots: &[PathBuf],
-    ) -> Result<()> {
+    fn persist_flush_recovery_metadata_stage(&self, verified: &VerifiedFlushPublish) -> Result<()> {
+        let published_segment_roots = &verified.published_segment_roots;
         // Do not advance the WAL before the published roots are verified
         // and the registry and inventory are durable.
-        let registry_catalog_sources = self
-            .persisted_registry_catalog_sources_with_root_changes(published_segment_roots, &[])?;
-        if let Err(err) =
-            self.persist_series_registry_index_with_catalog_sources(&registry_catalog_sources)
-        {
+        if let Err(err) = self.persist_flush_registry(&verified.loaded_segments) {
             if let Err(rollback_err) =
                 self.rollback_published_segment_roots(published_segment_roots)
             {
@@ -461,7 +455,7 @@ impl ChunkStorage {
                 return Ok(PersistSegmentOutcome::default());
             };
             let verified_flush = self.verify_flush_segment_publication(staged_flush)?;
-            self.persist_flush_recovery_metadata_stage(&verified_flush.published_segment_roots)?;
+            self.persist_flush_recovery_metadata_stage(&verified_flush)?;
             let (wal_highwater, outcome) =
                 self.publish_verified_flush_visibility_stage(verified_flush)?;
             self.reset_flush_wal_stage(snapshot_ctx, wal_highwater)?;

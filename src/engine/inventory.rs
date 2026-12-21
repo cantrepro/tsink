@@ -1,16 +1,13 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-
 use super::{Result, TsinkError};
 use crate::engine::segment::{
     list_segment_dirs, read_segment_manifest, segment_validation_error, SegmentManifest,
     SegmentValidationContext,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum SegmentLaneFamily {
     Numeric,
     Blob,
@@ -152,6 +149,7 @@ mod tests {
 
     fn manifest(segment_id: u64, min_ts: Option<i64>, max_ts: Option<i64>) -> SegmentManifest {
         SegmentManifest {
+            content_hash: 0,
             segment_id,
             level: 0,
             chunk_count: 1,

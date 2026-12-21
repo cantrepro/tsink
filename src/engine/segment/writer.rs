@@ -114,7 +114,8 @@ impl SegmentWriter {
             (&self.staging_layout.postings_path, postings_bytes),
         ];
 
-        let manifest = SegmentManifest {
+        let mut manifest = SegmentManifest {
+            content_hash: 0,
             segment_id: self.segment_id,
             level: self.level,
             chunk_count,
@@ -126,6 +127,7 @@ impl SegmentWriter {
         };
 
         let manifest_bytes = build_manifest_file(&manifest, manifest_files)?;
+        manifest.content_hash = hash64(&manifest_bytes);
         let staging = &self.staging_layout.root;
         let parent = staging.parent().ok_or_else(|| {
             TsinkError::InvalidConfiguration("segment directory has no parent".into())

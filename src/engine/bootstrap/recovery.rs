@@ -35,14 +35,9 @@ pub(super) fn recover(paths: &StoragePathLayout) -> Result<Recovered> {
             }
             Err(err) => return Err(err),
         }
+        let candidate = registry_catalog::Catalog::for_inventory(index, &inventory)?;
         if registry.is_some() {
-            let sources = registry_catalog::inventory_sources(&inventory);
-            match registry_catalog::validate_registry_catalog(index, &sources) {
-                Ok(validated) => catalog = validated,
-                Err(err) => {
-                    warn!(path = %index.display(),error = %err,"Rebuilding damaged registry catalog from segments")
-                }
-            }
+            catalog = candidate;
         }
     }
     let load = |load_series| {
@@ -59,17 +54,10 @@ pub(super) fn recover(paths: &StoragePathLayout) -> Result<Recovered> {
             blob.is_some(),
         )
     };
-    let fingerprint = catalog
-        .as_ref()
-        .and_then(|catalog| catalog.series_fingerprint.as_ref());
-    let mut segments = load(fingerprint.is_none())?;
-    if let (Some(loaded), Some(fingerprint)) = (&registry, fingerprint) {
-        if let Err(err) = registry_catalog::validate_registry_snapshot(
-            &loaded.registry,
-            &segments.indexed_segments,
-            fingerprint,
-        ) {
-            warn!(error=%err,"Rebuilding inconsistent registry from segment metadata");
+    let mut segments = load(catalog.is_none())?;
+    if let (Some(loaded), Some(cache)) = (&registry, catalog) {
+        if !cache.matches_registry(&loaded.registry, &segments.indexed_segments)? {
+            warn!("Rebuilding inconsistent registry from segment metadata");
             registry = None;
             segments = load(true)?;
         } else {

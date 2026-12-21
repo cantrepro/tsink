@@ -101,6 +101,10 @@ impl SeriesRegistry {
             fs::create_dir_all(parent)?;
         }
 
+        write_file_atomically_and_sync_parent(path, &self.snapshot_bytes()?)
+    }
+
+    pub(in crate::engine) fn snapshot_bytes(&self) -> Result<Vec<u8>> {
         let metric_dict = self.metric_dict.read();
         let label_name_dict = self.label_name_dict.read();
         let label_value_dict = self.label_value_dict.read();
@@ -129,6 +133,7 @@ impl SeriesRegistry {
             write_dict_entry(&mut bytes, id, value)?;
         }
 
+        drop((metric_dict, label_name_dict, label_value_dict));
         for (entry, family) in &series {
             append_u64(&mut bytes, entry.series_id);
             append_u32(&mut bytes, entry.metric_id);
@@ -147,9 +152,7 @@ impl SeriesRegistry {
 
         let checksum = checksum32(&bytes);
         append_u32(&mut bytes, checksum);
-        let bytes = encode_optional_zstd_framed_file(&bytes)?;
-        write_file_atomically_and_sync_parent(path, &bytes)?;
-        Ok(())
+        encode_optional_zstd_framed_file(&bytes)
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self> {

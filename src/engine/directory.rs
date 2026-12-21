@@ -204,6 +204,12 @@ pub(super) fn check_legacy(root: &Path) -> Result<bool> {
             super::process_lock::DATA_PATH_LOCK_FILE_NAME if file_type.is_file() => continue,
             NUMERIC_LANE_ROOT | BLOB_LANE_ROOT | WAL_DIR_NAME | "series_index.delta.d"
                 if file_type.is_dir() => {}
+            "series_index.catalog" => {
+                return Err(TsinkError::DataCorruption(format!(
+                    "missing current identity in {}",
+                    root.display()
+                )))
+            }
             SERIES_INDEX_FILE_NAME | "series_index.delta.bin" | "series_index.catalog.json"
                 if file_type.is_file() => {}
             name if name.starts_with(".series_index.")

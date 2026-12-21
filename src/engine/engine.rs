@@ -132,7 +132,6 @@ struct CatalogState {
     registry: RwLock<SeriesRegistry>,
     pending_series_ids: RwLock<BTreeSet<SeriesId>>,
     delta_series_count: AtomicU64,
-    persistence_lock: Mutex<()>,
     write_txn_shards: [Mutex<()>; REGISTRY_TXN_SHARD_COUNT],
 }
 
