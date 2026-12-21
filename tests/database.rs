@@ -122,3 +122,74 @@ fn invalid_options_do_not_initialize_the_directory() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn bounded_scan_crosses_series_and_can_reuse_the_output_buffer() -> Result<()> {
+    let db = Database::in_memory()?;
+    for id in ["one", "two", "three"] {
+        for t in [3, 1, 2] {
+            db.insert_labeled("level", &[Label::new("id", id)], t, t)?;
+        }
+    }
+    let series = db.series(&SeriesSelection::new().with_metric("level"))?;
+    let expected = db
+        .read_many(&series, 1..4)?
+        .into_iter()
+        .flat_map(|s| {
+            s.points
+                .into_iter()
+                .map(move |p| (s.series.labels.clone(), p))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(expected.len(), 9);
+    assert_eq!(db.read_metric("level", 1..4)?.len(), 3);
+    let mut rows = Vec::new();
+    let mut offset = 0;
+    loop {
+        let page = db.scan(&series, 1..4, offset, 4)?;
+        assert!(page.rows.len() <= 4);
+        rows.extend(
+            page.rows
+                .into_iter()
+                .map(|row| (row.labels().to_vec(), row.data_point().clone())),
+        );
+        let Some(next) = page.next_row_offset else {
+            break;
+        };
+        assert!(next > offset && next <= 9);
+        offset = next;
+    }
+    assert_eq!(rows, expected);
+    let mut points = vec![DataPoint::new(-1, 3)];
+    db.query("level")
+        .labels(&series[0].labels)
+        .collect_into(&mut points)?;
+    assert_eq!(points.len(), 3);
+    db.query("missing").collect_into(&mut points)?;
+    assert!(points.is_empty());
+    Ok(())
+}
+
+#[test]
+fn byte_values_stay_lossless_and_can_be_reduced_by_the_application() -> Result<()> {
+    let root = tempdir()?;
+    let db = Database::open(root.path())?;
+    for (ts, value) in [(1, 10_u32), (2, 20_u32), (5, 7_u32)] {
+        db.insert("bytes", ts, value.to_le_bytes().to_vec())?;
+    }
+    db.close()?;
+    let db = Database::open(root.path())?;
+    let buckets =
+        db.query("bytes")
+            .range(0..6)
+            .collect()?
+            .into_iter()
+            .fold([0_u32; 2], |mut sums, point| {
+                let bytes = point.value.as_bytes().unwrap().try_into().unwrap();
+                sums[(point.timestamp / 3) as usize] += u32::from_le_bytes(bytes);
+                sums
+            });
+    assert_eq!(buckets, [30, 7]);
+    assert!(db.query("bytes").aggregate(Aggregation::Sum).is_err());
+    db.close()
+}

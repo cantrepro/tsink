@@ -11,6 +11,7 @@ pub(super) enum SalvageRecovery {
 #[derive(Clone, Copy)]
 pub(super) enum WalReplayContext {
     General,
+    #[cfg(test)]
     SeriesDefinitionCacheRebuild,
 }
 
@@ -18,6 +19,7 @@ impl WalReplayContext {
     fn log_label(self) -> &'static str {
         match self {
             Self::General => "general",
+            #[cfg(test)]
             Self::SeriesDefinitionCacheRebuild => "series_definition_cache_rebuild",
         }
     }
@@ -414,14 +416,17 @@ pub(super) fn read_header(reader: &mut BufReader<File>) -> Result<HeaderRead> {
 }
 
 impl FramedWal {
+    #[cfg(test)]
     pub fn replay_frames(&self) -> Result<Vec<ReplayFrame>> {
         self.replay_frames_after_with_mode(WalHighWatermark::default(), WalReplayMode::Strict)
     }
 
+    #[cfg(test)]
     pub fn replay_frames_with_mode(&self, replay_mode: WalReplayMode) -> Result<Vec<ReplayFrame>> {
         self.replay_frames_after_with_mode(WalHighWatermark::default(), replay_mode)
     }
 
+    #[cfg(test)]
     pub fn replay_frames_after(
         &self,
         replay_highwater: WalHighWatermark,
@@ -429,6 +434,7 @@ impl FramedWal {
         self.replay_frames_after_with_mode(replay_highwater, WalReplayMode::Strict)
     }
 
+    #[cfg(test)]
     pub fn replay_frames_after_with_mode(
         &self,
         replay_highwater: WalHighWatermark,
@@ -442,6 +448,7 @@ impl FramedWal {
         Ok(out)
     }
 
+    #[cfg(test)]
     pub fn replay_committed_writes(&self) -> Result<Vec<CommittedWalWriteFrame>> {
         self.replay_committed_writes_after_with_mode(
             WalHighWatermark::default(),
@@ -449,6 +456,7 @@ impl FramedWal {
         )
     }
 
+    #[cfg(test)]
     pub fn replay_committed_writes_after(
         &self,
         replay_highwater: WalHighWatermark,
@@ -456,6 +464,7 @@ impl FramedWal {
         self.replay_committed_writes_after_with_mode(replay_highwater, WalReplayMode::Strict)
     }
 
+    #[cfg(test)]
     pub fn replay_committed_writes_after_with_mode(
         &self,
         replay_highwater: WalHighWatermark,
@@ -470,6 +479,7 @@ impl FramedWal {
         Ok(out)
     }
 
+    #[cfg(test)]
     pub fn replay_committed_series_definitions(&self) -> Result<Vec<SeriesDefinitionFrame>> {
         self.replay_committed_series_definitions_after_with_mode(
             WalHighWatermark::default(),
@@ -477,6 +487,7 @@ impl FramedWal {
         )
     }
 
+    #[cfg(test)]
     pub fn replay_committed_series_definitions_after_with_mode(
         &self,
         replay_highwater: WalHighWatermark,
@@ -489,6 +500,7 @@ impl FramedWal {
             .collect())
     }
 
+    #[cfg(test)]
     pub fn replay_stream_after(
         &self,
         replay_highwater: WalHighWatermark,
@@ -496,6 +508,7 @@ impl FramedWal {
         self.replay_stream_after_with_mode(replay_highwater, WalReplayMode::Strict)
     }
 
+    #[cfg(test)]
     pub fn replay_stream_after_with_mode(
         &self,
         replay_highwater: WalHighWatermark,
@@ -521,13 +534,6 @@ impl FramedWal {
             replay_mode,
             context,
         ))
-    }
-
-    pub fn replay_committed_write_stream_after(
-        &self,
-        replay_highwater: WalHighWatermark,
-    ) -> Result<CommittedWalReplayStream> {
-        self.replay_committed_write_stream_after_with_mode(replay_highwater, WalReplayMode::Strict)
     }
 
     pub fn replay_committed_write_stream_after_with_mode(

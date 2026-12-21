@@ -1,4 +1,5 @@
 use super::SeriesId;
+#[cfg(test)]
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -37,6 +38,7 @@ impl ChunkStorage {
         Ok(listed)
     }
 
+    #[cfg(test)]
     pub fn list_metrics_with_wal(&self) -> Result<Vec<MetricSeries>> {
         self.ensure_open()?;
         let mut series = self.list_metrics()?.into_iter().collect::<BTreeSet<_>>();
@@ -113,6 +115,7 @@ impl ChunkStorage {
         Ok(())
     }
 
+    #[cfg(test)]
     fn wal_metric_series(&self) -> Result<Vec<MetricSeries>> {
         let Some(wal) = &self.persisted.wal else {
             return Ok(Vec::new());

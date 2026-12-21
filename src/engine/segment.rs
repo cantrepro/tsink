@@ -9,17 +9,18 @@ mod writer;
 
 pub use crate::engine::durability::WalHighWatermark;
 
-pub use self::loader::{
-    collect_expired_segment_dirs, list_segment_dirs, load_segment, load_segment_index,
-    load_segment_index_with_series, load_segment_indexes,
-    load_segment_indexes_from_dirs_strict_with_series, load_segment_indexes_from_dirs_with_series,
-    load_segment_indexes_with_series, load_segments, load_segments_for_level,
-    read_segment_manifest,
+#[cfg(test)]
+pub(crate) use self::loader::{
+    collect_expired_segment_dirs, load_segment_index_with_series, load_segment_indexes,
+    load_segment_indexes_from_dirs_strict_with_series, load_segments, load_segments_for_level,
+};
+pub(crate) use self::loader::{
+    list_segment_dirs, load_segment, load_segment_index, read_segment_manifest,
 };
 pub(crate) use self::postings::SegmentPostingsIndex;
 pub use self::types::{
-    IndexedSegment, LoadedSegment, LoadedSegmentIndexes, LoadedSegments, PersistedSeries,
-    SegmentLayout, SegmentManifest,
+    IndexedSegment, LoadedSegment, LoadedSegmentIndexes, PersistedSeries, SegmentLayout,
+    SegmentManifest,
 };
 pub use self::writer::SegmentWriter;
 

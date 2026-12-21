@@ -1,5 +1,5 @@
 use crate::value::{i64_to_f64_exact, u64_to_f64_exact};
-use crate::{Aggregation, BytesAggregation, DataPoint, Result, TsinkError, Value};
+use crate::{Aggregation, DataPoint, Result, TsinkError, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NumericDomain {
@@ -11,7 +11,6 @@ enum NumericDomain {
 
 fn aggregation_name(aggregation: Aggregation) -> &'static str {
     match aggregation {
-        Aggregation::None => "none",
         Aggregation::Sum => "sum",
         Aggregation::Min => "min",
         Aggregation::Max => "max",
@@ -481,7 +480,6 @@ pub(crate) fn aggregate_series(
     };
 
     let aggregated = match aggregation {
-        Aggregation::None => None,
         Aggregation::First => return Ok(points.first().cloned()),
         Aggregation::Last => return Ok(points.last().cloned()),
         Aggregation::Count => Some(DataPoint::new(
@@ -529,7 +527,6 @@ fn aggregate_bucket(
     }
 
     let aggregated = match aggregation {
-        Aggregation::None => None,
         Aggregation::First => points
             .first()
             .map(|point| DataPoint::new(bucket_start, point.value.clone())),
@@ -628,49 +625,6 @@ pub(crate) fn downsample_points_with_origin(
         }
 
         if let Some(dp) = aggregate_bucket(&points[bucket_begin..idx], aggregation, bucket_start)? {
-            result.push(dp);
-        }
-    }
-
-    Ok(result)
-}
-
-pub(crate) fn downsample_points_with_custom(
-    points: &[DataPoint],
-    interval: i64,
-    aggregation: &dyn BytesAggregation,
-    start: i64,
-    end: i64,
-) -> Result<Vec<DataPoint>> {
-    if points.is_empty() || interval <= 0 || start >= end {
-        return Ok(Vec::new());
-    }
-
-    let mut result = Vec::new();
-    let mut idx = 0;
-
-    while idx < points.len() && points[idx].timestamp < start {
-        idx += 1;
-    }
-
-    while idx < points.len() {
-        if points[idx].timestamp >= end {
-            break;
-        }
-
-        let bucket_start = bucket_start_for_origin(points[idx].timestamp, start, interval);
-        let bucket_end = bucket_start.saturating_add(interval);
-        let bucket_begin = idx;
-
-        while idx < points.len() {
-            let ts = points[idx].timestamp;
-            if ts >= end || ts >= bucket_end {
-                break;
-            }
-            idx += 1;
-        }
-
-        if let Some(dp) = aggregation.aggregate_bucket(&points[bucket_begin..idx], bucket_start)? {
             result.push(dp);
         }
     }

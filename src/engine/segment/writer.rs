@@ -44,6 +44,7 @@ impl SegmentWriter {
         &self.layout
     }
 
+    #[cfg(test)]
     pub fn write_segment<T>(
         &self,
         registry: &SeriesRegistry,

@@ -1,6 +1,7 @@
 use super::*;
 
 impl FramedWal {
+    #[cfg(test)]
     pub fn estimate_series_definition_frame_bytes(
         definition: &SeriesDefinitionFrame,
     ) -> Result<u64> {
@@ -8,6 +9,7 @@ impl FramedWal {
         Ok(Self::frame_size_bytes_for_payload_len(payload.len()))
     }
 
+    #[cfg(test)]
     pub fn estimate_samples_frame_bytes(batches: &[SamplesBatchFrame]) -> Result<u64> {
         if batches.is_empty() {
             return Ok(0);

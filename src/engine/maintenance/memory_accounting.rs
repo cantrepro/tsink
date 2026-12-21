@@ -11,6 +11,7 @@ impl ChunkStorage {
         self.memory_accounting_context().budget_value()
     }
 
+    #[cfg(test)]
     pub(in super::super) fn memory_used_value(&self) -> usize {
         self.memory_accounting_context().used_value()
     }

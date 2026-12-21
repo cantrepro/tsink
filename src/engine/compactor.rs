@@ -85,6 +85,7 @@ pub struct Compactor {
 }
 
 impl Compactor {
+    #[cfg(test)]
     pub fn new(data_path: impl AsRef<Path>, point_cap: usize) -> Self {
         Self {
             data_path: data_path.as_ref().to_path_buf(),
@@ -109,10 +110,12 @@ impl Compactor {
         }
     }
 
+    #[cfg(test)]
     pub fn compact_once(&self) -> Result<bool> {
         Ok(self.compact_once_with_stats()?.compacted)
     }
 
+    #[cfg(test)]
     pub fn compact_once_with_stats(&self) -> Result<CompactionRunStats> {
         Ok(self.compact_once_with_changes()?.stats)
     }

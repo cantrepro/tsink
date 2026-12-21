@@ -11,17 +11,7 @@ use self::resources::StorageAssemblyResources;
 pub(super) use self::resources::PendingPersistedSegmentDiff;
 
 impl ChunkStorage {
-    pub fn try_new(chunk_point_cap: usize, wal: Option<FramedWal>) -> Result<Self> {
-        Self::new_with_data_path_and_options(
-            chunk_point_cap,
-            wal,
-            None,
-            None,
-            1,
-            ChunkStorageOptions::default(),
-        )
-    }
-
+    #[cfg(test)]
     pub fn try_new_with_data_path(
         chunk_point_cap: usize,
         wal: Option<FramedWal>,
@@ -77,6 +67,7 @@ impl ChunkStorage {
         .expect("failed to initialize chunk storage")
     }
 
+    #[cfg(test)]
     fn reject_existing_storage_state(
         numeric_lane_path: Option<&Path>,
         blob_lane_path: Option<&Path>,
@@ -107,6 +98,7 @@ impl ChunkStorage {
         Ok(())
     }
 
+    #[cfg(test)]
     fn path_contains_storage_entries(path: &Path) -> Result<bool> {
         let mut entries = match std::fs::read_dir(path) {
             Ok(entries) => entries,
@@ -122,6 +114,7 @@ impl ChunkStorage {
         Ok(false)
     }
 
+    #[cfg(test)]
     fn existing_storage_requires_builder_error() -> TsinkError {
         TsinkError::InvalidConfiguration(
             "opening existing on-disk ChunkStorage state requires Config::build() so startup recovery can run"

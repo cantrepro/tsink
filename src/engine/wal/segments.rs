@@ -55,6 +55,7 @@ struct WalOpenRecoveryState {
 }
 
 impl FramedWal {
+    #[cfg(test)]
     pub fn open(dir: impl AsRef<Path>, sync_mode: WalSyncMode) -> Result<Self> {
         Self::open_with_buffer_size(dir, sync_mode, DEFAULT_WAL_BUFFER_SIZE)
     }
@@ -201,10 +202,12 @@ impl FramedWal {
         Ok(self.total_size_bytes.load(Ordering::Acquire))
     }
 
+    #[cfg(test)]
     pub fn active_segment(&self) -> u64 {
         self.active_segment.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub fn segment_count(&self) -> Result<u64> {
         Ok(self.segment_count.load(Ordering::Acquire))
     }
@@ -261,6 +264,7 @@ impl FramedWal {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn reset(&self) -> Result<()> {
         self.reset_locked(self.writer.lock())
     }
@@ -278,6 +282,7 @@ impl FramedWal {
         Ok(true)
     }
 
+    #[cfg(test)]
     pub fn ensure_min_next_seq(&self, min_next_seq: u64) {
         let mut current = self.next_seq.load(Ordering::SeqCst);
         while current < min_next_seq {

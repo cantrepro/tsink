@@ -68,33 +68,6 @@ impl SeriesRegistry {
             .sum()
     }
 
-    pub fn label_name_postings_count(&self) -> usize {
-        self.label_postings_shards
-            .iter()
-            .map(|shard| {
-                shard
-                    .read()
-                    .label_name_states
-                    .values()
-                    .filter(|state| !state.present.is_empty())
-                    .count()
-            })
-            .sum()
-    }
-
-    pub fn metric_postings_entries(&self) -> Vec<(String, RoaringTreemap)> {
-        let metric_dict = self.metric_dict.read();
-        let mut entries = Vec::new();
-        for shard in &self.metric_postings_shards {
-            for (metric_id, series_ids) in &shard.read().metric_postings {
-                if let Some(metric) = metric_dict.get_value(*metric_id) {
-                    entries.push((metric.to_string(), series_ids.clone()));
-                }
-            }
-        }
-        entries
-    }
-
     pub fn for_each_metric_postings(&self, mut visit: impl FnMut(&str, &RoaringTreemap)) {
         let metric_dict = self.metric_dict.read();
         for shard in &self.metric_postings_shards {
@@ -105,37 +78,6 @@ impl SeriesRegistry {
                 visit(metric, series_ids);
             }
         }
-    }
-
-    pub fn postings_entries(&self) -> Vec<(LabelPairId, RoaringTreemap)> {
-        let mut entries = Vec::new();
-        for shard in &self.label_postings_shards {
-            entries.extend(
-                shard
-                    .read()
-                    .postings
-                    .iter()
-                    .map(|(pair, ids)| (*pair, ids.clone())),
-            );
-        }
-        entries
-    }
-
-    pub fn postings_entries_for_label_name_id(
-        &self,
-        name_id: DictionaryId,
-    ) -> Vec<(DictionaryId, RoaringTreemap)> {
-        let start = LabelPairId {
-            name_id,
-            value_id: DictionaryId::MIN,
-        };
-        self.label_postings_shards[Self::label_postings_shard_idx(name_id)]
-            .read()
-            .postings
-            .range(start..)
-            .take_while(move |(pair, _)| pair.name_id == name_id)
-            .map(|(pair, ids)| (pair.value_id, ids.clone()))
-            .collect()
     }
 
     pub fn for_each_postings_for_label_name_id(
@@ -226,22 +168,6 @@ impl SeriesRegistry {
             }
             return missing;
         }
-    }
-
-    pub fn postings_bucket_count_for_label_name_id(&self, name_id: DictionaryId) -> usize {
-        self.label_postings_shards[Self::label_postings_shard_idx(name_id)]
-            .read()
-            .label_name_states
-            .get(&name_id)
-            .map(|state| state.bucket_count)
-            .unwrap_or(0)
-    }
-
-    pub fn postings_count(&self) -> usize {
-        self.label_postings_shards
-            .iter()
-            .map(|shard| shard.read().postings.len())
-            .sum()
     }
 
     pub(super) fn index_series_locked(

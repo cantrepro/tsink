@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 use tsink::{
     Config, DataPoint, Database, Label, Row, SeriesMatcher, SeriesSelection, TimestampPrecision,
-    TsinkError, Value, DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+    TsinkError, Value,
 };
 
 const SUITE_ACTIVE_SERIES_TARGET: usize = 1_000_000;
@@ -93,7 +93,7 @@ impl WorkloadConfig {
             cross_partition_out_of_order_partitions: parse_env("TSINK_OOO_CROSS_PARTITIONS", 0u16),
             max_active_partition_heads_per_series: parse_env(
                 "TSINK_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES",
-                DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+                8,
             ),
             sparse_emit_permille: parse_env("TSINK_SPARSE_EMIT_PERMILLE", 120u16),
             short_lived_lifetime_steps: parse_env("TSINK_SHORT_LIVED_LIFETIME_STEPS", 64u64),

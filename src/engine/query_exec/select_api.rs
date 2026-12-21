@@ -5,13 +5,9 @@ use super::{
     apply_offset_limit_in_place, elapsed_nanos_u64, saturating_u64_from_usize, ChunkStorage,
     PersistedReads, RawSeriesPagination,
 };
-use crate::query_aggregation::{
-    aggregate_series, downsample_points, downsample_points_with_custom,
-};
+use crate::query_aggregation::{aggregate_series, downsample_points};
 use crate::validation::{validate_labels, validate_metric};
-use crate::{
-    Aggregation, DataPoint, Label, MetricSeries, QueryOptions, Result, SeriesPoints, TsinkError,
-};
+use crate::{DataPoint, Label, MetricSeries, QueryOptions, Result, SeriesPoints, TsinkError};
 
 impl ChunkStorage {
     pub fn select(
@@ -108,19 +104,11 @@ impl ChunkStorage {
             }
             self.record_range_query();
 
-            let aggregation = match (opts.downsample.is_some(), opts.aggregation) {
-                (true, Aggregation::None) => Aggregation::Last,
-                _ => opts.aggregation,
-            };
-
             if opts.limit == Some(0) {
                 return Ok(Vec::new());
             }
 
-            if opts.custom_aggregation.is_none()
-                && opts.downsample.is_none()
-                && aggregation == Aggregation::None
-            {
+            let Some(aggregation) = opts.aggregation else {
                 let page = self.select_raw_series_page(
                     metric,
                     &opts.labels,
@@ -130,49 +118,18 @@ impl ChunkStorage {
                 )?;
                 self.record_persisted_reads(page.stats);
                 return Ok(page.points);
-            }
-
-            let mut processed = if let Some(custom) = opts.custom_aggregation {
-                let mut points = Vec::new();
-                let stats =
-                    self.select_into_impl(metric, &opts.labels, opts.start, opts.end, &mut points)?;
-                self.record_persisted_reads(stats);
-                if let Some(downsample) = opts.downsample {
-                    downsample_points_with_custom(
-                        &points,
-                        downsample.interval,
-                        custom.as_ref(),
-                        opts.start,
-                        opts.end,
-                    )?
-                } else {
-                    custom
-                        .aggregate_series(&points)?
-                        .into_iter()
-                        .collect::<Vec<DataPoint>>()
-                }
-            } else {
-                let mut points = Vec::new();
-                let stats =
-                    self.select_into_impl(metric, &opts.labels, opts.start, opts.end, &mut points)?;
-                self.record_persisted_reads(stats);
-                if let Some(downsample) = opts.downsample {
-                    downsample_points(
-                        &points,
-                        downsample.interval,
-                        aggregation,
-                        opts.start,
-                        opts.end,
-                    )?
-                } else if aggregation != Aggregation::None {
-                    aggregate_series(&points, aggregation)?
-                        .into_iter()
-                        .collect::<Vec<DataPoint>>()
-                } else {
-                    points
-                }
             };
-
+            let mut points = Vec::new();
+            let stats =
+                self.select_into_impl(metric, &opts.labels, opts.start, opts.end, &mut points)?;
+            self.record_persisted_reads(stats);
+            let mut processed = if let Some(window) = opts.downsample {
+                downsample_points(&points, window.interval, aggregation, opts.start, opts.end)?
+            } else {
+                aggregate_series(&points, aggregation)?
+                    .into_iter()
+                    .collect()
+            };
             apply_offset_limit_in_place(
                 &mut processed,
                 saturating_u64_from_usize(opts.offset),

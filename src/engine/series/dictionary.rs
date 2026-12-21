@@ -211,16 +211,8 @@ impl SeriesRegistry {
         Ok(())
     }
 
-    pub fn metric_id(&self, metric: &str) -> Option<DictionaryId> {
-        self.metric_dict.read().get_id(metric)
-    }
-
     pub fn label_name_id(&self, label_name: &str) -> Option<DictionaryId> {
         self.label_name_dict.read().get_id(label_name)
-    }
-
-    pub fn label_value_id(&self, label_value: &str) -> Option<DictionaryId> {
-        self.label_value_dict.read().get_id(label_value)
     }
 
     pub fn label_value_by_id(&self, value_id: DictionaryId) -> Option<String> {
@@ -230,38 +222,17 @@ impl SeriesRegistry {
             .map(str::to_string)
     }
 
-    pub fn metric_entries(&self) -> Vec<(DictionaryId, String)> {
-        self.metric_dict
-            .read()
-            .entries()
-            .map(|(id, value)| (id, value.to_string()))
-            .collect()
-    }
-
-    pub fn label_name_entries(&self) -> Vec<(DictionaryId, String)> {
-        self.label_name_dict
-            .read()
-            .entries()
-            .map(|(id, value)| (id, value.to_string()))
-            .collect()
-    }
-
-    pub fn label_value_entries(&self) -> Vec<(DictionaryId, String)> {
-        self.label_value_dict
-            .read()
-            .entries()
-            .map(|(id, value)| (id, value.to_string()))
-            .collect()
-    }
-
+    #[cfg(test)]
     pub fn metric_dictionary_len(&self) -> usize {
         self.metric_dict.read().len()
     }
 
+    #[cfg(test)]
     pub fn label_name_dictionary_len(&self) -> usize {
         self.label_name_dict.read().len()
     }
 
+    #[cfg(test)]
     pub fn label_value_dictionary_len(&self) -> usize {
         self.label_value_dict.read().len()
     }

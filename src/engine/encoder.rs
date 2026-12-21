@@ -168,6 +168,7 @@ impl EncodablePoint for ChunkPoint {
 pub struct Encoder;
 
 impl Encoder {
+    #[cfg(test)]
     pub fn choose_lane(points: &[DataPoint]) -> ValueLane {
         if points.iter().any(|point| {
             matches!(
@@ -181,11 +182,7 @@ impl Encoder {
         }
     }
 
-    pub fn choose_codecs(points: &[DataPoint]) -> Result<(TimestampCodecId, ValueCodecId)> {
-        let lane = Self::choose_lane(points);
-        Self::choose_codecs_for_points(points, lane)
-    }
-
+    #[cfg(test)]
     pub fn encode(points: &[DataPoint]) -> Result<EncodedChunk> {
         if points.is_empty() {
             return Err(TsinkError::InvalidConfiguration(
@@ -197,6 +194,7 @@ impl Encoder {
         Self::encode_points(points, lane)
     }
 
+    #[cfg(test)]
     pub fn decode(encoded: &EncodedChunk) -> Result<Vec<DataPoint>> {
         Self::decode_chunk_points(encoded).map(|points| {
             points
@@ -237,11 +235,6 @@ impl Encoder {
         Self::encode_points(&refs, lane)
     }
 
-    pub fn validate_chunk_points(points: &[ChunkPoint], lane: ValueLane) -> Result<()> {
-        infer_value_family(points, lane)?;
-        Ok(())
-    }
-
     pub(crate) fn infer_series_value_family(
         points: &[ChunkPoint],
         lane: ValueLane,
@@ -254,21 +247,6 @@ impl Encoder {
             ValueFamily::Blob => SeriesValueFamily::Blob,
             ValueFamily::Histogram => SeriesValueFamily::Histogram,
         })
-    }
-
-    fn choose_codecs_for_points<P: EncodablePoint>(
-        points: &[P],
-        lane: ValueLane,
-    ) -> Result<(TimestampCodecId, ValueCodecId)> {
-        if points.is_empty() {
-            return Err(TsinkError::InvalidConfiguration(
-                "cannot encode empty chunk".to_string(),
-            ));
-        }
-
-        let (ts_codec, _) = choose_best_timestamp_codec(points)?;
-        let (value_codec, _) = choose_best_value_codec(points, lane)?;
-        Ok((ts_codec, value_codec))
     }
 
     fn encode_points<P: EncodablePoint>(points: &[P], lane: ValueLane) -> Result<EncodedChunk> {
@@ -343,30 +321,6 @@ impl Encoder {
             .zip(values)
             .map(|(ts, value)| ChunkPoint { ts, value })
             .collect())
-    }
-
-    pub fn decode_timestamps_from_payload(
-        ts_codec: TimestampCodecId,
-        point_count: usize,
-        payload: &[u8],
-    ) -> Result<Vec<i64>> {
-        if point_count == 0 {
-            return Ok(Vec::new());
-        }
-
-        let mut pos = 0usize;
-        let ts_len = read_u32(payload, &mut pos)? as usize;
-        let ts_payload = read_bytes(payload, &mut pos, ts_len)?;
-        let value_len = read_u32(payload, &mut pos)? as usize;
-        let _value_payload = read_bytes(payload, &mut pos, value_len)?;
-
-        if pos != payload.len() {
-            return Err(TsinkError::DataCorruption(
-                "encoded chunk payload has trailing bytes".to_string(),
-            ));
-        }
-
-        decode_timestamps(ts_codec, ts_payload, point_count)
     }
 
     pub(crate) fn timestamp_payload_from_chunk_payload(payload: &[u8]) -> Result<&[u8]> {

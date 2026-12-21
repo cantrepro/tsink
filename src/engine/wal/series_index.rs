@@ -1,3 +1,4 @@
+#[cfg(test)]
 use super::replay::WalReplayContext;
 use super::*;
 
@@ -17,6 +18,7 @@ pub(super) struct CachedSeriesDefinitionIndex {
 }
 
 impl CachedSeriesDefinitionIndex {
+    #[cfg(test)]
     pub(super) fn overlay_uninitialized_pending_from(&mut self, other: &Self) {
         for definition in other.pending.values() {
             self.pending
@@ -43,6 +45,7 @@ impl CachedSeriesDefinitionIndex {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn snapshot(&self) -> Vec<SeriesDefinitionFrame> {
         self.committed.values().cloned().collect()
     }
@@ -80,6 +83,7 @@ impl CachedSeriesDefinitionIndex {
 }
 
 impl FramedWal {
+    #[cfg(test)]
     pub(crate) fn committed_series_definitions_snapshot(
         &self,
     ) -> Result<Vec<SeriesDefinitionFrame>> {
@@ -125,6 +129,7 @@ impl FramedWal {
         }
     }
 
+    #[cfg(test)]
     fn rebuild_cached_series_definition_index(&self) -> Result<CachedSeriesDefinitionIndex> {
         self.invoke_cached_series_definition_rebuild_hook();
         let mut index = CachedSeriesDefinitionIndex::default();
@@ -140,6 +145,7 @@ impl FramedWal {
         Ok(index)
     }
 
+    #[cfg(test)]
     pub(super) fn apply_cached_series_definition_frame_if_initialized(
         &self,
         frame: CachedSeriesDefinitionFrame,
@@ -194,10 +200,12 @@ impl FramedWal {
         *self.configured_replay_mode.lock() = replay_mode;
     }
 
+    #[cfg(test)]
     fn configured_replay_mode(&self) -> WalReplayMode {
         *self.configured_replay_mode.lock()
     }
 
+    #[cfg(test)]
     fn invoke_cached_series_definition_rebuild_hook(&self) {
         #[cfg(test)]
         if let Some(hook) = self.cached_series_definition_rebuild_hook.lock().clone() {

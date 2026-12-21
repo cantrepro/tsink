@@ -23,13 +23,13 @@ case "$MODE" in
     ;;
 esac
 
-FILTER='^(insert_rows|select|persist_refresh_long_history)/'
+FILTER='^(insert_rows|select|open|flush|latest|aggregate|downsample|metadata)/'
 
 cat <<INFO
 Running storage performance matrix ($MODE):
-  insert_rows: 1, 10, 1000
+  insert_rows: 1, 10, 100, 1000, 10000
   select: 1, 10, 1000, 1000000
-  persist_refresh_long_history: 64, 256, 1024
+  open, flush, latest, aggregation, downsampling, metadata
 INFO
 
 cargo bench --bench storage_benchmarks -- "$FILTER" "${CRITERION_ARGS[@]}" "${EXTRA_ARGS[@]}"

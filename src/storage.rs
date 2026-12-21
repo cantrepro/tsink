@@ -1,10 +1,6 @@
 //! Main storage API and query helpers for tsink.
 
-use crate::{
-    Aggregator as TypedAggregator, BytesAggregation, Codec, CodecAggregator, DataPoint, Label,
-    Result, Row, TsinkError,
-};
-use std::sync::Arc;
+use crate::{DataPoint, Label, Result, Row, TsinkError};
 
 pub(crate) const DEFAULT_CHUNK_POINTS: usize = 2048;
 pub const DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES: usize = 8;
@@ -41,14 +37,18 @@ pub enum SeriesMatcherOp {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SeriesMatcher {
-    pub name: String,
-    pub op: SeriesMatcherOp,
-    pub value: String,
+    pub(crate) name: String,
+    pub(crate) op: SeriesMatcherOp,
+    pub(crate) value: String,
 }
 
 impl SeriesMatcher {
     #[must_use]
-    pub fn new(name: impl Into<String>, op: SeriesMatcherOp, value: impl Into<String>) -> Self {
+    pub(crate) fn new(
+        name: impl Into<String>,
+        op: SeriesMatcherOp,
+        value: impl Into<String>,
+    ) -> Self {
         Self {
             name: name.into(),
             op,
@@ -79,10 +79,10 @@ impl SeriesMatcher {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SeriesSelection {
-    pub metric: Option<String>,
-    pub matchers: Vec<SeriesMatcher>,
-    pub start: Option<i64>,
-    pub end: Option<i64>,
+    pub(crate) metric: Option<String>,
+    pub(crate) matchers: Vec<SeriesMatcher>,
+    pub(crate) start: Option<i64>,
+    pub(crate) end: Option<i64>,
 }
 
 impl SeriesSelection {
@@ -170,17 +170,9 @@ pub enum WriteAcknowledgement {
 
 impl WriteAcknowledgement {
     #[must_use]
+    #[cfg(test)]
     pub const fn is_durable(self) -> bool {
         matches!(self, Self::Durable)
-    }
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Volatile => "volatile",
-            Self::Appended => "appended",
-            Self::Durable => "durable",
-        }
     }
 }
 
@@ -196,21 +188,12 @@ impl WriteResult {
     }
 
     #[must_use]
-    pub const fn volatile() -> Self {
-        Self::new(WriteAcknowledgement::Volatile)
-    }
-
-    #[must_use]
-    pub const fn appended() -> Self {
-        Self::new(WriteAcknowledgement::Appended)
-    }
-
-    #[must_use]
     pub const fn durable() -> Self {
         Self::new(WriteAcknowledgement::Durable)
     }
 
     #[must_use]
+    #[cfg(test)]
     pub const fn is_durable(self) -> bool {
         self.acknowledgement.is_durable()
     }
@@ -226,6 +209,7 @@ pub struct DeleteSeriesResult {
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[cfg(test)]
 pub struct StorageObservabilitySnapshot {
     pub memory: MemoryObservabilitySnapshot,
     pub wal: WalObservabilitySnapshot,
@@ -251,6 +235,7 @@ pub struct MemoryObservabilitySnapshot {
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[cfg(test)]
 pub struct WalObservabilitySnapshot {
     pub enabled: bool,
     /// Configured WAL sync mode (`per-append`, `periodic`, or `disabled`).
@@ -283,6 +268,7 @@ pub struct WalObservabilitySnapshot {
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[cfg(test)]
 pub struct RetentionObservabilitySnapshot {
     pub max_observed_timestamp: Option<i64>,
     pub recency_reference_timestamp: Option<i64>,
@@ -292,6 +278,7 @@ pub struct RetentionObservabilitySnapshot {
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[cfg(test)]
 pub struct FlushObservabilitySnapshot {
     pub pipeline_runs_total: u64,
     pub pipeline_success_total: u64,
@@ -326,6 +313,7 @@ pub struct FlushObservabilitySnapshot {
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[cfg(test)]
 pub struct CompactionObservabilitySnapshot {
     pub runs_total: u64,
     pub success_total: u64,
@@ -341,6 +329,7 @@ pub struct CompactionObservabilitySnapshot {
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[cfg(test)]
 pub struct QueryObservabilitySnapshot {
     pub select_calls_total: u64,
     pub select_errors_total: u64,
@@ -369,6 +358,7 @@ pub struct QueryObservabilitySnapshot {
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[cfg(test)]
 pub struct StorageHealthSnapshot {
     pub background_errors_total: u64,
     pub maintenance_errors_total: u64,
@@ -388,10 +378,9 @@ pub(crate) fn validate_query_rows_scan_options(options: QueryRowsScanOptions) ->
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Aggregation {
-    #[default]
-    None,
     Sum,
     Min,
     Max,
@@ -415,9 +404,8 @@ pub struct QueryOptions {
     pub labels: Vec<Label>,
     pub start: i64,
     pub end: i64,
-    pub aggregation: Aggregation,
+    pub aggregation: Option<Aggregation>,
     pub downsample: Option<DownsampleOptions>,
-    pub custom_aggregation: Option<Arc<dyn BytesAggregation>>,
     pub limit: Option<usize>,
     pub offset: usize,
 }
@@ -429,21 +417,22 @@ impl QueryOptions {
             labels: Vec::new(),
             start,
             end,
-            aggregation: Aggregation::None,
+            aggregation: None,
             downsample: None,
-            custom_aggregation: None,
             limit: None,
             offset: 0,
         }
     }
 
     #[must_use]
+    #[cfg(test)]
     pub fn with_labels(mut self, labels: Vec<Label>) -> Self {
         self.labels = labels;
         self
     }
 
     #[must_use]
+    #[cfg(test)]
     pub fn with_pagination(mut self, offset: usize, limit: Option<usize>) -> Self {
         self.offset = offset;
         self.limit = limit;
@@ -454,25 +443,15 @@ impl QueryOptions {
     #[must_use]
     pub fn with_downsample(mut self, interval: i64, aggregation: Aggregation) -> Self {
         self.downsample = Some(DownsampleOptions { interval });
-        self.aggregation = aggregation;
+        self.aggregation = Some(aggregation);
         self
     }
 
     /// Apply aggregation without downsampling (reduces the whole series to one point).
     #[must_use]
+    #[cfg(test)]
     pub fn with_aggregation(mut self, aggregation: Aggregation) -> Self {
-        self.aggregation = aggregation;
-        self
-    }
-
-    /// Apply a custom bytes aggregation by providing a codec and typed aggregator.
-    #[must_use]
-    pub fn with_custom_bytes_aggregation<C, A>(mut self, codec: C, aggregator: A) -> Self
-    where
-        C: Codec + 'static,
-        A: TypedAggregator<C::Item> + 'static,
-    {
-        self.custom_aggregation = Some(Arc::new(CodecAggregator::new(codec, aggregator)));
+        self.aggregation = Some(aggregation);
         self
     }
 }

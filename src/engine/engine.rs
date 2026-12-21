@@ -22,8 +22,7 @@ use crate::mmap::PlatformMmap;
 use crate::storage::{SeriesSelection, TimestampPrecision};
 use crate::validation::{validate_labels, validate_metric};
 use crate::{
-    Config, DataPoint, DeleteSeriesResult, Label, MetricSeries, Result, Row,
-    StorageObservabilitySnapshot, TsinkError, Value, WriteResult,
+    Config, DataPoint, DeleteSeriesResult, Label, MetricSeries, Result, Row, TsinkError, Value,
 };
 use parking_lot::{Mutex, MutexGuard, RwLock};
 
@@ -47,6 +46,7 @@ mod lifecycle;
 mod maintenance;
 #[path = "metrics.rs"]
 mod metrics;
+#[cfg(test)]
 #[path = "observability.rs"]
 mod observability;
 #[path = "process_lock.rs"]
@@ -246,15 +246,12 @@ impl ChunkStorage {
         self.insert_rows_impl(rows).map(|_| ())
     }
 
+    #[cfg(test)]
     pub fn insert_rows_with_result(&self, rows: &[Row]) -> Result<WriteResult> {
         self.insert_rows_impl(rows)
     }
 
     #[cfg(test)]
-    pub fn sync_persisted_segments_from_disk_if_dirty_for_tests(&self) -> Result<()> {
-        self.sync_persisted_segments_from_disk_if_dirty()
-    }
-
     pub fn memory_used(&self) -> usize {
         if self.memory.accounting_enabled {
             self.memory_used_value()
@@ -263,10 +260,12 @@ impl ChunkStorage {
         }
     }
 
+    #[cfg(test)]
     pub fn memory_budget(&self) -> usize {
         self.memory_budget_value()
     }
 
+    #[cfg(test)]
     pub fn observability_snapshot(&self) -> StorageObservabilitySnapshot {
         self.observability_snapshot_impl()
     }
@@ -396,3 +395,6 @@ pub fn restore_storage_from_snapshot(snapshot_path: &Path, data_path: &Path) -> 
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+use crate::{StorageObservabilitySnapshot, WriteResult};

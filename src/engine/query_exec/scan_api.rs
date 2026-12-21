@@ -91,6 +91,7 @@ impl ChunkStorage {
         self.scan_resolved_series_rows(&resolved, start, end, options)
     }
 
+    #[cfg(test)]
     pub fn scan_metric_rows(
         &self,
         metric: &str,

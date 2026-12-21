@@ -94,7 +94,11 @@ impl Database {
 
     /// List the identities of live series, optionally restricted by metric, labels or time.
     pub fn series(&self, selection: &SeriesSelection) -> Result<Vec<MetricSeries>> {
-        self.inner.select_series(selection)
+        if selection == &SeriesSelection::default() {
+            self.inner.list_metrics()
+        } else {
+            self.inner.select_series(selection)
+        }
     }
 
     /// Read one half-open time range for each supplied series in input order.
@@ -106,6 +110,45 @@ impl Database {
         range: Range<i64>,
     ) -> Result<Vec<SeriesPoints>> {
         self.inner.select_many(series, range.start, range.end)
+    }
+
+    /// Read every series for one metric, sorted by label set, omitting empty results.
+    pub fn read_metric(&self, metric: &str, range: Range<i64>) -> Result<Vec<SeriesPoints>> {
+        self.inner
+            .select_all(metric, range.start, range.end)
+            .map(|series| {
+                series
+                    .into_iter()
+                    .map(|(labels, points)| SeriesPoints {
+                        series: MetricSeries {
+                            name: metric.into(),
+                            labels,
+                        },
+                        points,
+                    })
+                    .collect()
+            })
+    }
+
+    /// Read up to `limit` rows, by input series then timestamp. The continuation
+    /// offset is valid for the same selection and range. Independent calls see
+    /// new writes and deletions. Use a snapshot for repeatable pagination.
+    pub fn scan(
+        &self,
+        series: &[MetricSeries],
+        range: Range<i64>,
+        offset: u64,
+        limit: usize,
+    ) -> Result<crate::QueryRowsPage> {
+        self.inner.scan_series_rows(
+            series,
+            range.start,
+            range.end,
+            crate::storage::QueryRowsScanOptions {
+                max_rows: Some(limit),
+                row_offset: Some(offset),
+            },
+        )
     }
 
     /// Hide matching points with persistent deletion ranges. An unrestricted
@@ -200,7 +243,37 @@ impl Query<'_> {
 
     /// Read matching points. No matches produce an empty vector.
     pub fn collect(self) -> Result<Vec<DataPoint>> {
-        self.db.inner.select_with_options(self.metric, self.options)
+        if self.options.offset == 0
+            && self.options.limit.is_none()
+            && self.options.aggregation.is_none()
+        {
+            self.db.inner.select(
+                self.metric,
+                &self.options.labels,
+                self.options.start,
+                self.options.end,
+            )
+        } else {
+            self.db.inner.select_with_options(self.metric, self.options)
+        }
+    }
+
+    /// Replace the contents of a reusable output buffer.
+    pub fn collect_into(self, out: &mut Vec<DataPoint>) -> Result<()> {
+        if self.options.offset == 0 && self.options.limit.is_none() {
+            self.db.inner.select_into(
+                self.metric,
+                &self.options.labels,
+                self.options.start,
+                self.options.end,
+                out,
+            )
+        } else {
+            let points = self.collect()?;
+            out.clear();
+            out.extend(points);
+            Ok(())
+        }
     }
 
     /// Read the last point in the range, if any.
@@ -210,7 +283,7 @@ impl Query<'_> {
 
     /// Reduce the range to one point. Pagination applies to the result.
     pub fn aggregate(mut self, aggregation: Aggregation) -> Result<Option<DataPoint>> {
-        self.options.aggregation = aggregation;
+        self.options.aggregation = Some(aggregation);
         Ok(self.collect()?.pop())
     }
 

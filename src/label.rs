@@ -1,5 +1,6 @@
 //! Label handling for metrics.
 
+#[cfg(test)]
 use crate::TsinkError;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -53,6 +54,7 @@ pub fn canonical_series_identity(metric: &str, labels: &[Label]) -> Vec<u8> {
 }
 
 /// Computes a collision-safe canonical string key for a metric series.
+#[cfg(test)]
 pub fn canonical_series_identity_key(metric: &str, labels: &[Label]) -> String {
     fn push_hex_byte(out: &mut String, byte: u8) {
         const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -118,6 +120,7 @@ pub fn stable_series_identity_hash(metric: &str, labels: &[Label]) -> u64 {
 }
 
 /// Unmarshals a metric name back into metric and labels.
+#[cfg(test)]
 pub fn unmarshal_metric_name(marshaled: &[u8]) -> crate::Result<(String, Vec<Label>)> {
     let bytes = marshaled;
     if bytes.len() < 2 {

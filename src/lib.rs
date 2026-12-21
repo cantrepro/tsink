@@ -5,33 +5,35 @@ mod config;
 mod database;
 pub use config::{Config, Durability};
 pub use database::{Database, Query, Stats};
-#[doc(hidden)]
-pub mod engine;
-pub mod error;
-pub mod label;
+mod engine;
+mod error;
+mod label;
 pub(crate) mod mmap;
 pub(crate) mod query_aggregation;
 pub(crate) mod query_matcher;
-pub mod storage;
+mod storage;
 pub(crate) mod validation;
-pub mod value;
-pub mod wal;
+mod value;
+mod wal;
 
 pub use error::{Result, TsinkError};
 pub use label::Label;
 pub use storage::{
-    Aggregation, CompactionObservabilitySnapshot, DeleteSeriesResult, DownsampleOptions,
-    FlushObservabilitySnapshot, MemoryObservabilitySnapshot, MetricSeries,
-    QueryObservabilitySnapshot, QueryOptions, QueryRowsPage, QueryRowsScanOptions,
-    RetentionObservabilitySnapshot, SeriesMatcher, SeriesMatcherOp, SeriesPoints, SeriesSelection,
-    StorageObservabilitySnapshot, TimestampPrecision, WalObservabilitySnapshot,
-    WriteAcknowledgement, WriteResult, DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+    Aggregation, DeleteSeriesResult, MetricSeries, QueryRowsPage, SeriesMatcher, SeriesPoints,
+    SeriesSelection, TimestampPrecision,
 };
-pub use value::{
-    Aggregator, BytesAggregation, Codec, CodecAggregator, HistogramBucketSpan, HistogramCount,
-    HistogramResetHint, NativeHistogram, Value,
+pub use value::{HistogramBucketSpan, HistogramCount, HistogramResetHint, NativeHistogram, Value};
+
+#[cfg(test)]
+pub(crate) use storage::{
+    CompactionObservabilitySnapshot, FlushObservabilitySnapshot, QueryObservabilitySnapshot,
+    RetentionObservabilitySnapshot, StorageObservabilitySnapshot, WalObservabilitySnapshot,
 };
-pub use wal::{WalReplayMode, WalSyncMode};
+pub(crate) use storage::{
+    MemoryObservabilitySnapshot, QueryOptions, WriteAcknowledgement, WriteResult,
+};
+#[cfg(test)]
+pub(crate) use wal::WalSyncMode;
 
 use serde::{Deserialize, Serialize};
 use std::fmt;

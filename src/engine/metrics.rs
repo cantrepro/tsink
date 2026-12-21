@@ -144,6 +144,7 @@ impl Default for RetentionObservabilityCounters {
 pub(super) struct FlushObservabilityCounters {
     pub(super) pipeline_runs_total: AtomicU64,
     pub(super) pipeline_success_total: AtomicU64,
+    #[cfg(test)]
     pub(super) pipeline_timeout_total: AtomicU64,
     pub(super) pipeline_errors_total: AtomicU64,
     pub(super) pipeline_duration_nanos_total: AtomicU64,

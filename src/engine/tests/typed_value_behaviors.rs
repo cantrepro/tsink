@@ -1,39 +1,8 @@
 use crate::{
-    Aggregation, Aggregator, Codec, Config, DataPoint, HistogramBucketSpan, HistogramCount,
-    HistogramResetHint, NativeHistogram, QueryOptions, Row, TsinkError, Value,
+    Aggregation, Config, DataPoint, HistogramBucketSpan, HistogramCount, HistogramResetHint,
+    NativeHistogram, QueryOptions, Row, TsinkError, Value,
 };
 use tempfile::TempDir;
-
-#[derive(Clone)]
-struct U32Codec;
-
-impl Codec for U32Codec {
-    type Item = u32;
-
-    fn encode(&self, value: &Self::Item) -> Result<Vec<u8>, TsinkError> {
-        Ok(value.to_le_bytes().to_vec())
-    }
-
-    fn decode(&self, bytes: &[u8]) -> Result<Self::Item, TsinkError> {
-        if bytes.len() != 4 {
-            return Err(TsinkError::Codec(format!(
-                "expected 4 bytes for u32, got {}",
-                bytes.len()
-            )));
-        }
-        let mut arr = [0u8; 4];
-        arr.copy_from_slice(bytes);
-        Ok(u32::from_le_bytes(arr))
-    }
-}
-
-struct SumU32;
-
-impl Aggregator<u32> for SumU32 {
-    fn aggregate(&self, values: &[u32]) -> Option<u32> {
-        Some(values.iter().sum())
-    }
-}
 
 fn sample_histogram() -> NativeHistogram {
     NativeHistogram {
@@ -306,66 +275,4 @@ fn unsupported_and_mixed_type_aggregations_return_errors() {
         histogram_sum,
         TsinkError::UnsupportedAggregation { .. }
     ));
-}
-
-#[test]
-fn custom_bytes_aggregation_supports_downsampling() {
-    let temp_dir = TempDir::new().unwrap();
-    let storage = Config::new()
-        .with_data_path(temp_dir.path())
-        .build()
-        .unwrap();
-    let codec = U32Codec;
-
-    storage
-        .insert_rows(&[
-            Row::new(
-                "bytes_ds",
-                DataPoint::new(1_000, Value::encode_with(&10u32, &codec).unwrap()),
-            ),
-            Row::new(
-                "bytes_ds",
-                DataPoint::new(1_500, Value::encode_with(&20u32, &codec).unwrap()),
-            ),
-            Row::new(
-                "bytes_ds",
-                DataPoint::new(3_000, Value::encode_with(&7u32, &codec).unwrap()),
-            ),
-        ])
-        .unwrap();
-
-    let points = storage
-        .select_with_options(
-            "bytes_ds",
-            QueryOptions::new(1_000, 5_000)
-                .with_downsample(2_000, Aggregation::Last)
-                .with_custom_bytes_aggregation(U32Codec, SumU32),
-        )
-        .unwrap();
-
-    assert_eq!(points.len(), 2);
-    assert_eq!(points[0].timestamp, 1_000);
-    assert_eq!(points[1].timestamp, 3_000);
-    assert_eq!(points[0].value.decode_with(&codec).unwrap(), 30);
-    assert_eq!(points[1].value.decode_with(&codec).unwrap(), 7);
-}
-
-#[test]
-fn custom_bytes_aggregation_rejects_non_bytes_streams() {
-    let temp_dir = TempDir::new().unwrap();
-    let storage = Config::new()
-        .with_data_path(temp_dir.path())
-        .build()
-        .unwrap();
-    storage
-        .insert_rows(&[Row::new("not_bytes", DataPoint::new(1, 1.0f64))])
-        .unwrap();
-
-    let err = storage
-        .select_with_options(
-            "not_bytes",
-            QueryOptions::new(0, 10).with_custom_bytes_aggregation(U32Codec, SumU32),
-        )
-        .unwrap_err();
-    assert!(matches!(err, TsinkError::ValueTypeMismatch { .. }));
 }

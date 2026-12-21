@@ -1,8 +1,7 @@
-use crate::{DataPoint, Label, Result};
+use crate::{DataPoint, Result};
 
 use super::chunk::Chunk;
 use super::encoder::Encoder;
-use super::series::SeriesId;
 
 #[derive(Debug, Clone, Copy)]
 pub struct EncodedChunkDescriptor {
@@ -12,33 +11,14 @@ pub struct EncodedChunkDescriptor {
     pub point_count: usize,
 }
 
-#[derive(Debug, Clone)]
-pub struct QueryPlan {
-    pub metric: String,
-    pub labels: Vec<Label>,
-    pub start: i64,
-    pub end: i64,
-    pub candidate_series: Vec<SeriesId>,
-}
-
-impl QueryPlan {
-    pub fn new(metric: impl Into<String>, labels: Vec<Label>, start: i64, end: i64) -> Self {
-        Self {
-            metric: metric.into(),
-            labels,
-            start,
-            end,
-            candidate_series: Vec::new(),
-        }
-    }
-}
-
+#[cfg(test)]
 pub struct ChunkSeriesCursor<'a> {
     chunks: &'a [Chunk],
     pos: usize,
     end: usize,
 }
 
+#[cfg(test)]
 impl<'a> ChunkSeriesCursor<'a> {
     pub fn new(chunks: &'a [Chunk], start: i64, end: i64) -> Self {
         if chunks.is_empty() || start >= end {
@@ -60,6 +40,7 @@ impl<'a> ChunkSeriesCursor<'a> {
     }
 }
 
+#[cfg(test)]
 impl<'a> Iterator for ChunkSeriesCursor<'a> {
     type Item = &'a Chunk;
 
@@ -142,6 +123,7 @@ pub fn decode_encoded_chunk_payload_in_range_into(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn decode_chunk_points_in_range(chunk: &Chunk, start: i64, end: i64) -> Result<Vec<DataPoint>> {
     let mut out = Vec::new();
     decode_chunk_points_in_range_into(chunk, start, end, &mut out)?;

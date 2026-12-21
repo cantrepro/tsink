@@ -38,7 +38,6 @@ use codec::{
 pub(in crate::engine) use logical::LogicalWalWrite;
 #[cfg(test)]
 use replay::{replay_from_path, replay_from_path_with_mode};
-pub use replay::{CommittedWalReplayStream, WalReplayStream};
 #[cfg(test)]
 use segments::{collect_wal_segment_files, scan_last_seq, segment_path};
 use series_index::{CachedSeriesDefinitionFrame, CachedSeriesDefinitionIndex};
@@ -48,6 +47,7 @@ const WAL_SEGMENT_FILE_PREFIX: &str = "wal-";
 const WAL_SEGMENT_FILE_SUFFIX: &str = ".log";
 const WAL_PUBLISHED_HIGHWATER_FILE_NAME: &str = "wal.published";
 const WAL_PUBLISHED_HIGHWATER_TMP_FILE_NAME: &str = "wal.published.tmp";
+#[cfg(test)]
 const DEFAULT_WAL_BUFFER_SIZE: usize = 4096;
 const DEFAULT_WAL_SEGMENT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const FRAME_MAGIC: [u8; 4] = *b"TSFR";
@@ -84,6 +84,7 @@ pub struct SamplesBatchFrame {
 }
 
 impl SamplesBatchFrame {
+    #[cfg(test)]
     pub fn from_points(
         series_id: SeriesId,
         lane: ValueLane,

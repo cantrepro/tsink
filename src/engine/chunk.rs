@@ -170,10 +170,6 @@ impl FrozenPointBlock {
         self.points.capacity()
     }
 
-    fn first_point(&self) -> Option<&ChunkPoint> {
-        self.points.first()
-    }
-
     fn overlaps_range(&self, start: i64, end: i64) -> bool {
         self.max_ts >= start && self.min_ts < end
     }
@@ -368,13 +364,6 @@ impl ChunkBuilder {
 
     pub(crate) fn frozen_point_block_count(&self) -> usize {
         self.frozen_point_blocks.len()
-    }
-
-    pub fn first_point(&self) -> Option<&ChunkPoint> {
-        self.frozen_point_blocks
-            .first()
-            .and_then(FrozenPointBlock::first_point)
-            .or_else(|| self.tail_points.first())
     }
 
     pub fn is_empty(&self) -> bool {

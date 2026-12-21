@@ -109,7 +109,7 @@ impl Config {
     }
 
     #[must_use]
-    pub fn with_data_path(mut self, path: impl AsRef<Path>) -> Self {
+    pub(crate) fn with_data_path(mut self, path: impl AsRef<Path>) -> Self {
         self.data_path = Some(path.as_ref().to_path_buf());
         self
     }
@@ -126,7 +126,8 @@ impl Config {
     /// Builders default to allowing historical/backfill timestamps. When enforcement is
     /// disabled, points are never rejected or filtered due to retention.
     #[must_use]
-    pub fn with_retention_enforced(mut self, enforced: bool) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_retention_enforced(mut self, enforced: bool) -> Self {
         self.retention_enforced = enforced;
         self
     }
@@ -200,7 +201,8 @@ impl Config {
     }
 
     #[must_use]
-    pub fn with_wal_enabled(mut self, enabled: bool) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_wal_enabled(mut self, enabled: bool) -> Self {
         self.wal_enabled = enabled;
         self
     }
@@ -215,13 +217,15 @@ impl Config {
     }
 
     #[must_use]
-    pub fn with_wal_buffer_size(mut self, size: usize) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_wal_buffer_size(mut self, size: usize) -> Self {
         self.wal_buffer_size = size;
         self
     }
 
     #[must_use]
-    pub fn with_wal_sync_mode(mut self, mode: WalSyncMode) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_wal_sync_mode(mut self, mode: WalSyncMode) -> Self {
         self.wal_sync_mode = mode;
         self
     }
@@ -231,7 +235,8 @@ impl Config {
     /// Builders default to [`WalReplayMode::Strict`] so durable startup never silently drops
     /// corrupted WAL history unless salvage is opted into explicitly.
     #[must_use]
-    pub fn with_wal_replay_mode(mut self, mode: WalReplayMode) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_wal_replay_mode(mut self, mode: WalReplayMode) -> Self {
         self.wal_replay_mode = mode;
         self
     }
@@ -241,7 +246,8 @@ impl Config {
     /// Builders default to `true` so flush, compaction, and persisted-refresh failures stop
     /// admitting new work unless callers opt out explicitly.
     #[must_use]
-    pub fn with_background_fail_fast(mut self, enabled: bool) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_background_fail_fast(mut self, enabled: bool) -> Self {
         self.background_fail_fast = enabled;
         self
     }
@@ -253,7 +259,7 @@ impl Config {
         self
     }
 
-    pub fn build(self) -> Result<Arc<ChunkStorage>> {
+    pub(crate) fn build(self) -> Result<Arc<ChunkStorage>> {
         if self
             .data_path
             .as_ref()
@@ -287,7 +293,8 @@ impl Config {
         crate::engine::build_storage(self)
     }
 
-    pub fn restore_from_snapshot(
+    #[cfg(test)]
+    pub(crate) fn restore_from_snapshot(
         snapshot_path: impl AsRef<Path>,
         data_path: impl AsRef<Path>,
     ) -> Result<()> {

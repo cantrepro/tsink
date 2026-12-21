@@ -1,6 +1,4 @@
-use crate::{
-    Aggregation, Aggregator, Codec, Config, DataPoint, QueryOptions, Row, TsinkError, Value,
-};
+use crate::{Aggregation, Config, DataPoint, QueryOptions, Row};
 use tempfile::TempDir;
 
 #[test]
@@ -430,65 +428,4 @@ fn test_downsample_range_variance_stddev() {
         (stddev_points[0].value_as_f64().unwrap_or(f64::NAN) - (2.0f64 / 3.0).sqrt()).abs() < 1e-12
     );
     assert!((stddev_points[1].value_as_f64().unwrap_or(f64::NAN) - 2.0).abs() < 1e-12);
-}
-
-#[test]
-fn test_custom_bytes_aggregation_with_codec_and_aggregator() {
-    struct I32Codec;
-    impl Codec for I32Codec {
-        type Item = i32;
-
-        fn encode(&self, value: &Self::Item) -> Result<Vec<u8>, TsinkError> {
-            Ok(value.to_le_bytes().to_vec())
-        }
-
-        fn decode(&self, bytes: &[u8]) -> Result<Self::Item, TsinkError> {
-            if bytes.len() != 4 {
-                return Err(TsinkError::Codec(format!(
-                    "expected 4 bytes for i32, got {}",
-                    bytes.len()
-                )));
-            }
-            let mut arr = [0u8; 4];
-            arr.copy_from_slice(bytes);
-            Ok(i32::from_le_bytes(arr))
-        }
-    }
-
-    struct SumI32;
-    impl Aggregator<i32> for SumI32 {
-        fn aggregate(&self, values: &[i32]) -> Option<i32> {
-            Some(values.iter().sum())
-        }
-    }
-
-    let temp_dir = TempDir::new().unwrap();
-    let storage = Config::new()
-        .with_data_path(temp_dir.path())
-        .build()
-        .unwrap();
-
-    let codec = I32Codec;
-    let rows = vec![
-        Row::new(
-            "custom_bytes",
-            DataPoint::new(1_000, Value::encode_with(&10, &codec).unwrap()),
-        ),
-        Row::new(
-            "custom_bytes",
-            DataPoint::new(2_000, Value::encode_with(&20, &codec).unwrap()),
-        ),
-    ];
-    storage.insert_rows(&rows).unwrap();
-
-    let points = storage
-        .select_with_options(
-            "custom_bytes",
-            QueryOptions::new(0, 3_000).with_custom_bytes_aggregation(I32Codec, SumI32),
-        )
-        .unwrap();
-
-    assert_eq!(points.len(), 1);
-    let decoded = points[0].value.decode_with(&codec).unwrap();
-    assert_eq!(decoded, 30);
 }

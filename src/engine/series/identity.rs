@@ -1,9 +1,11 @@
+#[cfg(test)]
+use crate::Row;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 
 use super::*;
 use crate::validation::{canonicalize_labels, validate_metric};
-use crate::{Label, Result, Row, TsinkError};
+use crate::{Label, Result, TsinkError};
 
 impl SeriesRegistry {
     pub(super) fn series_definitions(&self) -> Vec<SeriesDefinition> {
@@ -331,6 +333,7 @@ impl SeriesRegistry {
         })
     }
 
+    #[cfg(test)]
     pub fn resolve_rows(&self, rows: &[Row]) -> Result<Vec<SeriesResolution>> {
         let planned_series = rows
             .iter()

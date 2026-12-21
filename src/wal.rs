@@ -18,21 +18,16 @@ pub enum WalSyncMode {
 }
 
 impl WalSyncMode {
+    #[cfg(test)]
     pub fn acknowledged_writes_are_durable(self) -> bool {
         matches!(self, Self::PerAppend)
     }
 
+    #[cfg(test)]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::PerAppend => "per-append",
             Self::Periodic(_) => "periodic",
-        }
-    }
-
-    pub fn periodic_interval(self) -> Option<Duration> {
-        match self {
-            Self::PerAppend => None,
-            Self::Periodic(interval) => Some(interval),
         }
     }
 }

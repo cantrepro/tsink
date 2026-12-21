@@ -307,6 +307,7 @@ impl Drop for LogicalWalWrite<'_> {
 }
 
 impl FramedWal {
+    #[cfg(test)]
     pub fn append_series_definition_payload(&self, payload: &[u8]) -> Result<()> {
         let definition = decode_series_definition(payload)?;
         self.append_frame(FRAME_TYPE_SERIES_DEF, payload)?;
@@ -316,6 +317,7 @@ impl FramedWal {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn append_samples_payload(&self, payload: &[u8]) -> Result<()> {
         if payload.is_empty() {
             return Ok(());
@@ -329,11 +331,13 @@ impl FramedWal {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn append_series_definition(&self, definition: &SeriesDefinitionFrame) -> Result<()> {
         let payload = Self::encode_series_definition_frame_payload(definition)?;
         self.append_series_definition_payload(&payload)
     }
 
+    #[cfg(test)]
     pub fn append_samples(&self, batches: &[SamplesBatchFrame]) -> Result<()> {
         if batches.is_empty() {
             return Ok(());
@@ -377,6 +381,7 @@ impl FramedWal {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn current_highwater(&self) -> WalHighWatermark {
         self.current_appended_highwater()
     }
@@ -393,6 +398,7 @@ impl FramedWal {
         *self.last_durable_highwater.lock()
     }
 
+    #[cfg(test)]
     pub fn sync_mode(&self) -> WalSyncMode {
         self.sync_mode
     }
@@ -462,6 +468,7 @@ impl FramedWal {
         *self.append_sync_hook.lock() = None;
     }
 
+    #[cfg(test)]
     fn append_frame(&self, frame_type: u8, payload: &[u8]) -> Result<()> {
         if payload.len() > MAX_FRAME_PAYLOAD_BYTES {
             return Err(TsinkError::InvalidConfiguration(format!(
@@ -513,6 +520,7 @@ impl FramedWal {
         )
     }
 
+    #[cfg(test)]
     fn finalize_append(
         &self,
         writer: &mut BufWriter<File>,

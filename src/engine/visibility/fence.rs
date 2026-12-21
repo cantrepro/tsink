@@ -63,6 +63,7 @@ impl ChunkStorage {
         Self::update_atomic_max_timestamp(&self.visibility.max_observed_timestamp, ts);
     }
 
+    #[cfg(test)]
     pub(in crate::engine::storage_engine) fn max_observed_timestamp(&self) -> Option<i64> {
         let max_observed = self
             .visibility

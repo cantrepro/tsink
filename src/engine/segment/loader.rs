@@ -62,6 +62,7 @@ pub(crate) struct StartupRecoveredSegmentIndexes {
     pub(crate) quarantined: Vec<StartupQuarantinedSegment>,
 }
 
+#[cfg(test)]
 pub fn load_segments(base: impl AsRef<Path>) -> Result<LoadedSegments> {
     load_segments_with_policy(base, SegmentLoadPolicy::SkipInvalid)
 }
@@ -165,10 +166,12 @@ pub(crate) fn load_segment_series_metadata(path: impl AsRef<Path>) -> Result<Vec
     decode_persisted_series(&parsed_series)
 }
 
+#[cfg(test)]
 pub fn load_segment_indexes(base: impl AsRef<Path>) -> Result<LoadedSegmentIndexes> {
     load_segment_indexes_with_series(base, true)
 }
 
+#[cfg(test)]
 pub fn load_segment_indexes_with_series(
     base: impl AsRef<Path>,
     load_series: bool,
@@ -177,6 +180,7 @@ pub fn load_segment_indexes_with_series(
     load_segment_indexes_from_dirs_with_series(dirs, load_series)
 }
 
+#[cfg(test)]
 pub fn load_segment_indexes_from_dirs_with_series(
     dirs: Vec<PathBuf>,
     load_series: bool,
@@ -188,6 +192,7 @@ pub fn load_segment_indexes_from_dirs_with_series(
     )
 }
 
+#[cfg(test)]
 pub fn load_segment_indexes_from_dirs_strict_with_series(
     dirs: Vec<PathBuf>,
     load_series: bool,
@@ -279,6 +284,7 @@ pub(crate) fn verify_segment_fingerprint(
     Ok(segment_fingerprint_from_parsed_manifest(parsed_manifest))
 }
 
+#[cfg(test)]
 fn load_segment_indexes_from_dirs_impl(
     dirs: Vec<PathBuf>,
     load_series: bool,
@@ -338,6 +344,7 @@ fn finalize_loaded_segment_indexes(
     })
 }
 
+#[cfg(test)]
 pub fn load_segments_for_level(base: impl AsRef<Path>, level: u8) -> Result<Vec<LoadedSegment>> {
     load_segments_for_level_with_policy(base, level, SegmentLoadPolicy::SkipInvalid)
 }
@@ -381,6 +388,7 @@ fn load_segments_for_level_with_policy(
     Ok(out)
 }
 
+#[cfg(test)]
 pub fn collect_expired_segment_dirs(
     base: impl AsRef<Path>,
     retention_cutoff: i64,
