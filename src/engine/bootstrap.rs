@@ -62,9 +62,10 @@ pub(super) fn open(config: Config, start_workers: bool) -> Result<Arc<ChunkStora
         storage.load_tombstones_index()?;
         storage.apply_loaded_segment_indexes(recovered.segments, reconcile)?;
         storage.replay_from_wal(replay_from)?;
-        if reconcile {
-            storage.retain_recovered_series();
-        }
+        // A delta can add a definition but cannot revoke a stale binding.
+        // Checkpoint removals before a new write can assign another ID to
+        // the same key and leave the next WAL replay with both definitions.
+        let pruned = reconcile && storage.retain_recovered_series()?;
         storage.update_visible_segment_count();
         for lane in [
             storage.persisted.numeric_lane_path.as_deref(),
@@ -90,7 +91,7 @@ pub(super) fn open(config: Config, start_workers: bool) -> Result<Arc<ChunkStora
             storage.sweep_expired_persisted_segments()?;
             storage.reconcile_live_metadata_indexes()?;
         }
-        if recovered.checkpoint_registry {
+        if recovered.checkpoint_registry || pruned {
             storage.checkpoint_series_registry_index()?;
         } else {
             storage.persist_series_registry_index()?;

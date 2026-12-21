@@ -64,6 +64,7 @@ mod ingest_concurrency;
 mod ingest_core;
 mod ingest_failures;
 mod integration;
+mod model;
 mod persistence_background;
 mod persistence_recovery;
 mod persistence_segments;

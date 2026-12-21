@@ -553,38 +553,23 @@ impl SeriesRegistry {
         Ok(())
     }
 
-    pub fn retain_series_ids(&self, keep: &BTreeSet<SeriesId>) {
-        let mut retained_max = 0u64;
-        let mut retained_count = 0usize;
-        for shard in &self.series_shards {
-            let mut shard = shard.write();
-            shard.by_id.retain(|series_id, _| keep.contains(series_id));
-            shard.by_key.retain(|_, series_id| keep.contains(series_id));
-            shard
-                .value_families
-                .retain(|series_id, _| keep.contains(series_id));
-            retained_count = retained_count.saturating_add(shard.by_id.len());
-            retained_max = retained_max.max(shard.by_id.keys().copied().max().unwrap_or(0));
-            let label_pair_bytes = shard.by_id.values().fold(0usize, |acc, series| {
-                acc.saturating_add(Self::series_label_pairs_memory_bytes(&series.label_pairs))
-            });
-            let value_family_bytes = shard
-                .value_families
-                .len()
-                .saturating_mul(Self::value_family_entry_bytes());
-            shard.estimated_series_bytes = label_pair_bytes.saturating_add(value_family_bytes);
+    // Startup owns the registry exclusively. If pruning is necessary,
+    // rebuild from retained keys so expired names and label values can
+    // leave the dictionaries too. Keep the allocator above all prior IDs.
+    pub(in crate::engine) fn retain_series_ids(
+        &mut self,
+        keep: &BTreeSet<SeriesId>,
+    ) -> Result<bool> {
+        if self
+            .series_shards
+            .iter()
+            .all(|shard| shard.read().by_id.keys().all(|id| keep.contains(id)))
+        {
+            return Ok(false);
         }
-        for shard in &self.series_id_shards {
-            shard
-                .write()
-                .series_id_to_registry_shard
-                .retain(|series_id, _| keep.contains(series_id));
-        }
-        self.series_count.store(retained_count, Ordering::Release);
-        self.rebuild_postings_indexes();
-        if retained_max > 0 {
-            let _ = self.reserve_series_id(retained_max);
-        }
+        let retained = self.series_subset(keep.iter().copied())?;
+        self.install(retained);
+        Ok(true)
     }
 
     pub fn merge_from(&self, other: &SeriesRegistry) -> Result<usize> {
@@ -610,9 +595,6 @@ impl SeriesRegistry {
     {
         let subset = Self::new();
         let mut series_ids = series_ids.into_iter().collect::<Vec<_>>();
-        if series_ids.is_empty() {
-            return Ok(subset);
-        }
         series_ids.sort_unstable();
         series_ids.dedup();
 

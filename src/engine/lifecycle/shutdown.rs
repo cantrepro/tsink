@@ -1,7 +1,7 @@
 use super::*;
 
 impl ChunkStorage {
-    fn compact_until_settled(&self) -> Result<()> {
+    pub(in super::super) fn compact_until_settled(&self) -> Result<()> {
         let _compaction = self.compaction_gate();
         for _ in 0..CLOSE_COMPACTION_MAX_PASSES {
             let changes = Self::compact_compactors_with_changes(

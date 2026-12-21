@@ -1,0 +1,397 @@
+//! Black-box histories. The engine is opened without workers so the sequence
+//! also determines when maintenance runs. Only the clock, crash-like stop and
+//! explicit maintenance use private APIs. Observations use the public API.
+use super::*;
+use crate::{Aggregation, Database, Result};
+use proptest::prelude::*;
+use proptest::test_runner::{Config as RunnerConfig, RngSeed};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+
+const KEEP: i64 = 16;
+const SERIES: u8 = 6;
+
+fn series(key: u8) -> MetricSeries {
+    let name = if key < 4 { "load" } else { "note" };
+    let labels = match key {
+        0 | 4 => vec![],
+        1 => vec![Label::new("zone", "")],
+        2 => vec![Label::new("id", "1"), Label::new("zone", "east")],
+        3 => vec![Label::new("id", "2"), Label::new("zone", "west")],
+        _ => vec![Label::new("id", "1"), Label::new("zone", "east")],
+    };
+    MetricSeries {
+        name: name.into(),
+        labels,
+    }
+}
+
+fn value(key: u8, v: i8) -> Value {
+    if key < 4 {
+        Value::I64(v.into())
+    } else {
+        Value::String(format!("message {:03}", i16::from(v) + 128))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Sample {
+    key: u8,
+    age: u8,
+    value: i8,
+    reversed: bool,
+}
+
+#[derive(Debug, Clone)]
+enum Op {
+    Write(Vec<Sample>),
+    Retry,
+    Read {
+        key: u8,
+        age: u8,
+        width: u8,
+        offset: u8,
+    },
+    Delete {
+        east: bool,
+        age: u8,
+        width: u8,
+    },
+    Advance(u8),
+    Flush,
+    Compact,
+    Reopen {
+        checkpoint: bool,
+    },
+}
+
+fn operation() -> impl Strategy<Value = Op> {
+    let sample =
+        (0..SERIES, 0..=19u8, -5..=5i8, any::<bool>()).prop_map(|(key, age, value, reversed)| {
+            Sample {
+                key,
+                age,
+                value,
+                reversed,
+            }
+        });
+    prop_oneof![
+        10=>proptest::collection::vec(sample.clone(),1..=5).prop_map(Op::Write),
+        3=>sample.prop_map(|s|Op::Write(vec![s.clone(),s.clone(),Sample{value:s.value+1,..s}])),
+        2=>Just(Op::Retry),
+        5=>(0..SERIES,0..=22u8,1..=24u8,0..=4u8).prop_map(|(key,age,width,offset)|Op::Read{key,age,width,offset}),
+        3=>(any::<bool>(),0..=21u8,1..=18u8).prop_map(|(east,age,width)|Op::Delete{east,age,width}),
+        2=>(1..=9u8).prop_map(Op::Advance),
+        4=>Just(Op::Flush),
+        2=>Just(Op::Compact),
+        3=>any::<bool>().prop_map(|checkpoint|Op::Reopen{checkpoint}),
+    ]
+}
+
+// A set models exact retries. At equal timestamps both the signed integers
+// and our fixed-width text values are ordered by their generated number.
+// The clock only moves forward and generated samples never lie in the future.
+#[derive(Default)]
+struct Reference {
+    now: i64,
+    samples: BTreeMap<u8, BTreeSet<(i64, i8)>>,
+    deleted: BTreeMap<u8, Vec<Range<i64>>>,
+}
+
+impl Reference {
+    fn range(&self, age: u8, width: u8) -> Range<i64> {
+        let start = self.now - i64::from(age);
+        start..start + i64::from(width)
+    }
+
+    fn points(&self, key: u8, range: Range<i64>) -> Vec<DataPoint> {
+        self.samples
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .filter(|(ts, _)| {
+                *ts >= self.now - KEEP
+                    && range.contains(ts)
+                    && !self
+                        .deleted
+                        .get(&key)
+                        .into_iter()
+                        .flatten()
+                        .any(|r| r.contains(ts))
+            })
+            .map(|&(ts, v)| DataPoint::new(ts, value(key, v)))
+            .collect()
+    }
+
+    fn write(&mut self, db: &Database, samples: &[Sample]) -> Result<()> {
+        let mut rows = Vec::new();
+        for s in samples {
+            let mut identity = series(s.key);
+            if s.reversed {
+                identity.labels.reverse();
+            }
+            rows.push(Row::with_labels(
+                identity.name,
+                identity.labels,
+                DataPoint::new(self.now - i64::from(s.age), value(s.key, s.value)),
+            ));
+        }
+        let result = if let [row] = &rows[..] {
+            db.insert_labeled(
+                row.metric(),
+                row.labels(),
+                row.data_point().timestamp,
+                row.data_point().value.clone(),
+            )
+        } else {
+            db.insert_batch(&rows)
+        };
+        if samples.iter().any(|s| i64::from(s.age) > KEEP) {
+            assert!(
+                matches!(result, Err(TsinkError::OutOfRetention { .. })),
+                "{result:?}"
+            );
+        } else {
+            result?;
+            for s in samples {
+                self.samples
+                    .entry(s.key)
+                    .or_default()
+                    .insert((self.now - i64::from(s.age), s.value));
+            }
+        }
+        Ok(())
+    }
+
+    fn delete(&mut self, db: &Database, east: bool, range: Range<i64>) -> Result<()> {
+        let mut selector = SeriesSelection::new().with_range(range.clone());
+        if east {
+            selector = selector.with_matcher(SeriesMatcher::equal("zone", "east"));
+        }
+        let mut n = 0;
+        for key in 0..SERIES {
+            if (!east || matches!(key, 2 | 5)) && !self.points(key, range.clone()).is_empty() {
+                self.deleted.entry(key).or_default().push(range.clone());
+                n += 1;
+            }
+        }
+        let result = db.delete(&selector)?;
+        assert_eq!((result.matched_series, result.tombstones_applied), (n, n));
+        Ok(())
+    }
+
+    fn check_all(&self, db: &Database, step: usize) -> Result<()> {
+        let mut live = Vec::new();
+        for key in 0..SERIES {
+            let id = series(key);
+            let want = self.points(key, i64::MIN..i64::MAX);
+            let q = db.query(&id.name).labels(&id.labels);
+            assert_eq!(q.clone().collect()?, want, "step {step}, {id:?}");
+            assert_eq!(
+                q.latest()?,
+                want.last().cloned(),
+                "latest at step {step}, {id:?}"
+            );
+            if !want.is_empty() {
+                live.push(id);
+            }
+        }
+        let mut got = db.series(&SeriesSelection::new())?;
+        live.sort();
+        got.sort();
+        assert_eq!(got, live, "series at step {step}");
+        Ok(())
+    }
+
+    fn check_range(&self, db: &Database, key: u8, range: Range<i64>, offset: usize) -> Result<()> {
+        let want = self.points(key, range.clone());
+        let id = series(key);
+        let q = db.query(&id.name).labels(&id.labels).range(range.clone());
+        let page = q.clone().offset(offset).limit(3);
+        let expected: Vec<_> = want.iter().skip(offset).take(3).cloned().collect();
+        assert_eq!(page.clone().collect()?, expected);
+        assert_eq!(page.iter()?.collect::<Result<Vec<_>>>()?, expected);
+        assert_eq!(
+            q.clone().aggregate(Aggregation::First)?,
+            want.first().cloned()
+        );
+        assert_eq!(
+            q.clone().aggregate(Aggregation::Count)?,
+            want.last()
+                .map(|p| DataPoint::new(p.timestamp, want.len() as u64))
+        );
+        if key < 4 {
+            let sum = want.iter().map(|p| p.value.as_i64().unwrap()).sum::<i64>();
+            assert_eq!(
+                q.clone().aggregate(Aggregation::Sum)?,
+                want.last().map(|p| DataPoint::new(p.timestamp, sum))
+            );
+            assert_eq!(
+                q.clone().aggregate(Aggregation::Min)?,
+                want.iter()
+                    .min_by_key(|p| p.value.as_i64().unwrap())
+                    .cloned()
+            );
+        }
+        let mut windows = BTreeMap::new();
+        for p in &want {
+            let origin = range.start + ((p.timestamp - range.start) / 3) * 3;
+            windows.insert(origin, p.value.clone());
+        }
+        assert_eq!(
+            q.downsample(3, Aggregation::Last)?,
+            windows
+                .into_iter()
+                .map(|(t, v)| DataPoint::new(t, v))
+                .collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+}
+
+fn open(root: &Path, now: i64) -> Result<(Arc<ChunkStorage>, Database)> {
+    let config = builder_at_time(now)
+        .with_data_path(root)
+        .with_timestamp_precision(TimestampPrecision::Seconds)
+        .with_retention(Duration::from_secs(KEEP as u64))
+        .with_chunk_points(3)
+        .with_partition_duration(Duration::from_secs(5));
+    let storage = super::super::bootstrap::open(config, false)?;
+    let db = Database::from_storage(Arc::clone(&storage));
+    Ok((storage, db))
+}
+
+fn history(ops: &[Op]) -> Result<u64> {
+    let dir = TempDir::new()?;
+    let mut model = Reference::default();
+    let mut last = Vec::new();
+    let mut compactions = 0;
+    let (mut storage, mut db) = open(dir.path(), model.now)?;
+    for (step, op) in ops.iter().enumerate() {
+        match op {
+            Op::Write(rows) => {
+                model.write(&db, rows)?;
+                last.clone_from(rows);
+            }
+            Op::Retry if !last.is_empty() => model.write(&db, &last)?,
+            Op::Retry => {}
+            &Op::Delete { east, age, width } => model.delete(&db, east, model.range(age, width))?,
+            &Op::Read {
+                key,
+                age,
+                width,
+                offset,
+            } => model.check_range(&db, key, model.range(age, width), usize::from(offset))?,
+            &Op::Advance(seconds) => {
+                model.now += i64::from(seconds);
+                for row in &mut last {
+                    row.age = row.age.saturating_add(seconds);
+                }
+                storage.set_current_time_override(model.now);
+                storage.sweep_expired_persisted_segments()?;
+            }
+            Op::Flush => db.flush()?,
+            Op::Compact => {
+                db.flush()?;
+                let before = db.stats().compactions;
+                storage.compact_until_settled()?;
+                storage.sync_persisted_segments_from_disk_if_dirty()?;
+                compactions += db.stats().compactions - before;
+            }
+            Op::Reopen { checkpoint } => {
+                if *checkpoint {
+                    db.close()?;
+                } else {
+                    storage.stop_workers_and_release()?;
+                }
+                (storage, db) = open(dir.path(), model.now)?;
+            }
+        }
+        model.check_all(&db, step)?;
+    }
+    db.close()?;
+    let (_engine, reopened) = open(dir.path(), model.now)?;
+    model.check_all(&reopened, ops.len())?;
+    reopened.close()?;
+    Ok(compactions)
+}
+
+fn runner_config() -> RunnerConfig {
+    RunnerConfig {
+        cases: std::env::var("TSINK_MODEL_CASES").map_or(24, |n| n.parse().unwrap()),
+        rng_seed: RngSeed::Fixed(
+            std::env::var("TSINK_MODEL_SEED").map_or(0x5eed_2026, |n| n.parse().unwrap()),
+        ),
+        max_shrink_iters: 1024,
+        failure_persistence: None,
+        ..RunnerConfig::default()
+    }
+}
+
+proptest! {
+    #![proptest_config(runner_config())]
+    #[test]
+    fn generated_histories_match_the_reference(ops in proptest::collection::vec(operation(),1..46)) {
+        history(&ops).unwrap();
+    }
+}
+
+#[test]
+fn overlapping_compactions_match_the_reference() {
+    let mut ops = vec![];
+    for i in 0..8 {
+        ops.push(Op::Write(
+            (0..SERIES)
+                .map(|key| Sample {
+                    key,
+                    age: (i * 3) % 7,
+                    value: i as i8,
+                    reversed: i % 2 == 0,
+                })
+                .collect(),
+        ));
+        ops.push(Op::Retry);
+        ops.push(Op::Flush);
+    }
+    ops.extend([
+        Op::Delete {
+            east: true,
+            age: 4,
+            width: 4,
+        },
+        Op::Compact,
+        Op::Reopen { checkpoint: false },
+        Op::Read {
+            key: 3,
+            age: 18,
+            width: 20,
+            offset: 1,
+        },
+        Op::Advance(13),
+        Op::Compact,
+        Op::Reopen { checkpoint: true },
+    ]);
+    assert!(history(&ops).unwrap() >= 2);
+}
+
+// A registry checkpoint can outlive the final segment of a series.
+// An incremental checkpoint alone cannot remove that old ID binding.
+#[test]
+fn expired_key_recreated_then_replayed_uses_one_binding() {
+    let write = |age| {
+        Op::Write(vec![Sample {
+            key: 3,
+            age,
+            value: 0,
+            reversed: false,
+        }])
+    };
+    history(&[
+        write(11),
+        Op::Advance(6),
+        Op::Reopen { checkpoint: true },
+        write(0),
+        Op::Reopen { checkpoint: false },
+    ])
+    .unwrap();
+}

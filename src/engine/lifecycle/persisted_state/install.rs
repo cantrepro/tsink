@@ -154,7 +154,7 @@ impl ChunkStorage {
 
     // Older log frames may contain a value for a registry ID whose last
     // segment expired. Only prune unused definitions after log replay.
-    pub(in crate::engine::storage_engine) fn retain_recovered_series(&self) {
+    pub(in crate::engine::storage_engine) fn retain_recovered_series(&self) -> Result<bool> {
         let mut keep = self
             .visibility
             .materialized_series
@@ -164,7 +164,7 @@ impl ChunkStorage {
             .collect::<BTreeSet<_>>();
         keep.extend(self.visibility.tombstones.read().keys().copied());
         self.lifecycle_publication_context()
-            .mutate_registry(|registry| registry.retain_series_ids(&keep));
+            .mutate_registry(|registry| registry.retain_series_ids(&keep))
     }
 
     pub(super) fn install_persisted_index_rebuild(

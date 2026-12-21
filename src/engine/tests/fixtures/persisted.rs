@@ -137,7 +137,7 @@ pub(in crate::engine::storage_engine::tests) fn open_raw_numeric_storage_with_re
         .apply_loaded_segment_indexes(loaded_segments, reconcile_registry_with_persisted)
         .unwrap();
     if reconcile_registry_with_persisted {
-        storage.retain_recovered_series();
+        storage.retain_recovered_series().unwrap();
     }
     storage
 }

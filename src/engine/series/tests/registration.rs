@@ -139,12 +139,15 @@ fn decode_series_key_recovers_metric_and_labels() {
 
 #[test]
 fn retain_series_ids_preserves_series_id_high_watermark() {
-    let registry = SeriesRegistry::new();
+    let mut registry = SeriesRegistry::new();
     registry
         .register_series_with_id(42, "historical", &[Label::new("host", "a")])
         .unwrap();
 
-    registry.retain_series_ids(&BTreeSet::new());
+    assert!(registry.retain_series_ids(&BTreeSet::new()).unwrap());
+    assert!(!registry.retain_series_ids(&BTreeSet::new()).unwrap());
+    assert_eq!(registry.metric_dictionary_len(), 0);
+    assert_eq!(registry.label_value_dictionary_len(), 0);
 
     let next = registry
         .resolve_or_insert("replacement", &[Label::new("host", "b")])
