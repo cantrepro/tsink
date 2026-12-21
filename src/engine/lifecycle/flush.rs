@@ -113,15 +113,15 @@ impl ChunkStorage {
                     snapshot_chunks.push(Arc::clone(chunk));
                 }
 
-                if snapshot_chunks.is_empty() {
+                let Some(lane) = lane else {
                     continue;
-                }
+                };
 
                 snapshot.series = snapshot.series.saturating_add(1);
                 snapshot.chunks = snapshot.chunks.saturating_add(snapshot_chunks.len());
                 snapshot.points = snapshot.points.saturating_add(point_count);
 
-                match lane.expect("lane is set for non-empty snapshot chunks") {
+                match lane {
                     ValueLane::Numeric => {
                         snapshot.numeric_watermarks.insert(*series_id, max_sequence);
                         snapshot.numeric_chunks.insert(*series_id, snapshot_chunks);

@@ -306,14 +306,13 @@ impl ChunkStorage {
             chunk_ref.point_count as usize,
             payload.as_ref(),
         )?;
-        let built_bytes = built.memory_usage_bytes();
-        if timestamp_search_index.set(built).is_ok() && self.memory.accounting_enabled {
-            MemoryDeltaBytes::from_totals(built_bytes, 0)
-                .apply(&self.memory.persisted_index_used_bytes);
-        }
-        Ok(timestamp_search_index
-            .get()
-            .expect("timestamp search index must be initialized after set"))
+        Ok(timestamp_search_index.get_or_init(|| {
+            if self.memory.accounting_enabled {
+                MemoryDeltaBytes::from_totals(built.memory_usage_bytes(), 0)
+                    .apply(&self.memory.persisted_index_used_bytes);
+            }
+            built
+        }))
     }
 
     fn latest_visible_timestamp_in_persisted_chunk_payload(

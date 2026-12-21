@@ -389,6 +389,7 @@ impl ChunkBuilder {
             || self.variable_bytes >= super::encoder::ROLL_VARIABLE_BYTES
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.point_count
     }

@@ -15,96 +15,6 @@ use super::phases::{
 };
 use super::resolve::WriteResolver;
 
-struct PendingPartitionHeadState {
-    point_cap: usize,
-    partition_heads: BTreeMap<i64, usize>,
-    current_partition_id: Option<i64>,
-}
-
-impl PendingPartitionHeadState {
-    fn new(point_cap: usize) -> Self {
-        Self {
-            point_cap: point_cap.max(1),
-            partition_heads: BTreeMap::new(),
-            current_partition_id: None,
-        }
-    }
-
-    fn from_active_state(state: &ActiveSeriesState) -> Self {
-        Self {
-            point_cap: state.point_cap,
-            partition_heads: state
-                .partition_heads
-                .iter()
-                .map(|(partition_id, head)| (*partition_id, head.builder.len()))
-                .collect(),
-            current_partition_id: state.current_partition_id,
-        }
-    }
-
-    fn rotate_partition_if_needed(
-        &mut self,
-        ts: i64,
-        partition_window: i64,
-        max_partition_heads: usize,
-    ) -> Result<()> {
-        let partition_window = partition_window.max(1);
-        let next_partition = partition_id_for_timestamp(ts, partition_window);
-        match state::plan_partition_head_open(
-            &self.partition_heads,
-            next_partition,
-            ts,
-            max_partition_heads,
-        )? {
-            state::PartitionHeadOpenAction::UseExisting => {
-                self.current_partition_id = Some(next_partition);
-                Ok(())
-            }
-            state::PartitionHeadOpenAction::OpenNew { evict_partition_id } => {
-                if let Some(partition_id) = evict_partition_id {
-                    self.finalize_partition_head(partition_id);
-                }
-                self.current_partition_id = Some(next_partition);
-                self.partition_heads.entry(next_partition).or_insert(0);
-                Ok(())
-            }
-        }
-    }
-
-    fn append_point(&mut self) {
-        let partition_id = self
-            .current_partition_id
-            .expect("rotate_partition_if_needed must run before append_point");
-        let head = self
-            .partition_heads
-            .get_mut(&partition_id)
-            .expect("active partition head must exist before append_point");
-        *head = head.saturating_add(1);
-    }
-
-    fn rotate_full_if_needed(&mut self) {
-        let Some(partition_id) = self.current_partition_id else {
-            return;
-        };
-        if self
-            .partition_heads
-            .get(&partition_id)
-            .is_some_and(|point_count| *point_count >= self.point_cap)
-        {
-            self.partition_heads.insert(partition_id, 0);
-        }
-    }
-
-    fn finalize_partition_head(&mut self, partition_id: i64) {
-        if self.partition_heads.remove(&partition_id).is_none() {
-            return;
-        }
-        if self.current_partition_id == Some(partition_id) {
-            self.current_partition_id = self.partition_heads.keys().next_back().copied();
-        }
-    }
-}
-
 impl<'a> WritePrepareVisibilityContext<'a> {
     fn validate_points_against_retention(self, points: &[PendingPoint]) -> Result<()> {
         if !self.retention_enforced || points.is_empty() {
@@ -379,14 +289,6 @@ impl<'a> WriteAdmissionControlContext<'a> {
 }
 
 impl<'a> WritePrepareContext<'a> {
-    fn planner_for_series(self, series_id: SeriesId) -> PendingPartitionHeadState {
-        let active = self.series_validation.chunks.active_shard(series_id).read();
-        active
-            .get(&series_id)
-            .map(PendingPartitionHeadState::from_active_state)
-            .unwrap_or_else(|| PendingPartitionHeadState::new(self.config.chunk_point_cap))
-    }
-
     fn planned_additional_partition_heads(
         self,
         series_id: SeriesId,
@@ -520,16 +422,30 @@ impl<'a> WritePreparer<'a> {
         grouped: &BTreeMap<SeriesId, (ValueLane, Vec<usize>)>,
     ) -> Result<()> {
         for (series_id, (_, indexes)) in grouped {
-            let mut planner = self.engine.planner_for_series(*series_id);
-
+            // Full builders roll within their existing partition. Only
+            // partition membership can affect admission of a later row.
+            let mut heads: BTreeMap<i64, ()> = self
+                .engine
+                .series_validation
+                .chunks
+                .active_shard(*series_id)
+                .read()
+                .get(series_id)
+                .map(|s| s.partition_heads.keys().map(|id| (*id, ())).collect())
+                .unwrap_or_default();
             for idx in indexes {
-                planner.rotate_partition_if_needed(
-                    points[*idx].ts,
-                    self.engine.config.partition_window,
+                let ts = points[*idx].ts;
+                let id = partition_id_for_timestamp(ts, self.engine.config.partition_window);
+                if let Some(oldest) = state::partition_to_evict(
+                    &heads,
+                    id,
+                    ts,
                     self.engine.config.max_active_partition_heads_per_series,
-                )?;
-                planner.append_point();
-                planner.rotate_full_if_needed();
+                    false,
+                )? {
+                    heads.remove(&oldest);
+                }
+                heads.insert(id, ());
             }
         }
 

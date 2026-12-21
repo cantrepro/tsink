@@ -750,13 +750,14 @@ fn failed_ingest_does_not_append_wal_samples() {
         let mut active = storage.active_shard(series_id).write();
         let state = active.get_mut(&series_id).unwrap();
         state
-            .rotate_partition_if_needed(
+            .append_point(
                 2,
+                Value::I64(2),
                 storage.runtime.partition_window,
                 storage.runtime.max_active_partition_heads_per_series,
+                false,
             )
             .unwrap();
-        state.append_point(2, Value::I64(2));
     }
 
     let err = storage

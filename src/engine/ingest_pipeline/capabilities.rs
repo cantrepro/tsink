@@ -310,28 +310,15 @@ impl<'a> WriteApplyShardMutationContext<'a> {
                         actual: lane_name(point.lane).to_string(),
                     });
                 }
-                let rotate = |state: &mut ActiveSeriesState| {
-                    state.rotate_partition_if_needed(
-                        point.ts,
-                        self.partition_window,
-                        self.max_active_partition_heads_per_series,
-                    )
-                };
-                let evicted = match rotate(state) {
-                    Err(TsinkError::LateWritePartitionFanoutExceeded { .. }) if replay => {
-                        // Admission already succeeded in the original process.
-                        // Recovery may have a smaller configured head limit.
-                        if let Some(chunk) = state.flush_partial()? {
-                            finalized.push((id, chunk));
-                        }
-                        rotate(state)?
-                    }
-                    result => result?,
-                };
-                if let Some(chunk) = evicted {
+                if let Some(chunk) = state.append_point(
+                    point.ts,
+                    point.value,
+                    self.partition_window,
+                    self.max_active_partition_heads_per_series,
+                    replay,
+                )? {
                     finalized.push((id, chunk));
                 }
-                state.append_point(point.ts, point.value);
                 timestamps.push((id, point.ts));
                 if let Some(chunk) = state.rotate_full_if_needed()? {
                     finalized.push((id, chunk));

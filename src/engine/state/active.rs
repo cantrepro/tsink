@@ -18,44 +18,34 @@ pub(in crate::engine::storage_engine) struct ActivePartitionHead {
     pub(in crate::engine::storage_engine) builder_value_heap_bytes: usize,
 }
 
-pub(in crate::engine::storage_engine) enum PartitionHeadOpenAction {
-    UseExisting,
-    OpenNew { evict_partition_id: Option<i64> },
-}
-
-pub(in crate::engine::storage_engine) fn plan_partition_head_open<T>(
+pub(in crate::engine::storage_engine) fn partition_to_evict<T>(
     partition_heads: &BTreeMap<i64, T>,
     next_partition: i64,
     ts: i64,
     max_partition_heads: usize,
-) -> Result<PartitionHeadOpenAction> {
-    if partition_heads.contains_key(&next_partition) {
-        return Ok(PartitionHeadOpenAction::UseExisting);
+    replay: bool,
+) -> Result<Option<i64>> {
+    if partition_heads.len() < max_partition_heads.max(1)
+        || partition_heads.contains_key(&next_partition)
+    {
+        return Ok(None);
     }
-
-    let max_partition_heads = max_partition_heads.max(1);
-    if partition_heads.len() < max_partition_heads {
-        return Ok(PartitionHeadOpenAction::OpenNew {
-            evict_partition_id: None,
-        });
-    }
-
-    let Some(oldest_active_partition_id) = partition_heads.keys().next().copied() else {
-        return Ok(PartitionHeadOpenAction::OpenNew {
-            evict_partition_id: None,
-        });
+    let Some((&oldest_active_partition_id, _)) = partition_heads.first_key_value() else {
+        return Ok(None);
     };
-    let newest_active_partition_id = partition_heads
-        .keys()
-        .next_back()
-        .copied()
-        .expect("non-empty partition head set must have a newest partition");
 
     // Once the fanout limit is full, keep a sliding window of the newest active
     // partitions. Existing heads remain writable, and mildly late partitions can
     // displace the oldest active head. Only writes older than the current active
     // window are rejected.
-    if next_partition < oldest_active_partition_id {
+    // Recovery replays already admitted writes, possibly with a new
+    // partition duration or a smaller head limit.
+    if !replay && next_partition < oldest_active_partition_id {
+        let newest_active_partition_id = partition_heads
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(oldest_active_partition_id);
         return Err(TsinkError::LateWritePartitionFanoutExceeded {
             timestamp: ts,
             partition_id: next_partition,
@@ -65,9 +55,7 @@ pub(in crate::engine::storage_engine) fn plan_partition_head_open<T>(
         });
     }
 
-    Ok(PartitionHeadOpenAction::OpenNew {
-        evict_partition_id: Some(oldest_active_partition_id),
-    })
+    Ok(Some(oldest_active_partition_id))
 }
 
 impl ActivePartitionHead {
@@ -110,50 +98,28 @@ impl ActiveSeriesState {
         }
     }
 
-    pub(in crate::engine::storage_engine) fn append_point(&mut self, ts: i64, value: Value) {
-        let partition_id = self
-            .current_partition_id
-            .expect("rotate_partition_if_needed must run before append_point");
+    pub(in crate::engine::storage_engine) fn append_point(
+        &mut self,
+        ts: i64,
+        value: Value,
+        partition_window: i64,
+        max_heads: usize,
+        replay: bool,
+    ) -> Result<Option<Chunk>> {
+        let id = super::super::partition_id_for_timestamp(ts, partition_window);
+        let evicted = match partition_to_evict(&self.partition_heads, id, ts, max_heads, replay)? {
+            Some(oldest) => self.finalize_partition_head(oldest)?,
+            None => None,
+        };
+        self.current_partition_id = Some(id);
         let head = self
             .partition_heads
-            .get_mut(&partition_id)
-            .expect("active partition head must exist before append_point");
+            .entry(id)
+            .or_insert_with(|| ActivePartitionHead::new(self.series_id, self.lane, self.point_cap));
         head.builder_value_heap_bytes = head
             .builder_value_heap_bytes
             .saturating_add(super::super::value_heap_bytes(&value));
         head.builder.append(ts, value);
-    }
-
-    pub(in crate::engine::storage_engine) fn rotate_partition_if_needed(
-        &mut self,
-        ts: i64,
-        partition_window: i64,
-        max_partition_heads: usize,
-    ) -> Result<Option<Chunk>> {
-        let partition_window = partition_window.max(1);
-        let next_partition = super::super::partition_id_for_timestamp(ts, partition_window);
-        let mut evicted = None;
-        match plan_partition_head_open(
-            &self.partition_heads,
-            next_partition,
-            ts,
-            max_partition_heads,
-        )? {
-            PartitionHeadOpenAction::UseExisting => {
-                self.current_partition_id = Some(next_partition);
-                return Ok(None);
-            }
-            PartitionHeadOpenAction::OpenNew { evict_partition_id } => {
-                if let Some(partition_id) = evict_partition_id {
-                    evicted = self.finalize_partition_head(partition_id)?;
-                }
-            }
-        }
-
-        self.current_partition_id = Some(next_partition);
-        self.partition_heads
-            .entry(next_partition)
-            .or_insert_with(|| ActivePartitionHead::new(self.series_id, self.lane, self.point_cap));
         Ok(evicted)
     }
 
@@ -348,8 +314,9 @@ mod tests {
     fn active_series_snapshot_in_range_skips_irrelevant_partitions() {
         let mut state = ActiveSeriesState::new(1, ValueLane::Numeric, 8);
         for ts in [1, 2, 12, 17, 22] {
-            state.rotate_partition_if_needed(ts, 10, 8).unwrap();
-            state.append_point(ts, Value::I64(ts));
+            state
+                .append_point(ts, Value::I64(ts), 10, 8, false)
+                .unwrap();
         }
 
         let points = state
