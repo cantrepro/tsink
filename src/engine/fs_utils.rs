@@ -108,17 +108,13 @@ fn retry_windows_fs_operation<T>(
     const RETRY_ATTEMPTS: usize = 128;
     const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
 
-    for attempt in 0..RETRY_ATTEMPTS {
+    for _ in 1..RETRY_ATTEMPTS {
         match operation() {
-            Ok(value) => return Ok(value),
-            Err(err) if attempt + 1 < RETRY_ATTEMPTS && is_transient_windows_fs_error(&err) => {
-                std::thread::sleep(RETRY_DELAY);
-            }
-            Err(err) => return Err(err),
+            Err(err) if is_transient_windows_fs_error(&err) => std::thread::sleep(RETRY_DELAY),
+            result => return result,
         }
     }
-
-    unreachable!("Windows filesystem retry loop should return from inside the loop")
+    operation()
 }
 
 #[cfg(windows)]
@@ -141,14 +137,15 @@ fn remove_file_with_retry(path: &Path) -> std::io::Result<()> {
     std::fs::remove_file(path)
 }
 
-#[cfg(windows)]
-fn rename_path_with_retry(source: &Path, destination: &Path) -> std::io::Result<()> {
-    retry_windows_fs_operation(|| std::fs::rename(source, destination))
-}
-
-#[cfg(not(windows))]
-fn rename_path_with_retry(source: &Path, destination: &Path) -> std::io::Result<()> {
-    std::fs::rename(source, destination)
+pub(crate) fn rename_new_path(source: &Path, destination: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        windows_move(source, destination, false)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(source, destination)
+    }
 }
 
 pub(crate) fn remove_dir_if_exists(path: &Path) -> std::io::Result<bool> {
@@ -362,17 +359,15 @@ pub(crate) fn write_tmp_and_sync(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
 }
 
 pub(crate) fn rename_tmp(tmp_path: &Path, path: &Path) -> Result<()> {
-    rename_tmp_impl(tmp_path, path)?;
+    #[cfg(windows)]
+    windows_move(tmp_path, path, true)?;
+    #[cfg(not(windows))]
+    std::fs::rename(tmp_path, path)?;
     Ok(())
 }
 
-#[cfg(not(windows))]
-fn rename_tmp_impl(tmp_path: &Path, path: &Path) -> std::io::Result<()> {
-    std::fs::rename(tmp_path, path)
-}
-
 #[cfg(windows)]
-fn rename_tmp_impl(tmp_path: &Path, path: &Path) -> std::io::Result<()> {
+fn windows_move(tmp_path: &Path, path: &Path, replace: bool) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
 
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
@@ -402,8 +397,17 @@ fn rename_tmp_impl(tmp_path: &Path, path: &Path) -> std::io::Result<()> {
 
     let source = wide_path(tmp_path)?;
     let destination = wide_path(path)?;
-    let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    let flags = MOVEFILE_WRITE_THROUGH
+        | if replace {
+            MOVEFILE_REPLACE_EXISTING
+        } else {
+            0
+        };
     retry_windows_fs_operation(|| {
+        // SAFETY: Both pointers address nonempty NUL-terminated UTF-16
+        // arrays without interior NULs. The arrays stay alive and immutable
+        // during this synchronous call. No pointer escapes the call. The
+        // Windows ABI uses a 32-bit DWORD for flags and a 32-bit BOOL result.
         let moved = unsafe { move_file_ex_w(source.as_ptr(), destination.as_ptr(), flags) };
         if moved == 0 {
             return Err(std::io::Error::last_os_error());
@@ -413,7 +417,7 @@ fn rename_tmp_impl(tmp_path: &Path, path: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) fn rename_and_sync_parents(source: &Path, destination: &Path) -> Result<()> {
-    rename_path_with_retry(source, destination)?;
+    rename_new_path(source, destination)?;
 
     let source_parent = source.parent();
     let destination_parent = destination.parent();
@@ -522,6 +526,27 @@ mod tests {
     use std::sync::{Arc, Barrier};
     use std::thread;
     use tempfile::TempDir;
+
+    #[cfg(windows)]
+    #[test]
+    fn move_rejects_nul_and_respects_replace_flag() -> std::io::Result<()> {
+        let dir = TempDir::new()?;
+        let src = dir.path().join("source");
+        let dst = dir.path().join("target");
+        std::fs::write(&src, b"new")?;
+        std::fs::write(&dst, b"old")?;
+        let nul = dir.path().join("target\0suffix");
+        assert_eq!(
+            windows_move(&src, &nul, true).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert!(rename_new_path(&src, &dst).is_err());
+        assert_eq!(std::fs::read(&dst)?, b"old");
+        windows_move(&src, &dst, true)?;
+        assert_eq!(std::fs::read(&dst)?, b"new");
+        assert!(!src.try_exists()?);
+        Ok(())
+    }
 
     #[test]
     fn write_file_atomically_creates_missing_parent_directories() {

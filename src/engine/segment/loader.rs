@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::engine::chunk::{Chunk, ChunkHeader};
 use crate::engine::index::ChunkIndex;
 use crate::engine::series::SeriesId;
-use crate::mmap::create_mmap;
+use crate::mmap::PlatformMmap;
 use crate::{Result, TsinkError};
 
 use super::format::{
@@ -492,10 +492,16 @@ pub fn load_segment_index_with_series(
             "chunks.bin length mismatch".into(),
         ));
     }
-    let chunks_mmap = create_mmap(chunks_file).map_err(|err| TsinkError::MemoryMap {
-        path: layout.chunks_path.clone(),
-        details: err.to_string(),
-    })?;
+    let length =
+        usize::try_from(parsed_manifest.files[0].file_len).map_err(|_| TsinkError::MemoryMap {
+            path: layout.chunks_path.clone(),
+            details: "segment exceeds address space".into(),
+        })?;
+    let chunks_mmap =
+        PlatformMmap::new(chunks_file, length).map_err(|err| TsinkError::MemoryMap {
+            path: layout.chunks_path.clone(),
+            details: err.to_string(),
+        })?;
 
     verify_file_manifest_entry(
         &parsed_manifest.files[0],

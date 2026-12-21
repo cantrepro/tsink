@@ -1,103 +1,76 @@
-//! Platform-aware memory-mapped file helpers.
+//! Read-only storage for a verified immutable segment. The only production
+//! caller opens a published chunks.bin under the database directory lock.
 
 #[cfg(not(windows))]
 use memmap2::{Mmap, MmapOptions};
 use std::fs::File;
 use std::io;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use std::io::Read;
 
 const MAX_MAP_SIZE: usize = isize::MAX as usize;
 
-pub struct PlatformMmap {
+pub(crate) struct PlatformMmap {
     #[cfg(not(windows))]
-    mmap: Mmap,
-    // Windows does not allow segment directories to be retired while their
-    // chunk files are memory mapped, so keep immutable segment bytes owned.
+    storage: Mmap,
+    // Windows prevents retiring a directory with live file mappings.
     #[cfg(windows)]
-    bytes: Box<[u8]>,
+    storage: Vec<u8>,
 }
 
 impl PlatformMmap {
-    pub fn new(file: File, length: usize) -> io::Result<Self> {
-        Self::create_map(file, length)
-    }
-
-    #[inline]
-    fn create_map(file: File, length: usize) -> io::Result<Self> {
-        if length > MAX_MAP_SIZE || file.metadata()?.len() < length as u64 {
+    pub(crate) fn new(file: File, length: usize) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file()
+            || length == 0
+            || length > MAX_MAP_SIZE
+            || metadata.len() != length as u64
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "map length exceeds file or address space",
+                "invalid immutable segment file or length",
             ));
         }
         #[cfg(windows)]
-        {
-            let mut file = file;
-            let mut bytes = Vec::with_capacity(length);
-            file.read_to_end(&mut bytes)?;
-            if bytes.len() != length {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    format!(
-                        "file length changed while loading segment bytes: expected {length}, read {}",
-                        bytes.len()
-                    ),
-                ));
-            }
-
-            return Ok(PlatformMmap {
-                bytes: bytes.into_boxed_slice(),
-            });
-        }
+        let storage = read_owned(file, length)?;
 
         #[cfg(not(windows))]
-        {
-            // SAFETY: only immutable published chunk files are mapped. The process
-            // lock excludes another writer. Retirement unlinks the file without
-            // truncation, and each reader owns the map until decoding completes.
-            let mmap = unsafe { MmapOptions::new().len(length).map(&file)? };
-            drop(file);
-
-            Ok(PlatformMmap { mmap })
-        }
+        // SAFETY: A segment is fully written before publication. The directory
+        // lock excludes other tsink writers. All later updates use new files,
+        // and retirement unlinks the original inode without truncating it.
+        // Readers retain the map independently of the file and the database
+        // handle. External modification of database files is unsupported.
+        // This maps exactly the checked, nonempty file as shared bytes, with
+        // no typed casts, mutable references or additional alignment needs.
+        let storage = unsafe { MmapOptions::new().len(length).map(&file)? };
+        Ok(Self { storage })
     }
 
-    pub fn as_slice(&self) -> &[u8] {
-        #[cfg(not(windows))]
-        return &self.mmap[..];
-        #[cfg(windows)]
-        return &self.bytes[..];
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.storage
     }
 
-    pub fn len(&self) -> usize {
-        #[cfg(not(windows))]
-        return self.mmap.len();
-        #[cfg(windows)]
-        return self.bytes.len();
+    pub(crate) fn len(&self) -> usize {
+        self.storage.len()
     }
 }
 
-pub fn create_mmap(file: File) -> io::Result<PlatformMmap> {
-    let metadata = file.metadata()?;
-    let file_len = metadata.len();
-    let length = usize::try_from(file_len).map_err(|_| {
-        io::Error::new(
+#[cfg(any(windows, test))]
+fn read_owned(mut input: impl Read, length: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
+    bytes.resize(length, 0);
+    input.read_exact(&mut bytes)?;
+    match input.read_exact(&mut [0]) {
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => Ok(bytes),
+        Err(err) => Err(err),
+        Ok(()) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
-                "file length {} exceeds usize::MAX ({}) on this platform",
-                file_len,
-                usize::MAX
-            ),
-        )
-    })?;
-
-    PlatformMmap::new(file, length)
-}
-
-#[cfg(test)]
-fn get_max_mmap_size() -> usize {
-    MAX_MAP_SIZE
+            "segment grew while loading",
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -113,10 +86,10 @@ mod tests {
     #[test]
     fn test_max_map_size() {
         #[cfg(target_arch = "x86_64")]
-        assert_eq!(get_max_mmap_size(), isize::MAX as usize);
+        assert_eq!(MAX_MAP_SIZE, isize::MAX as usize);
 
         #[cfg(target_arch = "x86")]
-        assert_eq!(get_max_mmap_size(), 0x7FFFFFFF);
+        assert_eq!(MAX_MAP_SIZE, 0x7FFFFFFF);
     }
 
     #[test]
@@ -161,12 +134,44 @@ mod tests {
     }
 
     #[test]
-    fn test_size_limit() {
-        #[cfg(all(target_arch = "x86", unix))]
-        {
-            use std::fs::File;
-            let result = PlatformMmap::new(File::open("/dev/zero").unwrap(), MAX_MAP_SIZE + 1);
-            assert!(result.is_err());
+    fn test_size_limit() -> io::Result<()> {
+        let mut file = NamedTempFile::new()?;
+        file.write_all(b"012345")?;
+        for len in [0, 5, 7, MAX_MAP_SIZE + 1] {
+            let result = PlatformMmap::new(file.reopen()?, len);
+            assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidInput));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn owned_segments_are_bounded_and_reject_short_or_extended_input() {
+        let input = &b"abc"[..];
+        assert_eq!(read_owned(input, 3).unwrap(), b"abc");
+        assert_eq!(
+            read_owned(input, 4).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            read_owned(input, 2).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            read_owned(input, MAX_MAP_SIZE + 1).unwrap_err().kind(),
+            io::ErrorKind::OutOfMemory
+        );
+    }
+
+    #[test]
+    fn a_live_reader_keeps_the_original_bytes_after_unlink_and_replacement() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("chunks.bin");
+        std::fs::write(&path, b"original")?;
+        let map = PlatformMmap::new(File::open(&path)?, 8)?;
+        std::fs::remove_file(&path)?;
+        std::fs::write(&path, b"replacement")?;
+        assert_eq!(map.as_slice(), b"original");
+        assert_eq!(std::fs::read(path)?, b"replacement");
+        Ok(())
     }
 }

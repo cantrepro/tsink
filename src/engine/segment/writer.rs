@@ -147,7 +147,7 @@ impl SegmentWriter {
             write_staged(&self.staging_layout.manifest_path, &manifest_bytes)?;
             sync_dir(staging)?;
             ensure_publish_target_clear(&self.layout)?;
-            fs::rename(staging, &self.layout.root)?;
+            crate::engine::fs_utils::rename_new_path(staging, &self.layout.root)?;
             Ok(())
         })();
         if let Err(err) = result {

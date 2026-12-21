@@ -5,7 +5,7 @@
 use super::*;
 use crate::engine::fs_utils::{
     copy_dir_contents, copy_dir_if_exists, create_dir_all_synced, create_stage_dir,
-    path_exists_no_follow, remove_path_if_exists_and_sync_parent, rename_tmp, sync_dir,
+    path_exists_no_follow, remove_path_if_exists_and_sync_parent, rename_new_path, sync_dir,
     sync_parent_dir,
 };
 use std::fs;
@@ -80,7 +80,7 @@ impl Stage {
     fn publish(mut self) -> Result<()> {
         sync_dir(&self.root)?;
         require_new(&self.destination)?;
-        rename_tmp(&self.root, &self.destination)?;
+        rename_new_path(&self.root, &self.destination)?;
         self.published = true;
         sync_parent_dir(&self.destination).map_err(|err| TsinkError::CommitUncertain {
             path: self.destination.clone(),
