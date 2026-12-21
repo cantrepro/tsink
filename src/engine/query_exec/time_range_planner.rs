@@ -11,10 +11,6 @@ pub(super) struct PersistedTimeRangePruneResult {
     pub(super) exact_scan_chunk_refs: HashMap<SeriesId, Vec<PersistedChunkRef>>,
 }
 
-fn bitmap_cardinality(bitmap: &RoaringTreemap) -> usize {
-    usize::try_from(bitmap.len()).unwrap_or(usize::MAX)
-}
-
 fn persisted_segment_overlaps_time_range(
     segment: &PersistedSegmentState,
     start: i64,
@@ -80,7 +76,6 @@ pub(super) fn prune_persisted_exact_scan_candidates<'a>(
     }
 
     let mut result = PersistedTimeRangePruneResult::default();
-    let candidate_count = bitmap_cardinality(series_ids);
     for segment in segments {
         if !persisted_segment_overlaps_time_range(segment, start, end) {
             continue;
@@ -110,9 +105,7 @@ pub(super) fn prune_persisted_exact_scan_candidates<'a>(
         }
 
         result.overlapping_series_ids |= overlapping_series_in_segment;
-        if result.exact_scan_chunk_refs.len() >= candidate_count {
-            break;
-        }
+        // Bounds can straddle gaps. Other segments can still hold the only match.
     }
 
     result
@@ -214,5 +207,29 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![series_id],
         );
+    }
+
+    #[test]
+    fn exact_scans_include_later_chunks_of_an_already_seen_series() {
+        // The first chunk can straddle the requested interval with a gap.
+        // A later segment can hold the only matching point for that same series.
+        let wide = segment(
+            1,
+            0,
+            100,
+            HashMap::from([(7, vec![chunk_ref(1, 0, 100)])]),
+            None,
+        );
+        let hit = segment(
+            2,
+            45,
+            45,
+            HashMap::from([(7, vec![chunk_ref(2, 45, 45)])]),
+            None,
+        );
+        for order in [[&wide, &hit], [&hit, &wide]] {
+            let result = prune_persisted_exact_scan_candidates(order, &bitmap(&[7]), 45, 46);
+            assert_eq!(result.exact_scan_chunk_refs[&7].len(), 2);
+        }
     }
 }
