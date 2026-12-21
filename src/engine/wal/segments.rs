@@ -67,6 +67,19 @@ pub(in crate::engine) fn read_published_highwater(path: &Path) -> Result<Option<
     Ok(read_marker(path)?.map(|m| m.last()))
 }
 
+pub(in crate::engine) fn reject_unidentified_current_log(dir: &Path) -> Result<()> {
+    if matches!(
+        read_marker(&dir.join(WAL_PUBLISHED_HIGHWATER_FILE_NAME))?,
+        Some(Marker::Current(_))
+    ) {
+        return Err(TsinkError::DataCorruption(format!(
+            "missing database identity for current log {}",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Disabling logging must not mask the loss of the last committed file.
 /// File sizes alone cannot establish this when a segment is missing.
 pub(in crate::engine) fn require_empty_log(dir: &Path) -> Result<()> {

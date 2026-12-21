@@ -168,6 +168,105 @@ impl ChunkStorage {
     }
 }
 
+pub(crate) fn migrate(
+    source: &Path,
+    destination: &Path,
+    precision: TimestampPrecision,
+) -> Result<()> {
+    if !fs::symlink_metadata(source)?.is_dir() {
+        return Err(TsinkError::InvalidConfiguration(format!(
+            "expected a legacy directory at {}",
+            source.display()
+        )));
+    }
+    if directory::identity(source)?.is_some() {
+        return Err(TsinkError::InvalidConfiguration(
+            "this database already has a current format marker".into(),
+        ));
+    }
+    // Original installations have a lock file. An offline copy may omit it.
+    // Do not create a lock, clear a staged file or repair an index in the source.
+    let lock_path = source.join(process_lock::DATA_PATH_LOCK_FILE_NAME);
+    let lock = path_exists_no_follow(&lock_path)?
+        .then(|| DataPathProcessLock::existing(source))
+        .transpose()?;
+    if !directory::check_legacy(source)? {
+        return Err(TsinkError::UnsupportedFormat(format!(
+            "empty legacy database at {}",
+            source.display()
+        )));
+    }
+    let stage = Stage::create(source, destination, "upgrade")?;
+    copy_dir_contents(source, &stage.root)?;
+    compare_legacy_files(source, &stage.root)?;
+    if lock.is_none() && path_exists_no_follow(&lock_path)? {
+        return Err(TsinkError::DatabaseLocked(source.to_path_buf()));
+    }
+    drop(lock);
+    if !directory::check_legacy(&stage.root)? {
+        return Err(TsinkError::DataCorruption(
+            "missing legacy database contents".into(),
+        ));
+    }
+    for lane in [NUMERIC_LANE_ROOT, BLOB_LANE_ROOT] {
+        for root in crate::engine::segment::list_segment_dirs(stage.root.join(lane))? {
+            crate::engine::segment::legacy::upgrade(&root)?;
+        }
+    }
+    directory::write_identity(&stage.root, precision, false)?;
+    validate_copy(&stage.root, precision)?;
+    stage.publish()
+}
+
+/// Check a byte-identical backup before updating any historical headers.
+/// This pass also detects source changes when importing a copy without a lock.
+fn compare_legacy_files(source: &Path, destination: &Path) -> Result<()> {
+    use std::io::Read;
+    let mut dirs = vec![(source.to_owned(), destination.to_owned())];
+    let mut original = vec![0; 64 * 1024];
+    let mut copied = vec![0; original.len()];
+    while let Some((from, to)) = dirs.pop() {
+        for entry in fs::read_dir(&from)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if from == source && name == process_lock::DATA_PATH_LOCK_FILE_NAME {
+                continue;
+            }
+            let out = to.join(name);
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                dirs.push((entry.path(), out));
+                continue;
+            }
+            let changed = || {
+                TsinkError::DataCorruption(format!(
+                    "inconsistent legacy copy of {}",
+                    entry.path().display()
+                ))
+            };
+            if !kind.is_file() {
+                return Err(changed());
+            }
+            let mut a = fs::File::open(entry.path())?;
+            let mut b = fs::File::open(out)?;
+            loop {
+                let n = a.read(&mut original)?;
+                if n == 0 {
+                    if b.read(&mut copied)? != 0 {
+                        return Err(changed());
+                    }
+                    break;
+                }
+                b.read_exact(&mut copied[..n])?;
+                if original[..n] != copied[..n] {
+                    return Err(changed());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn restore(source: &Path, destination: &Path) -> Result<()> {
     if !fs::symlink_metadata(source)?.is_dir() {
         return Err(TsinkError::InvalidConfiguration(format!(

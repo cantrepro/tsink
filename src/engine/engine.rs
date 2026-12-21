@@ -27,6 +27,7 @@ use parking_lot::{Mutex, MutexGuard, RwLock};
 
 #[path = "backup.rs"]
 mod backup;
+pub(crate) use backup::migrate;
 #[path = "bootstrap.rs"]
 mod bootstrap;
 #[path = "config.rs"]

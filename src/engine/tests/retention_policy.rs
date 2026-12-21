@@ -200,6 +200,7 @@ fn disabling_retention_enforcement_never_expires_or_rejects_points() {
 #[test]
 fn retention_sweeper_deletes_expired_persisted_segments_across_levels() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
     let labels = vec![Label::new("host", "a")];
     let registry = SeriesRegistry::new();
@@ -370,6 +371,7 @@ fn retention_sweep_reload_failure_keeps_existing_persisted_data_visible() {
 #[test]
 fn retention_sweeper_is_disabled_when_retention_enforcement_is_off() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
     let labels = vec![Label::new("host", "a")];
     let registry = SeriesRegistry::new();
@@ -413,6 +415,7 @@ fn retention_sweeper_is_disabled_when_retention_enforcement_is_off() {
 #[test]
 fn retention_sweeper_rewrites_mixed_age_segments_and_persists_pruned_state_across_restart() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
     let labels = vec![Label::new("host", "a")];
     let registry = SeriesRegistry::new();
@@ -559,6 +562,7 @@ fn retention_pruned_restart_does_not_reuse_tombstoned_series_ids() {
 #[test]
 fn retention_sweeper_uses_repaired_recency_after_deleting_anchor() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let storage = ChunkStorage::new_with_data_path_and_options(
         1,
         None,
@@ -836,6 +840,7 @@ fn future_only_writes_still_enforce_retention_against_wall_clock() {
 #[test]
 fn future_skew_does_not_expire_retained_segments() {
     let data_dir = TempDir::new().unwrap();
+    super::identify_fixture(data_dir.path(), TimestampPrecision::Seconds);
     let lane_path = data_dir.path().join(NUMERIC_LANE_ROOT);
     let labels = vec![Label::new("host", "a")];
     let registry = SeriesRegistry::new();

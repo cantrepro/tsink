@@ -1,0 +1,69 @@
+{
+  "version": 2,
+  "segments": [
+    {
+      "lane": "numeric",
+      "level": 0,
+      "segment_id": 1,
+      "chunk_count": 1,
+      "point_count": 1,
+      "series_count": 1,
+      "min_ts": -5,
+      "max_ts": -5,
+      "wal_highwater_segment": 0,
+      "wal_highwater_frame": 5,
+      "chunks_len": 86,
+      "chunks_hash64": 13363231875688265188,
+      "chunk_index_len": 66,
+      "chunk_index_hash64": 17791484195931850191,
+      "series_len": 57,
+      "series_hash64": 7773667823202754322,
+      "postings_len": 52,
+      "postings_hash64": 6892629990886729072
+    },
+    {
+      "lane": "numeric",
+      "level": 0,
+      "segment_id": 2,
+      "chunk_count": 4,
+      "point_count": 4,
+      "series_count": 4,
+      "min_ts": -3,
+      "max_ts": 99,
+      "wal_highwater_segment": 0,
+      "wal_highwater_frame": 6,
+      "chunks_len": 289,
+      "chunks_hash64": 11988817425222430178,
+      "chunk_index_len": 147,
+      "chunk_index_hash64": 18246698335833614862,
+      "series_len": 127,
+      "series_hash64": 5997073468176885929,
+      "postings_len": 86,
+      "postings_hash64": 2545034720652172049
+    },
+    {
+      "lane": "blob",
+      "level": 0,
+      "segment_id": 3,
+      "chunk_count": 1,
+      "point_count": 1,
+      "series_count": 1,
+      "min_ts": 7,
+      "max_ts": 7,
+      "wal_highwater_segment": 0,
+      "wal_highwater_frame": 6,
+      "chunks_len": 84,
+      "chunks_hash64": 16026352879350151504,
+      "chunk_index_len": 68,
+      "chunk_index_hash64": 3822359235217032217,
+      "series_len": 58,
+      "series_hash64": 8785424783711969631,
+      "postings_len": 52,
+      "postings_hash64": 442815062088377376
+    }
+  ],
+  "series_fingerprint": {
+    "series_count": 5,
+    "series_hash64": 9200728912430743446
+  }
+}

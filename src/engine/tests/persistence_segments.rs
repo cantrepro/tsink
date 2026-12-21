@@ -3,6 +3,7 @@ use super::*;
 #[test]
 fn disabling_wal_requires_recovery_and_preserves_previously_logged_samples() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let stale_labels = vec![Label::new("host", "stale")];
     let fresh_labels = vec![Label::new("host", "fresh")];
 
@@ -155,6 +156,7 @@ fn reopens_from_segment_files_without_wal() {
 #[test]
 fn reopen_rejects_registry_snapshot_that_conflicts_with_segment_series_metadata() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let checkpoint_path = temp_dir.path().join(SERIES_INDEX_FILE_NAME);
     let labels = vec![Label::new("host", "a")];
     let series_id = {
@@ -525,6 +527,7 @@ fn background_flush_seals_rotated_partition_before_reaching_chunk_cap() {
 #[test]
 fn partial_flush_keeps_wal_until_older_active_rows_in_other_lane_are_persisted() {
     let root = TempDir::new().unwrap();
+    super::identify_fixture(root.path(), TimestampPrecision::Nanoseconds);
     let lane = root.path().join(NUMERIC_LANE_ROOT);
     let blobs = root.path().join(BLOB_LANE_ROOT);
     let wal = FramedWal::open(root.path().join(WAL_DIR_NAME), WalSyncMode::PerAppend).unwrap();

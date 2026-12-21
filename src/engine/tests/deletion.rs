@@ -594,6 +594,7 @@ fn restart_without_registry_snapshot_keeps_tombstoned_series_ids_reserved() {
 #[test]
 fn deleted_bounded_anchor_rebuilds_recency_across_restart() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let now = current_unix_seconds();
     let older = now - 16;
     let current = now;

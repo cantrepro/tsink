@@ -400,6 +400,7 @@ fn background_persisted_refresh_failures_fence_new_work_by_default() {
 #[test]
 fn startup_defers_retention_maintenance_failures_to_background_worker() {
     let data_dir = TempDir::new().unwrap();
+    super::identify_fixture(data_dir.path(), TimestampPrecision::Seconds);
     let lane_path = data_dir.path().join(NUMERIC_LANE_ROOT);
     let metric = "startup_deferred_retention_failure";
     let labels = vec![Label::new("host", "startup")];
@@ -460,6 +461,7 @@ fn startup_defers_retention_maintenance_failures_to_background_worker() {
 #[test]
 fn startup_repair_reconciles_expired_segments_in_background() {
     let data_dir = TempDir::new().unwrap();
+    super::identify_fixture(data_dir.path(), TimestampPrecision::Seconds);
     let lane_path = data_dir.path().join(NUMERIC_LANE_ROOT);
     let labels = vec![Label::new("host", "startup")];
     let expired_metric = "startup_background_expired";
@@ -532,6 +534,7 @@ fn startup_repair_reconciles_expired_segments_in_background() {
 #[test]
 fn startup_retention_runs_synchronously_when_background_fail_fast_is_enabled() {
     let data_dir = TempDir::new().unwrap();
+    super::identify_fixture(data_dir.path(), TimestampPrecision::Seconds);
     let lane_path = data_dir.path().join(NUMERIC_LANE_ROOT);
     let metric = "startup_fail_fast_retention";
     let labels = vec![Label::new("host", "startup")];

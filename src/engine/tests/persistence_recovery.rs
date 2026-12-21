@@ -640,6 +640,7 @@ fn interior_log_corruption_prevents_startup_even_with_later_valid_writes() {
     ));
 
     let strict_startup_dir = TempDir::new().unwrap();
+    super::identify_fixture(strict_startup_dir.path(), TimestampPrecision::Seconds);
     seed_corrupt_wal(strict_startup_dir.path());
     let startup_err = match Config::new()
         .with_data_path(strict_startup_dir.path())
@@ -798,6 +799,7 @@ fn stale_wal_with_already_persisted_nan_points_does_not_duplicate_query_results(
 #[test]
 fn startup_replays_only_logically_published_wal_writes() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let wal_dir = temp_dir.path().join(WAL_DIR_NAME);
     let labels = vec![Label::new("host", "a")];
     let wal = FramedWal::open(&wal_dir, WalSyncMode::PerAppend).unwrap();
@@ -906,6 +908,7 @@ fn startup_replays_only_logically_published_wal_writes() {
 #[test]
 fn flush_pipeline_post_publish_load_failure_replays_wal_after_reopen() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
     let wal_path = temp_dir.path().join(WAL_DIR_NAME);
     let labels = vec![Label::new("host", "a")];
@@ -966,6 +969,7 @@ fn flush_pipeline_post_publish_load_failure_replays_wal_after_reopen() {
 #[test]
 fn close_post_publish_load_failure_replays_wal_after_reopen() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
     let wal_path = temp_dir.path().join(WAL_DIR_NAME);
     let labels = vec![Label::new("host", "a")];
@@ -1025,6 +1029,7 @@ fn close_post_publish_load_failure_replays_wal_after_reopen() {
 #[test]
 fn startup_rejects_manifest_corruption_without_modifying_either_segment() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let labels = vec![Label::new("host", "startup")];
     let healthy_metric = "startup_manifest_healthy";
     write_runtime_refresh_segment(temp_dir.path(), healthy_metric, 1, 1, &[(1, 1.0), (2, 2.0)]);
@@ -1078,6 +1083,7 @@ fn startup_rejects_manifest_corruption_without_modifying_either_segment() {
 #[test]
 fn startup_rejects_chunk_index_corruption_without_modifying_either_segment() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let labels = vec![Label::new("host", "startup")];
     let healthy_metric = "startup_index_healthy";
     write_runtime_refresh_segment(temp_dir.path(), healthy_metric, 1, 1, &[(1, 1.0), (2, 2.0)]);
@@ -1130,6 +1136,7 @@ fn startup_rejects_chunk_index_corruption_without_modifying_either_segment() {
 #[test]
 fn startup_rejects_chunk_payload_corruption_without_modifying_either_segment() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let labels = vec![Label::new("host", "startup")];
     let healthy_metric = "startup_chunk_healthy";
     write_runtime_refresh_segment(temp_dir.path(), healthy_metric, 1, 1, &[(1, 1.0), (2, 2.0)]);
@@ -1182,6 +1189,7 @@ fn startup_rejects_chunk_payload_corruption_without_modifying_either_segment() {
 #[test]
 fn startup_loads_persisted_metadata_without_decoding_chunk_payloads() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let metric = "startup_lazy_metadata";
     let labels = vec![Label::new("host", "startup")];
     let segment_root = write_startup_persisted_segment(temp_dir.path(), metric);
@@ -1782,6 +1790,7 @@ fn explicit_runtime_refresh_loads_added_segment_without_decoding_chunk_payloads(
 #[test]
 fn query_preserves_distinct_values_when_a_crash_leaves_both_generations() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
     let labels = vec![Label::new("host", "a")];
     let metric = "compaction_crash_dupe";
@@ -1842,6 +1851,7 @@ fn query_preserves_distinct_values_when_a_crash_leaves_both_generations() {
 #[test]
 fn query_preserves_distinct_values_when_generations_have_different_sizes() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
     let labels = vec![Label::new("host", "a")];
     let metric = "compaction_crash_point_count_precedence";

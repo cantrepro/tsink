@@ -1,4 +1,5 @@
 mod format;
+pub(super) mod legacy;
 mod loader;
 mod postings;
 pub(in crate::engine) mod set;

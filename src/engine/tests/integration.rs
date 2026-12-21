@@ -786,6 +786,7 @@ fn test_list_metrics_deduplicates_across_disk_memory_and_wal() {
 #[test]
 fn test_list_metrics_ignores_runtime_wal_only_series() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let wal_only_metric = "wal_only_metric";
     let wal_only_labels = vec![Label::new("source", "wal")];
 
@@ -815,6 +816,7 @@ fn test_list_metrics_ignores_runtime_wal_only_series() {
 #[test]
 fn listing_ignores_uncommitted_series_definitions() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let wal_only_metric = "wal_only_metric";
     let wal_only_labels = vec![Label::new("source", "wal")];
 
@@ -883,6 +885,7 @@ fn disabling_wal_does_not_erase_unknown_logs() {
 #[test]
 fn disabling_wal_requires_clean_recovery_before_reenable() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Nanoseconds);
     let dir = temp_dir.path().join("wal");
     {
         let wal = FramedWal::open(&dir, WalSyncMode::PerAppend).unwrap();

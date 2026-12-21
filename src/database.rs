@@ -180,6 +180,19 @@ impl Database {
         crate::engine::restore_storage_from_snapshot(snapshot.as_ref(), destination.as_ref())
     }
 
+    /// Copy a compatible pre-1.0 database into a new directory and verify its data.
+    ///
+    /// Stop the old application and keep the source as a backup. Supply its
+    /// timestamp precision explicitly because old files do not record this
+    /// setting. The original directory is never upgraded in place.
+    pub fn migrate(
+        source: impl AsRef<Path>,
+        destination: impl AsRef<Path>,
+        precision: crate::TimestampPrecision,
+    ) -> Result<()> {
+        crate::engine::storage_engine::migrate(source.as_ref(), destination.as_ref(), precision)
+    }
+
     /// Get approximate counts and memory usage. A full memory estimate can walk
     /// the registry and chunk indexes. Fields may reflect slightly different instants.
     pub fn stats(&self) -> Stats {

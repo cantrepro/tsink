@@ -2046,6 +2046,7 @@ fn concurrent_new_series_writers_wait_for_logical_wal_commit_before_reopen() {
     use std::thread;
 
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Nanoseconds);
     let wal = FramedWal::open(temp_dir.path().join(WAL_DIR_NAME), WalSyncMode::PerAppend).unwrap();
     let storage = Arc::new(
         ChunkStorage::new_with_data_path_and_options(
@@ -2280,6 +2281,7 @@ fn concurrent_current_and_late_writers_reject_late_overflow_without_churning_cur
 #[test]
 fn def_only_wal_series_stays_hidden_across_reopen() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let labels = vec![Label::new("host", "a")];
     let metric = "phantom_metric";
 

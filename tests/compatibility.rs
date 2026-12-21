@@ -29,9 +29,14 @@ fn files(path: &Path) -> Files {
 }
 
 fn fixture(name: &str) -> TempDir {
+    historical("0.10.2", name)
+}
+
+fn historical(version: &str, name: &str) -> TempDir {
     let temp = tempfile::tempdir().unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/v0.10.2")
+        .join("tests/fixtures")
+        .join(format!("v{version}"))
         .join(name);
     for (file, data) in files(&source) {
         let path = temp.path().join(file);
@@ -39,6 +44,17 @@ fn fixture(name: &str) -> TempDir {
         fs::write(path, data).unwrap();
     }
     temp
+}
+
+fn upgrade(source: &Path, destination: &Path) -> Result<()> {
+    let before = files(source);
+    assert!(matches!(
+        Database::open(source),
+        Err(TsinkError::MigrationRequired(_))
+    ));
+    Database::migrate(source, destination, TimestampPrecision::Nanoseconds)?;
+    assert_eq!(before, files(source));
+    Ok(())
 }
 
 fn check_original(db: &Database) -> Result<()> {
@@ -63,38 +79,43 @@ fn check_original(db: &Database) -> Result<()> {
 
 #[test]
 fn previous_release_with_or_without_replay() -> Result<()> {
-    for name in ["clean", "interrupted"] {
-        let copy = fixture(name);
-        let db = Database::open(copy.path())?;
-        check_original(&db)?;
-        db.insert("new", 12, 99_u64)?;
-        db.flush()?;
-        db.close()?;
-        let db = Database::open(copy.path())?;
-        check_original(&db)?;
-        assert_eq!(db.query("new").collect()?, [DataPoint::new(12, 99_u64)]);
-        db.close()?;
+    for version in ["0.8.1", "0.9.0", "0.10.2"] {
+        for name in ["clean", "interrupted"] {
+            let source = historical(version, name);
+            let parent = tempfile::tempdir()?;
+            let target = parent.path().join("upgraded");
+            let copy = target.as_path();
+            upgrade(source.path(), copy)?;
+            let db = Database::open(copy)?;
+            check_original(&db)?;
+            db.insert("new", 12, 99_u64)?;
+            db.flush()?;
+            db.close()?;
+            let db = Database::open(copy)?;
+            check_original(&db)?;
+            assert_eq!(db.query("new").collect()?, [DataPoint::new(12, 99_u64)]);
+            db.close()?;
+        }
     }
     Ok(())
 }
 
 #[test]
 fn log_required_until_successful_recovery() -> Result<()> {
-    let copy = fixture("interrupted");
-    let before = files(copy.path());
-    let open_without_log = || {
-        Config::new()
-            .with_durability(Durability::NoWal)
-            .open(copy.path())
-    };
+    let source = fixture("interrupted");
+    let parent = tempfile::tempdir()?;
+    let target = parent.path().join("upgraded");
+    let copy = target.as_path();
+    upgrade(source.path(), copy)?;
+    let before = files(copy);
+    let open_without_log = || Config::new().with_durability(Durability::NoWal).open(copy);
     assert!(matches!(
         open_without_log(),
         Err(TsinkError::InvalidConfiguration(_))
     ));
-    let mut after = files(copy.path());
-    after.remove(Path::new(".tsink.lock"));
+    let after = files(copy);
     assert_eq!(before, after);
-    let db = Database::open(copy.path())?;
+    let db = Database::open(copy)?;
     check_original(&db)?;
     db.close()?;
     let db = open_without_log()?;
@@ -136,17 +157,18 @@ fn unsupported_formats_do_not_change_existing_files() -> Result<()> {
         "tsink.meta",
         "lane_numeric/segments/L0/seg-0000000000000001/manifest.bin",
     ] {
-        let copy = fixture("clean");
-        if relative == "tsink.meta" {
-            Database::open(copy.path())?.close()?;
-        }
-        future_version(&copy.path().join(relative));
-        let before = files(copy.path());
+        let source = fixture("clean");
+        let parent = tempfile::tempdir()?;
+        let target = parent.path().join("upgraded");
+        let copy = target.as_path();
+        upgrade(source.path(), copy)?;
+        future_version(&copy.join(relative));
+        let before = files(copy);
         assert!(matches!(
-            Database::open(copy.path()),
+            Database::open(copy),
             Err(TsinkError::UnsupportedFormat(_))
         ));
-        assert_eq!(before, files(copy.path()));
+        assert_eq!(before, files(copy));
     }
     Ok(())
 }
@@ -179,9 +201,13 @@ fn incompatible_log_names_levels_and_unrelated_contents_are_refused() -> Result<
 #[test]
 fn bad_identity_and_missing_commit_marker_fail_closed() -> Result<()> {
     for relative in ["tsink.meta", "wal/wal.published"] {
-        let copy = fixture("clean");
-        Database::open(copy.path())?.close()?;
-        let path = copy.path().join(relative);
+        let source = fixture("clean");
+        let parent = tempfile::tempdir()?;
+        let target = parent.path().join("upgraded");
+        let copy = target.as_path();
+        upgrade(source.path(), copy)?;
+        Database::open(copy)?.close()?;
+        let path = copy.join(relative);
         if relative == "tsink.meta" {
             let mut bytes = fs::read(&path)?;
             bytes[6] ^= 1;
@@ -189,12 +215,12 @@ fn bad_identity_and_missing_commit_marker_fail_closed() -> Result<()> {
         } else {
             fs::remove_file(path)?;
         }
-        let before = files(copy.path());
+        let before = files(copy);
         assert!(matches!(
-            Database::open(copy.path()),
+            Database::open(copy),
             Err(TsinkError::DataCorruption(_))
         ));
-        assert_eq!(before, files(copy.path()));
+        assert_eq!(before, files(copy));
     }
     Ok(())
 }
@@ -274,5 +300,74 @@ fn missing_committed_roots_and_damaged_inventories_cannot_reopen_as_empty() -> R
             assert_eq!(files(path), damaged);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn previous_release_preserves_sharded_deletions() -> Result<()> {
+    let source = fixture("deleted");
+    let out = tempfile::tempdir()?;
+    let path = out.path().join("converted");
+    upgrade(source.path(), &path)?;
+    let db = Database::open(&path)?;
+    db.insert("counter", -4, 12u64)?;
+    assert_eq!(db.query("counter").collect()?, [DataPoint::new(0, 1u64)]);
+    db.close()
+}
+
+#[test]
+fn interrupted_or_invalid_conversion_preserves_the_source() -> Result<()> {
+    for version in ["0.8.1", "0.9.0", "0.10.2"] {
+        let source = historical(version, "clean");
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("upgraded");
+        let bad = source
+            .path()
+            .join("lane_numeric/segments/L0/seg-0000000000000001/chunks.bin");
+        let mut bytes = fs::read(&bad)?;
+        bytes[17] ^= 1;
+        fs::write(&bad, bytes)?;
+        let before = files(source.path());
+        assert!(Database::migrate(source.path(), &path, TimestampPrecision::Nanoseconds).is_err());
+        assert!(!path.exists());
+        assert_eq!(before, files(source.path()));
+        assert_eq!(fs::read_dir(root.path())?.count(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_database_identity_never_enables_a_downgrade() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = Database::open(root.path())?;
+    db.insert("v", 1, 0i64)?;
+    db.close()?;
+    fs::remove_file(root.path().join("tsink.meta"))?;
+    let before = files(root.path());
+    assert!(matches!(
+        Database::open(root.path()),
+        Err(TsinkError::DataCorruption(_))
+    ));
+    let out = tempfile::tempdir()?;
+    assert!(Database::migrate(
+        root.path(),
+        out.path().join("upgraded"),
+        TimestampPrecision::Seconds
+    )
+    .is_err());
+    assert_eq!(before, files(root.path()));
+    Ok(())
+}
+
+#[test]
+fn an_index_header_is_insufficient_evidence_for_a_migration() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("series_index.bin"), b"RIDX\x02\0")?;
+    let out = tempfile::tempdir()?;
+    let before = files(dir.path());
+    let dest = out.path().join("converted");
+    assert!(Database::migrate(dir.path(), &dest, TimestampPrecision::Seconds).is_err());
+    assert!(!dest.exists());
+    assert_eq!(files(dir.path()), before);
     Ok(())
 }

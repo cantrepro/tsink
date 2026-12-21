@@ -6,7 +6,7 @@ use std::path::Path;
 
 use super::{BLOB_LANE_ROOT, NUMERIC_LANE_ROOT, SERIES_INDEX_FILE_NAME, WAL_DIR_NAME};
 use crate::engine::fs_utils::{path_exists_no_follow, write_file_atomically_and_sync_parent};
-use crate::engine::segment::{list_segment_dirs, read_segment_manifest};
+use crate::engine::segment::list_segment_dirs;
 use crate::engine::wal::{parse_segment_file_name, read_published_highwater};
 use crate::{Config, Result, TimestampPrecision, TsinkError};
 
@@ -183,15 +183,15 @@ pub(super) fn preflight(config: &Config) -> Result<()> {
     if path_exists_no_follow(&lock)? && !fs::symlink_metadata(&lock)?.is_file() {
         return Err(unsupported(&lock, "invalid lock file"));
     }
-    if read_identity(root, config.timestamp_precision)?.is_none() {
-        check_legacy(root)?;
+    if read_identity(root, config.timestamp_precision)?.is_none() && check_legacy(root)? {
+        return Err(TsinkError::MigrationRequired(root.to_path_buf()));
     }
     Ok(())
 }
 
 /// Returns true for an existing database and false for a new directory.
-fn check_legacy(root: &Path) -> Result<bool> {
-    // A v2 database predates the directory marker. Only recognize its dedicated
+pub(super) fn check_legacy(root: &Path) -> Result<bool> {
+    // These databases predate the directory marker. Only recognize the dedicated
     // local layout. In particular a partition directory must not look like an
     // empty store, even if it has a perfectly good metadata file.
     let mut has_contents = false;
@@ -223,8 +223,22 @@ fn check_legacy(root: &Path) -> Result<bool> {
     check_tree(root)?;
     check_segment_layout(root)?;
     for lane in [NUMERIC_LANE_ROOT, BLOB_LANE_ROOT] {
+        for file in [
+            crate::engine::tombstone::TOMBSTONES_FILE_NAME,
+            crate::engine::segment::set::FILE_NAME,
+        ] {
+            if root.join(lane).join(file).try_exists()? {
+                return Err(TsinkError::DataCorruption(format!(
+                    "missing current identity in {}",
+                    root.display()
+                )));
+            }
+        }
+    }
+    crate::engine::wal::reject_unidentified_current_log(&root.join(WAL_DIR_NAME))?;
+    for lane in [NUMERIC_LANE_ROOT, BLOB_LANE_ROOT] {
         for dir in list_segment_dirs(root.join(lane))? {
-            if let Err(err) = read_segment_manifest(&dir) {
+            if let Err(err) = crate::engine::segment::legacy::check(&dir) {
                 return Err(match err {
                     TsinkError::DataCorruption(msg) => {
                         TsinkError::DataCorruption(format!("{}: {msg}", dir.display()))
@@ -236,12 +250,14 @@ fn check_legacy(root: &Path) -> Result<bool> {
         }
     }
     let index = root.join(SERIES_INDEX_FILE_NAME);
-    if !identified && index.is_file() && index.metadata()?.len() >= 6 {
-        let mut header = [0; 6];
-        fs::File::open(&index)?.read_exact(&mut header)?;
-        identified = &header == b"RIDX\x02\x00";
+    let logged = check_log(root)?;
+    if !identified && !logged && index.is_file() {
+        // An index header alone could be the last surviving fragment of
+        // a much larger database. Accept only a valid empty registry here.
+        identified = crate::engine::series::SeriesRegistry::load_persisted_state(&index)?
+            .is_some_and(|r| r.registry.is_empty());
     }
-    if !check_log(root)? && !identified {
+    if !logged && !identified {
         return Err(unsupported(
             root,
             "missing identity and no recognized storage files",
@@ -322,9 +338,10 @@ pub(super) fn validate_locked(config: &Config) -> Result<()> {
     if flags.is_none() {
         // Identify a new directory before creating WAL files so an interrupted
         // first open is recognizable even if it left an empty log.
-        if !check_legacy(path)? {
-            write_identity(path, config.timestamp_precision, false)?;
+        if check_legacy(path)? {
+            return Err(TsinkError::MigrationRequired(path.into()));
         }
+        write_identity(path, config.timestamp_precision, false)?;
     } else {
         check_tree(path)?;
         check_segment_layout(path)?;

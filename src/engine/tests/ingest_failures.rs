@@ -239,6 +239,7 @@ fn wal_append_failure_does_not_ingest_points_or_survive_reopen() {
 #[test]
 fn wal_sync_failure_does_not_ingest_points_or_survive_reopen() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let metric = "wal_sync_atomicity";
 
     {
@@ -361,6 +362,7 @@ fn wal_observability_distinguishes_appended_and_durable_progress_for_periodic_mo
 #[test]
 fn committed_write_survives_post_commit_memory_pressure_failure() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let numeric_root = temp_dir.path().join(NUMERIC_LANE_ROOT);
     let wal = FramedWal::open(temp_dir.path().join(WAL_DIR_NAME), WalSyncMode::PerAppend).unwrap();
     let storage = Arc::new(
@@ -443,6 +445,7 @@ fn committed_write_survives_post_commit_memory_pressure_failure() {
 #[test]
 fn post_wal_append_failure_aborts_staged_frames_and_does_not_survive_reopen() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let labels = vec![Label::new("host", "a")];
     let metric = "post_wal_append_failure";
 
@@ -549,6 +552,7 @@ fn post_wal_append_failure_aborts_staged_frames_and_does_not_survive_reopen() {
 #[test]
 fn crash_after_wal_persist_before_memory_ingest_does_not_resurrect_write() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let labels = vec![Label::new("host", "a")];
     let metric = "persist_before_ingest_crash";
 
@@ -621,6 +625,7 @@ fn crash_after_wal_persist_before_memory_ingest_does_not_resurrect_write() {
 #[test]
 fn crash_after_staging_before_wal_publish_does_not_resurrect_write() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let labels = vec![Label::new("host", "a")];
     let metric = "ingest_before_publish_crash";
 

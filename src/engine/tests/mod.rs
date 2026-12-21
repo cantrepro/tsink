@@ -111,3 +111,9 @@ pub(crate) fn assert_engine_memory_usage_reconciled(storage: &ChunkStorage) {
         reconciled.excluded_persisted_mmap_bytes
     );
 }
+
+/// Low-level fixtures bypass normal directory creation to install specific
+/// combinations of log frames or segment files for recovery tests.
+fn identify_fixture(path: &Path, precision: TimestampPrecision) {
+    super::directory::write_identity(path, precision, false).unwrap();
+}

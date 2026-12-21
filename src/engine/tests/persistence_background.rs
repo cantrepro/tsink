@@ -835,6 +835,7 @@ fn background_flush_persists_current_partial_head_and_resets_wal() {
 #[test]
 fn background_flush_persists_sealed_and_live_series_together() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Nanoseconds);
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
     let wal_path = temp_dir.path().join(WAL_DIR_NAME);
     let target_labels = vec![Label::new("host", "sealed")];
@@ -2184,6 +2185,7 @@ fn flush_snapshot_waits_for_active_to_sealed_publication() {
     use std::thread;
 
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
     let wal_path = temp_dir.path().join(WAL_DIR_NAME);
     let wal = FramedWal::open(&wal_path, WalSyncMode::PerAppend).unwrap();

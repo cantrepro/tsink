@@ -24,7 +24,8 @@ const CHUNK_INDEX_MAGIC: [u8; 4] = *b"CID2";
 const SERIES_MAGIC: [u8; 4] = *b"SRS2";
 const POSTINGS_MAGIC: [u8; 4] = *b"PST2";
 
-const FORMAT_VERSION: u16 = 2;
+pub(super) const FORMAT_VERSION: u16 = 2;
+pub(super) const MAX_METADATA_FILE_BYTES: usize = 512 * 1024 * 1024;
 pub(super) const FILE_KIND_CHUNKS: u8 = 1;
 pub(super) const FILE_KIND_CHUNK_INDEX: u8 = 2;
 pub(super) const FILE_KIND_SERIES: u8 = 3;
@@ -530,24 +531,29 @@ fn append_postings_entry(
 }
 
 pub(super) fn build_postings_file(series_data: &BuiltSegmentSeriesData) -> Result<Vec<u8>> {
+    postings_for(
+        series_data
+            .entries
+            .iter()
+            .map(|s| (s.series_id, s.metric_id, s.label_pairs.as_slice())),
+    )
+}
+
+pub(super) fn postings_for<'a>(
+    entries: impl Iterator<Item = (SeriesId, u32, &'a [LabelPairId])>,
+) -> Result<Vec<u8>> {
     let mut metric_postings = BTreeMap::<u32, RoaringTreemap>::new();
     let mut label_name_postings = BTreeMap::<u32, RoaringTreemap>::new();
     let mut label_postings = BTreeMap::<LabelPairId, RoaringTreemap>::new();
 
-    for series in &series_data.entries {
-        metric_postings
-            .entry(series.metric_id)
-            .or_default()
-            .insert(series.series_id);
-        for pair in &series.label_pairs {
+    for (id, metric_id, pairs) in entries {
+        metric_postings.entry(metric_id).or_default().insert(id);
+        for pair in pairs {
             label_name_postings
                 .entry(pair.name_id)
                 .or_default()
-                .insert(series.series_id);
-            label_postings
-                .entry(*pair)
-                .or_default()
-                .insert(series.series_id);
+                .insert(id);
+            label_postings.entry(*pair).or_default().insert(id);
         }
     }
 
@@ -628,6 +634,10 @@ pub(super) fn build_manifest_file(
 }
 
 pub(super) fn parse_manifest(bytes: &[u8]) -> Result<ParsedManifest> {
+    parse_manifest_version(bytes, FORMAT_VERSION)
+}
+
+pub(super) fn parse_manifest_version(bytes: &[u8], expected: u16) -> Result<ParsedManifest> {
     if bytes.len() < 10 {
         return Err(TsinkError::DataCorruption(
             "manifest.bin is too short".to_string(),
@@ -651,7 +661,7 @@ pub(super) fn parse_manifest(bytes: &[u8]) -> Result<ParsedManifest> {
     }
 
     let version = read_u16(bytes, &mut pos)?;
-    if version != FORMAT_VERSION {
+    if version != expected {
         return Err(TsinkError::UnsupportedFormat(format!(
             "manifest version {version}"
         )));
