@@ -1039,7 +1039,7 @@ impl Default for StorageBuilder {
             mirror_hot_segments_to_object_store: false,
             timestamp_precision: TimestampPrecision::Nanoseconds,
             chunk_points: DEFAULT_CHUNK_POINTS,
-            max_writers: crate::cgroup::default_workers_limit(),
+            max_writers: std::thread::available_parallelism().map_or(1, usize::from),
             write_timeout: Duration::from_secs(30),
             partition_duration: Duration::from_secs(3600),
             max_active_partition_heads_per_series: DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -1158,7 +1158,9 @@ impl StorageBuilder {
     #[must_use]
     pub fn with_max_writers(mut self, max_writers: usize) -> Self {
         self.max_writers = if max_writers == 0 {
-            crate::cgroup::default_workers_limit().max(1)
+            std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .max(1)
         } else {
             max_writers
         };

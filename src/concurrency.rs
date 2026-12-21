@@ -3,7 +3,6 @@
 use parking_lot::{Condvar, Mutex};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::{debug, instrument};
 
 use crate::{Result, TsinkError};
 
@@ -25,7 +24,7 @@ impl Semaphore {
         }
     }
 
-    #[instrument(skip(self))]
+    #[cfg(test)]
     pub fn acquire(&self) -> SemaphoreGuard<'_> {
         let mut permits = self.permits.lock();
         while *permits == 0 {
@@ -33,7 +32,6 @@ impl Semaphore {
         }
 
         *permits -= 1;
-        debug!("Acquired semaphore permit, {} remaining", *permits);
         SemaphoreGuard { semaphore: self }
     }
 
@@ -125,6 +123,7 @@ impl Semaphore {
         }
     }
 
+    #[cfg(test)]
     pub fn capacity(&self) -> usize {
         self.max_permits
     }
@@ -138,11 +137,11 @@ impl Semaphore {
         if *permits < self.max_permits {
             *permits += 1;
         }
-        debug!("Released semaphore permit, {} now available", *permits);
 
         self.condvar.notify_one();
     }
 
+    #[cfg(test)]
     pub fn available_permits(&self) -> usize {
         *self.permits.lock()
     }

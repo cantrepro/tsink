@@ -7,25 +7,7 @@ use std::io;
 #[cfg(windows)]
 use std::io::Read;
 
-#[cfg(target_arch = "x86")]
-pub const MAX_MAP_SIZE: usize = 0x7FFFFFFF;
-
-#[cfg(target_arch = "arm")]
-pub const MAX_MAP_SIZE: usize = 0x7FFFFFFF;
-
-#[cfg(target_arch = "x86_64")]
-pub const MAX_MAP_SIZE: usize = usize::MAX;
-
-#[cfg(target_arch = "aarch64")]
-pub const MAX_MAP_SIZE: usize = usize::MAX;
-
-#[cfg(not(any(
-    target_arch = "x86",
-    target_arch = "arm",
-    target_arch = "x86_64",
-    target_arch = "aarch64"
-)))]
-pub const MAX_MAP_SIZE: usize = 0x7FFFFFFF;
+const MAX_MAP_SIZE: usize = isize::MAX as usize;
 
 pub struct PlatformMmap {
     #[cfg(not(windows))]
@@ -41,12 +23,14 @@ impl PlatformMmap {
         Self::create_map(file, length)
     }
 
-    pub fn new_readonly(file: File, length: usize) -> io::Result<Self> {
-        Self::create_map(file, length)
-    }
-
     #[inline]
     fn create_map(file: File, length: usize) -> io::Result<Self> {
+        if length > MAX_MAP_SIZE || file.metadata()?.len() < length as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "map length exceeds file or address space",
+            ));
+        }
         #[cfg(windows)]
         {
             let mut file = file;
@@ -69,19 +53,9 @@ impl PlatformMmap {
 
         #[cfg(not(windows))]
         {
-            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-            {
-                if length > MAX_MAP_SIZE {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "Map size {} exceeds maximum {} for this architecture",
-                            length, MAX_MAP_SIZE
-                        ),
-                    ));
-                }
-            }
-
+            // SAFETY: only immutable published chunk files are mapped. The process
+            // lock excludes another writer. Retirement unlinks the file without
+            // truncation, and each reader owns the map until decoding completes.
             let mmap = unsafe { MmapOptions::new().len(length).map(&file)? };
             drop(file);
 
@@ -102,109 +76,6 @@ impl PlatformMmap {
         #[cfg(windows)]
         return self.bytes.len();
     }
-
-    pub fn is_empty(&self) -> bool {
-        #[cfg(not(windows))]
-        return self.mmap.is_empty();
-        #[cfg(windows)]
-        return self.bytes.is_empty();
-    }
-}
-
-#[cfg(target_os = "windows")]
-pub mod windows {
-    use super::*;
-    use std::fs::OpenOptions;
-    use std::os::windows::fs::OpenOptionsExt;
-
-    pub const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x08000000;
-    pub const FILE_FLAG_RANDOM_ACCESS: u32 = 0x10000000;
-
-    pub fn open_sequential(path: &std::path::Path) -> io::Result<File> {
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
-            .open(path)
-    }
-
-    pub fn open_random(path: &std::path::Path) -> io::Result<File> {
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_RANDOM_ACCESS)
-            .open(path)
-    }
-}
-
-#[cfg(unix)]
-pub mod unix {
-    use super::*;
-    use std::fs::OpenOptions;
-    #[cfg(target_os = "linux")]
-    use std::os::unix::fs::OpenOptionsExt;
-
-    #[cfg(target_os = "linux")]
-    pub const O_NOATIME: i32 = 0o1000000;
-
-    #[cfg(not(target_os = "linux"))]
-    pub const O_NOATIME: i32 = 0;
-
-    pub fn open_optimized(path: &std::path::Path) -> io::Result<File> {
-        let mut options = OpenOptions::new();
-        options.read(true);
-
-        #[cfg(target_os = "linux")]
-        options.custom_flags(O_NOATIME);
-
-        options.open(path)
-    }
-
-    pub fn madvise_sequential(mmap: &Mmap) -> io::Result<()> {
-        use libc::{madvise, MADV_SEQUENTIAL};
-
-        let ret = unsafe {
-            madvise(
-                mmap.as_ptr() as *mut libc::c_void,
-                mmap.len(),
-                MADV_SEQUENTIAL,
-            )
-        };
-
-        if ret != 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        Ok(())
-    }
-
-    pub fn madvise_random(mmap: &Mmap) -> io::Result<()> {
-        use libc::{madvise, MADV_RANDOM};
-
-        let ret = unsafe { madvise(mmap.as_ptr() as *mut libc::c_void, mmap.len(), MADV_RANDOM) };
-
-        if ret != 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        Ok(())
-    }
-
-    pub fn madvise_willneed(mmap: &Mmap) -> io::Result<()> {
-        use libc::{madvise, MADV_WILLNEED};
-
-        let ret = unsafe {
-            madvise(
-                mmap.as_ptr() as *mut libc::c_void,
-                mmap.len(),
-                MADV_WILLNEED,
-            )
-        };
-
-        if ret != 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        Ok(())
-    }
 }
 
 pub fn create_mmap(file: File) -> io::Result<PlatformMmap> {
@@ -224,7 +95,8 @@ pub fn create_mmap(file: File) -> io::Result<PlatformMmap> {
     PlatformMmap::new(file, length)
 }
 
-pub fn get_max_mmap_size() -> usize {
+#[cfg(test)]
+fn get_max_mmap_size() -> usize {
     MAX_MAP_SIZE
 }
 
@@ -241,7 +113,7 @@ mod tests {
     #[test]
     fn test_max_map_size() {
         #[cfg(target_arch = "x86_64")]
-        assert_eq!(get_max_mmap_size(), usize::MAX);
+        assert_eq!(get_max_mmap_size(), isize::MAX as usize);
 
         #[cfg(target_arch = "x86")]
         assert_eq!(get_max_mmap_size(), 0x7FFFFFFF);

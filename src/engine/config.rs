@@ -71,7 +71,9 @@ impl Default for ChunkStorageOptions {
             .max(1),
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
-            max_writers: crate::cgroup::default_workers_limit().max(1),
+            max_writers: std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .max(1),
             write_timeout: DEFAULT_WRITE_TIMEOUT,
             memory_budget_bytes: u64::MAX,
             cardinality_limit: usize::MAX,

@@ -1,22 +1,11 @@
-//! Public tsink data model and entrypoints.
-//!
-//! The stable API is the set of types and builders re-exported from this crate
-//! root, plus the documented `label`, `promql`, `storage`, `value`, and `wal`
-//! modules. Internal engine modules are hidden from generated documentation and
-//! are not part of the 1.0 compatibility contract.
+//! Embedded time-series storage.
 
-pub mod r#async;
-#[allow(dead_code)]
-pub(crate) mod cgroup;
-#[allow(dead_code)]
 pub(crate) mod concurrency;
 #[doc(hidden)]
 pub mod engine;
 pub mod error;
 pub mod label;
-#[allow(dead_code)]
 pub(crate) mod mmap;
-pub mod promql;
 pub(crate) mod query_aggregation;
 pub(crate) mod query_matcher;
 pub(crate) mod query_selection;
@@ -27,7 +16,6 @@ pub mod wal;
 
 pub use error::{Result, TsinkError};
 pub use label::Label;
-pub use r#async::{AsyncRuntimeOptions, AsyncStorage, AsyncStorageBuilder};
 pub use storage::{
     Aggregation, CompactionObservabilitySnapshot, DeleteSeriesResult, DownsampleOptions,
     FlushObservabilitySnapshot, MemoryObservabilitySnapshot, MetadataShardScope, MetricSeries,

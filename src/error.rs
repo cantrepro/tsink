@@ -91,18 +91,6 @@ pub enum TsinkError {
     #[error("UTF-8 conversion error: {0}")]
     Utf8(#[from] std::string::FromUtf8Error),
 
-    #[error("Lock poisoned for resource: {resource}")]
-    LockPoisoned { resource: String },
-
-    #[error("Channel send error for {channel}")]
-    ChannelSend { channel: String },
-
-    #[error("Channel receive error for {channel}")]
-    ChannelReceive { channel: String },
-
-    #[error("Channel timeout after {timeout_ms}ms")]
-    ChannelTimeout { timeout_ms: u64 },
-
     #[error("Memory map error at {path:?}: {details}")]
     MemoryMap { path: PathBuf, details: String },
 
@@ -146,95 +134,4 @@ pub enum TsinkError {
 
     #[error("Other error: {0}")]
     Other(String),
-}
-
-impl<T> From<std::sync::PoisonError<T>> for TsinkError {
-    fn from(err: std::sync::PoisonError<T>) -> Self {
-        TsinkError::LockPoisoned {
-            resource: format!("{:?}", err),
-        }
-    }
-}
-
-impl<T> From<crossbeam_channel::SendError<T>> for TsinkError {
-    fn from(err: crossbeam_channel::SendError<T>) -> Self {
-        TsinkError::ChannelSend {
-            channel: format!("{:?}", err),
-        }
-    }
-}
-
-impl From<crossbeam_channel::RecvError> for TsinkError {
-    fn from(err: crossbeam_channel::RecvError) -> Self {
-        TsinkError::ChannelReceive {
-            channel: format!("{:?}", err),
-        }
-    }
-}
-
-impl From<crossbeam_channel::RecvTimeoutError> for TsinkError {
-    fn from(e: crossbeam_channel::RecvTimeoutError) -> Self {
-        match e {
-            crossbeam_channel::RecvTimeoutError::Timeout => {
-                TsinkError::ChannelTimeout { timeout_ms: 0 }
-            }
-            crossbeam_channel::RecvTimeoutError::Disconnected => TsinkError::ChannelReceive {
-                channel: "timeout: channel disconnected".to_string(),
-            },
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::TsinkError;
-    use crossbeam_channel::RecvTimeoutError;
-    use std::sync::{Arc, Mutex};
-    use std::thread;
-
-    #[test]
-    fn recv_timeout_error_timeout_maps_to_channel_timeout() {
-        let err: TsinkError = RecvTimeoutError::Timeout.into();
-        assert!(matches!(err, TsinkError::ChannelTimeout { timeout_ms: 0 }));
-    }
-
-    #[test]
-    fn recv_timeout_error_disconnected_maps_to_channel_receive() {
-        let err: TsinkError = RecvTimeoutError::Disconnected.into();
-        assert!(matches!(err, TsinkError::ChannelReceive { .. }));
-    }
-
-    #[test]
-    fn recv_error_maps_to_channel_receive() {
-        let (tx, rx) = crossbeam_channel::bounded::<u8>(1);
-        drop(tx);
-
-        let err: TsinkError = rx.recv().unwrap_err().into();
-        assert!(matches!(err, TsinkError::ChannelReceive { .. }));
-    }
-
-    #[test]
-    fn send_error_maps_to_channel_send() {
-        let (tx, rx) = crossbeam_channel::bounded::<u8>(1);
-        drop(rx);
-
-        let err: TsinkError = tx.send(1).unwrap_err().into();
-        assert!(matches!(err, TsinkError::ChannelSend { .. }));
-    }
-
-    #[test]
-    fn poison_error_maps_to_lock_poisoned() {
-        let shared = Arc::new(Mutex::new(1usize));
-        let shared_for_thread = Arc::clone(&shared);
-
-        let _ = thread::spawn(move || {
-            let _guard = shared_for_thread.lock().unwrap();
-            panic!("intentional panic to poison mutex");
-        })
-        .join();
-
-        let poison = shared.lock().unwrap_err();
-        let err: TsinkError = poison.into();
-        assert!(matches!(err, TsinkError::LockPoisoned { .. }));
-    }
 }
