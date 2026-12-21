@@ -185,12 +185,8 @@ impl From<&FlushObservabilityCounters> for FlushObservabilitySnapshot {
             evicted_sealed_chunks_total: counters
                 .evicted_sealed_chunks_total
                 .load(Ordering::Relaxed),
-            tier_moves_total: counters.tier_moves_total.load(Ordering::Relaxed),
-            tier_move_errors_total: counters.tier_move_errors_total.load(Ordering::Relaxed),
             expired_segments_total: counters.expired_segments_total.load(Ordering::Relaxed),
-            hot_segments_visible: counters.hot_segments_visible.load(Ordering::Relaxed),
-            warm_segments_visible: counters.warm_segments_visible.load(Ordering::Relaxed),
-            cold_segments_visible: counters.cold_segments_visible.load(Ordering::Relaxed),
+            segments_visible: counters.segments_visible.load(Ordering::Relaxed),
         }
     }
 }
@@ -268,27 +264,9 @@ impl From<&QueryObservabilityCounters> for QueryObservabilitySnapshot {
             append_sort_path_queries_total: counters
                 .append_sort_path_queries_total
                 .load(Ordering::Relaxed),
-            hot_only_query_plans_total: counters.hot_only_query_plans_total.load(Ordering::Relaxed),
-            warm_tier_query_plans_total: counters
-                .warm_tier_query_plans_total
-                .load(Ordering::Relaxed),
-            cold_tier_query_plans_total: counters
-                .cold_tier_query_plans_total
-                .load(Ordering::Relaxed),
-            hot_tier_persisted_chunks_read_total: counters
-                .hot_tier_persisted_chunks_read_total
-                .load(Ordering::Relaxed),
-            warm_tier_persisted_chunks_read_total: counters
-                .warm_tier_persisted_chunks_read_total
-                .load(Ordering::Relaxed),
-            cold_tier_persisted_chunks_read_total: counters
-                .cold_tier_persisted_chunks_read_total
-                .load(Ordering::Relaxed),
-            warm_tier_fetch_duration_nanos_total: counters
-                .warm_tier_fetch_duration_nanos_total
-                .load(Ordering::Relaxed),
-            cold_tier_fetch_duration_nanos_total: counters
-                .cold_tier_fetch_duration_nanos_total
+            range_queries_total: counters.range_queries_total.load(Ordering::Relaxed),
+            persisted_chunks_read_total: counters
+                .persisted_chunks_read_total
                 .load(Ordering::Relaxed),
         }
     }
@@ -296,31 +274,6 @@ impl From<&QueryObservabilityCounters> for QueryObservabilitySnapshot {
 
 impl ChunkStorage {
     pub(super) fn observability_snapshot_impl(&self) -> StorageObservabilitySnapshot {
-        let now_unix_ms = current_unix_millis_u64();
-        let last_refresh_attempt_unix_ms = {
-            let ts = self
-                .observability
-                .remote
-                .last_refresh_attempt_unix_ms
-                .load(Ordering::Relaxed);
-            (ts > 0).then_some(ts)
-        };
-        let last_successful_refresh_unix_ms = {
-            let ts = self
-                .observability
-                .remote
-                .last_successful_refresh_unix_ms
-                .load(Ordering::Relaxed);
-            (ts > 0).then_some(ts)
-        };
-        let next_refresh_retry_unix_ms = {
-            let ts = self
-                .observability
-                .remote
-                .next_refresh_retry_unix_ms
-                .load(Ordering::Relaxed);
-            (ts > 0).then_some(ts)
-        };
         StorageObservabilitySnapshot {
             memory: self.memory_observability_snapshot(),
             wal: WalObservabilitySnapshot::from(WalSnapshotView {
@@ -336,45 +289,6 @@ impl ChunkStorage {
             flush: FlushObservabilitySnapshot::from(&self.observability.flush),
             compaction: CompactionObservabilitySnapshot::from(&self.observability.compaction),
             query: QueryObservabilitySnapshot::from(&self.observability.query),
-            remote: RemoteStorageObservabilitySnapshot {
-                enabled: self.persisted.tiered_storage.is_some(),
-                runtime_mode: self.runtime.runtime_mode,
-                cache_policy: self.persisted.remote_segment_cache_policy,
-                metadata_refresh_interval_ms: u64::try_from(
-                    self.persisted.remote_segment_refresh_interval.as_millis(),
-                )
-                .unwrap_or(u64::MAX),
-                mirror_hot_segments: self
-                    .persisted
-                    .tiered_storage
-                    .as_ref()
-                    .is_some_and(|config| config.mirror_hot_segments),
-                catalog_refreshes_total: self
-                    .observability
-                    .remote
-                    .catalog_refreshes_total
-                    .load(Ordering::Relaxed),
-                catalog_refresh_errors_total: self
-                    .observability
-                    .remote
-                    .catalog_refresh_errors_total
-                    .load(Ordering::Relaxed),
-                accessible: self
-                    .observability
-                    .remote
-                    .accessible_or_default(self.persisted.tiered_storage.is_some()),
-                last_refresh_attempt_unix_ms,
-                last_successful_refresh_unix_ms,
-                consecutive_refresh_failures: self
-                    .observability
-                    .remote
-                    .consecutive_refresh_failures
-                    .load(Ordering::Relaxed),
-                next_refresh_retry_unix_ms,
-                backoff_active: next_refresh_retry_unix_ms
-                    .is_some_and(|retry_at| retry_at > now_unix_ms),
-                last_refresh_error: self.observability.remote.last_refresh_error.read().clone(),
-            },
             health: StorageHealthSnapshot {
                 background_errors_total: self
                     .observability
@@ -397,9 +311,7 @@ impl ChunkStorage {
                         .health
                         .maintenance_errors_total
                         .load(Ordering::Relaxed)
-                        > 0
-                    || (self.persisted.tiered_storage.is_some()
-                        && !self.observability.remote.accessible_or_default(true)),
+                        > 0,
                 fail_fast_enabled: self.background.fail_fast_enabled,
                 fail_fast_triggered: self
                     .observability

@@ -1967,7 +1967,6 @@ fn runtime_segment_adoption_uses_merged_persisted_postings_for_metadata_selectio
             retention_window: i64::MAX,
             future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
             retention_enforced: true,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -1980,9 +1979,6 @@ fn runtime_segment_adoption_uses_merged_persisted_postings_for_metadata_selectio
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: false,
             background_fail_fast: false,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             #[cfg(test)]
             current_time_override: None,
         },
@@ -2215,7 +2211,6 @@ fn persisted_merged_postings_update_across_segment_removal_and_re_adoption() {
             retention_window: i64::MAX,
             future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
             retention_enforced: true,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -2228,9 +2223,6 @@ fn persisted_merged_postings_update_across_segment_removal_and_re_adoption() {
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: false,
             background_fail_fast: false,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             #[cfg(test)]
             current_time_override: None,
         },
@@ -2995,7 +2987,6 @@ fn reconcile_live_metadata_indexes_uses_timestamp_search_index_for_bounded_overl
                 retention_window: i64::MAX,
                 future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
                 retention_enforced: true,
-                runtime_mode: StorageRuntimeMode::ReadWrite,
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -3008,9 +2999,6 @@ fn reconcile_live_metadata_indexes_uses_timestamp_search_index_for_bounded_overl
                 compaction_interval: DEFAULT_COMPACTION_INTERVAL,
                 background_threads_enabled: false,
                 background_fail_fast: false,
-                remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-                remote_segment_refresh_interval: Duration::from_secs(5),
-                tiered_storage: None,
                 #[cfg(test)]
                 current_time_override: Some(now),
             },
@@ -3842,7 +3830,6 @@ fn retention_sweep_reconciles_live_metadata_indexes() {
             retention_window: 5,
             future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
             retention_enforced: true,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -3855,9 +3842,6 @@ fn retention_sweep_reconciles_live_metadata_indexes() {
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: false,
             background_fail_fast: false,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             #[cfg(test)]
             current_time_override: Some(10),
         },
@@ -4006,31 +3990,12 @@ fn select_into_and_select_many_record_query_observability_for_persisted_reads() 
 
     assert_eq!(out, vec![DataPoint::new(10, 1.0)]);
     assert_eq!(
-        after_select_into.query.hot_only_query_plans_total,
-        before_select_into.query.hot_only_query_plans_total + 1,
+        after_select_into.query.range_queries_total,
+        before_select_into.query.range_queries_total + 1,
     );
     assert_eq!(
-        after_select_into.query.hot_tier_persisted_chunks_read_total,
-        before_select_into
-            .query
-            .hot_tier_persisted_chunks_read_total
-            + 1,
-    );
-    assert_eq!(
-        after_select_into
-            .query
-            .warm_tier_persisted_chunks_read_total,
-        before_select_into
-            .query
-            .warm_tier_persisted_chunks_read_total,
-    );
-    assert_eq!(
-        after_select_into
-            .query
-            .cold_tier_persisted_chunks_read_total,
-        before_select_into
-            .query
-            .cold_tier_persisted_chunks_read_total,
+        after_select_into.query.persisted_chunks_read_total,
+        before_select_into.query.persisted_chunks_read_total + 1,
     );
 
     let before_select_many = after_select_into;
@@ -4061,31 +4026,12 @@ fn select_into_and_select_many_record_query_observability_for_persisted_reads() 
         ]
     );
     assert_eq!(
-        after_select_many.query.hot_only_query_plans_total,
-        before_select_many.query.hot_only_query_plans_total + 1,
+        after_select_many.query.range_queries_total,
+        before_select_many.query.range_queries_total + 1,
     );
     assert_eq!(
-        after_select_many.query.hot_tier_persisted_chunks_read_total,
-        before_select_many
-            .query
-            .hot_tier_persisted_chunks_read_total
-            + 2,
-    );
-    assert_eq!(
-        after_select_many
-            .query
-            .warm_tier_persisted_chunks_read_total,
-        before_select_many
-            .query
-            .warm_tier_persisted_chunks_read_total,
-    );
-    assert_eq!(
-        after_select_many
-            .query
-            .cold_tier_persisted_chunks_read_total,
-        before_select_many
-            .query
-            .cold_tier_persisted_chunks_read_total,
+        after_select_many.query.persisted_chunks_read_total,
+        before_select_many.query.persisted_chunks_read_total + 2,
     );
 
     let _ = storage.close();
@@ -4124,16 +4070,8 @@ fn select_with_options_zero_limit_records_query_plan_once() {
         before.query.select_with_options_points_returned_total,
     );
     assert_eq!(
-        after.query.hot_only_query_plans_total,
-        before.query.hot_only_query_plans_total + 1,
-    );
-    assert_eq!(
-        after.query.warm_tier_query_plans_total,
-        before.query.warm_tier_query_plans_total,
-    );
-    assert_eq!(
-        after.query.cold_tier_query_plans_total,
-        before.query.cold_tier_query_plans_total,
+        after.query.range_queries_total,
+        before.query.range_queries_total + 1,
     );
 }
 
@@ -4202,16 +4140,8 @@ fn select_with_options_pagination_stops_before_decoding_full_persisted_history()
         before.query.select_with_options_points_returned_total + 5,
     );
     assert_eq!(
-        after.query.hot_only_query_plans_total,
-        before.query.hot_only_query_plans_total + 1,
-    );
-    assert_eq!(
-        after.query.warm_tier_query_plans_total,
-        before.query.warm_tier_query_plans_total,
-    );
-    assert_eq!(
-        after.query.cold_tier_query_plans_total,
-        before.query.cold_tier_query_plans_total,
+        after.query.range_queries_total,
+        before.query.range_queries_total + 1,
     );
 
     storage.clear_query_persisted_chunk_decode_hook();

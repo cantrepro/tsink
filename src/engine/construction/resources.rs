@@ -1,5 +1,4 @@
 use super::*;
-use std::time::Instant;
 
 pub(in crate::engine::storage_engine) struct StorageAssemblyResources {
     pub(in crate::engine::storage_engine) series_index_path: Option<PathBuf>,
@@ -13,13 +12,6 @@ pub(in crate::engine::storage_engine) struct StorageAssemblyResources {
     pub(in crate::engine::storage_engine) pending_persisted_segment_diff:
         Arc<Mutex<PendingPersistedSegmentDiff>>,
     pub(in crate::engine::storage_engine) observability: Arc<StorageObservabilityCounters>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub(in crate::engine::storage_engine) struct RemoteCatalogRefreshState {
-    pub(in crate::engine::storage_engine) last_successful_refresh: Option<Instant>,
-    pub(in crate::engine::storage_engine) consecutive_failures: u32,
-    pub(in crate::engine::storage_engine) next_retry_at: Option<Instant>,
 }
 
 #[derive(Debug, Default, Clone)]

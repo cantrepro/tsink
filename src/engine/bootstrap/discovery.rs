@@ -2,10 +2,7 @@ use std::collections::BTreeSet;
 
 use tracing::warn;
 
-use super::super::tiering::{
-    build_segment_inventory_startup_recoverable, PersistedSegmentTier, SegmentInventory,
-    SegmentLaneFamily,
-};
+use super::super::inventory::{build_segment_inventory_startup_recoverable, SegmentInventory};
 use super::planning::StartupPlan;
 use super::*;
 use crate::engine::segment::StartupQuarantinedSegment;
@@ -30,15 +27,10 @@ pub(super) struct StartupInventoryState {
 }
 
 impl StartupDiscoveryPhase {
-    pub(super) fn discover(
-        builder: &StorageBuilder,
-        plan: &StartupPlan,
-    ) -> Result<StartupDiscoveredState> {
+    pub(super) fn discover(plan: &StartupPlan) -> Result<StartupDiscoveredState> {
         finalize_pending_compaction_replacements_for_storage_paths(
-            builder,
             plan.paths().numeric_lane_path.as_deref(),
             plan.paths().blob_lane_path.as_deref(),
-            plan.storage_options().tiered_storage.as_ref(),
         )?;
 
         let mut registry = StartupRegistryState::load(plan.paths().series_index_path.as_deref())?;
@@ -94,7 +86,6 @@ impl StartupInventoryState {
         let startup_inventory = build_segment_inventory_startup_recoverable(
             plan.paths().numeric_lane_path.as_deref(),
             plan.paths().blob_lane_path.as_deref(),
-            plan.storage_options().tiered_storage.as_ref(),
         )?;
         let inventory = Self {
             segment_inventory: startup_inventory.inventory,
@@ -138,10 +129,8 @@ fn apply_startup_segment_quarantines(
 }
 
 fn finalize_pending_compaction_replacements_for_storage_paths(
-    builder: &StorageBuilder,
     numeric_lane_path: Option<&Path>,
     blob_lane_path: Option<&Path>,
-    tiered_storage: Option<&config::TieredStorageConfig>,
 ) -> Result<()> {
     let mut paths = BTreeSet::new();
     if let Some(path) = numeric_lane_path {
@@ -149,20 +138,6 @@ fn finalize_pending_compaction_replacements_for_storage_paths(
     }
     if let Some(path) = blob_lane_path {
         paths.insert(path.to_path_buf());
-    }
-
-    if builder.runtime_mode() != StorageRuntimeMode::ComputeOnly {
-        if let Some(config) = tiered_storage {
-            for lane in [SegmentLaneFamily::Numeric, SegmentLaneFamily::Blob] {
-                for tier in [
-                    PersistedSegmentTier::Hot,
-                    PersistedSegmentTier::Warm,
-                    PersistedSegmentTier::Cold,
-                ] {
-                    paths.insert(config.lane_path(lane, tier));
-                }
-            }
-        }
     }
 
     for path in paths {

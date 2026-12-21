@@ -1,8 +1,8 @@
 use super::{
     elapsed_nanos_u64, Arc, AtomicBool, AtomicU8, BackgroundWorkerSupervisorState, ChunkStorage,
     Compactor, Duration, Instant, Mutex, Ordering, PendingPersistedSegmentDiff, Result,
-    StorageObservabilityCounters, StorageRuntimeMode, TsinkError, DEFAULT_FLUSH_INTERVAL,
-    STORAGE_CLOSED, STORAGE_CLOSING, STORAGE_OPEN,
+    StorageObservabilityCounters, TsinkError, DEFAULT_FLUSH_INTERVAL, STORAGE_CLOSED,
+    STORAGE_CLOSING, STORAGE_OPEN,
 };
 
 #[path = "runtime/supervision.rs"]
@@ -183,24 +183,7 @@ impl ChunkStorage {
     }
 
     fn needs_background_persisted_refresh_thread(&self) -> bool {
-        self.persisted.numeric_lane_path.is_some()
-            || self.persisted.blob_lane_path.is_some()
-            || (self.runtime.runtime_mode == StorageRuntimeMode::ComputeOnly
-                && self.persisted.tiered_storage.is_some())
-    }
-
-    fn background_persisted_refresh_poll_interval(&self) -> Duration {
-        if self.runtime.runtime_mode == StorageRuntimeMode::ComputeOnly
-            && self.persisted.tiered_storage.is_some()
-        {
-            return self
-                .persisted
-                .remote_segment_refresh_interval
-                .min(DEFAULT_FLUSH_INTERVAL)
-                .max(Duration::from_millis(1));
-        }
-
-        DEFAULT_FLUSH_INTERVAL
+        self.persisted.numeric_lane_path.is_some() || self.persisted.blob_lane_path.is_some()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -337,7 +320,7 @@ impl ChunkStorage {
                     break;
                 };
 
-                let interval = storage.background_persisted_refresh_poll_interval();
+                let interval = DEFAULT_FLUSH_INTERVAL;
                 let park_duration = 'pass: {
                     let control = BackgroundWorkerControl::for_storage(storage.as_ref());
                     let maintenance_pass =

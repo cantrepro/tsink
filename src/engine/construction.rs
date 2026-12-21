@@ -8,7 +8,7 @@ mod resources;
 use self::assembly::StorageStateAssembly;
 use self::resources::StorageAssemblyResources;
 
-pub(super) use self::resources::{PendingPersistedSegmentDiff, RemoteCatalogRefreshState};
+pub(super) use self::resources::PendingPersistedSegmentDiff;
 
 impl ChunkStorage {
     pub fn try_new(chunk_point_cap: usize, wal: Option<FramedWal>) -> Result<Self> {

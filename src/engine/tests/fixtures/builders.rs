@@ -22,7 +22,6 @@ pub(in crate::engine::storage_engine::tests) fn base_storage_test_options(
         retention_window: i64::MAX,
         future_skew_window: default_future_skew_window(timestamp_precision),
         retention_enforced: true,
-        runtime_mode: StorageRuntimeMode::ReadWrite,
         partition_window: i64::MAX,
         max_active_partition_heads_per_series:
             crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -35,9 +34,6 @@ pub(in crate::engine::storage_engine::tests) fn base_storage_test_options(
         compaction_interval: DEFAULT_COMPACTION_INTERVAL,
         background_threads_enabled: false,
         background_fail_fast: false,
-        remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-        remote_segment_refresh_interval: Duration::from_secs(5),
-        tiered_storage: None,
         #[cfg(test)]
         current_time_override,
     }

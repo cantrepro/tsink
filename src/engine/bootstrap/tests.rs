@@ -3,9 +3,7 @@ use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
-use super::super::tiering::{
-    PersistedSegmentTier, SegmentInventory, SegmentInventoryEntry, SegmentLaneFamily,
-};
+use super::super::inventory::{SegmentInventory, SegmentInventoryEntry, SegmentLaneFamily};
 use super::discovery::{StartupDiscoveryPhase, StartupInventoryState};
 use super::finalize::{RegistryPersistenceAction, StartupFinalizeState};
 use super::planning::StartupPlanningPhase;
@@ -24,7 +22,6 @@ fn startup_builder(data_path: &Path) -> StorageBuilder {
 fn inventory_entry(root: impl Into<PathBuf>, segment_id: u64) -> SegmentInventoryEntry {
     SegmentInventoryEntry {
         lane: SegmentLaneFamily::Numeric,
-        tier: PersistedSegmentTier::Hot,
         root: root.into(),
         manifest: SegmentManifest {
             segment_id,
@@ -155,7 +152,7 @@ fn recovery_phase_rebuilds_registry_from_segments_when_checkpoint_load_fails() {
 
     let builder = startup_builder(temp_dir.path());
     let plan = StartupPlanningPhase::prepare(&builder).unwrap();
-    let discovered = StartupDiscoveryPhase::discover(&builder, &plan).unwrap();
+    let discovered = StartupDiscoveryPhase::discover(&plan).unwrap();
     let recovered = StartupRecoveryPhase::recover(&plan, discovered).unwrap();
     let finalize_state = recovered.finalize_state();
 

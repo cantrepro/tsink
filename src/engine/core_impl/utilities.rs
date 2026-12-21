@@ -62,13 +62,6 @@ pub(in crate::engine::storage_engine) fn elapsed_nanos_u64(started: Instant) -> 
     started.elapsed().as_nanos().min(u64::MAX as u128) as u64
 }
 
-pub(in crate::engine::storage_engine) fn current_unix_millis_u64() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
-        .unwrap_or(0)
-}
-
 pub(in crate::engine::storage_engine) fn duration_to_timestamp_units(
     duration: Duration,
     precision: TimestampPrecision,

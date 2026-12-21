@@ -1,13 +1,13 @@
 use roaring::RoaringTreemap;
 
-use crate::engine::{query::TieredQueryPlan, tombstone};
+use crate::engine::tombstone;
 
 use super::time_range_planner::{
     prune_persisted_exact_scan_candidates, PersistedTimeRangePruneResult,
 };
 use super::{
     Chunk, ChunkStorage, PersistedChunkRef, PersistedIndexState, Result, SealedChunkKey, SeriesId,
-    SeriesVisibilitySummary, TimeRangeFilterContext,
+    SeriesVisibilitySummary,
 };
 
 enum SeriesVisibilitySummaryDecision {
@@ -16,7 +16,7 @@ enum SeriesVisibilitySummaryDecision {
     NeedsExactScan,
 }
 
-impl TimeRangeFilterContext<'_> {
+impl ChunkStorage {
     fn series_visibility_summary_decision_for_time_range(
         summary: &SeriesVisibilitySummary,
         start: i64,
@@ -88,7 +88,7 @@ impl TimeRangeFilterContext<'_> {
     }
 
     fn persisted_chunk_has_visible_timestamp_in_time_range(
-        self,
+        &self,
         persisted_index: &PersistedIndexState,
         chunk_ref: &PersistedChunkRef,
         start: i64,
@@ -113,7 +113,6 @@ impl TimeRangeFilterContext<'_> {
         }
 
         Ok(self
-            .ops
             .latest_visible_timestamp_in_persisted_chunk(
                 persisted_index,
                 chunk_ref,
@@ -125,16 +124,16 @@ impl TimeRangeFilterContext<'_> {
     }
 
     fn series_has_visible_in_memory_data_in_time_range(
-        self,
+        &self,
         series_id: SeriesId,
         start: i64,
         end: i64,
     ) -> Result<bool> {
         let _visibility_guard = self.visibility_read_fence();
-        let tombstones = self.tombstones.read();
+        let tombstones = self.visibility.tombstones.read();
         let tombstone_ranges = tombstones.get(&series_id).map(Vec::as_slice);
-        let active = self.chunks.active_shard(series_id).read();
-        let sealed = self.chunks.sealed_shard(series_id).read();
+        let active = self.active_shard(series_id).read();
+        let sealed = self.sealed_shard(series_id).read();
         if let Some(chunks) = sealed.get(&series_id) {
             let end_bound = SealedChunkKey::upper_bound_for_min_ts(end);
             for (_, chunk) in chunks.range(..end_bound) {
@@ -162,59 +161,54 @@ impl TimeRangeFilterContext<'_> {
     }
 
     fn prune_series_postings_without_persisted_segment_overlap_in_time_range(
-        self,
+        &self,
         series_ids: RoaringTreemap,
         start: i64,
         end: i64,
-        plan: TieredQueryPlan,
     ) -> PersistedTimeRangePruneResult {
         if series_ids.is_empty() {
             return PersistedTimeRangePruneResult::default();
         }
 
-        let persisted_index = self.persisted_index.read();
+        let persisted_index = self.persisted.persisted_index.read();
         #[cfg(test)]
         let consulted_segments = persisted_index.segments_by_root.values().any(|segment| {
             let (Some(min_ts), Some(max_ts)) = (segment.manifest.min_ts, segment.manifest.max_ts)
             else {
                 return false;
             };
-            max_ts >= start
-                && min_ts < end
-                && ChunkStorage::plan_includes_persisted_tier(plan, segment.tier)
+            max_ts >= start && min_ts < end
         });
         let result = prune_persisted_exact_scan_candidates(
             persisted_index.segments_by_root.values(),
             &series_ids,
             start,
             end,
-            plan,
         );
         drop(persisted_index);
 
         #[cfg(test)]
         if consulted_segments {
-            self.ops.invoke_metadata_time_range_segment_prune_hook();
+            self.invoke_metadata_time_range_segment_prune_hook();
         }
 
         result
     }
 
     fn series_has_visible_persisted_chunk_refs_in_time_range(
-        self,
+        &self,
         series_id: SeriesId,
         chunk_refs: &[PersistedChunkRef],
         start: i64,
         end: i64,
     ) -> Result<bool> {
-        let persisted_index = self.persisted_index.read();
+        let persisted_index = self.persisted.persisted_index.read();
         #[cfg(test)]
         if !chunk_refs.is_empty() {
-            self.ops
-                .invoke_metadata_time_range_persisted_exact_scan_hook();
+            self.invoke_metadata_time_range_persisted_exact_scan_hook();
         }
 
-        let tombstones = self.tombstones.read();
+        let tombstones = self.visibility.tombstones.read();
         let tombstone_ranges = tombstones.get(&series_id).map(Vec::as_slice);
         for chunk_ref in chunk_refs {
             if self.persisted_chunk_has_visible_timestamp_in_time_range(
@@ -232,17 +226,16 @@ impl TimeRangeFilterContext<'_> {
     }
 
     pub(super) fn series_postings_with_data_in_time_range(
-        self,
+        &self,
         series_ids: RoaringTreemap,
         start: i64,
         end: i64,
-        plan: TieredQueryPlan,
     ) -> Result<RoaringTreemap> {
         if series_ids.is_empty() {
             return Ok(series_ids);
         }
 
-        let effective_start = start.max(self.active_retention_cutoff.unwrap_or(i64::MIN));
+        let effective_start = start.max(self.active_retention_cutoff().unwrap_or(i64::MIN));
         if effective_start >= end {
             return Ok(RoaringTreemap::new());
         }
@@ -251,33 +244,34 @@ impl TimeRangeFilterContext<'_> {
 
         #[cfg(test)]
         if !series_ids.is_empty() {
-            self.ops.invoke_metadata_time_range_summary_hook();
+            self.invoke_metadata_time_range_summary_hook();
         }
 
         let mut filtered = RoaringTreemap::new();
         let mut exact_scan_series_ids = RoaringTreemap::new();
-        self.visibility_cache.with_visibility_cache_state(
-            |summaries: &std::collections::HashMap<SeriesId, SeriesVisibilitySummary>, _, _| {
-                for series_id in series_ids {
-                    let Some(summary) = summaries.get(&series_id) else {
-                        continue;
-                    };
-                    match Self::series_visibility_summary_decision_for_time_range(
-                        summary,
-                        effective_start,
-                        end,
-                    ) {
-                        SeriesVisibilitySummaryDecision::Match => {
-                            filtered.insert(series_id);
-                        }
-                        SeriesVisibilitySummaryDecision::Reject => {}
-                        SeriesVisibilitySummaryDecision::NeedsExactScan => {
-                            exact_scan_series_ids.insert(series_id);
+        self.visibility_cache_read_context()
+            .with_visibility_cache_state(
+                |summaries: &std::collections::HashMap<SeriesId, SeriesVisibilitySummary>, _, _| {
+                    for series_id in series_ids {
+                        let Some(summary) = summaries.get(&series_id) else {
+                            continue;
+                        };
+                        match Self::series_visibility_summary_decision_for_time_range(
+                            summary,
+                            effective_start,
+                            end,
+                        ) {
+                            SeriesVisibilitySummaryDecision::Match => {
+                                filtered.insert(series_id);
+                            }
+                            SeriesVisibilitySummaryDecision::Reject => {}
+                            SeriesVisibilitySummaryDecision::NeedsExactScan => {
+                                exact_scan_series_ids.insert(series_id);
+                            }
                         }
                     }
-                }
-            },
-        );
+                },
+            );
 
         let mut persisted_exact_scan_series_ids = RoaringTreemap::new();
         for series_id in exact_scan_series_ids {
@@ -297,7 +291,6 @@ impl TimeRangeFilterContext<'_> {
                 persisted_exact_scan_series_ids,
                 effective_start,
                 end,
-                plan,
             )
             .exact_scan_chunk_refs
         {
@@ -315,17 +308,6 @@ impl TimeRangeFilterContext<'_> {
 }
 
 impl ChunkStorage {
-    pub(super) fn series_postings_with_data_in_time_range(
-        &self,
-        series_ids: RoaringTreemap,
-        start: i64,
-        end: i64,
-        plan: TieredQueryPlan,
-    ) -> Result<RoaringTreemap> {
-        self.time_range_filter_context()
-            .series_postings_with_data_in_time_range(series_ids, start, end, plan)
-    }
-
     #[cfg(test)]
     pub(in crate::engine) fn filter_series_ids_in_time_range_for_tests(
         &self,
@@ -334,13 +316,18 @@ impl ChunkStorage {
         end: i64,
     ) -> Result<Vec<SeriesId>> {
         Ok(self
-            .series_postings_with_data_in_time_range(
-                series_ids.into_iter().collect(),
-                start,
-                end,
-                self.query_tier_plan(start, end),
-            )?
+            .series_postings_with_data_in_time_range(series_ids.into_iter().collect(), start, end)?
             .iter()
             .collect())
+    }
+}
+
+impl ChunkStorage {
+    fn refresh_missing_visibility_summaries(&self, series_ids: &RoaringTreemap) -> Result<()> {
+        let missing_series_ids = self.missing_visibility_summary_series_ids(series_ids.iter());
+        if !missing_series_ids.is_empty() {
+            self.refresh_series_visible_timestamp_cache(missing_series_ids)?;
+        }
+        Ok(())
     }
 }

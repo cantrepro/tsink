@@ -1,6 +1,4 @@
-use super::super::maintenance::{
-    PersistedCatalogPublication, PersistedCatalogTransition, PlannedPersistedCatalogRefresh,
-};
+use super::super::maintenance::{PersistedCatalogTransition, PlannedPersistedCatalogRefresh};
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
@@ -407,9 +405,7 @@ impl ChunkStorage {
             visibility_fence: None,
             loaded_segments,
             removed_roots: Vec::new(),
-            publication: PersistedCatalogPublication::PersistedState {
-                published_segment_roots: published_segment_roots.clone(),
-            },
+            tombstones: None,
             registry_catalog_sources: None,
         };
         if let Err(err) = publication.publish_transition(flush_transition) {

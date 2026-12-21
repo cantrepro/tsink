@@ -1,3 +1,4 @@
+use super::SeriesId;
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -10,30 +11,28 @@ const METADATA_LIST_PAGE_SIZE: usize = 4_096;
 
 impl ChunkStorage {
     pub(in crate::engine::storage_engine) fn list_metrics_api(&self) -> Result<Vec<MetricSeries>> {
-        let context = self.metadata_listing_context();
         self.ensure_open()?;
         self.request_background_persisted_refresh_if_needed();
-        let generation_before = context.live_series_pruning_generation();
+        let generation_before = self.live_series_pruning_generation();
         let mut listed = Vec::new();
         let mut dead_series_ids = Vec::new();
         let mut cursor = None;
 
         loop {
-            let page = context.materialized_series_page_after(cursor, METADATA_LIST_PAGE_SIZE);
+            let page = self.materialized_series_page_after(cursor, METADATA_LIST_PAGE_SIZE);
             if page.is_empty() {
                 break;
             }
 
             cursor = page.last().copied();
-            context.append_live_metric_series_page(&page, &mut listed, &mut dead_series_ids)?;
+            self.append_live_metric_series_page(&page, &mut listed, &mut dead_series_ids)?;
 
             if page.len() < METADATA_LIST_PAGE_SIZE {
                 break;
             }
         }
 
-        context
-            .prune_dead_materialized_series_ids_if_stable(dead_series_ids, Some(generation_before));
+        self.prune_dead_materialized_series_ids_if_stable(dead_series_ids, Some(generation_before));
 
         Ok(listed)
     }
@@ -41,13 +40,12 @@ impl ChunkStorage {
     pub(in crate::engine::storage_engine) fn list_metrics_with_wal_api(
         &self,
     ) -> Result<Vec<MetricSeries>> {
-        let context = self.metadata_listing_context();
         self.ensure_open()?;
         let mut series = self
             .list_metrics_api()?
             .into_iter()
             .collect::<BTreeSet<_>>();
-        for definition in context.wal_metric_series()? {
+        for definition in self.wal_metric_series()? {
             series.insert(definition);
         }
         Ok(series.into_iter().collect())
@@ -66,10 +64,10 @@ impl ChunkStorage {
         let result = (|| -> Result<Vec<MetricSeries>> {
             self.ensure_open()?;
             self.request_background_persisted_refresh_if_needed();
-            if let Some((start, end)) = selection.normalized_time_range()? {
-                self.record_query_tier_plan(self.query_tier_plan(start, end));
+            if selection.normalized_time_range()?.is_some() {
+                self.record_range_query();
                 #[cfg(test)]
-                self.invoke_metadata_query_time_range_summary_hook();
+                self.invoke_metadata_time_range_summary_hook();
             }
             self.select_series_impl(selection)
         })();
@@ -95,5 +93,46 @@ impl ChunkStorage {
                 Err(err)
             }
         }
+    }
+}
+
+impl ChunkStorage {
+    fn append_live_metric_series_page(
+        &self,
+        series_ids: &[SeriesId],
+        listed: &mut Vec<MetricSeries>,
+        dead_series_ids: &mut Vec<SeriesId>,
+    ) -> Result<()> {
+        if series_ids.is_empty() {
+            return Ok(());
+        }
+
+        let missing_series_ids =
+            self.missing_visibility_summary_series_ids(series_ids.iter().copied());
+        if !missing_series_ids.is_empty() {
+            self.refresh_series_visible_timestamp_cache(missing_series_ids)?;
+        }
+
+        let retention_cutoff = self.active_retention_cutoff().unwrap_or(i64::MIN);
+        let (live_series_ids, dead_series_page) =
+            self.partition_series_by_retention(series_ids.iter().copied(), retention_cutoff);
+        dead_series_ids.extend(dead_series_page);
+        listed.extend(self.metric_series_for_ids(live_series_ids));
+        Ok(())
+    }
+
+    fn wal_metric_series(&self) -> Result<Vec<MetricSeries>> {
+        let Some(wal) = &self.persisted.wal else {
+            return Ok(Vec::new());
+        };
+
+        let mut series = Vec::new();
+        for definition in wal.committed_series_definitions_snapshot()? {
+            series.push(MetricSeries {
+                name: definition.metric,
+                labels: definition.labels,
+            });
+        }
+        Ok(series)
     }
 }

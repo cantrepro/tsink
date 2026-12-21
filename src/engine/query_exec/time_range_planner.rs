@@ -2,10 +2,8 @@ use std::collections::HashMap;
 
 use roaring::RoaringTreemap;
 
-use crate::engine::query::TieredQueryPlan;
-
 use super::state::{PersistedChunkRef, PersistedSegmentState};
-use super::{ChunkStorage, SeriesId};
+use super::SeriesId;
 
 #[derive(Default)]
 pub(super) struct PersistedTimeRangePruneResult {
@@ -21,14 +19,11 @@ fn persisted_segment_overlaps_time_range(
     segment: &PersistedSegmentState,
     start: i64,
     end: i64,
-    plan: TieredQueryPlan,
 ) -> bool {
     let (Some(min_ts), Some(max_ts)) = (segment.manifest.min_ts, segment.manifest.max_ts) else {
         return false;
     };
-    max_ts >= start
-        && min_ts < end
-        && ChunkStorage::plan_includes_persisted_tier(plan, segment.tier)
+    max_ts >= start && min_ts < end
 }
 
 fn persisted_segment_candidate_series_ids_for_time_range(
@@ -79,7 +74,6 @@ pub(super) fn prune_persisted_exact_scan_candidates<'a>(
     series_ids: &RoaringTreemap,
     start: i64,
     end: i64,
-    plan: TieredQueryPlan,
 ) -> PersistedTimeRangePruneResult {
     if series_ids.is_empty() {
         return PersistedTimeRangePruneResult::default();
@@ -88,7 +82,7 @@ pub(super) fn prune_persisted_exact_scan_candidates<'a>(
     let mut result = PersistedTimeRangePruneResult::default();
     let candidate_count = bitmap_cardinality(series_ids);
     for segment in segments {
-        if !persisted_segment_overlaps_time_range(segment, start, end, plan) {
+        if !persisted_segment_overlaps_time_range(segment, start, end) {
             continue;
         }
 
@@ -130,8 +124,8 @@ mod tests {
 
     use roaring::RoaringTreemap;
 
+    use super::super::super::inventory::SegmentLaneFamily;
     use super::super::state::PersistedSegmentTimeBucketIndex;
-    use super::super::tiering::{PersistedSegmentTier, SegmentLaneFamily};
     use super::*;
     use crate::engine::chunk::{TimestampCodecId, ValueCodecId, ValueLane};
     use crate::engine::segment::{SegmentManifest, WalHighWatermark};
@@ -158,7 +152,6 @@ mod tests {
 
     fn segment(
         slot: usize,
-        tier: PersistedSegmentTier,
         min_ts: i64,
         max_ts: i64,
         chunk_refs_by_series: HashMap<SeriesId, Vec<PersistedChunkRef>>,
@@ -175,7 +168,6 @@ mod tests {
         PersistedSegmentState {
             segment_slot: slot,
             lane: SegmentLaneFamily::Numeric,
-            tier,
             manifest: SegmentManifest {
                 segment_id: slot as u64,
                 level: 0,
@@ -198,7 +190,6 @@ mod tests {
         let spill_series_id = 9;
         let segment = segment(
             1,
-            PersistedSegmentTier::Hot,
             0,
             100,
             HashMap::from([
@@ -209,13 +200,7 @@ mod tests {
         );
         let candidates = bitmap(&[series_id]);
 
-        let result = prune_persisted_exact_scan_candidates(
-            [&segment],
-            &candidates,
-            45,
-            46,
-            TieredQueryPlan::from_cutoffs(45, 46, None, None),
-        );
+        let result = prune_persisted_exact_scan_candidates([&segment], &candidates, 45, 46);
 
         assert_eq!(
             result.overlapping_series_ids.iter().collect::<Vec<_>>(),
@@ -228,50 +213,6 @@ mod tests {
                 .copied()
                 .collect::<Vec<_>>(),
             vec![series_id],
-        );
-    }
-
-    #[test]
-    fn prune_skips_segments_outside_the_query_tier_plan() {
-        let hot_series = 1;
-        let cold_series = 2;
-        let hot_segment = segment(
-            1,
-            PersistedSegmentTier::Hot,
-            0,
-            100,
-            HashMap::from([(hot_series, vec![chunk_ref(1, 40, 50)])]),
-            Some(&[(hot_series, 40, 50)]),
-        );
-        let cold_segment = segment(
-            2,
-            PersistedSegmentTier::Cold,
-            0,
-            100,
-            HashMap::from([(cold_series, vec![chunk_ref(2, 40, 50)])]),
-            Some(&[(cold_series, 40, 50)]),
-        );
-        let candidates = bitmap(&[hot_series, cold_series]);
-
-        let result = prune_persisted_exact_scan_candidates(
-            [&hot_segment, &cold_segment],
-            &candidates,
-            45,
-            46,
-            TieredQueryPlan::from_cutoffs(45, 46, None, None),
-        );
-
-        assert_eq!(
-            result.overlapping_series_ids.iter().collect::<Vec<_>>(),
-            vec![hot_series],
-        );
-        assert_eq!(
-            result
-                .exact_scan_chunk_refs
-                .keys()
-                .copied()
-                .collect::<Vec<_>>(),
-            vec![hot_series],
         );
     }
 }

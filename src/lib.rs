@@ -8,7 +8,6 @@ pub mod label;
 pub(crate) mod mmap;
 pub(crate) mod query_aggregation;
 pub(crate) mod query_matcher;
-pub(crate) mod query_selection;
 pub mod storage;
 pub(crate) mod validation;
 pub mod value;
@@ -20,10 +19,10 @@ pub use storage::{
     Aggregation, CompactionObservabilitySnapshot, DeleteSeriesResult, DownsampleOptions,
     FlushObservabilitySnapshot, MemoryObservabilitySnapshot, MetricSeries,
     QueryObservabilitySnapshot, QueryOptions, QueryRowsPage, QueryRowsScanOptions,
-    RemoteSegmentCachePolicy, RemoteStorageObservabilitySnapshot, RetentionObservabilitySnapshot,
-    SeriesMatcher, SeriesMatcherOp, SeriesPoints, SeriesSelection, Storage, StorageBuilder,
-    StorageObservabilitySnapshot, StorageRuntimeMode, TimestampPrecision, WalObservabilitySnapshot,
-    WriteAcknowledgement, WriteResult, DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+    RetentionObservabilitySnapshot, SeriesMatcher, SeriesMatcherOp, SeriesPoints, SeriesSelection,
+    Storage, StorageBuilder, StorageObservabilitySnapshot, TimestampPrecision,
+    WalObservabilitySnapshot, WriteAcknowledgement, WriteResult,
+    DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
 };
 pub use value::{
     Aggregator, BytesAggregation, Codec, CodecAggregator, HistogramBucketSpan, HistogramCount,

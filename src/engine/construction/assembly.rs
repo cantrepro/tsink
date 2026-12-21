@@ -1,5 +1,5 @@
 use super::super::*;
-use super::{PendingPersistedSegmentDiff, RemoteCatalogRefreshState, StorageAssemblyResources};
+use super::{PendingPersistedSegmentDiff, StorageAssemblyResources};
 
 pub(super) struct StorageStateAssembly {
     pub(super) catalog: CatalogState,
@@ -47,9 +47,6 @@ impl StorageStateAssembly {
                 numeric_compactor,
                 blob_compactor,
                 wal,
-                options.tiered_storage.clone(),
-                options.remote_segment_cache_policy,
-                options.remote_segment_refresh_interval,
                 persisted_index_dirty,
                 pending_persisted_segment_diff,
             ),
@@ -93,9 +90,6 @@ impl StorageStateAssembly {
         numeric_compactor: Option<Compactor>,
         blob_compactor: Option<Compactor>,
         wal: Option<FramedWal>,
-        tiered_storage: Option<config::TieredStorageConfig>,
-        remote_segment_cache_policy: RemoteSegmentCachePolicy,
-        remote_segment_refresh_interval: Duration,
         persisted_index_dirty: Arc<AtomicBool>,
         pending_persisted_segment_diff: Arc<Mutex<PendingPersistedSegmentDiff>>,
     ) -> PersistedStorageState {
@@ -109,10 +103,6 @@ impl StorageStateAssembly {
             numeric_compactor,
             blob_compactor,
             wal,
-            tiered_storage,
-            remote_segment_cache_policy,
-            remote_segment_refresh_interval,
-            remote_catalog_refresh_state: Mutex::new(RemoteCatalogRefreshState::default()),
             pending_persisted_segment_diff,
             persisted_refresh_in_progress: AtomicBool::new(false),
         }
@@ -124,7 +114,6 @@ impl StorageStateAssembly {
             retention_window: options.retention_window.max(0),
             future_skew_window: options.future_skew_window.max(0),
             retention_enforced: options.retention_enforced,
-            runtime_mode: options.runtime_mode,
             partition_window: options.partition_window.max(1),
             max_active_partition_heads_per_series: options
                 .max_active_partition_heads_per_series

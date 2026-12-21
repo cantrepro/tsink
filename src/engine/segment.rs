@@ -32,11 +32,10 @@ pub(crate) use self::loader::{
     load_segments_for_level_runtime_strict, load_segments_runtime_strict,
     read_segment_manifest_fingerprint, verify_segment_fingerprint,
 };
-pub(crate) use self::types::SegmentContentFingerprint;
 pub(crate) use self::validation::{
-    is_not_found_error, quarantine_invalid_startup_segment, quarantine_segment_root,
-    runtime_refresh_disappearance_error, segment_validation_error,
-    segment_validation_error_message, SegmentValidationContext, StartupQuarantinedSegment,
+    is_not_found_error, quarantine_invalid_startup_segment, runtime_refresh_disappearance_error,
+    segment_validation_error, segment_validation_error_message, SegmentValidationContext,
+    StartupQuarantinedSegment,
 };
 #[cfg(test)]
 pub(crate) use self::validation::{QuarantinedSegmentRoot, STARTUP_SEGMENT_QUARANTINE_PURPOSE};

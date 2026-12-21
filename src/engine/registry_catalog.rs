@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh64::Xxh64;
 
-use super::tiering::SegmentLaneFamily;
+use super::inventory::SegmentLaneFamily;
 use super::*;
 use crate::engine::fs_utils::{path_exists_no_follow, write_file_atomically_and_sync_parent};
 use crate::engine::segment::IndexedSegment;
@@ -98,7 +98,7 @@ pub(super) fn persist_registry_catalog(
 }
 
 pub(super) fn inventory_sources(
-    inventory: &super::tiering::SegmentInventory,
+    inventory: &super::inventory::SegmentInventory,
 ) -> Vec<PersistedRegistryCatalogSource> {
     inventory
         .entries()

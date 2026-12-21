@@ -27,16 +27,6 @@ impl MergePathShardSnapshotStats {
 pub(super) struct PersistedSeriesSourceSnapshot {
     pub(super) chunks: Vec<PersistedChunkRef>,
     pub(super) segment_maps: HashMap<usize, Arc<PlatformMmap>>,
-    pub(super) segment_tiers: HashMap<usize, PersistedSegmentTier>,
-}
-
-impl PersistedSeriesSourceSnapshot {
-    pub(super) fn chunk_tier(&self, chunk_ref: &PersistedChunkRef) -> PersistedSegmentTier {
-        self.segment_tiers
-            .get(&chunk_ref.segment_slot)
-            .copied()
-            .unwrap_or(PersistedSegmentTier::Hot)
-    }
 }
 
 #[derive(Default)]
@@ -65,7 +55,6 @@ impl QuerySnapshotContext<'_> {
         series_id: SeriesId,
         start: i64,
         end: i64,
-        plan: TieredQueryPlan,
     ) -> Result<PersistedSeriesSourceSnapshot> {
         let mut snapshot = PersistedSeriesSourceSnapshot::default();
         let mut segment_slots = BTreeSet::<usize>::new();
@@ -73,23 +62,16 @@ impl QuerySnapshotContext<'_> {
 
         if let Some(chunks) = persisted_index.chunk_refs.get(&series_id) {
             let end_idx = chunks.partition_point(|chunk| chunk.min_ts < end);
-            snapshot.chunks.reserve(end_idx);
             for chunk_ref in &chunks[..end_idx] {
                 if chunk_ref.max_ts < start {
                     continue;
                 }
-                let chunk_tier = ChunkStorage::persisted_chunk_tier(&persisted_index, chunk_ref);
-                if !ChunkStorage::plan_includes_persisted_tier(plan, chunk_tier) {
-                    continue;
-                }
-
                 segment_slots.insert(chunk_ref.segment_slot);
                 snapshot.chunks.push(*chunk_ref);
             }
         }
 
         snapshot.segment_maps.reserve(segment_slots.len());
-        snapshot.segment_tiers.reserve(segment_slots.len());
         for slot in &segment_slots {
             let Some(segment_map) = persisted_index.segment_maps.get(slot) else {
                 return Err(TsinkError::DataCorruption(format!(
@@ -98,14 +80,6 @@ impl QuerySnapshotContext<'_> {
                 )));
             };
             snapshot.segment_maps.insert(*slot, Arc::clone(segment_map));
-            snapshot.segment_tiers.insert(
-                *slot,
-                persisted_index
-                    .segment_tiers
-                    .get(slot)
-                    .copied()
-                    .unwrap_or(PersistedSegmentTier::Hot),
-            );
         }
 
         Ok(snapshot)
@@ -152,10 +126,9 @@ impl QuerySnapshotContext<'_> {
         series_id: SeriesId,
         start: i64,
         end: i64,
-        plan: TieredQueryPlan,
     ) -> Result<(SeriesReadSnapshot, MergePathShardSnapshotStats)> {
         let visibility_guard = self.visibility_read_fence();
-        let persisted = self.snapshot_persisted_series_sources(series_id, start, end, plan)?;
+        let persisted = self.snapshot_persisted_series_sources(series_id, start, end)?;
         let (in_memory, shard_snapshot_stats) =
             self.snapshot_in_memory_series_sources(series_id, start, end);
         drop(visibility_guard);
@@ -185,28 +158,6 @@ impl QuerySnapshotContext<'_> {
 }
 
 impl ChunkStorage {
-    fn persisted_chunk_tier(
-        persisted_index: &PersistedIndexState,
-        chunk_ref: &PersistedChunkRef,
-    ) -> PersistedSegmentTier {
-        persisted_index
-            .segment_tiers
-            .get(&chunk_ref.segment_slot)
-            .copied()
-            .unwrap_or(PersistedSegmentTier::Hot)
-    }
-
-    pub(in super::super) fn plan_includes_persisted_tier(
-        plan: TieredQueryPlan,
-        tier: PersistedSegmentTier,
-    ) -> bool {
-        match tier {
-            PersistedSegmentTier::Hot => true,
-            PersistedSegmentTier::Warm => plan.includes_warm(),
-            PersistedSegmentTier::Cold => plan.includes_cold(),
-        }
-    }
-
     pub(super) fn record_merge_path_shard_snapshot_stats(
         &self,
         stats: MergePathShardSnapshotStats,
@@ -242,9 +193,8 @@ impl ChunkStorage {
         series_id: SeriesId,
         start: i64,
         end: i64,
-        plan: TieredQueryPlan,
     ) -> Result<(SeriesReadSnapshot, MergePathShardSnapshotStats)> {
         self.query_snapshot_context()
-            .snapshot_series_read_sources(series_id, start, end, plan)
+            .snapshot_series_read_sources(series_id, start, end)
     }
 }

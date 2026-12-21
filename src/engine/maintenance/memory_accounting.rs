@@ -385,10 +385,6 @@ impl ChunkStorage {
         .saturating_add(
             Self::hash_map_memory_usage_bytes::<usize, Arc<PlatformMmap>>(&index.segment_maps),
         )
-        .saturating_add(Self::hash_map_memory_usage_bytes::<
-            usize,
-            super::super::tiering::PersistedSegmentTier,
-        >(&index.segment_tiers))
         .saturating_add(index.merged_postings.memory_usage_bytes())
         .saturating_add(Self::bitmap_memory_usage_bytes(
             &index.runtime_metadata_delta_series_ids,

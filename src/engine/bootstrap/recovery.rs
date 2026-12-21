@@ -1,6 +1,6 @@
 use tracing::warn;
 
-use super::super::tiering::{SegmentInventory, SegmentLaneFamily};
+use super::super::inventory::{SegmentInventory, SegmentLaneFamily};
 use super::discovery::{StartupDiscoveredState, StartupInventoryState, StartupRegistryState};
 use super::finalize::StartupFinalizeState;
 use super::planning::StartupPlan;

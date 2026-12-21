@@ -1,5 +1,4 @@
-use super::super::tiering::{self, PersistedSegmentTier, SegmentInventory, SegmentInventoryEntry};
-use super::super::{ChunkStorage, HashSet, PathBuf, Result, StorageRuntimeMode};
+use super::super::{ChunkStorage, HashSet, Result};
 use super::*;
 
 mod context;
@@ -9,83 +8,6 @@ mod publication;
 use self::context::CatalogRefreshContext;
 
 impl ChunkStorage {
-    fn shared_remote_segment_inventory(&self, inventory: &SegmentInventory) -> SegmentInventory {
-        let Some(config) = &self.persisted.tiered_storage else {
-            return inventory.clone();
-        };
-
-        let entries = inventory
-            .entries()
-            .iter()
-            .filter_map(|entry| {
-                let shared_lane_root = config.lane_path(entry.lane, entry.tier);
-                if entry.root.starts_with(&shared_lane_root) {
-                    return Some(entry.clone());
-                }
-
-                if entry.tier != PersistedSegmentTier::Hot || !config.mirror_hot_segments {
-                    return None;
-                }
-
-                Some(SegmentInventoryEntry {
-                    root: tiering::destination_segment_root(
-                        config,
-                        entry.lane,
-                        PersistedSegmentTier::Hot,
-                        &entry.manifest,
-                    ),
-                    ..entry.clone()
-                })
-            })
-            .collect::<Vec<_>>();
-        SegmentInventory::from_entries(entries)
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(in super::super) fn refresh_segment_catalog_and_observability(&self) -> Result<()> {
-        let inventory = self
-            .catalog_refresh_context()
-            .runtime_refresh_segment_inventory()?;
-        let transition = PersistedCatalogTransition {
-            visibility_fence: None,
-            loaded_segments: Vec::new(),
-            removed_roots: Vec::new(),
-            publication: PersistedCatalogPublication::Inventory {
-                inventory: inventory.clone(),
-                tombstones: None,
-            },
-            registry_catalog_sources: Some(registry_catalog::inventory_sources(&inventory)),
-        };
-        let publication = self.begin_persisted_catalog_publication();
-        match publication.publish_transition(transition)? {
-            PersistedCatalogRefreshApply::Applied => Ok(()),
-            PersistedCatalogRefreshApply::SkippedStaleVisibleState => {
-                unreachable!("direct segment catalog refresh should not use a visibility fence")
-            }
-        }
-    }
-
-    pub(in super::super) fn refresh_segment_catalog_and_observability_from_persisted_state(
-        &self,
-        published_segment_roots: &[PathBuf],
-    ) -> Result<()> {
-        let inventory = self.persisted_segment_inventory();
-        if !published_segment_roots.is_empty() {
-            let published_roots = published_segment_roots
-                .iter()
-                .cloned()
-                .collect::<HashSet<_>>();
-            let published_entries = inventory
-                .entries()
-                .iter()
-                .filter(|entry| published_roots.contains(&entry.root))
-                .cloned()
-                .collect::<Vec<_>>();
-            self.mirror_segment_inventory_entries_if_configured(&published_entries)?;
-        }
-        self.publish_segment_inventory(&inventory)
-    }
-
     pub(in super::super) fn load_scanned_catalog_refresh(
         &self,
     ) -> Result<LoadedInventoryCatalogRefresh> {
@@ -164,42 +86,8 @@ impl ChunkStorage {
         Ok(())
     }
 
-    fn refresh_remote_catalog_claimed(&self) -> Result<()> {
-        let ctx = self.catalog_refresh_context();
-        let planned = ctx.plan_loaded_inventory_catalog_refresh_phase(
-            ctx.load_remote_catalog_refresh_phase()?,
-        )?;
-        let publication = self.begin_persisted_catalog_publication();
-        if publication.apply_planned_refresh(planned)?.is_applied() {
-            ctx.mark_remote_catalog_refresh_success();
-        }
-        Ok(())
-    }
-
     pub(in super::super) fn sync_persisted_segments_from_disk_if_dirty(&self) -> Result<()> {
         let ctx = self.catalog_refresh_context();
-        if ctx.should_refresh_remote_catalog() {
-            let Some(_refresh_claim) = ctx.try_claim_persisted_refresh() else {
-                return Ok(());
-            };
-            if !ctx.should_refresh_remote_catalog() {
-                return Ok(());
-            }
-            match self.refresh_remote_catalog_claimed() {
-                Ok(()) => return Ok(()),
-                Err(err) => {
-                    let backoff =
-                        self.mark_remote_catalog_refresh_error("remote catalog refresh", &err);
-                    tracing::warn!(
-                        error = %err,
-                        retry_after_ms = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX),
-                        "Remote catalog refresh failed; serving the last visible catalog until retry"
-                    );
-                    return Ok(());
-                }
-            }
-        }
-
         if !ctx.persisted_index_dirty() {
             return Ok(());
         }

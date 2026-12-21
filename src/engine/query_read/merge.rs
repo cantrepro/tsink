@@ -41,13 +41,12 @@ pub(super) fn pop_next_point_from_sources(
 pub(super) struct PersistedSourceMergeCursor {
     chunk_refs: Vec<PersistedChunkRef>,
     segment_maps: HashMap<usize, Arc<PlatformMmap>>,
-    segment_tiers: HashMap<usize, PersistedSegmentTier>,
     start: i64,
     end: i64,
     next_chunk_idx: usize,
     current_points: Vec<DataPoint>,
     next_point_idx: usize,
-    stats: PersistedTierFetchStats,
+    stats: PersistedReads,
     #[cfg(test)]
     chunk_decode_hook: Option<Arc<IngestCommitHook>>,
 }
@@ -56,7 +55,6 @@ impl PersistedSourceMergeCursor {
     pub(super) fn new(
         chunk_refs: Vec<PersistedChunkRef>,
         segment_maps: HashMap<usize, Arc<PlatformMmap>>,
-        segment_tiers: HashMap<usize, PersistedSegmentTier>,
         start: i64,
         end: i64,
         #[cfg(test)] chunk_decode_hook: Option<Arc<IngestCommitHook>>,
@@ -64,13 +62,12 @@ impl PersistedSourceMergeCursor {
         Self {
             chunk_refs,
             segment_maps,
-            segment_tiers,
             start,
             end,
             next_chunk_idx: 0,
             current_points: Vec::new(),
             next_point_idx: 0,
-            stats: PersistedTierFetchStats::default(),
+            stats: PersistedReads::default(),
             #[cfg(test)]
             chunk_decode_hook,
         }
@@ -90,16 +87,10 @@ impl PersistedSourceMergeCursor {
             self.current_points.clear();
             self.next_point_idx = 0;
 
-            let tier = self
-                .segment_tiers
-                .get(&chunk_ref.segment_slot)
-                .copied()
-                .unwrap_or(PersistedSegmentTier::Hot);
             #[cfg(test)]
             if let Some(hook) = self.chunk_decode_hook.as_ref() {
                 hook();
             }
-            let decode_started = Instant::now();
             let payload = persisted_chunk_payload(&self.segment_maps, &chunk_ref)?;
             decode_encoded_chunk_payload_in_range_into(
                 EncodedChunkDescriptor {
@@ -113,12 +104,11 @@ impl PersistedSourceMergeCursor {
                 self.end,
                 &mut self.current_points,
             )?;
-            self.stats
-                .record_chunk(tier, elapsed_nanos_u64(decode_started));
+            self.stats.record_chunk();
         }
     }
 
-    pub(super) fn into_stats(self) -> PersistedTierFetchStats {
+    pub(super) fn into_stats(self) -> PersistedReads {
         self.stats
     }
 }
@@ -267,7 +257,6 @@ impl SeriesSourceMergeCursors {
             persisted: PersistedSourceMergeCursor::new(
                 persisted.chunks,
                 persisted.segment_maps,
-                persisted.segment_tiers,
                 start,
                 end,
                 #[cfg(test)]
@@ -304,7 +293,7 @@ impl SeriesSourceMergeCursors {
         Ok(true)
     }
 
-    fn into_stats(self) -> PersistedTierFetchStats {
+    fn into_stats(self) -> PersistedReads {
         self.persisted.into_stats()
     }
 }
@@ -317,7 +306,7 @@ impl ChunkStorage {
         end: i64,
         snapshot: SeriesReadSnapshot,
         out: &mut Vec<DataPoint>,
-    ) -> Result<PersistedTierFetchStats> {
+    ) -> Result<PersistedReads> {
         let SeriesReadSnapshot {
             persisted,
             sealed_chunks,

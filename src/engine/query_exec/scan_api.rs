@@ -1,22 +1,19 @@
-use crate::engine::query::TieredQueryPlan;
 use crate::validation::{validate_labels, validate_metric};
 use crate::{MetricSeries, Result, Row, TsinkError};
 
 use super::{
-    validate_query_rows_scan_options, ChunkStorage, PersistedTierFetchStats, QueryRowsPage,
+    validate_query_rows_scan_options, ChunkStorage, PersistedReads, QueryRowsPage,
     QueryRowsScanOptions, RawSeriesScanPage, SeriesId,
 };
 
 impl ChunkStorage {
-    fn scan_resolved_series_rows_with_plan(
+    fn scan_resolved_series_rows(
         &self,
         resolved: &[(MetricSeries, Option<SeriesId>)],
         start: i64,
         end: i64,
-        plan: TieredQueryPlan,
         options: QueryRowsScanOptions,
     ) -> Result<QueryRowsPage> {
-        let context = self.series_query_context();
         let max_rows = options.max_rows;
         let row_offset = options.row_offset.unwrap_or(0);
 
@@ -27,15 +24,14 @@ impl ChunkStorage {
             rows: Vec::new(),
         };
         let mut stream_row_offset = 0u64;
-        let mut persisted_stats = PersistedTierFetchStats::default();
+        let mut persisted_stats = PersistedReads::default();
 
         for (index, (series, series_id)) in resolved.iter().enumerate() {
             let page = match series_id {
-                Some(series_id) => context.collect_raw_series_page(
+                Some(series_id) => self.collect_raw_series_page(
                     *series_id,
                     start,
                     end,
-                    plan,
                     row_offset.saturating_sub(stream_row_offset),
                     max_rows.and_then(|max| max.checked_sub(response.rows.len())),
                 )?,
@@ -68,8 +64,8 @@ impl ChunkStorage {
             }
         }
 
-        self.record_query_tier_plan(plan);
-        self.record_persisted_tier_fetch_stats(persisted_stats);
+        self.record_range_query();
+        self.record_persisted_reads(persisted_stats);
         Ok(response)
     }
 
@@ -80,7 +76,6 @@ impl ChunkStorage {
         end: i64,
         options: QueryRowsScanOptions,
     ) -> Result<QueryRowsPage> {
-        let context = self.series_query_context();
         self.ensure_open()?;
         if start >= end {
             return Err(TsinkError::InvalidTimeRange { start, end });
@@ -92,9 +87,8 @@ impl ChunkStorage {
             validate_metric(&item.name)?;
             validate_labels(&item.labels)?;
         }
-        let resolved = context.resolve_series_batch(series);
-        let plan = context.query_tier_plan(start, end);
-        self.scan_resolved_series_rows_with_plan(&resolved, start, end, plan, options)
+        let resolved = self.resolve_series_batch(series);
+        self.scan_resolved_series_rows(&resolved, start, end, options)
     }
 
     pub(in crate::engine::storage_engine) fn scan_metric_rows_api(
@@ -104,7 +98,6 @@ impl ChunkStorage {
         end: i64,
         options: QueryRowsScanOptions,
     ) -> Result<QueryRowsPage> {
-        let context = self.series_query_context();
         self.ensure_open()?;
         validate_metric(metric)?;
         if start >= end {
@@ -113,7 +106,7 @@ impl ChunkStorage {
         validate_query_rows_scan_options(options)?;
         self.request_background_persisted_refresh_if_needed();
 
-        let mut resolved = context
+        let mut resolved = self
             .resolved_series_for_metric(metric)
             .into_iter()
             .map(|(series_id, series)| (series, Some(series_id)))
@@ -128,7 +121,6 @@ impl ChunkStorage {
         }
         resolved.sort_by(|a, b| a.0.labels.cmp(&b.0.labels));
 
-        let plan = context.query_tier_plan(start, end);
-        self.scan_resolved_series_rows_with_plan(&resolved, start, end, plan, options)
+        self.scan_resolved_series_rows(&resolved, start, end, options)
     }
 }

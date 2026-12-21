@@ -13,7 +13,6 @@ fn new_memory_budget_test_storage(temp_dir: &TempDir, memory_budget_bytes: u64) 
             retention_window: i64::MAX,
             future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -26,9 +25,6 @@ fn new_memory_budget_test_storage(temp_dir: &TempDir, memory_budget_bytes: u64) 
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: false,
             background_fail_fast: false,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             #[cfg(test)]
             current_time_override: None,
         },
@@ -226,7 +222,6 @@ fn memory_budget_rejects_registry_heavy_new_series_before_mutating_registry() {
             retention_window: i64::MAX,
             future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -239,9 +234,6 @@ fn memory_budget_rejects_registry_heavy_new_series_before_mutating_registry() {
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: false,
             background_fail_fast: false,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             ..ChunkStorageOptions::default()
         },
     )
@@ -707,7 +699,6 @@ fn cardinality_limit_rejection_does_not_grow_string_dictionaries() {
             retention_window: i64::MAX,
             future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -720,9 +711,6 @@ fn cardinality_limit_rejection_does_not_grow_string_dictionaries() {
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: false,
             background_fail_fast: false,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             #[cfg(test)]
             current_time_override: None,
         },

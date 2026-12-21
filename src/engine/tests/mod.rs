@@ -40,9 +40,8 @@ pub(super) use crate::engine::wal::{
 };
 pub(super) use crate::wal::{WalReplayMode, WalSyncMode};
 pub(super) use crate::{
-    DataPoint, Label, MetricSeries, RemoteSegmentCachePolicy, Row, SeriesMatcher, SeriesPoints,
-    SeriesSelection, Storage, StorageBuilder, StorageRuntimeMode, TimestampPrecision, TsinkError,
-    Value,
+    DataPoint, Label, MetricSeries, Row, SeriesMatcher, SeriesPoints, SeriesSelection, Storage,
+    StorageBuilder, TimestampPrecision, TsinkError, Value,
 };
 
 #[path = "fixtures/mod.rs"]

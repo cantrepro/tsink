@@ -6,8 +6,10 @@ publication decision to the maintainer.
 
 - [x] Audit the workspace and measure a baseline. Preserve clean and
   interrupted databases made with the original library for compatibility tests.
-- [ ] A. Remove unrelated packages, integrations and runtime dependencies.
-  Disconnect remote storage, shard routing and persistent rollups in the engine.
+- [x] A. Remove unrelated packages, integrations and runtime dependencies.
+  Removed remote storage, distributed metadata and persistent rollups. The
+  retained suite passed 436 unit and 86 integration tests. All-target Clippy
+  passed with warnings denied.
 - [ ] B. Expose the synchronous database API, simplify ownership and
   configuration, settle data semantics, guard incompatible directories.
 - [ ] C. Harden WAL, segments, compaction, retention, snapshots and shutdown.

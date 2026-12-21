@@ -1,7 +1,7 @@
 //! Core storage-engine state and subsystem wiring.
 //!
 //! Refactors touching ingest, lifecycle, visibility publication, retention,
-//! tiering, or registry persistence should preserve the ordering guarantees
+//! or registry persistence should preserve the ordering guarantees
 //! encoded across those owners rather than reasoning about one module in
 //! isolation.
 
@@ -22,9 +22,8 @@ use crate::mmap::PlatformMmap;
 use crate::storage::{SeriesSelection, TimestampPrecision};
 use crate::validation::{validate_labels, validate_metric};
 use crate::{
-    DataPoint, DeleteSeriesResult, Label, MetricSeries, QueryOptions, RemoteSegmentCachePolicy,
-    RemoteStorageObservabilitySnapshot, Result, Row, SeriesPoints, Storage, StorageBuilder,
-    StorageObservabilitySnapshot, StorageRuntimeMode, TsinkError, Value, WriteResult,
+    DataPoint, DeleteSeriesResult, Label, MetricSeries, QueryOptions, Result, Row, SeriesPoints,
+    Storage, StorageBuilder, StorageObservabilitySnapshot, TsinkError, Value, WriteResult,
 };
 use parking_lot::{Mutex, MutexGuard, RwLock};
 
@@ -40,6 +39,8 @@ mod core_impl;
 mod deletion;
 #[path = "ingest.rs"]
 mod ingest;
+#[path = "inventory.rs"]
+mod inventory;
 #[path = "lifecycle.rs"]
 mod lifecycle;
 #[path = "maintenance/mod.rs"]
@@ -65,27 +66,23 @@ mod state;
 #[cfg(test)]
 #[path = "test_hooks/mod.rs"]
 mod test_hooks;
-#[path = "tiering.rs"]
-pub(crate) mod tiering;
 #[path = "visibility.rs"]
 mod visibility;
 #[path = "write_buffer.rs"]
 mod write_buffer;
 
 use config::ChunkStorageOptions;
-pub(in crate::engine::storage_engine) use construction::{
-    PendingPersistedSegmentDiff, RemoteCatalogRefreshState,
-};
+pub(in crate::engine::storage_engine) use construction::PendingPersistedSegmentDiff;
 pub(in crate::engine::storage_engine) use core_impl::{
-    current_unix_millis_u64, duration_to_timestamp_units, elapsed_nanos_u64, lane_for_value,
-    partition_id_for_timestamp, persisted_chunk_payload, saturating_u64_from_usize,
-    value_heap_bytes, CatalogContext, ChunkContext, LifecyclePublicationContext, MemoryDeltaBytes,
-    PersistedRefreshContext, WriteAdmissionControlContext, WriteApplyContext,
-    WriteApplyMemoryAccountingContext, WriteApplyPublicationContext, WriteApplyRegistryContext,
-    WriteApplyShardMutationContext, WriteApplyWalContext, WriteCommitContext,
-    WriteCommitStageContext, WriteCommitWalCompletionContext, WritePrepareContext,
-    WritePrepareMemoryBudgetContext, WritePrepareVisibilityContext, WritePrepareWalContext,
-    WriteResolveContext, WriteSeriesValidationContext,
+    duration_to_timestamp_units, elapsed_nanos_u64, lane_for_value, partition_id_for_timestamp,
+    persisted_chunk_payload, saturating_u64_from_usize, value_heap_bytes, CatalogContext,
+    ChunkContext, LifecyclePublicationContext, MemoryDeltaBytes, PersistedRefreshContext,
+    WriteAdmissionControlContext, WriteApplyContext, WriteApplyMemoryAccountingContext,
+    WriteApplyPublicationContext, WriteApplyRegistryContext, WriteApplyShardMutationContext,
+    WriteApplyWalContext, WriteCommitContext, WriteCommitStageContext,
+    WriteCommitWalCompletionContext, WritePrepareContext, WritePrepareMemoryBudgetContext,
+    WritePrepareVisibilityContext, WritePrepareWalContext, WriteResolveContext,
+    WriteSeriesValidationContext,
 };
 use metrics::StorageObservabilityCounters;
 use process_lock::DataPathProcessLock;
@@ -107,8 +104,6 @@ const DEFAULT_PARTITION_DURATION: Duration = Duration::from_secs(3600);
 const DEFAULT_COMPACTION_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 const DEFAULT_ADMISSION_POLL_INTERVAL: Duration = Duration::from_millis(10);
-const MIN_REMOTE_CATALOG_FAILURE_BACKOFF: Duration = Duration::from_millis(100);
-const MAX_REMOTE_CATALOG_FAILURE_BACKOFF: Duration = Duration::from_secs(30);
 const CLOSE_COMPACTION_MAX_PASSES: usize = 128;
 const IN_MEMORY_SHARD_COUNT: usize = 64;
 const REGISTRY_TXN_SHARD_COUNT: usize = IN_MEMORY_SHARD_COUNT;
@@ -164,7 +159,7 @@ struct VisibilityState {
     flush_visibility_lock: RwLock<()>,
 }
 
-/// Persisted segment inventory, WAL handles, and remote refresh state.
+/// Persisted segment inventory and WAL handles.
 struct PersistedStorageState {
     persisted_index: RwLock<PersistedIndexState>,
     persisted_index_dirty: Arc<AtomicBool>,
@@ -175,10 +170,6 @@ struct PersistedStorageState {
     numeric_compactor: Option<Compactor>,
     blob_compactor: Option<Compactor>,
     wal: Option<FramedWal>,
-    tiered_storage: Option<config::TieredStorageConfig>,
-    remote_segment_cache_policy: RemoteSegmentCachePolicy,
-    remote_segment_refresh_interval: Duration,
-    remote_catalog_refresh_state: Mutex<RemoteCatalogRefreshState>,
     pending_persisted_segment_diff: Arc<Mutex<PendingPersistedSegmentDiff>>,
     persisted_refresh_in_progress: AtomicBool,
 }
@@ -189,7 +180,6 @@ struct RuntimeConfigState {
     retention_window: i64,
     future_skew_window: i64,
     retention_enforced: bool,
-    runtime_mode: StorageRuntimeMode,
     partition_window: i64,
     max_active_partition_heads_per_series: usize,
     write_limiter: Semaphore,
@@ -415,16 +405,6 @@ impl Storage for ChunkStorage {
             }
             if let Some(path) = &self.persisted.blob_lane_path {
                 crate::engine::fs_utils::copy_dir_if_exists(path, &staging.join(BLOB_LANE_ROOT))?;
-            }
-            if let Some(config) = &self.persisted.tiered_storage {
-                if let Some(catalog_path) = config.segment_catalog_path.as_ref() {
-                    if catalog_path.exists() {
-                        std::fs::copy(
-                            catalog_path,
-                            staging.join(tiering::SEGMENT_CATALOG_FILE_NAME),
-                        )?;
-                    }
-                }
             }
             #[cfg(test)]
             self.invoke_snapshot_pre_wal_copy_hook();

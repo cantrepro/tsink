@@ -11,7 +11,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub(crate) const DEFAULT_CHUNK_POINTS: usize = 2048;
-pub(crate) const DEFAULT_REMOTE_SEGMENT_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 pub const DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -20,21 +19,6 @@ pub enum TimestampPrecision {
     Microseconds,
     Milliseconds,
     Seconds,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StorageRuntimeMode {
-    #[default]
-    ReadWrite,
-    ComputeOnly,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RemoteSegmentCachePolicy {
-    #[default]
-    MetadataOnly,
 }
 
 #[derive(
@@ -253,7 +237,6 @@ pub struct StorageObservabilitySnapshot {
     pub flush: FlushObservabilitySnapshot,
     pub compaction: CompactionObservabilitySnapshot,
     pub query: QueryObservabilitySnapshot,
-    pub remote: RemoteStorageObservabilitySnapshot,
     pub health: StorageHealthSnapshot,
 }
 
@@ -342,12 +325,8 @@ pub struct FlushObservabilitySnapshot {
     pub persisted_segments_total: u64,
     pub persist_duration_nanos_total: u64,
     pub evicted_sealed_chunks_total: u64,
-    pub tier_moves_total: u64,
-    pub tier_move_errors_total: u64,
     pub expired_segments_total: u64,
-    pub hot_segments_visible: u64,
-    pub warm_segments_visible: u64,
-    pub cold_segments_visible: u64,
+    pub segments_visible: u64,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -389,53 +368,8 @@ pub struct QueryObservabilitySnapshot {
     pub merge_path_shard_snapshot_wait_nanos_total: u64,
     pub merge_path_shard_snapshot_hold_nanos_total: u64,
     pub append_sort_path_queries_total: u64,
-    pub hot_only_query_plans_total: u64,
-    pub warm_tier_query_plans_total: u64,
-    pub cold_tier_query_plans_total: u64,
-    pub hot_tier_persisted_chunks_read_total: u64,
-    pub warm_tier_persisted_chunks_read_total: u64,
-    pub cold_tier_persisted_chunks_read_total: u64,
-    pub warm_tier_fetch_duration_nanos_total: u64,
-    pub cold_tier_fetch_duration_nanos_total: u64,
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct RemoteStorageObservabilitySnapshot {
-    pub enabled: bool,
-    pub runtime_mode: StorageRuntimeMode,
-    pub cache_policy: RemoteSegmentCachePolicy,
-    pub metadata_refresh_interval_ms: u64,
-    pub mirror_hot_segments: bool,
-    pub catalog_refreshes_total: u64,
-    pub catalog_refresh_errors_total: u64,
-    pub accessible: bool,
-    pub last_refresh_attempt_unix_ms: Option<u64>,
-    pub last_successful_refresh_unix_ms: Option<u64>,
-    pub consecutive_refresh_failures: u64,
-    pub next_refresh_retry_unix_ms: Option<u64>,
-    pub backoff_active: bool,
-    pub last_refresh_error: Option<String>,
-}
-
-impl Default for RemoteStorageObservabilitySnapshot {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
-            cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            metadata_refresh_interval_ms: 0,
-            mirror_hot_segments: false,
-            catalog_refreshes_total: 0,
-            catalog_refresh_errors_total: 0,
-            accessible: true,
-            last_refresh_attempt_unix_ms: None,
-            last_successful_refresh_unix_ms: None,
-            consecutive_refresh_failures: 0,
-            next_refresh_retry_unix_ms: None,
-            backoff_active: false,
-            last_refresh_error: None,
-        }
-    }
+    pub range_queries_total: u64,
+    pub persisted_chunks_read_total: u64,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -535,9 +469,7 @@ pub trait Storage: Send + Sync {
         self.list_metrics()
     }
 
-    fn select_series(&self, selection: &SeriesSelection) -> Result<Vec<MetricSeries>> {
-        crate::query_selection::select_series_by_scan(self, selection)
-    }
+    fn select_series(&self, selection: &SeriesSelection) -> Result<Vec<MetricSeries>>;
 
     #[cfg(test)]
     fn sync_persisted_segments_from_disk_if_dirty_for_tests(&self) -> Result<()> {
@@ -627,9 +559,6 @@ pub trait Storage: Send + Sync {
     }
 
     /// Adds deletion tombstones for series selected by matchers and optional time range.
-    ///
-    /// Implementations that cannot durably persist tombstones, such as compute-only
-    /// query nodes, must reject the request instead of reporting an ephemeral success.
     fn delete_series(&self, _selection: &SeriesSelection) -> Result<DeleteSeriesResult> {
         Err(TsinkError::InvalidConfiguration(
             "delete_series is not implemented for this storage backend".to_string(),
@@ -666,15 +595,8 @@ pub trait Storage: Send + Sync {
 
 pub struct StorageBuilder {
     data_path: Option<PathBuf>,
-    object_store_path: Option<PathBuf>,
     retention: Duration,
     retention_enforced: bool,
-    hot_tier_retention: Option<Duration>,
-    warm_tier_retention: Option<Duration>,
-    runtime_mode: StorageRuntimeMode,
-    remote_segment_cache_policy: RemoteSegmentCachePolicy,
-    remote_segment_refresh_interval: Duration,
-    mirror_hot_segments_to_object_store: bool,
     timestamp_precision: TimestampPrecision,
     chunk_points: usize,
     max_writers: usize,
@@ -690,8 +612,6 @@ pub struct StorageBuilder {
     wal_replay_mode: WalReplayMode,
     background_fail_fast: bool,
     #[cfg(test)]
-    background_threads_enabled_override: Option<bool>,
-    #[cfg(test)]
     current_time_override: Option<i64>,
 }
 
@@ -699,15 +619,8 @@ impl Default for StorageBuilder {
     fn default() -> Self {
         Self {
             data_path: None,
-            object_store_path: None,
             retention: Duration::from_secs(14 * 24 * 3600),
             retention_enforced: false,
-            hot_tier_retention: None,
-            warm_tier_retention: None,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: DEFAULT_REMOTE_SEGMENT_REFRESH_INTERVAL,
-            mirror_hot_segments_to_object_store: false,
             timestamp_precision: TimestampPrecision::Nanoseconds,
             chunk_points: DEFAULT_CHUNK_POINTS,
             max_writers: std::thread::available_parallelism().map_or(1, usize::from),
@@ -722,8 +635,6 @@ impl Default for StorageBuilder {
             wal_sync_mode: WalSyncMode::default(),
             wal_replay_mode: WalReplayMode::Strict,
             background_fail_fast: true,
-            #[cfg(test)]
-            background_threads_enabled_override: None,
             #[cfg(test)]
             current_time_override: None,
         }
@@ -742,16 +653,6 @@ impl StorageBuilder {
         self
     }
 
-    /// Sets the root path for object-storage-backed warm/cold segment tiers.
-    ///
-    /// The path should typically reference storage outside the local `data_path`
-    /// volume, such as an object-store mount or remote-backed filesystem.
-    #[must_use]
-    pub fn with_object_store_path(mut self, path: impl AsRef<Path>) -> Self {
-        self.object_store_path = Some(path.as_ref().to_path_buf());
-        self
-    }
-
     #[must_use]
     pub fn with_retention(mut self, retention: Duration) -> Self {
         self.retention = retention;
@@ -766,50 +667,6 @@ impl StorageBuilder {
     #[must_use]
     pub fn with_retention_enforced(mut self, enforced: bool) -> Self {
         self.retention_enforced = enforced;
-        self
-    }
-
-    /// Configures hot, warm, and cold tier cutoffs within the global retention window.
-    ///
-    /// Calling this also enables retention enforcement.
-    ///
-    /// Data newer than `hot_retention` stays on local storage. Data older than
-    /// `hot_retention` moves to the warm object-store tier. Data older than
-    /// `warm_retention` moves to the cold object-store tier until global retention
-    /// expires it entirely.
-    #[must_use]
-    pub fn with_tiered_retention_policy(
-        mut self,
-        hot_retention: Duration,
-        warm_retention: Duration,
-    ) -> Self {
-        self.retention_enforced = true;
-        self.hot_tier_retention = Some(hot_retention);
-        self.warm_tier_retention = Some(warm_retention);
-        self
-    }
-
-    #[must_use]
-    pub fn with_runtime_mode(mut self, mode: StorageRuntimeMode) -> Self {
-        self.runtime_mode = mode;
-        self
-    }
-
-    #[must_use]
-    pub fn with_remote_segment_cache_policy(mut self, policy: RemoteSegmentCachePolicy) -> Self {
-        self.remote_segment_cache_policy = policy;
-        self
-    }
-
-    #[must_use]
-    pub fn with_remote_segment_refresh_interval(mut self, interval: Duration) -> Self {
-        self.remote_segment_refresh_interval = interval.max(Duration::from_millis(1));
-        self
-    }
-
-    #[must_use]
-    pub fn with_mirror_hot_segments_to_object_store(mut self, enabled: bool) -> Self {
-        self.mirror_hot_segments_to_object_store = enabled;
         self
     }
 
@@ -935,13 +792,6 @@ impl StorageBuilder {
         self
     }
 
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn with_background_threads_enabled_for_tests(mut self, enabled: bool) -> Self {
-        self.background_threads_enabled_override = Some(enabled);
-        self
-    }
-
     pub fn build(self) -> Result<Arc<dyn Storage>> {
         crate::engine::build_storage(self)
     }
@@ -969,36 +819,8 @@ impl StorageBuilder {
         self.retention_enforced
     }
 
-    pub(crate) fn object_store_path(&self) -> Option<&Path> {
-        self.object_store_path.as_deref()
-    }
-
-    pub(crate) fn hot_tier_retention(&self) -> Option<Duration> {
-        self.hot_tier_retention
-    }
-
-    pub(crate) fn warm_tier_retention(&self) -> Option<Duration> {
-        self.warm_tier_retention
-    }
-
     pub(crate) fn timestamp_precision(&self) -> TimestampPrecision {
         self.timestamp_precision
-    }
-
-    pub(crate) fn runtime_mode(&self) -> StorageRuntimeMode {
-        self.runtime_mode
-    }
-
-    pub(crate) fn remote_segment_cache_policy(&self) -> RemoteSegmentCachePolicy {
-        self.remote_segment_cache_policy
-    }
-
-    pub(crate) fn remote_segment_refresh_interval(&self) -> Duration {
-        self.remote_segment_refresh_interval
-    }
-
-    pub(crate) fn mirror_hot_segments_to_object_store(&self) -> bool {
-        self.mirror_hot_segments_to_object_store
     }
 
     pub(crate) fn max_writers(&self) -> usize {
@@ -1047,11 +869,6 @@ impl StorageBuilder {
 
     pub(crate) fn background_fail_fast(&self) -> bool {
         self.background_fail_fast
-    }
-
-    #[cfg(test)]
-    pub(crate) fn background_threads_enabled_override_for_tests(&self) -> Option<bool> {
-        self.background_threads_enabled_override
     }
 
     #[cfg(test)]

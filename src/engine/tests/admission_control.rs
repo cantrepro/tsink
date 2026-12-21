@@ -72,7 +72,6 @@ fn write_limiter_respects_configured_timeout() {
             retention_window: i64::MAX,
             future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -85,9 +84,6 @@ fn write_limiter_respects_configured_timeout() {
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: true,
             background_fail_fast: false,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             #[cfg(test)]
             current_time_override: None,
         },
@@ -122,7 +118,6 @@ fn wal_pressure_with_busy_writer_permit_returns_limit_error_not_timeout() {
             retention_window: i64::MAX,
             future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -135,9 +130,6 @@ fn wal_pressure_with_busy_writer_permit_returns_limit_error_not_timeout() {
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: true,
             background_fail_fast: false,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             #[cfg(test)]
             current_time_override: None,
         },
@@ -170,7 +162,6 @@ fn close_cancels_writer_waiting_for_admission_pressure() {
                 retention_window: i64::MAX,
                 future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
                 retention_enforced: false,
-                runtime_mode: StorageRuntimeMode::ReadWrite,
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -183,9 +174,6 @@ fn close_cancels_writer_waiting_for_admission_pressure() {
                 compaction_interval: DEFAULT_COMPACTION_INTERVAL,
                 background_threads_enabled: false,
                 background_fail_fast: false,
-                remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-                remote_segment_refresh_interval: Duration::from_secs(5),
-                tiered_storage: None,
                 #[cfg(test)]
                 current_time_override: None,
             },
@@ -240,7 +228,6 @@ fn memory_pressure_relief_completes_with_busy_writer_permit() {
             retention_window: i64::MAX,
             future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -253,9 +240,6 @@ fn memory_pressure_relief_completes_with_busy_writer_permit() {
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: true,
             background_fail_fast: false,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             #[cfg(test)]
             current_time_override: None,
         },
@@ -304,7 +288,6 @@ fn memory_admission_backpressure_uses_background_flush_without_sealing_current_h
                 retention_window: i64::MAX,
                 future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
                 retention_enforced: false,
-                runtime_mode: StorageRuntimeMode::ReadWrite,
                 partition_window: 10,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -317,9 +300,6 @@ fn memory_admission_backpressure_uses_background_flush_without_sealing_current_h
                 compaction_interval: DEFAULT_COMPACTION_INTERVAL,
                 background_threads_enabled: false,
                 background_fail_fast: false,
-                remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-                remote_segment_refresh_interval: Duration::from_secs(5),
-                tiered_storage: None,
                 #[cfg(test)]
                 current_time_override: None,
             },
@@ -482,7 +462,6 @@ fn wal_admission_backpressure_rejects_without_flushing_current_head() {
             retention_window: i64::MAX,
             future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -495,9 +474,6 @@ fn wal_admission_backpressure_rejects_without_flushing_current_head() {
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: false,
             background_fail_fast: false,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             #[cfg(test)]
             current_time_override: None,
         },
@@ -613,7 +589,6 @@ fn wal_size_limit_rejects_writes_against_many_segment_wals() {
             retention_window: i64::MAX,
             future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -626,9 +601,6 @@ fn wal_size_limit_rejects_writes_against_many_segment_wals() {
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: false,
             background_fail_fast: false,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             #[cfg(test)]
             current_time_override: None,
         },
@@ -670,7 +642,6 @@ fn close_blocks_until_in_flight_writer_releases_permit() {
                 retention_window: i64::MAX,
                 future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
                 retention_enforced: false,
-                runtime_mode: StorageRuntimeMode::ReadWrite,
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -683,9 +654,6 @@ fn close_blocks_until_in_flight_writer_releases_permit() {
                 compaction_interval: DEFAULT_COMPACTION_INTERVAL,
                 background_threads_enabled: true,
                 background_fail_fast: false,
-                remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-                remote_segment_refresh_interval: Duration::from_secs(5),
-                tiered_storage: None,
                 #[cfg(test)]
                 current_time_override: None,
             },

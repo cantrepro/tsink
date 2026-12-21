@@ -57,8 +57,6 @@ impl ChunkStorage {
         selection: &SeriesSelection,
     ) -> Result<DeleteSeriesResult> {
         self.ensure_open()?;
-        self.tombstone_index_context()
-            .ensure_delete_tombstone_persistence_supported()?;
         let tombstone = TombstoneRange::from_selection(selection)?;
         let matched_series = self.select_series_impl(selection)?;
         if matched_series.is_empty() {

@@ -1,6 +1,5 @@
-use super::super::super::tiering::{
-    self, PersistedSegmentTier, PostFlushMaintenancePolicyPlan, RetentionTierPolicy,
-    SegmentInventory, SegmentInventoryEntry, SegmentPathResolver,
+use super::super::super::inventory::{
+    self, RetentionPlan, SegmentInventory, SegmentInventoryEntry, SegmentLaneFamily,
 };
 use super::super::super::*;
 use super::super::*;
@@ -12,7 +11,6 @@ type RetentionRewriteStage = (
     Vec<SegmentInventoryEntry>,
     Vec<StagedSegmentPromotion>,
     Vec<PathBuf>,
-    usize,
 );
 
 #[derive(Clone, Copy)]
@@ -22,7 +20,6 @@ pub(super) struct RetentionMaintenanceContext<'a> {
     pending_persisted_segment_diff: &'a Mutex<PendingPersistedSegmentDiff>,
     numeric_lane_path: Option<&'a Path>,
     blob_lane_path: Option<&'a Path>,
-    tiered_storage: Option<&'a super::super::super::config::TieredStorageConfig>,
     next_segment_id: &'a Arc<AtomicU64>,
     chunk_point_cap: usize,
     retention_enforced: bool,
@@ -77,14 +74,6 @@ impl<'a> RetentionMaintenanceContext<'a> {
         points.retain(|point| point.timestamp >= cutoff);
     }
 
-    pub(super) fn retention_tier_policy(
-        self,
-        retention_cutoff: i64,
-        recency_reference: Option<i64>,
-    ) -> RetentionTierPolicy {
-        RetentionTierPolicy::new(retention_cutoff, recency_reference, self.tiered_storage)
-    }
-
     pub(super) fn catalog_requires_refresh(self) -> bool {
         self.persisted_index_dirty() || self.has_known_persisted_segment_changes()
     }
@@ -98,10 +87,9 @@ impl<'a> RetentionMaintenanceContext<'a> {
     }
 
     fn segment_inventory(self) -> Result<SegmentInventory> {
-        tiering::build_segment_inventory_fail_on_invalid(
+        inventory::build_segment_inventory_fail_on_invalid(
             self.numeric_lane_path,
             self.blob_lane_path,
-            self.tiered_storage,
             SegmentValidationContext::Maintenance,
         )
     }
@@ -114,7 +102,6 @@ impl<'a> RetentionMaintenanceContext<'a> {
             .iter()
             .map(|(root, state)| SegmentInventoryEntry {
                 lane: state.lane,
-                tier: state.tier,
                 root: root.clone(),
                 manifest: state.manifest.clone(),
             })
@@ -160,25 +147,18 @@ impl<'a> RetentionMaintenanceContext<'a> {
         source: MaintenanceInventorySource,
     ) -> PersistedCatalogTransition {
         match source {
-            // Flush publication already mirrored any newly published hot roots, so steady-state
-            // no-op maintenance only needs to refresh the catalog, counters, and registry sidecar.
             MaintenanceInventorySource::PersistedState => PersistedCatalogTransition {
                 visibility_fence: None,
                 loaded_segments: Vec::new(),
                 removed_roots: Vec::new(),
-                publication: PersistedCatalogPublication::PersistedState {
-                    published_segment_roots: Vec::new(),
-                },
+                tombstones: None,
                 registry_catalog_sources: Some(self.persisted_registry_catalog_sources()),
             },
             MaintenanceInventorySource::Scanned => PersistedCatalogTransition {
                 visibility_fence: None,
                 loaded_segments: Vec::new(),
                 removed_roots: Vec::new(),
-                publication: PersistedCatalogPublication::Inventory {
-                    inventory: inventory.clone(),
-                    tombstones: None,
-                },
+                tombstones: None,
                 registry_catalog_sources: Some(registry_catalog::inventory_sources(inventory)),
             },
         }
@@ -195,46 +175,9 @@ impl<'a> RetentionMaintenanceContext<'a> {
             visibility_fence: None,
             loaded_segments,
             removed_roots,
-            publication: PersistedCatalogPublication::Inventory {
-                inventory,
-                tombstones: None,
-            },
+            tombstones: None,
             registry_catalog_sources: Some(registry_catalog_sources),
         }
-    }
-
-    fn segment_path_resolver(self) -> SegmentPathResolver<'a> {
-        SegmentPathResolver::new(
-            self.numeric_lane_path,
-            self.blob_lane_path,
-            self.tiered_storage,
-        )
-    }
-
-    fn stage_segment_copy_for_publish(
-        self,
-        source_root: &Path,
-        final_root: &Path,
-    ) -> Result<StagedSegmentPromotion> {
-        let source_fingerprint = verify_segment_fingerprint(source_root)?;
-        let staging_root =
-            crate::engine::fs_utils::stage_dir_path(final_root, POST_FLUSH_COPY_STAGE_PURPOSE)?;
-        crate::engine::fs_utils::copy_dir_recursive(source_root, &staging_root)?;
-        crate::engine::fs_utils::sync_dir(&staging_root)?;
-        let staged_fingerprint = verify_segment_fingerprint(&staging_root)?;
-        if staged_fingerprint != source_fingerprint {
-            let _ = crate::engine::fs_utils::remove_path_if_exists_and_sync_parent(&staging_root);
-            return Err(TsinkError::Other(format!(
-                "staged maintenance copy {} did not match source {}",
-                staging_root.display(),
-                source_root.display()
-            )));
-        }
-
-        Ok(StagedSegmentPromotion {
-            staging_root,
-            final_root: final_root.to_path_buf(),
-        })
     }
 
     pub(super) fn promote_staged_segment_for_publish(
@@ -277,29 +220,20 @@ impl<'a> RetentionMaintenanceContext<'a> {
         }
     }
 
-    fn record_expired_segment_if_removed(self, path: &Path) -> Result<bool> {
-        let existed = crate::engine::fs_utils::path_exists_no_follow(path)?;
-        crate::engine::fs_utils::remove_path_if_exists_and_sync_parent(path)?;
-        if existed {
-            self.observability
-                .flush
-                .expired_segments_total
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        Ok(existed)
-    }
-
     fn stage_rewrite_persisted_segment_for_retention(
         self,
         entry: &SegmentInventoryEntry,
-        policy: RetentionTierPolicy,
-        paths: SegmentPathResolver<'_>,
+        cutoff: i64,
     ) -> Result<RetentionRewriteStage> {
-        let source_base = paths.lane_root(entry.lane, entry.tier)?;
-        let staging_base = crate::engine::fs_utils::stage_dir_path(
-            &source_base,
-            POST_FLUSH_REWRITE_STAGE_PURPOSE,
-        )?;
+        let source_base = match entry.lane {
+            SegmentLaneFamily::Numeric => self.numeric_lane_path,
+            SegmentLaneFamily::Blob => self.blob_lane_path,
+        }
+        .ok_or_else(|| {
+            TsinkError::InvalidConfiguration("missing segment lane for retention".into())
+        })?;
+        let staging_base =
+            crate::engine::fs_utils::stage_dir_path(source_base, POST_FLUSH_REWRITE_STAGE_PURPOSE)?;
         std::fs::create_dir_all(&staging_base)?;
         let rewriter = Compactor::new_with_segment_id_allocator(
             &staging_base,
@@ -307,47 +241,31 @@ impl<'a> RetentionMaintenanceContext<'a> {
             Arc::clone(self.next_segment_id),
         );
         let loaded_segment = crate::engine::segment::load_segment(&entry.root)?;
-        let outcome = rewriter
-            .stage_segment_rewrite_with_retention(&loaded_segment, policy.retention_cutoff())?;
+        let outcome = rewriter.stage_segment_rewrite_with_retention(&loaded_segment, cutoff)?;
         let mut final_entries = Vec::new();
         let mut promotions = Vec::new();
-        let mut tier_moves = 0usize;
 
         for output_root in outcome.output_roots {
             let manifest = crate::engine::segment::read_segment_manifest(&output_root)?;
-            let Some(desired_tier) = policy.desired_tier_for_manifest(&manifest) else {
-                self.record_expired_segment_if_removed(&output_root)?;
-                continue;
-            };
-
-            let final_tier =
-                if desired_tier == PersistedSegmentTier::Hot || desired_tier <= entry.tier {
-                    entry.tier
-                } else {
-                    tier_moves = tier_moves.saturating_add(1);
-                    desired_tier
-                };
-            let final_root = paths.segment_root(entry.lane, final_tier, &manifest)?;
-            let promotion = if final_tier == entry.tier {
-                StagedSegmentPromotion {
-                    staging_root: output_root,
-                    final_root: final_root.clone(),
-                }
-            } else {
-                let promotion = self.stage_segment_copy_for_publish(&output_root, &final_root)?;
-                crate::engine::fs_utils::remove_path_if_exists_and_sync_parent(&output_root)?;
-                promotion
+            let final_root = crate::engine::segment::SegmentLayout::new(
+                source_base,
+                manifest.level,
+                manifest.segment_id,
+            )
+            .root;
+            let promotion = StagedSegmentPromotion {
+                staging_root: output_root,
+                final_root: final_root.clone(),
             };
             promotions.push(promotion);
             final_entries.push(SegmentInventoryEntry {
                 lane: entry.lane,
-                tier: final_tier,
                 root: final_root,
                 manifest,
             });
         }
 
-        Ok((final_entries, promotions, vec![staging_base], tier_moves))
+        Ok((final_entries, promotions, vec![staging_base]))
     }
 
     #[cfg(test)]
@@ -365,8 +283,8 @@ impl<'a> RetentionMaintenanceContext<'a> {
     pub(super) fn stage_post_flush_maintenance(
         self,
         inventory: &SegmentInventory,
-        plan: PostFlushMaintenancePolicyPlan,
-        policy: RetentionTierPolicy,
+        plan: RetentionPlan,
+        cutoff: i64,
     ) -> Result<StagedPostFlushMaintenance> {
         #[cfg(test)]
         self.invoke_post_flush_maintenance_stage_hook();
@@ -380,21 +298,14 @@ impl<'a> RetentionMaintenanceContext<'a> {
         let mut promotions = Vec::new();
         let mut staging_cleanup_paths = Vec::new();
         let mut retired_roots = Vec::new();
-        let mut tier_moves = 0usize;
-        let paths = self.segment_path_resolver();
 
         let stage_result = (|| -> Result<()> {
             for entry in &plan.rewrite_actions {
                 final_entries.remove(&entry.root);
-                let (
-                    rewritten_entries,
-                    mut rewritten_promotions,
-                    mut rewritten_cleanup_paths,
-                    moved,
-                ) = self.stage_rewrite_persisted_segment_for_retention(entry, policy, paths)?;
+                let (rewritten_entries, mut rewritten_promotions, mut rewritten_cleanup_paths) =
+                    self.stage_rewrite_persisted_segment_for_retention(entry, cutoff)?;
                 promotions.append(&mut rewritten_promotions);
                 staging_cleanup_paths.append(&mut rewritten_cleanup_paths);
-                tier_moves = tier_moves.saturating_add(moved);
                 retired_roots.push(RetiredPostFlushRoot {
                     root: entry.root.clone(),
                     counts_as_expired: false,
@@ -402,28 +313,6 @@ impl<'a> RetentionMaintenanceContext<'a> {
                 for rewritten_entry in rewritten_entries {
                     final_entries.insert(rewritten_entry.root.clone(), rewritten_entry);
                 }
-            }
-
-            for move_action in &plan.move_actions {
-                let entry = &move_action.entry;
-                final_entries.remove(&entry.root);
-                let final_root =
-                    paths.segment_root(entry.lane, move_action.target_tier, &entry.manifest)?;
-                promotions.push(self.stage_segment_copy_for_publish(&entry.root, &final_root)?);
-                final_entries.insert(
-                    final_root.clone(),
-                    SegmentInventoryEntry {
-                        lane: entry.lane,
-                        tier: move_action.target_tier,
-                        root: final_root,
-                        manifest: entry.manifest.clone(),
-                    },
-                );
-                retired_roots.push(RetiredPostFlushRoot {
-                    root: entry.root.clone(),
-                    counts_as_expired: false,
-                });
-                tier_moves = tier_moves.saturating_add(1);
             }
 
             for entry in &plan.expired_actions {
@@ -491,15 +380,7 @@ impl<'a> RetentionMaintenanceContext<'a> {
             loaded_segments,
             removed_roots,
             retired_roots,
-            tier_moves,
         })
-    }
-
-    pub(super) fn record_tier_moves(self, tier_moves: usize) {
-        self.observability
-            .flush
-            .tier_moves_total
-            .fetch_add(saturating_u64_from_usize(tier_moves), Ordering::Relaxed);
     }
 
     pub(super) fn finalize_retired_roots(
@@ -509,18 +390,7 @@ impl<'a> RetentionMaintenanceContext<'a> {
         let mut removed = 0usize;
         for retired_root in retired_roots {
             let existed = crate::engine::fs_utils::path_exists_no_follow(&retired_root.root)?;
-            if let Err(err) =
-                crate::engine::fs_utils::remove_path_if_exists_and_sync_parent(&retired_root.root)
-            {
-                if !retired_root.counts_as_expired {
-                    self.observability
-                        .flush
-                        .tier_move_errors_total
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                return Err(err);
-            }
-
+            crate::engine::fs_utils::remove_path_if_exists_and_sync_parent(&retired_root.root)?;
             if existed && retired_root.counts_as_expired {
                 removed = removed.saturating_add(1);
                 self.observability
@@ -581,7 +451,6 @@ impl ChunkStorage {
             pending_persisted_segment_diff: &self.persisted.pending_persisted_segment_diff,
             numeric_lane_path: self.persisted.numeric_lane_path.as_deref(),
             blob_lane_path: self.persisted.blob_lane_path.as_deref(),
-            tiered_storage: self.persisted.tiered_storage.as_ref(),
             next_segment_id: &self.persisted.next_segment_id,
             chunk_point_cap: self.chunks.chunk_point_cap,
             retention_enforced: self.runtime.retention_enforced,

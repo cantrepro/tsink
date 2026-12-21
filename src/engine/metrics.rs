@@ -8,7 +8,6 @@ pub(super) struct StorageObservabilityCounters {
     pub(super) flush: FlushObservabilityCounters,
     pub(super) compaction: CompactionObservabilityCounters,
     pub(super) query: QueryObservabilityCounters,
-    pub(super) remote: RemoteStorageObservabilityState,
     pub(super) health: HealthObservabilityState,
 }
 
@@ -107,50 +106,6 @@ impl StorageObservabilityCounters {
             .fetch_add(1, Ordering::Relaxed);
         *self.health.last_maintenance_error.write() = Some(format!("{operation}: {error}"));
     }
-
-    pub(super) fn record_remote_catalog_refresh_success(&self, refreshed_at_unix_ms: u64) {
-        self.remote
-            .catalog_refreshes_total
-            .fetch_add(1, Ordering::Relaxed);
-        self.remote.accessible.store(true, Ordering::Relaxed);
-        self.remote
-            .last_successful_refresh_unix_ms
-            .store(refreshed_at_unix_ms, Ordering::Relaxed);
-        self.remote
-            .last_refresh_attempt_unix_ms
-            .store(refreshed_at_unix_ms, Ordering::Relaxed);
-        self.remote
-            .consecutive_refresh_failures
-            .store(0, Ordering::Relaxed);
-        self.remote
-            .next_refresh_retry_unix_ms
-            .store(0, Ordering::Relaxed);
-        *self.remote.last_refresh_error.write() = None;
-    }
-
-    pub(super) fn record_remote_catalog_refresh_error(
-        &self,
-        operation: &'static str,
-        error: &TsinkError,
-        attempted_at_unix_ms: u64,
-        next_retry_unix_ms: u64,
-        consecutive_failures: u32,
-    ) {
-        self.remote
-            .catalog_refresh_errors_total
-            .fetch_add(1, Ordering::Relaxed);
-        self.remote.accessible.store(false, Ordering::Relaxed);
-        self.remote
-            .last_refresh_attempt_unix_ms
-            .store(attempted_at_unix_ms, Ordering::Relaxed);
-        self.remote
-            .next_refresh_retry_unix_ms
-            .store(next_retry_unix_ms, Ordering::Relaxed);
-        self.remote
-            .consecutive_refresh_failures
-            .store(u64::from(consecutive_failures), Ordering::Relaxed);
-        *self.remote.last_refresh_error.write() = Some(format!("{operation}: {error}"));
-    }
 }
 
 #[derive(Default)]
@@ -211,12 +166,8 @@ pub(super) struct FlushObservabilityCounters {
     pub(super) persisted_segments_total: AtomicU64,
     pub(super) persist_duration_nanos_total: AtomicU64,
     pub(super) evicted_sealed_chunks_total: AtomicU64,
-    pub(super) tier_moves_total: AtomicU64,
-    pub(super) tier_move_errors_total: AtomicU64,
     pub(super) expired_segments_total: AtomicU64,
-    pub(super) hot_segments_visible: AtomicU64,
-    pub(super) warm_segments_visible: AtomicU64,
-    pub(super) cold_segments_visible: AtomicU64,
+    pub(super) segments_visible: AtomicU64,
 }
 
 #[derive(Default)]
@@ -258,50 +209,8 @@ pub(super) struct QueryObservabilityCounters {
     pub(super) merge_path_shard_snapshot_wait_nanos_total: AtomicU64,
     pub(super) merge_path_shard_snapshot_hold_nanos_total: AtomicU64,
     pub(super) append_sort_path_queries_total: AtomicU64,
-    pub(super) hot_only_query_plans_total: AtomicU64,
-    pub(super) warm_tier_query_plans_total: AtomicU64,
-    pub(super) cold_tier_query_plans_total: AtomicU64,
-    pub(super) hot_tier_persisted_chunks_read_total: AtomicU64,
-    pub(super) warm_tier_persisted_chunks_read_total: AtomicU64,
-    pub(super) cold_tier_persisted_chunks_read_total: AtomicU64,
-    pub(super) warm_tier_fetch_duration_nanos_total: AtomicU64,
-    pub(super) cold_tier_fetch_duration_nanos_total: AtomicU64,
-}
-
-pub(super) struct RemoteStorageObservabilityState {
-    pub(super) catalog_refreshes_total: AtomicU64,
-    pub(super) catalog_refresh_errors_total: AtomicU64,
-    pub(super) accessible: AtomicBool,
-    pub(super) last_refresh_attempt_unix_ms: AtomicU64,
-    pub(super) last_successful_refresh_unix_ms: AtomicU64,
-    pub(super) consecutive_refresh_failures: AtomicU64,
-    pub(super) next_refresh_retry_unix_ms: AtomicU64,
-    pub(super) last_refresh_error: RwLock<Option<String>>,
-}
-
-impl RemoteStorageObservabilityState {
-    pub(super) fn accessible_or_default(&self, enabled: bool) -> bool {
-        if enabled {
-            self.accessible.load(Ordering::Relaxed)
-        } else {
-            true
-        }
-    }
-}
-
-impl Default for RemoteStorageObservabilityState {
-    fn default() -> Self {
-        Self {
-            catalog_refreshes_total: AtomicU64::new(0),
-            catalog_refresh_errors_total: AtomicU64::new(0),
-            accessible: AtomicBool::new(true),
-            last_refresh_attempt_unix_ms: AtomicU64::new(0),
-            last_successful_refresh_unix_ms: AtomicU64::new(0),
-            consecutive_refresh_failures: AtomicU64::new(0),
-            next_refresh_retry_unix_ms: AtomicU64::new(0),
-            last_refresh_error: RwLock::new(None),
-        }
-    }
+    pub(super) range_queries_total: AtomicU64,
+    pub(super) persisted_chunks_read_total: AtomicU64,
 }
 
 #[derive(Default)]

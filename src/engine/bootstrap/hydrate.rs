@@ -52,10 +52,7 @@ impl StartupHydrationPhase {
             registry.reconcile_registry_with_persisted,
         )?;
         storage.replay_from_wal(replay_highwater, builder.wal_replay_mode())?;
-        storage.refresh_segment_catalog_and_observability_from_persisted_state(&[])?;
-        if storage.persisted.tiered_storage.is_some() {
-            storage.mark_remote_catalog_refresh_success();
-        }
+        storage.update_visible_segment_count();
         record_startup_segment_quarantines(storage, &startup_quarantined);
 
         Ok(())

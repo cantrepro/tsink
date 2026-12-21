@@ -93,7 +93,6 @@ fn background_compaction_reduces_l0_segments_while_storage_is_open() {
             retention_window: i64::MAX,
             future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -106,9 +105,6 @@ fn background_compaction_reduces_l0_segments_while_storage_is_open() {
             compaction_interval: Duration::from_millis(25),
             background_threads_enabled: true,
             background_fail_fast: false,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             #[cfg(test)]
             current_time_override: None,
         },
@@ -175,7 +171,6 @@ fn background_compaction_refreshes_persisted_index_in_background() {
                 retention_window: i64::MAX,
                 future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
                 retention_enforced: false,
-                runtime_mode: StorageRuntimeMode::ReadWrite,
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -188,9 +183,6 @@ fn background_compaction_refreshes_persisted_index_in_background() {
                 compaction_interval: Duration::from_millis(25),
                 background_threads_enabled: true,
                 background_fail_fast: false,
-                remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-                remote_segment_refresh_interval: Duration::from_secs(5),
-                tiered_storage: None,
                 #[cfg(test)]
                 current_time_override: None,
             },
@@ -982,96 +974,6 @@ fn background_flush_persists_sealed_and_live_series_together() {
 }
 
 #[test]
-fn background_flush_publishes_current_heads_to_compute_only_readers() {
-    let data_dir = TempDir::new().unwrap();
-    let object_store_dir = TempDir::new().unwrap();
-    let labels = vec![Label::new("host", "a")];
-    let metric = "background_flush_compute_only_visibility";
-
-    let writer = ChunkStorage::new_with_data_path_and_options(
-        8,
-        None,
-        Some(data_dir.path().join(NUMERIC_LANE_ROOT)),
-        None,
-        1,
-        ChunkStorageOptions {
-            retention_enforced: false,
-            background_threads_enabled: false,
-            remote_segment_refresh_interval: Duration::from_millis(1),
-            tiered_storage: Some(super::super::config::TieredStorageConfig {
-                object_store_root: object_store_dir.path().to_path_buf(),
-                segment_catalog_path: None,
-                mirror_hot_segments: true,
-                hot_retention_window: i64::MAX,
-                warm_retention_window: i64::MAX,
-            }),
-            ..ChunkStorageOptions::default()
-        },
-    )
-    .unwrap();
-    let reader = ChunkStorage::new_with_data_path_and_options(
-        8,
-        None,
-        None,
-        None,
-        1,
-        ChunkStorageOptions {
-            retention_enforced: false,
-            runtime_mode: StorageRuntimeMode::ComputeOnly,
-            background_threads_enabled: false,
-            remote_segment_refresh_interval: Duration::from_millis(1),
-            tiered_storage: Some(super::super::config::TieredStorageConfig {
-                object_store_root: object_store_dir.path().to_path_buf(),
-                segment_catalog_path: None,
-                mirror_hot_segments: false,
-                hot_retention_window: i64::MAX,
-                warm_retention_window: i64::MAX,
-            }),
-            ..ChunkStorageOptions::default()
-        },
-    )
-    .unwrap();
-
-    writer
-        .insert_rows(&[Row::with_labels(
-            metric,
-            labels.clone(),
-            DataPoint::new(1, 1.0),
-        )])
-        .unwrap();
-
-    assert!(
-        reader.select(metric, &labels, 0, 10).unwrap().is_empty(),
-        "compute-only readers should not see the current head before it is background-published",
-    );
-
-    writer.background_flush_pipeline_once().unwrap();
-
-    assert_eq!(
-        load_segments_for_level(
-            object_store_dir.path().join("hot").join(NUMERIC_LANE_ROOT),
-            0
-        )
-        .unwrap()
-        .len(),
-        1,
-        "background flush should mirror the sealed current head into the object-store hot tier",
-    );
-
-    std::thread::sleep(Duration::from_millis(5));
-    reader.sync_persisted_segments_from_disk_if_dirty().unwrap();
-
-    assert_eq!(
-        reader.select(metric, &labels, 0, 10).unwrap(),
-        vec![DataPoint::new(1, 1.0)],
-        "compute-only readers should observe current-head writes after the bounded background flush and refresh interval",
-    );
-
-    reader.close().unwrap();
-    writer.close().unwrap();
-}
-
-#[test]
 fn flush_pipeline_persists_large_sealed_snapshot_without_chunk_clones() {
     let temp_dir = TempDir::new().unwrap();
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
@@ -1668,283 +1570,6 @@ fn dirty_persisted_refresh_skips_stale_scanned_state_after_delete_visibility_cha
 }
 
 #[test]
-fn remote_catalog_refresh_keeps_concurrent_queries_running() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::mpsc;
-    use std::sync::Arc;
-    use std::thread;
-    use std::time::Instant;
-
-    let object_store_dir = TempDir::new().unwrap();
-    let hot_lane = object_store_dir.path().join("hot").join(NUMERIC_LANE_ROOT);
-    let labels = vec![Label::new("host", "a")];
-    let registry = SeriesRegistry::new();
-    let series_id = registry
-        .resolve_or_insert("remote_refresh_query_metric", &labels)
-        .unwrap()
-        .series_id;
-    let segment_root =
-        write_numeric_segment_to_path(&hot_lane, &registry, series_id, 0, 1, &[(1, 1.0), (2, 2.0)]);
-
-    let storage = Arc::new(
-        ChunkStorage::new_with_data_path_and_options(
-            2,
-            None,
-            None,
-            None,
-            2,
-            ChunkStorageOptions {
-                timestamp_precision: TimestampPrecision::Seconds,
-                retention_window: i64::MAX,
-                future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
-                retention_enforced: false,
-                runtime_mode: StorageRuntimeMode::ComputeOnly,
-                partition_window: i64::MAX,
-                max_active_partition_heads_per_series:
-                    crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
-                max_writers: 2,
-                write_timeout: Duration::from_secs(1),
-                memory_budget_bytes: u64::MAX,
-                cardinality_limit: usize::MAX,
-                wal_size_limit_bytes: u64::MAX,
-                admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,
-                compaction_interval: DEFAULT_COMPACTION_INTERVAL,
-                background_threads_enabled: false,
-                background_fail_fast: false,
-                remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-                remote_segment_refresh_interval: Duration::from_millis(1),
-                tiered_storage: Some(super::super::config::TieredStorageConfig {
-                    object_store_root: object_store_dir.path().to_path_buf(),
-                    segment_catalog_path: None,
-                    mirror_hot_segments: false,
-                    hot_retention_window: 10,
-                    warm_retention_window: 50,
-                }),
-                #[cfg(test)]
-                current_time_override: None,
-            },
-        )
-        .unwrap(),
-    );
-    storage
-        .apply_loaded_segment_indexes(
-            crate::engine::segment::load_segment_indexes_from_dirs_with_series(
-                vec![segment_root],
-                true,
-            )
-            .unwrap(),
-            false,
-        )
-        .unwrap();
-    storage.mark_remote_catalog_refresh_success();
-
-    thread::sleep(Duration::from_millis(5));
-
-    let scan_started = Arc::new(AtomicBool::new(false));
-    let release_scan = Arc::new(AtomicBool::new(false));
-    let scan_count = Arc::new(AtomicUsize::new(0));
-    storage.set_full_inventory_scan_hook({
-        let scan_started = Arc::clone(&scan_started);
-        let release_scan = Arc::clone(&release_scan);
-        let scan_count = Arc::clone(&scan_count);
-        move || {
-            scan_count.fetch_add(1, Ordering::SeqCst);
-            scan_started.store(true, Ordering::SeqCst);
-            while !release_scan.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_millis(10));
-            }
-        }
-    });
-    storage.start_background_persisted_refresh_thread().unwrap();
-    storage.notify_persisted_refresh_thread();
-
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !scan_started.load(Ordering::SeqCst) && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(
-        scan_started.load(Ordering::SeqCst),
-        "background remote refresh did not reach the full inventory scan hook",
-    );
-
-    let concurrent_storage = Arc::clone(&storage);
-    let concurrent_labels = labels.clone();
-    let (query_tx, query_rx) = mpsc::channel();
-    let concurrent_query = thread::spawn(move || {
-        let result =
-            concurrent_storage.select("remote_refresh_query_metric", &concurrent_labels, 0, 10);
-        query_tx.send(result).unwrap();
-    });
-
-    let concurrent_points = query_rx
-        .recv_timeout(Duration::from_millis(500))
-        .expect("concurrent query should not block on remote inventory refresh");
-    assert_eq!(
-        concurrent_points.unwrap(),
-        vec![DataPoint::new(1, 1.0), DataPoint::new(2, 2.0)]
-    );
-
-    release_scan.store(true, Ordering::SeqCst);
-
-    concurrent_query.join().unwrap();
-    assert_eq!(
-        scan_count.load(Ordering::SeqCst),
-        1,
-        "only one remote refresh should scan the object-store inventory",
-    );
-
-    storage.clear_full_inventory_scan_hook();
-    storage.close().unwrap();
-}
-
-#[test]
-fn remote_catalog_refresh_uses_shared_catalog_without_full_inventory_scans() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    let object_store_dir = TempDir::new().unwrap();
-    let hot_lane = object_store_dir.path().join("hot").join(NUMERIC_LANE_ROOT);
-    let labels = vec![Label::new("host", "a")];
-    let registry = SeriesRegistry::new();
-    let series_id = registry
-        .resolve_or_insert("remote_catalog_incremental_metric", &labels)
-        .unwrap()
-        .series_id;
-
-    let mut initial_roots = Vec::new();
-    for segment_id in 1..=256 {
-        initial_roots.push(write_numeric_segment_to_path(
-            &hot_lane,
-            &registry,
-            series_id,
-            0,
-            segment_id,
-            &[(segment_id as i64, segment_id as f64)],
-        ));
-    }
-
-    let tiered_storage = super::super::config::TieredStorageConfig {
-        object_store_root: object_store_dir.path().to_path_buf(),
-        segment_catalog_path: None,
-        mirror_hot_segments: false,
-        hot_retention_window: 10,
-        warm_retention_window: 50,
-    };
-    let shared_catalog_path = super::super::tiering::shared_segment_catalog_path(&tiered_storage);
-    let initial_inventory = super::super::tiering::build_segment_inventory_runtime_strict(
-        None,
-        None,
-        Some(&tiered_storage),
-    )
-    .unwrap();
-    super::super::tiering::persist_segment_catalog(&shared_catalog_path, &initial_inventory)
-        .unwrap();
-
-    let storage = ChunkStorage::new_with_data_path_and_options(
-        2,
-        None,
-        None,
-        None,
-        257,
-        ChunkStorageOptions {
-            timestamp_precision: TimestampPrecision::Seconds,
-            retention_window: i64::MAX,
-            future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
-            retention_enforced: false,
-            runtime_mode: StorageRuntimeMode::ComputeOnly,
-            partition_window: i64::MAX,
-            max_active_partition_heads_per_series:
-                crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
-            max_writers: 2,
-            write_timeout: Duration::from_secs(1),
-            memory_budget_bytes: u64::MAX,
-            cardinality_limit: usize::MAX,
-            wal_size_limit_bytes: u64::MAX,
-            admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,
-            compaction_interval: DEFAULT_COMPACTION_INTERVAL,
-            background_threads_enabled: false,
-            background_fail_fast: false,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_millis(1),
-            tiered_storage: Some(tiered_storage.clone()),
-            #[cfg(test)]
-            current_time_override: None,
-        },
-    )
-    .unwrap();
-    storage
-        .apply_loaded_segment_indexes(
-            crate::engine::segment::load_segment_indexes_from_dirs_with_series(
-                initial_roots.clone(),
-                true,
-            )
-            .unwrap(),
-            false,
-        )
-        .unwrap();
-    storage.mark_remote_catalog_refresh_success();
-    std::thread::sleep(Duration::from_millis(5));
-
-    let full_scans = Arc::new(AtomicUsize::new(0));
-    storage.set_full_inventory_scan_hook({
-        let full_scans = Arc::clone(&full_scans);
-        move || {
-            full_scans.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-
-    let removed_root = initial_roots[0].clone();
-    crate::engine::fs_utils::remove_path_if_exists_and_sync_parent(&removed_root).unwrap();
-    let added_root = write_numeric_segment_to_path(
-        &hot_lane,
-        &registry,
-        series_id,
-        0,
-        257,
-        &[(10_000, 10_000.0)],
-    );
-    let updated_inventory = super::super::tiering::build_segment_inventory_runtime_strict(
-        None,
-        None,
-        Some(&tiered_storage),
-    )
-    .unwrap();
-    super::super::tiering::persist_segment_catalog(&shared_catalog_path, &updated_inventory)
-        .unwrap();
-
-    storage
-        .sync_persisted_segments_from_disk_if_dirty()
-        .unwrap();
-
-    assert_eq!(
-        full_scans.load(Ordering::SeqCst),
-        0,
-        "remote refresh should consume the shared catalog instead of rescanning the object-store tree",
-    );
-    assert!(storage
-        .persisted
-        .persisted_index
-        .read()
-        .segments_by_root
-        .contains_key(&added_root));
-    assert!(!storage
-        .persisted
-        .persisted_index
-        .read()
-        .segments_by_root
-        .contains_key(&removed_root));
-    let points = storage
-        .select("remote_catalog_incremental_metric", &labels, 0, 20_000)
-        .unwrap();
-    assert_eq!(points.len(), 256);
-    assert!(!points.contains(&DataPoint::new(1, 1.0)));
-    assert!(points.contains(&DataPoint::new(10_000, 10_000.0)));
-
-    storage.clear_full_inventory_scan_hook();
-    storage.close().unwrap();
-}
-
-#[test]
 fn flush_pipeline_writes_incremental_registry_sidecar_without_rewriting_checkpoint() {
     let temp_dir = TempDir::new().unwrap();
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
@@ -2017,7 +1642,7 @@ fn flush_pipeline_writes_incremental_registry_sidecar_without_rewriting_checkpoi
         .resolve_existing("flush_registry_delta", &delta_labels)
         .is_some());
     let visible_inventory =
-        super::super::tiering::build_segment_inventory_runtime_strict(Some(&lane_path), None, None)
+        super::super::inventory::build_segment_inventory_runtime_strict(Some(&lane_path), None)
             .unwrap();
     assert!(super::super::registry_catalog::validate_registry_catalog(
         &checkpoint_path,
@@ -2109,7 +1734,7 @@ fn dirty_reconcile_writes_incremental_registry_sidecar_without_rewriting_checkpo
         .resolve_existing("reconcile_registry_delta", &delta_labels)
         .is_some());
     let visible_inventory =
-        super::super::tiering::build_segment_inventory_runtime_strict(Some(&lane_path), None, None)
+        super::super::inventory::build_segment_inventory_runtime_strict(Some(&lane_path), None)
             .unwrap();
     assert!(super::super::registry_catalog::validate_registry_catalog(
         &checkpoint_path,
@@ -2347,7 +1972,6 @@ fn flush_pipeline_completes_while_another_writer_permit_is_held() {
             retention_window: i64::MAX,
             future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -2360,9 +1984,6 @@ fn flush_pipeline_completes_while_another_writer_permit_is_held() {
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: false,
             background_fail_fast: false,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             #[cfg(test)]
             current_time_override: None,
         },
@@ -2850,7 +2471,6 @@ fn flush_pipeline_runs_steady_state_post_flush_maintenance_without_full_inventor
                 retention_window: 10,
                 future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
                 retention_enforced: true,
-                runtime_mode: StorageRuntimeMode::ReadWrite,
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -2863,9 +2483,6 @@ fn flush_pipeline_runs_steady_state_post_flush_maintenance_without_full_inventor
                 compaction_interval: DEFAULT_COMPACTION_INTERVAL,
                 background_threads_enabled: false,
                 background_fail_fast: false,
-                remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-                remote_segment_refresh_interval: Duration::from_secs(5),
-                tiered_storage: None,
                 #[cfg(test)]
                 current_time_override: Some(100),
             },
@@ -2964,7 +2581,6 @@ fn background_post_flush_maintenance_applies_known_dirty_diff_before_inventory_s
                 retention_window: 10,
                 future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
                 retention_enforced: true,
-                runtime_mode: StorageRuntimeMode::ReadWrite,
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -2977,9 +2593,6 @@ fn background_post_flush_maintenance_applies_known_dirty_diff_before_inventory_s
                 compaction_interval: DEFAULT_COMPACTION_INTERVAL,
                 background_threads_enabled: false,
                 background_fail_fast: false,
-                remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-                remote_segment_refresh_interval: Duration::from_secs(5),
-                tiered_storage: None,
                 #[cfg(test)]
                 current_time_override: Some(100),
             },
@@ -3061,15 +2674,7 @@ fn background_post_flush_maintenance_stage_does_not_block_queries() {
     use std::time::Instant;
 
     let data_dir = TempDir::new().unwrap();
-    let object_store_dir = TempDir::new().unwrap();
-    let hot_lane = data_dir.path().join(NUMERIC_LANE_ROOT);
-    let warm_root = object_store_dir
-        .path()
-        .join("warm")
-        .join(NUMERIC_LANE_ROOT)
-        .join("segments")
-        .join("L0")
-        .join("seg-0000000000000001");
+    let numeric_lane = data_dir.path().join(NUMERIC_LANE_ROOT);
     let labels = vec![Label::new("host", "a")];
     let metric = "background_post_flush_query_metric";
     let registry = SeriesRegistry::new();
@@ -3078,19 +2683,19 @@ fn background_post_flush_maintenance_stage_does_not_block_queries() {
         .unwrap()
         .series_id;
     write_numeric_segment_to_path(
-        &hot_lane,
+        &numeric_lane,
         &registry,
         series_id,
         0,
         1,
-        &[(60, 60.0), (61, 61.0)],
+        &[(-1, -1.0), (60, 60.0), (61, 61.0)],
     );
 
     let storage = Arc::new(
         ChunkStorage::new_with_data_path_and_options(
             2,
             None,
-            Some(hot_lane.clone()),
+            Some(numeric_lane.clone()),
             None,
             2,
             ChunkStorageOptions {
@@ -3098,7 +2703,6 @@ fn background_post_flush_maintenance_stage_does_not_block_queries() {
                 retention_window: 100,
                 future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
                 retention_enforced: true,
-                runtime_mode: StorageRuntimeMode::ReadWrite,
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -3111,15 +2715,6 @@ fn background_post_flush_maintenance_stage_does_not_block_queries() {
                 compaction_interval: DEFAULT_COMPACTION_INTERVAL,
                 background_threads_enabled: false,
                 background_fail_fast: false,
-                remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-                remote_segment_refresh_interval: Duration::from_secs(5),
-                tiered_storage: Some(super::super::config::TieredStorageConfig {
-                    object_store_root: object_store_dir.path().to_path_buf(),
-                    segment_catalog_path: None,
-                    mirror_hot_segments: false,
-                    hot_retention_window: 10,
-                    warm_retention_window: 50,
-                }),
                 #[cfg(test)]
                 current_time_override: Some(100),
             },
@@ -3127,7 +2722,7 @@ fn background_post_flush_maintenance_stage_does_not_block_queries() {
         .unwrap(),
     );
     storage
-        .apply_loaded_segment_indexes(load_segment_indexes(&hot_lane).unwrap(), false)
+        .apply_loaded_segment_indexes(load_segment_indexes(&numeric_lane).unwrap(), false)
         .unwrap();
 
     let stage_started = Arc::new(AtomicBool::new(false));
@@ -3181,8 +2776,9 @@ fn background_post_flush_maintenance_stage_does_not_block_queries() {
             .coordination
             .post_flush_maintenance_pending
             .load(Ordering::SeqCst)
-            && warm_root.exists()
-            && !hot_lane
+            && load_segments_for_level(&numeric_lane, 0)
+                .is_ok_and(|s| s.len() == 1 && s[0].manifest.min_ts == Some(60))
+            && !numeric_lane
                 .join("segments")
                 .join("L0")
                 .join("seg-0000000000000001")
@@ -3195,116 +2791,10 @@ fn background_post_flush_maintenance_stage_does_not_block_queries() {
     }
     assert!(
         settled,
-        "background post-flush maintenance did not finish the staged tier move"
+        "background post-flush maintenance did not finish the staged retention rewrite"
     );
 
     storage.clear_post_flush_maintenance_stage_hook();
-    storage.close().unwrap();
-}
-
-#[test]
-fn background_post_flush_maintenance_syncs_registry_catalog_after_tier_move() {
-    let data_dir = TempDir::new().unwrap();
-    let object_store_dir = TempDir::new().unwrap();
-    let hot_lane = data_dir.path().join(NUMERIC_LANE_ROOT);
-    let checkpoint_path = data_dir.path().join(SERIES_INDEX_FILE_NAME);
-    let hot_root = hot_lane
-        .join("segments")
-        .join("L0")
-        .join("seg-0000000000000001");
-    let warm_root = object_store_dir
-        .path()
-        .join("warm")
-        .join(NUMERIC_LANE_ROOT)
-        .join("segments")
-        .join("L0")
-        .join("seg-0000000000000001");
-    let labels = vec![Label::new("host", "a")];
-    let metric = "background_post_flush_catalog_sync_metric";
-    let registry = SeriesRegistry::new();
-    let series_id = registry
-        .resolve_or_insert(metric, &labels)
-        .unwrap()
-        .series_id;
-    write_numeric_segment_to_path(
-        &hot_lane,
-        &registry,
-        series_id,
-        0,
-        1,
-        &[(60, 60.0), (61, 61.0)],
-    );
-
-    let tiered_storage = super::super::config::TieredStorageConfig {
-        object_store_root: object_store_dir.path().to_path_buf(),
-        segment_catalog_path: None,
-        mirror_hot_segments: false,
-        hot_retention_window: 10,
-        warm_retention_window: 50,
-    };
-    let storage = ChunkStorage::new_with_data_path_and_options(
-        2,
-        None,
-        Some(hot_lane.clone()),
-        None,
-        2,
-        ChunkStorageOptions {
-            timestamp_precision: TimestampPrecision::Seconds,
-            retention_window: 100,
-            future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
-            retention_enforced: true,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
-            partition_window: i64::MAX,
-            max_active_partition_heads_per_series:
-                crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
-            max_writers: 2,
-            write_timeout: Duration::from_secs(1),
-            memory_budget_bytes: u64::MAX,
-            cardinality_limit: usize::MAX,
-            wal_size_limit_bytes: u64::MAX,
-            admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,
-            compaction_interval: DEFAULT_COMPACTION_INTERVAL,
-            background_threads_enabled: false,
-            background_fail_fast: false,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: Some(tiered_storage.clone()),
-            #[cfg(test)]
-            current_time_override: Some(100),
-        },
-    )
-    .unwrap();
-    storage
-        .apply_loaded_segment_indexes(load_segment_indexes(&hot_lane).unwrap(), false)
-        .unwrap();
-    storage.checkpoint_series_registry_index().unwrap();
-
-    storage.schedule_post_flush_maintenance().unwrap();
-
-    assert!(!hot_root.exists());
-    assert!(warm_root.exists());
-    assert_eq!(
-        storage.select(metric, &labels, 0, 200).unwrap(),
-        vec![DataPoint::new(60, 60.0), DataPoint::new(61, 61.0)],
-    );
-
-    let visible_inventory = super::super::tiering::build_segment_inventory_runtime_strict(
-        Some(&hot_lane),
-        None,
-        Some(&tiered_storage),
-    )
-    .unwrap();
-    assert!(visible_inventory
-        .entries()
-        .iter()
-        .any(|entry| entry.root == warm_root));
-    assert!(super::super::registry_catalog::validate_registry_catalog(
-        &checkpoint_path,
-        &super::super::registry_catalog::inventory_sources(&visible_inventory),
-    )
-    .unwrap()
-    .is_some());
-
     storage.close().unwrap();
 }
 
@@ -3316,8 +2806,7 @@ fn flush_pipeline_returns_while_background_post_flush_maintenance_is_staged() {
     use std::time::Instant;
 
     let data_dir = TempDir::new().unwrap();
-    let object_store_dir = TempDir::new().unwrap();
-    let hot_lane = data_dir.path().join(NUMERIC_LANE_ROOT);
+    let numeric_lane = data_dir.path().join(NUMERIC_LANE_ROOT);
     let labels = vec![Label::new("host", "a")];
     let metric = "background_post_flush_flush_metric";
     let registry = SeriesRegistry::new();
@@ -3326,19 +2815,19 @@ fn flush_pipeline_returns_while_background_post_flush_maintenance_is_staged() {
         .unwrap()
         .series_id;
     write_numeric_segment_to_path(
-        &hot_lane,
+        &numeric_lane,
         &registry,
         series_id,
         0,
         1,
-        &[(60, 60.0), (61, 61.0)],
+        &[(-1, -1.0), (60, 60.0), (61, 61.0)],
     );
 
     let storage = Arc::new(
         ChunkStorage::new_with_data_path_and_options(
             2,
             None,
-            Some(hot_lane.clone()),
+            Some(numeric_lane.clone()),
             None,
             2,
             ChunkStorageOptions {
@@ -3346,7 +2835,6 @@ fn flush_pipeline_returns_while_background_post_flush_maintenance_is_staged() {
                 retention_window: 100,
                 future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
                 retention_enforced: true,
-                runtime_mode: StorageRuntimeMode::ReadWrite,
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -3359,15 +2847,6 @@ fn flush_pipeline_returns_while_background_post_flush_maintenance_is_staged() {
                 compaction_interval: DEFAULT_COMPACTION_INTERVAL,
                 background_threads_enabled: false,
                 background_fail_fast: false,
-                remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-                remote_segment_refresh_interval: Duration::from_secs(5),
-                tiered_storage: Some(super::super::config::TieredStorageConfig {
-                    object_store_root: object_store_dir.path().to_path_buf(),
-                    segment_catalog_path: None,
-                    mirror_hot_segments: false,
-                    hot_retention_window: 10,
-                    warm_retention_window: 50,
-                }),
                 #[cfg(test)]
                 current_time_override: Some(100),
             },
@@ -3375,7 +2854,7 @@ fn flush_pipeline_returns_while_background_post_flush_maintenance_is_staged() {
         .unwrap(),
     );
     storage
-        .apply_loaded_segment_indexes(load_segment_indexes(&hot_lane).unwrap(), false)
+        .apply_loaded_segment_indexes(load_segment_indexes(&numeric_lane).unwrap(), false)
         .unwrap();
 
     let stage_started = Arc::new(AtomicBool::new(false));

@@ -77,12 +77,10 @@ impl ChunkStorage {
             move |persisted_index| -> Result<PersistedSegmentsStateUpdate> {
                 let mut state_update = PersistedSegmentsStateUpdate::default();
                 for segment in loaded_segments {
-                    let (segment_lane, segment_tier) =
-                        self.persisted_segment_location_for_root(&segment.root)?;
+                    let segment_lane = self.persisted_segment_location_for_root(&segment.root)?;
                     let (segment_series, segment_max_ts, _segment_bounded_max_ts) = self
                         .insert_indexed_segment_into_state(
                             segment_lane,
-                            segment_tier,
                             persisted_index,
                             segment,
                         )?;
@@ -157,12 +155,10 @@ impl ChunkStorage {
         let mut persisted_index = PersistedIndexState::default();
         let mut loaded_max_timestamp = None;
         for indexed_segment in indexed_segments {
-            let (segment_lane, segment_tier) =
-                self.persisted_segment_location_for_root(&indexed_segment.root)?;
+            let segment_lane = self.persisted_segment_location_for_root(&indexed_segment.root)?;
             let (_, segment_max_ts, _segment_bounded_max_ts) = self
                 .insert_indexed_segment_into_state(
                     segment_lane,
-                    segment_tier,
                     &mut persisted_index,
                     indexed_segment,
                 )?;
@@ -216,7 +212,6 @@ impl ChunkStorage {
     fn insert_indexed_segment_into_state(
         &self,
         segment_lane: SegmentLaneFamily,
-        segment_tier: PersistedSegmentTier,
         persisted_index: &mut PersistedIndexState,
         indexed_segment: IndexedSegment,
     ) -> Result<(Vec<SeriesId>, Option<i64>, Option<i64>)> {
@@ -314,9 +309,6 @@ impl ChunkStorage {
         persisted_index
             .segment_maps
             .insert(segment_slot, Arc::clone(&chunk_map));
-        persisted_index
-            .segment_tiers
-            .insert(segment_slot, segment_tier);
 
         for refs in refs_by_series.values_mut() {
             Self::sort_persisted_chunk_refs(refs.as_mut_slice());
@@ -332,7 +324,6 @@ impl ChunkStorage {
             state::PersistedSegmentState {
                 segment_slot,
                 lane: segment_lane,
-                tier: segment_tier,
                 manifest: segment_manifest,
                 time_bucket_postings,
                 series_time_summaries,
@@ -357,9 +348,6 @@ impl ChunkStorage {
 
         persisted_index
             .segment_maps
-            .remove(&removed_segment.segment_slot);
-        persisted_index
-            .segment_tiers
             .remove(&removed_segment.segment_slot);
         let mut affected_series = BTreeSet::new();
         let mut fully_removed_series = Vec::new();

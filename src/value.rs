@@ -380,7 +380,7 @@ pub trait Aggregator<T>: Send + Sync {
     fn aggregate(&self, values: &[T]) -> Option<T>;
 }
 
-/// Object-safe server-side bytes aggregation adapter.
+/// Object-safe bytes aggregation adapter.
 pub trait BytesAggregation: Send + Sync {
     fn aggregate_series(&self, points: &[DataPoint]) -> Result<Option<DataPoint>>;
     fn aggregate_bucket(
@@ -390,7 +390,7 @@ pub trait BytesAggregation: Send + Sync {
     ) -> Result<Option<DataPoint>>;
 }
 
-/// Adapter that bridges `Codec` + typed `Aggregator` to server-side bytes aggregation.
+/// Adapter that bridges `Codec` + typed `Aggregator` to bytes aggregation.
 #[derive(Debug)]
 pub struct CodecAggregator<C, A> {
     codec: C,

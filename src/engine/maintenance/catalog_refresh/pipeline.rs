@@ -62,9 +62,7 @@ impl ChunkStorage {
                     visibility_fence: None,
                     loaded_segments: planned.loaded_segments,
                     removed_roots,
-                    publication: PersistedCatalogPublication::PersistedState {
-                        published_segment_roots: added_roots,
-                    },
+                    tombstones: None,
                     registry_catalog_sources: Some(registry_catalog_sources),
                 })
             }
@@ -72,10 +70,7 @@ impl ChunkStorage {
                 visibility_fence: Some(planned.visibility_fence),
                 loaded_segments: planned.loaded_segments,
                 removed_roots: planned.removed_roots,
-                publication: PersistedCatalogPublication::Inventory {
-                    inventory: planned.inventory.clone(),
-                    tombstones: Some(planned.tombstones),
-                },
+                tombstones: Some(planned.tombstones),
                 registry_catalog_sources: Some(registry_catalog::inventory_sources(
                     &planned.inventory,
                 )),

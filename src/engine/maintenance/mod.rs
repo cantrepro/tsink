@@ -1,4 +1,4 @@
-//! Persisted refresh, retention, tiering, and registry-persistence coordination.
+//! Persisted refresh, retention, and registry-persistence coordination.
 //!
 //! Stage filesystem work first and hold `flush_visibility_lock` only while
 //! swapping the visible persisted state.
@@ -15,12 +15,11 @@ use std::sync::atomic::Ordering;
 
 use parking_lot::RwLockWriteGuard;
 
+use super::inventory::SegmentInventory;
 use super::registry_catalog;
-use super::tiering::SegmentInventory;
 use super::*;
 use crate::engine::segment::IndexedSegment;
 
-const POST_FLUSH_COPY_STAGE_PURPOSE: &str = "post-flush-stage-copy";
 const POST_FLUSH_REWRITE_STAGE_PURPOSE: &str = "post-flush-retention-rewrite";
 
 struct PersistedRefreshClaim<'a> {
@@ -71,21 +70,11 @@ pub(super) enum PlannedPersistedCatalogRefresh {
     Inventory(PlannedInventoryCatalogRefresh),
 }
 
-pub(super) enum PersistedCatalogPublication {
-    PersistedState {
-        published_segment_roots: Vec<PathBuf>,
-    },
-    Inventory {
-        inventory: SegmentInventory,
-        tombstones: Option<crate::engine::tombstone::TombstoneMap>,
-    },
-}
-
 pub(super) struct PersistedCatalogTransition {
     pub(super) visibility_fence: Option<PersistedCatalogVisibilityFence>,
     pub(super) loaded_segments: Vec<IndexedSegment>,
     pub(super) removed_roots: Vec<PathBuf>,
-    pub(super) publication: PersistedCatalogPublication,
+    pub(super) tombstones: Option<crate::engine::tombstone::TombstoneMap>,
     pub(super) registry_catalog_sources:
         Option<Vec<registry_catalog::PersistedRegistryCatalogSource>>,
 }
@@ -130,7 +119,6 @@ struct StagedPostFlushMaintenance {
     loaded_segments: Vec<IndexedSegment>,
     removed_roots: Vec<PathBuf>,
     retired_roots: Vec<RetiredPostFlushRoot>,
-    tier_moves: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

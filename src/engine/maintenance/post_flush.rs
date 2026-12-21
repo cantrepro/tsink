@@ -92,7 +92,6 @@ impl ChunkStorage {
         let Some(cutoff) = retention.active_retention_cutoff(recency_reference) else {
             return Ok(0);
         };
-        let policy = retention.retention_tier_policy(cutoff, recency_reference);
 
         let _compaction_guard = self.compaction_gate();
         if retention.catalog_requires_refresh() {
@@ -101,7 +100,7 @@ impl ChunkStorage {
             self.apply_known_dirty_persisted_refresh_if_pending()?;
         }
         let (inventory, inventory_source) = retention.post_flush_maintenance_inventory()?;
-        let mut plan = policy.post_flush_maintenance_plan(&inventory);
+        let mut plan = inventory.retention_plan(cutoff);
         if plan.is_empty() {
             let publication = self.begin_persisted_catalog_publication();
             match publication.publish_transition(
@@ -117,7 +116,7 @@ impl ChunkStorage {
         let inventory = if inventory_source == MaintenanceInventorySource::PersistedState {
             let loaded = self.load_scanned_catalog_refresh()?;
             let scanned_inventory = loaded.inventory;
-            plan = policy.post_flush_maintenance_plan(&scanned_inventory);
+            plan = scanned_inventory.retention_plan(cutoff);
             if plan.is_empty() {
                 let publication = self.begin_persisted_catalog_publication();
                 match publication.publish_transition(retention.plan_noop_inventory_transition(
@@ -135,7 +134,7 @@ impl ChunkStorage {
             inventory
         };
 
-        let staged = retention.stage_post_flush_maintenance(&inventory, plan, policy)?;
+        let staged = retention.stage_post_flush_maintenance(&inventory, plan, cutoff)?;
         let StagedPostFlushMaintenance {
             final_inventory,
             promotions,
@@ -143,7 +142,6 @@ impl ChunkStorage {
             loaded_segments,
             removed_roots,
             retired_roots,
-            tier_moves,
         } = staged;
         let transition = retention.plan_inventory_publication_transition(
             final_inventory,
@@ -152,7 +150,7 @@ impl ChunkStorage {
         );
 
         {
-            // Publish staged retention/tiering outputs before retiring old roots so queries never
+            // Publish staged retention outputs before retiring old roots so queries never
             // observe a window where superseded data disappeared before its replacement became
             // visible.
             let publication = self.begin_persisted_catalog_publication();
@@ -179,7 +177,6 @@ impl ChunkStorage {
                 };
             }
             self.evict_persisted_sealed_chunks();
-            retention.record_tier_moves(tier_moves);
         }
 
         self.reconcile_live_metadata_indexes()?;

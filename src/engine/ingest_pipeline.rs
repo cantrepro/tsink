@@ -1,6 +1,6 @@
 use super::super::{
-    saturating_u64_from_usize, ChunkStorage, Result, Row, SamplesBatchFrame, SeriesId,
-    StorageRuntimeMode, TsinkError, Value, ValueLane, WalHighWatermark,
+    saturating_u64_from_usize, ChunkStorage, Result, Row, SamplesBatchFrame, SeriesId, Value,
+    ValueLane, WalHighWatermark,
 };
 use crate::WriteResult;
 
@@ -35,11 +35,6 @@ impl<'a> IngestPipeline<'a> {
 
     pub(super) fn insert_rows(&self, rows: &[Row]) -> Result<WriteResult> {
         self.storage.ensure_open()?;
-        if self.storage.runtime.runtime_mode == StorageRuntimeMode::ComputeOnly {
-            return Err(TsinkError::InvalidConfiguration(
-                "compute-only storage mode cannot accept writes".to_string(),
-            ));
-        }
         if rows.is_empty() {
             return Ok(WriteResult::durable());
         }

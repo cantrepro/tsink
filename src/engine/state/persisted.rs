@@ -2,7 +2,7 @@ use std::sync::OnceLock;
 
 use roaring::RoaringTreemap;
 
-use super::super::tiering::{PersistedSegmentTier, SegmentLaneFamily};
+use super::super::inventory::SegmentLaneFamily;
 use super::super::*;
 use crate::engine::encoder::TimestampSearchIndex;
 use crate::engine::segment::SegmentManifest;
@@ -116,7 +116,6 @@ impl PersistedSegmentTimeBucketIndex {
 pub(in crate::engine::storage_engine) struct PersistedSegmentState {
     pub(in crate::engine::storage_engine) segment_slot: usize,
     pub(in crate::engine::storage_engine) lane: SegmentLaneFamily,
-    pub(in crate::engine::storage_engine) tier: PersistedSegmentTier,
     pub(in crate::engine::storage_engine) manifest: SegmentManifest,
     pub(in crate::engine::storage_engine) time_bucket_postings:
         Option<PersistedSegmentTimeBucketIndex>,
@@ -132,7 +131,6 @@ pub(in crate::engine::storage_engine) struct PersistedIndexState {
     pub(in crate::engine::storage_engine) chunk_timestamp_indexes:
         HashMap<u64, OnceLock<TimestampSearchIndex>>,
     pub(in crate::engine::storage_engine) segment_maps: HashMap<usize, Arc<PlatformMmap>>,
-    pub(in crate::engine::storage_engine) segment_tiers: HashMap<usize, PersistedSegmentTier>,
     pub(in crate::engine::storage_engine) segments_by_root:
         BTreeMap<PathBuf, PersistedSegmentState>,
     pub(in crate::engine::storage_engine) merged_postings:

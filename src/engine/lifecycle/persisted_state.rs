@@ -9,7 +9,7 @@ mod visibility;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::super::tiering::{PersistedSegmentTier, SegmentLaneFamily};
+use super::super::inventory::SegmentLaneFamily;
 use super::{
     saturating_u64_from_usize, state, Arc, ChunkStorage, HashMap, Label,
     LifecyclePublicationContext, Ordering, Path, PathBuf, PersistedChunkRef, PersistedIndexState,
@@ -117,8 +117,8 @@ impl ChunkStorage {
     pub(in super::super) fn persisted_segment_location_for_root(
         &self,
         root: &Path,
-    ) -> Result<(SegmentLaneFamily, PersistedSegmentTier)> {
-        for (lane, hot_root) in [
+    ) -> Result<SegmentLaneFamily> {
+        for (lane, lane_root) in [
             (
                 SegmentLaneFamily::Numeric,
                 self.persisted.numeric_lane_path.as_deref(),
@@ -128,23 +128,8 @@ impl ChunkStorage {
                 self.persisted.blob_lane_path.as_deref(),
             ),
         ] {
-            if hot_root.is_some_and(|hot_root| root.starts_with(hot_root)) {
-                return Ok((lane, PersistedSegmentTier::Hot));
-            }
-        }
-
-        if let Some(tiered_storage) = &self.persisted.tiered_storage {
-            for tier in [
-                PersistedSegmentTier::Hot,
-                PersistedSegmentTier::Warm,
-                PersistedSegmentTier::Cold,
-            ] {
-                for lane in [SegmentLaneFamily::Numeric, SegmentLaneFamily::Blob] {
-                    let lane_path = tiered_storage.lane_path(lane, tier);
-                    if root.starts_with(&lane_path) {
-                        return Ok((lane, tier));
-                    }
-                }
+            if lane_root.is_some_and(|lane_root| root.starts_with(lane_root)) {
+                return Ok(lane);
             }
         }
 

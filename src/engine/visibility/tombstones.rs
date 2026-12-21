@@ -1,4 +1,3 @@
-use super::super::tiering::{PersistedSegmentTier, SegmentLaneFamily};
 use super::*;
 use crate::engine::tombstone::TOMBSTONES_FILE_NAME;
 use std::path::{Path, PathBuf};
@@ -7,13 +6,10 @@ use std::path::{Path, PathBuf};
 pub(in crate::engine::storage_engine) struct TombstoneIndexContext<'a> {
     pub(in crate::engine::storage_engine) numeric_lane_path: Option<&'a Path>,
     pub(in crate::engine::storage_engine) blob_lane_path: Option<&'a Path>,
-    pub(in crate::engine::storage_engine) tiered_storage:
-        Option<&'a super::super::config::TieredStorageConfig>,
-    pub(in crate::engine::storage_engine) runtime_mode: StorageRuntimeMode,
 }
 
 impl<'a> TombstoneIndexContext<'a> {
-    fn tombstone_index_paths(self, include_tiered_storage: bool) -> Vec<PathBuf> {
+    fn tombstone_index_paths(self) -> Vec<PathBuf> {
         let mut paths = BTreeSet::new();
         if let Some(path) = self.numeric_lane_path {
             paths.insert(path.join(TOMBSTONES_FILE_NAME));
@@ -21,33 +17,12 @@ impl<'a> TombstoneIndexContext<'a> {
         if let Some(path) = self.blob_lane_path {
             paths.insert(path.join(TOMBSTONES_FILE_NAME));
         }
-        if include_tiered_storage {
-            if let Some(config) = self.tiered_storage {
-                for lane in [SegmentLaneFamily::Numeric, SegmentLaneFamily::Blob] {
-                    for tier in [
-                        PersistedSegmentTier::Hot,
-                        PersistedSegmentTier::Warm,
-                        PersistedSegmentTier::Cold,
-                    ] {
-                        paths.insert(config.lane_path(lane, tier).join(TOMBSTONES_FILE_NAME));
-                    }
-                }
-            }
-        }
         paths.into_iter().collect()
-    }
-
-    fn tombstone_index_load_paths(self) -> Vec<PathBuf> {
-        self.tombstone_index_paths(true)
-    }
-
-    fn tombstone_index_persist_paths(self) -> Vec<PathBuf> {
-        self.tombstone_index_paths(self.runtime_mode != StorageRuntimeMode::ComputeOnly)
     }
 
     pub(in crate::engine::storage_engine) fn read_tombstones_index(self) -> Result<TombstoneMap> {
         let mut merged = TombstoneMap::new();
-        for path in self.tombstone_index_load_paths() {
+        for path in self.tombstone_index_paths() {
             let loaded = tombstone::load_tombstones(&path)?;
             for (series_id, ranges) in loaded {
                 for range in ranges {
@@ -65,7 +40,7 @@ impl<'a> TombstoneIndexContext<'a> {
         if updates.is_empty() {
             return Ok(());
         }
-        for path in self.tombstone_index_persist_paths() {
+        for path in self.tombstone_index_paths() {
             tombstone::persist_tombstone_updates(&path, updates)?;
         }
         Ok(())
@@ -75,22 +50,9 @@ impl<'a> TombstoneIndexContext<'a> {
         self,
         snapshot: &TombstoneMap,
     ) -> Result<()> {
-        for path in self.tombstone_index_persist_paths() {
+        for path in self.tombstone_index_paths() {
             tombstone::persist_tombstones(&path, snapshot)?;
         }
-        Ok(())
-    }
-
-    pub(in crate::engine::storage_engine) fn ensure_delete_tombstone_persistence_supported(
-        self,
-    ) -> Result<()> {
-        if self.runtime_mode == StorageRuntimeMode::ComputeOnly {
-            return Err(TsinkError::UnsupportedOperation {
-                operation: "delete_series",
-                reason: "compute-only storage mode cannot durably persist delete tombstones; send the request to a read-write node".to_string(),
-            });
-        }
-
         Ok(())
     }
 }
@@ -244,8 +206,6 @@ impl ChunkStorage {
         TombstoneIndexContext {
             numeric_lane_path: self.persisted.numeric_lane_path.as_deref(),
             blob_lane_path: self.persisted.blob_lane_path.as_deref(),
-            tiered_storage: self.persisted.tiered_storage.as_ref(),
-            runtime_mode: self.runtime.runtime_mode,
         }
     }
 

@@ -1,12 +1,11 @@
 use crate::engine::query::{
     decode_chunk_points_in_range_into, decode_encoded_chunk_payload_in_range_into,
-    EncodedChunkDescriptor, TieredQueryPlan,
+    EncodedChunkDescriptor,
 };
 use crate::engine::tombstone;
 use parking_lot::RwLockReadGuard;
 
 use super::state::{ActiveSeriesSnapshot, ActiveSeriesSnapshotCursor};
-use super::tiering::PersistedSegmentTier;
 use super::*;
 
 #[path = "query_read/analysis.rs"]
@@ -41,51 +40,15 @@ impl<'a> QuerySnapshotContext<'a> {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(super) struct PersistedTierFetchStats {
-    pub(super) hot_persisted_chunks_read: u64,
-    pub(super) warm_persisted_chunks_read: u64,
-    pub(super) cold_persisted_chunks_read: u64,
-    pub(super) warm_fetch_duration_nanos: u64,
-    pub(super) cold_fetch_duration_nanos: u64,
-}
+pub(super) struct PersistedReads(pub(super) u64);
 
-impl PersistedTierFetchStats {
-    fn record_chunk(&mut self, tier: PersistedSegmentTier, duration_nanos: u64) {
-        match tier {
-            PersistedSegmentTier::Hot => {
-                self.hot_persisted_chunks_read = self.hot_persisted_chunks_read.saturating_add(1);
-            }
-            PersistedSegmentTier::Warm => {
-                self.warm_persisted_chunks_read = self.warm_persisted_chunks_read.saturating_add(1);
-                self.warm_fetch_duration_nanos = self
-                    .warm_fetch_duration_nanos
-                    .saturating_add(duration_nanos);
-            }
-            PersistedSegmentTier::Cold => {
-                self.cold_persisted_chunks_read = self.cold_persisted_chunks_read.saturating_add(1);
-                self.cold_fetch_duration_nanos = self
-                    .cold_fetch_duration_nanos
-                    .saturating_add(duration_nanos);
-            }
-        }
+impl PersistedReads {
+    fn record_chunk(&mut self) {
+        self.0 = self.0.saturating_add(1);
     }
 
     pub(super) fn accumulate(&mut self, other: Self) {
-        self.hot_persisted_chunks_read = self
-            .hot_persisted_chunks_read
-            .saturating_add(other.hot_persisted_chunks_read);
-        self.warm_persisted_chunks_read = self
-            .warm_persisted_chunks_read
-            .saturating_add(other.warm_persisted_chunks_read);
-        self.cold_persisted_chunks_read = self
-            .cold_persisted_chunks_read
-            .saturating_add(other.cold_persisted_chunks_read);
-        self.warm_fetch_duration_nanos = self
-            .warm_fetch_duration_nanos
-            .saturating_add(other.warm_fetch_duration_nanos);
-        self.cold_fetch_duration_nanos = self
-            .cold_fetch_duration_nanos
-            .saturating_add(other.cold_fetch_duration_nanos);
+        self.0 = self.0.saturating_add(other.0);
     }
 }
 
@@ -99,17 +62,16 @@ impl ChunkStorage {
         }
     }
 
-    pub(super) fn collect_points_for_series_into_with_plan(
+    pub(super) fn collect_points_for_series_into(
         &self,
         series_id: SeriesId,
         start: i64,
         end: i64,
-        plan: TieredQueryPlan,
         out: &mut Vec<DataPoint>,
-    ) -> Result<PersistedTierFetchStats> {
+    ) -> Result<PersistedReads> {
         let (snapshot, shard_snapshot_stats) = self
             .query_snapshot_context()
-            .snapshot_series_read_sources(series_id, start, end, plan)?;
+            .snapshot_series_read_sources(series_id, start, end)?;
         self.record_merge_path_shard_snapshot_stats(shard_snapshot_stats);
         #[cfg(test)]
         self.invoke_query_merge_in_memory_source_snapshot_hook();
@@ -131,16 +93,14 @@ impl ChunkStorage {
         self.execute_series_read_append_sort_path(series_id, start, end, snapshot, out)
     }
 
-    pub(super) fn collect_points_for_series_with_plan(
+    pub(super) fn collect_points_for_series(
         &self,
         series_id: SeriesId,
         start: i64,
         end: i64,
-        plan: TieredQueryPlan,
-    ) -> Result<(Vec<DataPoint>, PersistedTierFetchStats)> {
+    ) -> Result<(Vec<DataPoint>, PersistedReads)> {
         let mut out = Vec::new();
-        let stats =
-            self.collect_points_for_series_into_with_plan(series_id, start, end, plan, &mut out)?;
+        let stats = self.collect_points_for_series_into(series_id, start, end, &mut out)?;
         Ok((out, stats))
     }
 
@@ -150,9 +110,8 @@ impl ChunkStorage {
         labels: &[Label],
         start: i64,
         end: i64,
-        plan: TieredQueryPlan,
         out: &mut Vec<DataPoint>,
-    ) -> Result<PersistedTierFetchStats> {
+    ) -> Result<PersistedReads> {
         let Some(series_id) = self
             .catalog
             .registry
@@ -161,18 +120,17 @@ impl ChunkStorage {
             .map(|resolution| resolution.series_id)
         else {
             out.clear();
-            return Ok(PersistedTierFetchStats::default());
+            return Ok(PersistedReads::default());
         };
-        self.collect_points_for_series_into_with_plan(series_id, start, end, plan, out)
+        self.collect_points_for_series_into(series_id, start, end, out)
     }
 
-    pub(super) fn select_raw_series_page_with_plan(
+    pub(super) fn select_raw_series_page(
         &self,
         metric: &str,
         labels: &[Label],
         start: i64,
         end: i64,
-        plan: TieredQueryPlan,
         pagination: RawSeriesPagination,
     ) -> Result<RawSeriesScanPage> {
         let Some(series_id) = self
@@ -184,29 +142,21 @@ impl ChunkStorage {
         else {
             return Ok(RawSeriesScanPage::default());
         };
-        self.collect_raw_series_page_with_plan(
-            series_id,
-            start,
-            end,
-            plan,
-            pagination.offset,
-            pagination.limit,
-        )
+        self.collect_raw_series_page(series_id, start, end, pagination.offset, pagination.limit)
     }
 
-    pub(super) fn collect_raw_series_page_with_plan(
+    pub(super) fn collect_raw_series_page(
         &self,
         series_id: SeriesId,
         start: i64,
         end: i64,
-        plan: TieredQueryPlan,
         offset: u64,
         limit: Option<usize>,
     ) -> Result<RawSeriesScanPage> {
         let pagination = RawSeriesPagination::new(offset, limit);
         let (snapshot, shard_snapshot_stats) = self
             .query_snapshot_context()
-            .snapshot_series_read_sources(series_id, start, end, plan)?;
+            .snapshot_series_read_sources(series_id, start, end)?;
         self.record_merge_path_shard_snapshot_stats(shard_snapshot_stats);
         #[cfg(test)]
         self.invoke_query_merge_in_memory_source_snapshot_hook();

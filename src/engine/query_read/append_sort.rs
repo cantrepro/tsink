@@ -10,7 +10,7 @@ impl ChunkStorage {
         end: i64,
         snapshot: SeriesReadSnapshot,
         out: &mut Vec<DataPoint>,
-    ) -> Result<PersistedTierFetchStats> {
+    ) -> Result<PersistedReads> {
         let SeriesReadSnapshot {
             persisted,
             sealed_chunks,
@@ -94,11 +94,10 @@ fn decode_append_sort_sources_into(
     start: i64,
     end: i64,
     out: &mut Vec<DataPoint>,
-) -> Result<PersistedTierFetchStats> {
-    let mut persisted_stats = PersistedTierFetchStats::default();
+) -> Result<PersistedReads> {
+    let mut persisted_stats = PersistedReads::default();
 
     for chunk_ref in &persisted.chunks {
-        let decode_started = Instant::now();
         let payload = persisted_chunk_payload(&persisted.segment_maps, chunk_ref)?;
         decode_encoded_chunk_payload_in_range_into(
             EncodedChunkDescriptor {
@@ -112,10 +111,7 @@ fn decode_append_sort_sources_into(
             end,
             out,
         )?;
-        persisted_stats.record_chunk(
-            persisted.chunk_tier(chunk_ref),
-            elapsed_nanos_u64(decode_started),
-        );
+        persisted_stats.record_chunk();
     }
 
     for chunk in sealed_chunks {

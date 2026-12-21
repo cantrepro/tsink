@@ -33,42 +33,6 @@ impl QueryPlan {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct TieredQueryPlan {
-    pub(super) start: i64,
-    pub(super) end: i64,
-    include_warm: bool,
-    include_cold: bool,
-}
-
-impl TieredQueryPlan {
-    pub(super) fn from_cutoffs(
-        start: i64,
-        end: i64,
-        hot_cutoff: Option<i64>,
-        warm_cutoff: Option<i64>,
-    ) -> Self {
-        Self {
-            start,
-            end,
-            include_warm: hot_cutoff.is_some_and(|cutoff| start < cutoff),
-            include_cold: warm_cutoff.is_some_and(|cutoff| start < cutoff),
-        }
-    }
-
-    pub(super) fn is_hot_only(self) -> bool {
-        !self.include_warm && !self.include_cold
-    }
-
-    pub(super) fn includes_warm(self) -> bool {
-        self.include_warm
-    }
-
-    pub(super) fn includes_cold(self) -> bool {
-        self.include_cold
-    }
-}
-
 pub struct ChunkSeriesCursor<'a> {
     chunks: &'a [Chunk],
     pos: usize,
@@ -209,7 +173,7 @@ fn points_are_sorted_by_timestamp(points: &[super::chunk::ChunkPoint]) -> bool {
 mod tests {
     use crate::Value;
 
-    use super::{decode_chunk_points_in_range, ChunkSeriesCursor, TieredQueryPlan};
+    use super::{decode_chunk_points_in_range, ChunkSeriesCursor};
     use crate::engine::chunk::{
         Chunk, ChunkHeader, ChunkPoint, TimestampCodecId, ValueCodecId, ValueLane,
     };
@@ -274,27 +238,6 @@ mod tests {
         assert_eq!(decoded.len(), 2);
         assert_eq!(decoded[0], crate::DataPoint::new(2, 2.0));
         assert_eq!(decoded[1], crate::DataPoint::new(3, 3.0));
-    }
-
-    #[test]
-    fn tiered_query_plan_keeps_recent_queries_on_hot_tier_only() {
-        let plan = TieredQueryPlan::from_cutoffs(91, 100, Some(90), Some(50));
-
-        assert!(plan.is_hot_only());
-        assert!(!plan.includes_warm());
-        assert!(!plan.includes_cold());
-    }
-
-    #[test]
-    fn tiered_query_plan_adds_warm_and_cold_tiers_monotonically() {
-        let warm_plan = TieredQueryPlan::from_cutoffs(70, 100, Some(90), Some(50));
-        assert!(!warm_plan.is_hot_only());
-        assert!(warm_plan.includes_warm());
-        assert!(!warm_plan.includes_cold());
-
-        let cold_plan = TieredQueryPlan::from_cutoffs(20, 100, Some(90), Some(50));
-        assert!(cold_plan.includes_warm());
-        assert!(cold_plan.includes_cold());
     }
 
     fn chunk_with_bounds(series_id: u64, min_ts: i64, max_ts: i64) -> Chunk {

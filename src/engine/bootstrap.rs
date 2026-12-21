@@ -31,7 +31,7 @@ use wal_open::StartupWalOpenPhase;
 
 pub(super) fn build_storage(builder: StorageBuilder) -> Result<Arc<dyn Storage>> {
     let plan = StartupPlanningPhase::prepare(&builder)?;
-    let discovered = StartupDiscoveryPhase::discover(&builder, &plan)?;
+    let discovered = StartupDiscoveryPhase::discover(&plan)?;
     let recovered = StartupRecoveryPhase::recover(&plan, discovered)?;
     let finalize_state = recovered.finalize_state();
     let replay_highwater = recovered.loaded_segments().wal_replay_highwater;

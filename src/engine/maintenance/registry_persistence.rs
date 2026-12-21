@@ -46,7 +46,7 @@ impl ChunkStorage {
             sources.remove(root);
         }
         for root in added_roots {
-            let (lane, _tier) = self.persisted_segment_location_for_root(root)?;
+            let lane = self.persisted_segment_location_for_root(root)?;
             sources.insert(
                 root.clone(),
                 registry_catalog::PersistedRegistryCatalogSource {

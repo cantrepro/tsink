@@ -24,7 +24,6 @@ fn test_options(current_time_override: Option<i64>) -> ChunkStorageOptions {
         retention_window: i64::MAX,
         future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
         retention_enforced: false,
-        runtime_mode: StorageRuntimeMode::ReadWrite,
         partition_window: i64::MAX,
         max_active_partition_heads_per_series:
             crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -37,9 +36,6 @@ fn test_options(current_time_override: Option<i64>) -> ChunkStorageOptions {
         compaction_interval: DEFAULT_COMPACTION_INTERVAL,
         background_threads_enabled: false,
         background_fail_fast: false,
-        remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-        remote_segment_refresh_interval: Duration::from_secs(5),
-        tiered_storage: None,
         #[cfg(test)]
         current_time_override,
     }
@@ -321,10 +317,9 @@ fn merge_and_append_sort_paths_match_for_persisted_and_active_exact_duplicates()
         .resolve_existing("cpu", &labels)
         .unwrap()
         .series_id;
-    let plan = TieredQueryPlan::from_cutoffs(0, 10, None, None);
 
     let (merge_snapshot, _) = storage
-        .snapshot_series_read_sources(series_id, 0, 10, plan)
+        .snapshot_series_read_sources(series_id, 0, 10)
         .unwrap();
     assert!(merge_snapshot.analysis.can_use_merge_path());
     let mut merge_points = Vec::new();
@@ -333,7 +328,7 @@ fn merge_and_append_sort_paths_match_for_persisted_and_active_exact_duplicates()
         .unwrap();
 
     let (append_snapshot, _) = storage
-        .snapshot_series_read_sources(series_id, 0, 10, plan)
+        .snapshot_series_read_sources(series_id, 0, 10)
         .unwrap();
     let mut append_sort_points = Vec::new();
     storage

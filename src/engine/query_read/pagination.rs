@@ -25,7 +25,7 @@ pub(in super::super) struct RawSeriesScanPage {
     pub(in super::super) points: Vec<DataPoint>,
     pub(in super::super) final_rows_seen: u64,
     pub(in super::super) reached_end: bool,
-    pub(in super::super) stats: PersistedTierFetchStats,
+    pub(in super::super) stats: PersistedReads,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

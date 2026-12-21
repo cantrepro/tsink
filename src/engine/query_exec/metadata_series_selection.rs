@@ -1,46 +1,17 @@
 use roaring::RoaringTreemap;
 
-use crate::engine::query::TieredQueryPlan;
 use crate::query_matcher::CompiledSeriesMatcher;
-use crate::query_selection::{PreparedSeriesSelection, SeriesSelectionBackend};
 use crate::SeriesSelection;
 
 use super::candidate_planner::{CandidatePlanningResult, MetadataCandidatePlanner};
 use super::metadata_postings::RuntimeMetadataPostingsProvider;
-use super::{
-    ChunkStorage, MetadataSelectionContext, MetricSeries, Result, RuntimeMetadataCandidatePlan,
-};
-
-struct PostingsSeriesSelectionBackend<'a> {
-    context: MetadataSelectionContext<'a>,
-    time_range_plan: Option<TieredQueryPlan>,
-}
-
-impl SeriesSelectionBackend for PostingsSeriesSelectionBackend<'_> {
-    type Candidates = RoaringTreemap;
-
-    fn candidate_items(
-        &self,
-        selection: &SeriesSelection,
-        prepared: &PreparedSeriesSelection,
-    ) -> Result<Self::Candidates> {
-        self.context
-            .live_candidate_series_ids(selection, &prepared.compiled_matchers)
-    }
-
-    fn retain_items_in_time_range(
-        &self,
-        items: &mut Self::Candidates,
-        start: i64,
-        end: i64,
-    ) -> Result<()> {
-        self.context
-            .retain_postings_in_time_range(items, start, end, self.time_range_plan)
-    }
-
-    fn materialize_items(&self, items: Self::Candidates) -> Result<Vec<MetricSeries>> {
-        Ok(self.context.metric_series_for_postings(items))
-    }
+use super::{ChunkStorage, MetricSeries, Result};
+pub(super) struct RuntimeMetadataCandidatePlan {
+    pub(super) candidate_series_ids: RoaringTreemap,
+    #[cfg(test)]
+    pub(super) used_all_series_seed: bool,
+    #[cfg(test)]
+    pub(super) used_persisted_postings: bool,
 }
 
 impl ChunkStorage {
@@ -119,15 +90,33 @@ impl ChunkStorage {
         &self,
         selection: &SeriesSelection,
     ) -> Result<Vec<MetricSeries>> {
-        let context = self.metadata_selection_context();
-        crate::query_selection::execute_series_selection(
-            &PostingsSeriesSelectionBackend {
-                context,
-                time_range_plan: selection
-                    .normalized_time_range()?
-                    .map(|(start, end)| context.query_tier_plan(start, end)),
-            },
-            selection,
-        )
+        if let Some(metric) = &selection.metric {
+            crate::validation::validate_metric(metric)?;
+        }
+        let time_range = selection.normalized_time_range()?;
+        let matchers = crate::query_matcher::compile_series_matchers(&selection.matchers)?;
+        let plan = self.runtime_metadata_candidate_plan(selection, &matchers);
+        #[cfg(test)]
+        self.record_runtime_metadata_candidate_plan_hooks(&plan, &matchers);
+        let mut ids = self.live_series_postings(plan.candidate_series_ids, true)?;
+        if let Some((start, end)) = time_range {
+            #[cfg(test)]
+            if !ids.is_empty() {
+                self.invoke_metadata_time_range_summary_hook();
+            }
+            ids = self.series_postings_with_data_in_time_range(ids, start, end)?;
+        }
+        let mut series = self.metric_series_for_ids(ids);
+        series.retain(|item| {
+            selection
+                .metric
+                .as_ref()
+                .is_none_or(|name| item.name == *name)
+                && matchers
+                    .iter()
+                    .all(|matcher| matcher.matches(&item.name, &item.labels))
+        });
+        series.sort();
+        Ok(series)
     }
 }
