@@ -300,9 +300,8 @@ fn encode_values_blob_delta_block<P: EncodablePoint>(points: &[P]) -> Result<Vec
             }
             Value::Histogram(histogram) => {
                 out.push(7);
-                let bytes = encode_histogram_payload(histogram)?;
-                encode_uvarint(bytes.len() as u64, &mut out);
-                out.extend_from_slice(&bytes);
+                encode_uvarint(histogram::encoded_len(histogram) as u64, &mut out);
+                histogram::encode(histogram, &mut out);
             }
             other => {
                 return Err(TsinkError::ValueTypeMismatch {
@@ -714,7 +713,7 @@ fn decode_values_blob_delta_block(
         let value = match tag {
             5 => Value::Bytes(bytes.to_vec()),
             6 => Value::String(String::from_utf8(bytes.to_vec())?),
-            7 => Value::from(decode_histogram_payload(bytes)?),
+            7 => Value::from(histogram::decode(bytes)?),
             other => {
                 return Err(TsinkError::DataCorruption(format!(
                     "unknown blob value tag {other}"
@@ -782,7 +781,7 @@ fn decode_values_blob_delta_block_range(
         let value = match tag {
             5 => Value::Bytes(bytes.to_vec()),
             6 => Value::String(String::from_utf8(bytes.to_vec())?),
-            7 => Value::from(decode_histogram_payload(bytes)?),
+            7 => Value::from(histogram::decode(bytes)?),
             other => {
                 return Err(TsinkError::DataCorruption(format!(
                     "unknown blob value tag {other}"
@@ -834,9 +833,8 @@ fn encode_single_value(value: &Value) -> Result<Vec<u8>> {
         }
         Value::Histogram(histogram) => {
             out.push(7);
-            let bytes = encode_histogram_payload(histogram)?;
-            encode_uvarint(bytes.len() as u64, &mut out);
-            out.extend_from_slice(&bytes);
+            encode_uvarint(histogram::encoded_len(histogram) as u64, &mut out);
+            histogram::encode(histogram, &mut out);
         }
     }
 
@@ -886,7 +884,7 @@ fn decode_single_value(bytes: &[u8]) -> Result<(Value, usize)> {
         7 => {
             let len = decode_uvarint(bytes, &mut pos)? as usize;
             let payload = read_bytes(bytes, &mut pos, len)?;
-            Value::from(decode_histogram_payload(payload)?)
+            Value::from(histogram::decode(payload)?)
         }
         _ => {
             return Err(TsinkError::DataCorruption(format!(
@@ -896,14 +894,6 @@ fn decode_single_value(bytes: &[u8]) -> Result<(Value, usize)> {
     };
 
     Ok((value, pos))
-}
-
-fn encode_histogram_payload(histogram: &NativeHistogram) -> Result<Vec<u8>> {
-    bincode::serialize(histogram).map_err(TsinkError::encode)
-}
-
-fn decode_histogram_payload(bytes: &[u8]) -> Result<NativeHistogram> {
-    bincode::deserialize(bytes).map_err(TsinkError::decode)
 }
 
 struct BitWriter {

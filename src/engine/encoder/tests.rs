@@ -248,3 +248,58 @@ fn rejects_i64_delta_overflow() {
     let err = Encoder::encode(&points).unwrap_err();
     assert!(matches!(err, TsinkError::Codec(_)));
 }
+
+#[test]
+fn histogram_matches_legacy_and_rejects_damaged_lengths_and_tags() {
+    use super::histogram::{decode, encode};
+    // sample_histogram serialized by 0.10.2 (848371b) with bincode 1.3.3.
+    let legacy: &[u8] = &[
+        1, 0, 0, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 49, 64, 1, 0, 0, 0, 252, 169,
+        241, 210, 77, 98, 80, 63, 1, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+        255, 255, 255, 255, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3, 0,
+        0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 208, 63, 0, 0, 0, 0, 0, 0, 224, 63,
+    ];
+    let h = sample_histogram();
+    let mut out = Vec::new();
+    encode(&h, &mut out);
+    assert_eq!(out, legacy);
+    assert_eq!(decode(legacy).unwrap(), h);
+    for end in 0..legacy.len() {
+        assert!(decode(&legacy[..end]).is_err(), "truncated at {end}");
+    }
+    out.push(0);
+    assert!(decode(&out).is_err());
+    for (at, n) in [
+        (0, 1),
+        (1, 4),
+        (33, 1),
+        (34, 4),
+        (46, 8),
+        (134, 4),
+        (138, 8),
+    ] {
+        let mut bad = legacy.to_vec();
+        bad[at..at + n].fill(0xff);
+        assert!(decode(&bad).is_err(), "invalid field at {at}");
+    }
+}
+
+#[test]
+fn histogram_round_trips_bit_patterns() {
+    use super::histogram::{decode, encode};
+    let mut h = sample_histogram();
+    h.count = None;
+    h.zero_count = Some(HistogramCount::Float(-0.0));
+    h.schema = i32::MIN;
+    h.negative_counts = vec![f64::from_bits(0xfff8_0000_0000_0011), f64::NEG_INFINITY];
+    h.positive_counts = vec![f64::from_bits(1)];
+    h.positive_deltas = vec![i64::MIN, i64::MAX];
+    h.reset_hint = HistogramResetHint::Gauge;
+    let mut out = Vec::new();
+    encode(&h, &mut out);
+    assert!(Value::from(h)
+        .storage_cmp(&Value::from(decode(&out).unwrap()))
+        .is_eq());
+}

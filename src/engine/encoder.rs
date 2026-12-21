@@ -1,12 +1,11 @@
-use crate::{DataPoint, NativeHistogram, Result, TsinkError, Value};
+use crate::{DataPoint, Result, TsinkError, Value};
 
 use super::binio::{read_array, read_bytes, read_i64, read_u32, read_u64};
 use super::chunk::{ChunkPoint, TimestampCodecId, ValueCodecId, ValueLane};
 use super::series::SeriesValueFamily;
 
-#[path = "encoder/timestamps.rs"]
+mod histogram;
 mod timestamps;
-#[path = "encoder/values.rs"]
 mod values;
 
 use self::timestamps::{
