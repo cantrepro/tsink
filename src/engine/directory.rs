@@ -10,13 +10,8 @@ use crate::engine::segment::list_segment_dirs;
 use crate::engine::wal::{parse_segment_file_name, read_published_highwater};
 use crate::{Config, Result, TimestampPrecision, TsinkError};
 
-pub(super) const IDENTITY: &str = "tsink.meta";
-const MAGIC: &[u8; 4] = b"TSDB";
-const VERSION: u16 = 1;
-const SIZE: usize = 12;
-const HAS_LOG: u8 = 1;
-const HAS_INVENTORY: u8 = 2;
-const HAS_DELETIONS: u8 = 4;
+pub(super) use crate::engine::identity::{identity, IDENTITY};
+use crate::engine::identity::{HAS_DELETIONS, HAS_INVENTORY, HAS_LOG, MAGIC, SIZE, VERSION};
 
 fn precision_code(precision: TimestampPrecision) -> u8 {
     match precision {
@@ -41,48 +36,6 @@ fn read_identity(root: &Path, precision: TimestampPrecision) -> Result<Option<u8
         )));
     }
     Ok(Some(flags))
-}
-
-pub(super) fn identity(root: &Path) -> Result<Option<(TimestampPrecision, u8)>> {
-    let path = root.join(IDENTITY);
-    if !path_exists_no_follow(&path)? {
-        return Ok(None);
-    }
-    let metadata = fs::symlink_metadata(&path)?;
-    if !metadata.is_file() || metadata.len() != SIZE as u64 {
-        return Err(TsinkError::DataCorruption(format!(
-            "invalid database identity at {}",
-            path.display()
-        )));
-    }
-    let mut bytes = [0; SIZE];
-    fs::File::open(&path)?.read_exact(&mut bytes)?;
-    if &bytes[..4] != MAGIC || bytes[8..] != crc32fast::hash(&bytes[..8]).to_le_bytes() {
-        return Err(TsinkError::DataCorruption(format!(
-            "invalid database identity or checksum at {}",
-            path.display()
-        )));
-    }
-    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-    if version != VERSION
-        || bytes[7] & !(HAS_LOG | HAS_INVENTORY | HAS_DELETIONS) != 0
-        || bytes[6] > 3
-    {
-        return Err(unsupported(
-            &path,
-            &format!(
-                "directory version {version}, precision {}, flags {}",
-                bytes[6], bytes[7]
-            ),
-        ));
-    }
-    let precision = match bytes[6] {
-        0 => TimestampPrecision::Seconds,
-        1 => TimestampPrecision::Milliseconds,
-        2 => TimestampPrecision::Microseconds,
-        _ => TimestampPrecision::Nanoseconds,
-    };
-    Ok(Some((precision, bytes[7])))
 }
 
 pub(super) fn check_copy_flags(root: &Path, expected: u8) -> Result<()> {

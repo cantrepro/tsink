@@ -11,6 +11,7 @@ pub(crate) mod durability;
 pub mod encoder;
 /// Filesystem utilities used by durable engine paths.
 pub mod fs_utils;
+mod identity;
 /// Persisted index and postings lookup helpers.
 pub mod index;
 mod merge;

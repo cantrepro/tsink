@@ -438,7 +438,17 @@ fn commit(path: &Path, updates: &TombstoneMap, mut keys: Identities, replace: bo
     if !replace && updates.is_empty() {
         return Ok(());
     }
-    let prior = read_manifest(path)?.unwrap_or([0; SHARDS]);
+    let prior = read_manifest(path)?;
+    if prior.is_none() {
+        if let Some(lane) = path.parent() {
+            crate::engine::identity::check_missing(
+                lane,
+                crate::engine::identity::HAS_DELETIONS,
+                path,
+            )?;
+        }
+    }
+    let prior = prior.unwrap_or([0; SHARDS]);
     let mut next = if replace { [0; SHARDS] } else { prior };
     let mut changes = BTreeMap::<usize, TombstoneMap>::new();
     for (id, ranges) in updates {

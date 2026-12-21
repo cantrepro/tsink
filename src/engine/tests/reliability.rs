@@ -1095,3 +1095,84 @@ fn pressure_relief_keeps_the_write_permit_through_disk_publication() {
     db.clear_persist_post_publish_hook();
     db.close().unwrap();
 }
+
+#[test]
+fn a_missing_segment_cannot_become_an_implicit_retirement() {
+    let dir = TempDir::new().unwrap();
+    let storage =
+        super::super::bootstrap::open(Config::new().with_data_path(dir.path()), false).unwrap();
+    storage
+        .insert_rows(&[Row::new("metric", DataPoint::new(10, 100_i64))])
+        .unwrap();
+    storage.flush().unwrap();
+    let lane = dir.path().join(NUMERIC_LANE_ROOT);
+    let inventory = lane.join(crate::engine::segment::set::FILE_NAME);
+    let segment = crate::engine::segment::list_segment_dirs(&lane)
+        .unwrap()
+        .pop()
+        .unwrap();
+    for path in [segment, inventory.clone()] {
+        let parked = dir.path().join("parked");
+        std::fs::rename(&path, &parked).unwrap();
+        storage
+            .persisted
+            .persisted_index_dirty
+            .store(true, Ordering::Release);
+        let error = storage
+            .sync_persisted_segments_from_disk_if_dirty()
+            .unwrap_err();
+        assert!(matches!(error, TsinkError::DataCorruption(_)), "{error}");
+        assert!(error.to_string().contains(&path.display().to_string()));
+        assert!(!path.exists());
+        assert_eq!(
+            storage.select("metric", &[], 0, 20).unwrap(),
+            [DataPoint::new(10, 100_i64)]
+        );
+        assert!(storage
+            .persisted
+            .persisted_index_dirty
+            .load(Ordering::Acquire));
+        std::fs::rename(&parked, path).unwrap();
+        storage
+            .sync_persisted_segments_from_disk_if_dirty()
+            .unwrap();
+        assert!(!storage
+            .persisted
+            .persisted_index_dirty
+            .load(Ordering::Acquire));
+    }
+    storage.close().unwrap();
+}
+
+#[test]
+fn losing_the_deletion_manifest_cannot_replace_earlier_deletes() {
+    let dir = TempDir::new().unwrap();
+    let storage =
+        super::super::bootstrap::open(Config::new().with_data_path(dir.path()), false).unwrap();
+    storage
+        .insert_rows(&[
+            Row::new("a", DataPoint::new(10, 1_i64)),
+            Row::new("b", DataPoint::new(11, 2_i64)),
+        ])
+        .unwrap();
+    storage
+        .delete_series(&SeriesSelection::new().with_metric("a"))
+        .unwrap();
+    let path = storage.tombstone_path().unwrap();
+    let parked = dir.path().join("parked");
+    std::fs::rename(&path, &parked).unwrap();
+    let err = storage
+        .delete_series(&SeriesSelection::new().with_metric("b"))
+        .unwrap_err();
+    assert!(matches!(err, TsinkError::DataCorruption(_)), "{err}");
+    assert!(!path.exists());
+    std::fs::rename(parked, &path).unwrap();
+    storage.close().unwrap();
+    let db = crate::Database::open(dir.path()).unwrap();
+    assert!(db.query("a").collect().unwrap().is_empty());
+    assert_eq!(
+        db.query("b").collect().unwrap(),
+        [DataPoint::new(11, 2_i64)]
+    );
+    db.close().unwrap();
+}

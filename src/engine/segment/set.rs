@@ -57,7 +57,14 @@ fn read(base: &Path) -> Result<Option<Inventory>> {
     let file = base.join(FILE_NAME);
     let input = match File::open(&file) {
         Ok(f) => f,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            crate::engine::identity::check_missing(
+                base,
+                crate::engine::identity::HAS_INVENTORY,
+                &file,
+            )?;
+            return Ok(None);
+        }
         Err(source) => return Err(TsinkError::IoWithPath { path: file, source }),
     };
     let invalid =
@@ -166,8 +173,8 @@ pub(in crate::engine) fn recover(base: &Path) -> Result<()> {
     recover_inventory(base, &set)
 }
 
-/// Called under the compaction gate before planning a new pass or scanning
-/// the on-disk view after an error. A clean pass need not reread L2 manifests.
+/// Called under the compaction gate before planning a new pass. A clean
+/// pass need not reread L2 manifests.
 pub(in crate::engine) fn finish_retirements(base: &Path) -> Result<()> {
     let Some(set) = read(base)? else {
         return Ok(());
@@ -282,10 +289,11 @@ pub(in crate::engine) fn rollback(root: &Path) -> Result<()> {
         .ancestors()
         .nth(3)
         .ok_or_else(|| TsinkError::DataCorruption("missing segment base".into()))?;
-    if let Some(mut set) = read(base)? {
-        if set.remove(&key).is_some() {
-            write(base, &set)?
-        }
+    if read(base)?.is_some_and(|set| set.contains_key(&key)) {
+        return Err(TsinkError::DataCorruption(format!(
+            "refusing to roll back inventoried segment {}",
+            root.display()
+        )));
     }
     retire_segment(root)
 }

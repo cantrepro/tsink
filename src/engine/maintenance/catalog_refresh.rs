@@ -78,7 +78,9 @@ impl ChunkStorage {
         let numeric = self.persisted.numeric_lane_path.as_deref();
         let blob = self.persisted.blob_lane_path.as_deref();
         for lane in [numeric, blob].into_iter().flatten() {
-            crate::engine::segment::set::finish_retirements(lane)?;
+            // An unmarked disappearance indicates corruption.
+            // Validate required roots before computing a difference by path.
+            crate::engine::segment::set::recover(lane)?;
         }
         let generation = self.visibility_state_generation();
         let visible = self
