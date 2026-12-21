@@ -1774,7 +1774,7 @@ fn explicit_runtime_refresh_loads_added_segment_without_decoding_chunk_payloads(
 }
 
 #[test]
-fn query_prefers_compacted_generation_when_compaction_crash_leaves_both_generations() {
+fn query_preserves_distinct_values_when_a_crash_leaves_both_generations() {
     let temp_dir = TempDir::new().unwrap();
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
     let labels = vec![Label::new("host", "a")];
@@ -1823,14 +1823,18 @@ fn query_prefers_compacted_generation_when_compaction_crash_leaves_both_generati
     let points = reopened.select(metric, &labels, 0, 10).unwrap();
     assert_eq!(
         points,
-        vec![DataPoint::new(1, 10.0), DataPoint::new(2, 2.0)]
+        vec![
+            DataPoint::new(1, 1.0),
+            DataPoint::new(1, 10.0),
+            DataPoint::new(2, 2.0)
+        ]
     );
 
     reopened.close().unwrap();
 }
 
 #[test]
-fn query_prefers_compacted_generation_when_generations_cover_same_window_with_different_sizes() {
+fn query_preserves_distinct_values_when_generations_have_different_sizes() {
     let temp_dir = TempDir::new().unwrap();
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
     let labels = vec![Label::new("host", "a")];
@@ -1879,7 +1883,12 @@ fn query_prefers_compacted_generation_when_generations_cover_same_window_with_di
     let points = reopened.select(metric, &labels, 0, 10).unwrap();
     assert_eq!(
         points,
-        vec![DataPoint::new(1, 10.0), DataPoint::new(2, 2.0)]
+        vec![
+            DataPoint::new(1, 1.0),
+            DataPoint::new(1, 10.0),
+            DataPoint::new(2, 2.0),
+            DataPoint::new(2, 20.0)
+        ]
     );
 
     reopened.close().unwrap();

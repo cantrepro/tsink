@@ -1,4 +1,3 @@
-use super::analysis::{analyze_series_read_sources, SeriesReadAnalysis};
 use super::*;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -46,19 +45,22 @@ pub(super) struct SeriesReadSnapshot {
     pub(super) persisted: PersistedSeriesSourceSnapshot,
     pub(super) sealed_chunks: Vec<Arc<Chunk>>,
     pub(super) active_points: ActiveSeriesSnapshot,
-    pub(super) analysis: SeriesReadAnalysis,
+    pub(super) tombstones: Vec<tombstone::TombstoneRange>,
+    pub(super) cutoff: Option<i64>,
+    #[cfg(test)]
+    pub(super) decode_hook: Option<Arc<IngestCommitHook>>,
 }
 
-impl QuerySnapshotContext<'_> {
+impl ChunkStorage {
     fn snapshot_persisted_series_sources(
-        self,
+        &self,
         series_id: SeriesId,
         start: i64,
         end: i64,
     ) -> Result<PersistedSeriesSourceSnapshot> {
         let mut snapshot = PersistedSeriesSourceSnapshot::default();
         let mut segment_slots = BTreeSet::<usize>::new();
-        let persisted_index = self.persisted_index.read();
+        let persisted_index = self.persisted.persisted_index.read();
 
         if let Some(chunks) = persisted_index.chunk_refs.get(&series_id) {
             let end_idx = chunks.partition_point(|chunk| chunk.min_ts < end);
@@ -86,14 +88,14 @@ impl QuerySnapshotContext<'_> {
     }
 
     pub(super) fn snapshot_in_memory_series_sources(
-        self,
+        &self,
         series_id: SeriesId,
         start: i64,
         end: i64,
     ) -> (InMemorySeriesSourceSnapshot, MergePathShardSnapshotStats) {
         let lock_wait_started = Instant::now();
-        let active = self.chunks.active_shard(series_id).read();
-        let sealed = self.chunks.sealed_shard(series_id).read();
+        let active = self.active_shard(series_id).read();
+        let sealed = self.sealed_shard(series_id).read();
         let lock_wait_nanos = elapsed_nanos_u64(lock_wait_started);
         let lock_hold_started = Instant::now();
 
@@ -108,7 +110,8 @@ impl QuerySnapshotContext<'_> {
             );
         }
         if let Some(state) = active.get(&series_id) {
-            snapshot.active_points = state.snapshot_in_range(start, end, self.partition_window);
+            snapshot.active_points =
+                state.snapshot_in_range(start, end, self.runtime.partition_window);
         }
 
         let lock_hold_nanos = elapsed_nanos_u64(lock_hold_started);
@@ -122,7 +125,7 @@ impl QuerySnapshotContext<'_> {
     }
 
     pub(super) fn snapshot_series_read_sources(
-        self,
+        &self,
         series_id: SeriesId,
         start: i64,
         end: i64,
@@ -131,26 +134,29 @@ impl QuerySnapshotContext<'_> {
         let persisted = self.snapshot_persisted_series_sources(series_id, start, end)?;
         let (in_memory, shard_snapshot_stats) =
             self.snapshot_in_memory_series_sources(series_id, start, end);
+        let tombstones = self
+            .tombstone_read_context()
+            .with_series_tombstone_ranges(series_id, |ranges| ranges.unwrap_or_default().to_vec());
+        let cutoff = self.active_retention_cutoff();
         drop(visibility_guard);
-
         let InMemorySeriesSourceSnapshot {
             sealed_chunks,
             active_points,
         } = in_memory;
-        let analysis = analyze_series_read_sources(
-            &persisted.chunks,
-            &sealed_chunks,
-            &active_points,
-            start,
-            end,
-        );
 
         Ok((
             SeriesReadSnapshot {
                 persisted,
                 sealed_chunks,
                 active_points,
-                analysis,
+                tombstones,
+                cutoff,
+                #[cfg(test)]
+                decode_hook: self
+                    .persist_test_hooks
+                    .query_persisted_chunk_decode_hook
+                    .read()
+                    .clone(),
             },
             shard_snapshot_stats,
         ))
@@ -174,27 +180,5 @@ impl ChunkStorage {
             .query
             .merge_path_shard_snapshot_hold_nanos_total
             .fetch_add(stats.hold_nanos, Ordering::Relaxed);
-    }
-
-    #[cfg(test)]
-    pub(super) fn snapshot_in_memory_series_sources(
-        &self,
-        series_id: SeriesId,
-        start: i64,
-        end: i64,
-    ) -> (InMemorySeriesSourceSnapshot, MergePathShardSnapshotStats) {
-        self.query_snapshot_context()
-            .snapshot_in_memory_series_sources(series_id, start, end)
-    }
-
-    #[cfg(test)]
-    pub(super) fn snapshot_series_read_sources(
-        &self,
-        series_id: SeriesId,
-        start: i64,
-        end: i64,
-    ) -> Result<(SeriesReadSnapshot, MergePathShardSnapshotStats)> {
-        self.query_snapshot_context()
-            .snapshot_series_read_sources(series_id, start, end)
     }
 }

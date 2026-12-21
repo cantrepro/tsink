@@ -205,10 +205,12 @@ pub(super) struct QueryObservabilityCounters {
     pub(super) select_series_errors_total: AtomicU64,
     pub(super) select_series_duration_nanos_total: AtomicU64,
     pub(super) select_series_returned_total: AtomicU64,
+    #[cfg(test)]
     pub(super) merge_path_queries_total: AtomicU64,
     pub(super) merge_path_shard_snapshots_total: AtomicU64,
     pub(super) merge_path_shard_snapshot_wait_nanos_total: AtomicU64,
     pub(super) merge_path_shard_snapshot_hold_nanos_total: AtomicU64,
+    #[cfg(test)]
     pub(super) append_sort_path_queries_total: AtomicU64,
     pub(super) range_queries_total: AtomicU64,
     pub(super) persisted_chunks_read_total: AtomicU64,

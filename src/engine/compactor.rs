@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Component;
 use std::path::{Path, PathBuf};

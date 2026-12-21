@@ -241,6 +241,25 @@ impl Query<'_> {
         self
     }
 
+    /// Capture this series and lazily decode matching points in timestamp order.
+    ///
+    /// The iterator holds references to immutable data, without holding any engine
+    /// locks. Subsequent writes and deletes do not change the captured results.
+    /// Drop it to release old segment mappings. A decoding error ends iteration.
+    ///
+    /// ```
+    /// # fn main() -> tsink::Result<()> {
+    /// let db = tsink::Database::in_memory()?;
+    /// db.insert("flow", 1, 7_i64)?;
+    /// for point in db.query("flow").range(0..20).iter()? {
+    ///     assert_eq!(point?.value.as_i64(), Some(7));
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn iter(self) -> Result<impl Iterator<Item = Result<DataPoint>> + Send + use<>> {
+        self.db.inner.query_iter(self.metric, self.options)
+    }
+
     /// Read matching points. No matches produce an empty vector.
     pub fn collect(self) -> Result<Vec<DataPoint>> {
         if self.options.offset == 0

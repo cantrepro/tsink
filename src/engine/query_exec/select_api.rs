@@ -10,6 +10,39 @@ use crate::validation::{validate_labels, validate_metric};
 use crate::{DataPoint, Label, MetricSeries, QueryOptions, Result, SeriesPoints, TsinkError};
 
 impl ChunkStorage {
+    pub(crate) fn query_iter(
+        &self,
+        metric: &str,
+        opts: QueryOptions,
+    ) -> Result<impl Iterator<Item = Result<DataPoint>> + Send + use<>> {
+        self.ensure_open()?;
+        Self::validate_select_request(metric, &opts.labels, opts.start, opts.end)?;
+        self.record_range_query();
+        self.request_background_persisted_refresh_if_needed();
+        let mut cursor = self.cursor_for_metric(metric, &opts.labels, opts.start, opts.end)?;
+        let mut skip = opts.offset;
+        let mut remaining = opts.limit.unwrap_or(usize::MAX);
+        Ok(std::iter::from_fn(move || {
+            while remaining > 0 {
+                match cursor.as_mut()?.next_visible() {
+                    Ok(Some(_)) if skip != 0 => skip -= 1,
+                    Ok(Some(point)) => {
+                        remaining -= 1;
+                        return Some(Ok(point));
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        cursor = None;
+                        return Some(Err(err));
+                    }
+                }
+            }
+            cursor = None;
+            None
+        })
+        .fuse())
+    }
+
     pub fn select(
         &self,
         metric: &str,
@@ -119,6 +152,28 @@ impl ChunkStorage {
                 self.record_persisted_reads(page.stats);
                 return Ok(page.points);
             };
+            if opts.downsample.is_none()
+                && matches!(
+                    aggregation,
+                    crate::Aggregation::First | crate::Aggregation::Last
+                )
+            {
+                if opts.offset != 0 {
+                    return Ok(Vec::new());
+                }
+                let Some(mut cursor) =
+                    self.cursor_for_metric(metric, &opts.labels, opts.start, opts.end)?
+                else {
+                    return Ok(Vec::new());
+                };
+                let point = if aggregation == crate::Aggregation::First {
+                    cursor.next_visible()?
+                } else {
+                    cursor.latest()?
+                };
+                self.record_persisted_reads(cursor.reads());
+                return Ok(point.into_iter().collect());
+            }
             let mut points = Vec::new();
             let stats =
                 self.select_into_impl(metric, &opts.labels, opts.start, opts.end, &mut points)?;

@@ -3,19 +3,13 @@ use crate::engine::query::{
     EncodedChunkDescriptor,
 };
 use crate::engine::tombstone;
-use parking_lot::RwLockReadGuard;
 
 use super::state::{ActiveSeriesSnapshot, ActiveSeriesSnapshotCursor};
 use super::*;
 
-#[path = "query_read/analysis.rs"]
-mod analysis;
-#[path = "query_read/append_sort.rs"]
-mod append_sort;
-#[path = "query_read/merge.rs"]
-mod merge;
-#[path = "query_read/pagination.rs"]
-mod pagination;
+#[path = "query_read/cursor.rs"]
+mod cursor;
+use cursor::SeriesCursor;
 #[path = "query_read/snapshot.rs"]
 mod snapshot;
 
@@ -23,20 +17,24 @@ mod snapshot;
 #[path = "query_read/tests.rs"]
 mod tests;
 
-pub(super) use pagination::{RawSeriesPagination, RawSeriesScanPage};
-
-#[derive(Clone, Copy)]
-struct QuerySnapshotContext<'a> {
-    chunks: ChunkContext<'a>,
-    persisted_index: &'a RwLock<PersistedIndexState>,
-    visibility_fence: &'a RwLock<()>,
-    partition_window: i64,
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RawSeriesPagination {
+    offset: u64,
+    limit: Option<usize>,
 }
 
-impl<'a> QuerySnapshotContext<'a> {
-    fn visibility_read_fence(self) -> RwLockReadGuard<'a, ()> {
-        self.visibility_fence.read()
+impl RawSeriesPagination {
+    pub(super) fn new(offset: u64, limit: Option<usize>) -> Self {
+        Self { offset, limit }
     }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct RawSeriesScanPage {
+    pub(super) points: Vec<DataPoint>,
+    pub(super) final_rows_seen: u64,
+    pub(super) reached_end: bool,
+    pub(super) stats: PersistedReads,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -53,13 +51,42 @@ impl PersistedReads {
 }
 
 impl ChunkStorage {
-    fn query_snapshot_context(&self) -> QuerySnapshotContext<'_> {
-        QuerySnapshotContext {
-            chunks: self.chunk_context(),
-            persisted_index: &self.persisted.persisted_index,
-            visibility_fence: &self.visibility.flush_visibility_lock,
-            partition_window: self.runtime.partition_window,
+    fn series_cursor(&self, series_id: SeriesId, start: i64, end: i64) -> Result<SeriesCursor> {
+        let (snapshot, stats) = self.snapshot_series_read_sources(series_id, start, end)?;
+        self.record_merge_path_shard_snapshot_stats(stats);
+        #[cfg(test)]
+        self.invoke_query_merge_in_memory_source_snapshot_hook();
+        let cursor = SeriesCursor::new(snapshot, start, end);
+        #[cfg(test)]
+        if cursor.reordered {
+            self.observability
+                .query
+                .append_sort_path_queries_total
+                .fetch_add(1, Ordering::Relaxed);
+            self.invoke_query_append_sort_in_memory_source_snapshot_hook();
+        } else {
+            self.observability
+                .query
+                .merge_path_queries_total
+                .fetch_add(1, Ordering::Relaxed);
         }
+        Ok(cursor)
+    }
+
+    pub(super) fn cursor_for_metric(
+        &self,
+        metric: &str,
+        labels: &[Label],
+        start: i64,
+        end: i64,
+    ) -> Result<Option<SeriesCursor>> {
+        let id = self
+            .catalog
+            .registry
+            .read()
+            .resolve_existing(metric, labels)
+            .map(|s| s.series_id);
+        id.map(|id| self.series_cursor(id, start, end)).transpose()
     }
 
     pub(super) fn collect_points_for_series_into(
@@ -69,30 +96,13 @@ impl ChunkStorage {
         end: i64,
         out: &mut Vec<DataPoint>,
     ) -> Result<PersistedReads> {
-        let (snapshot, shard_snapshot_stats) = self
-            .query_snapshot_context()
-            .snapshot_series_read_sources(series_id, start, end)?;
-        self.record_merge_path_shard_snapshot_stats(shard_snapshot_stats);
-        #[cfg(test)]
-        self.invoke_query_merge_in_memory_source_snapshot_hook();
-
-        if snapshot.analysis.can_use_merge_path() {
-            self.observability
-                .query
-                .merge_path_queries_total
-                .fetch_add(1, Ordering::Relaxed);
-            return self.execute_series_read_merge_path(series_id, start, end, snapshot, out);
+        let mut cursor = self.series_cursor(series_id, start, end)?;
+        out.clear();
+        while let Some(point) = cursor.next_visible()? {
+            out.push(point);
         }
-
-        self.observability
-            .query
-            .append_sort_path_queries_total
-            .fetch_add(1, Ordering::Relaxed);
-        #[cfg(test)]
-        self.invoke_query_append_sort_in_memory_source_snapshot_hook();
-        self.execute_series_read_append_sort_path(series_id, start, end, snapshot, out)
+        Ok(cursor.reads())
     }
-
     pub(super) fn collect_points_for_series(
         &self,
         series_id: SeriesId,
@@ -140,7 +150,10 @@ impl ChunkStorage {
             .resolve_existing(metric, labels)
             .map(|resolution| resolution.series_id)
         else {
-            return Ok(RawSeriesScanPage::default());
+            return Ok(RawSeriesScanPage {
+                reached_end: true,
+                ..Default::default()
+            });
         };
         self.collect_raw_series_page(series_id, start, end, pagination.offset, pagination.limit)
     }
@@ -153,30 +166,20 @@ impl ChunkStorage {
         offset: u64,
         limit: Option<usize>,
     ) -> Result<RawSeriesScanPage> {
-        let pagination = RawSeriesPagination::new(offset, limit);
-        let (snapshot, shard_snapshot_stats) = self
-            .query_snapshot_context()
-            .snapshot_series_read_sources(series_id, start, end)?;
-        self.record_merge_path_shard_snapshot_stats(shard_snapshot_stats);
-        #[cfg(test)]
-        self.invoke_query_merge_in_memory_source_snapshot_hook();
-
-        if snapshot.analysis.can_use_merge_path() {
-            self.observability
-                .query
-                .merge_path_queries_total
-                .fetch_add(1, Ordering::Relaxed);
-            return self
-                .collect_raw_series_page_with_merge(series_id, start, end, snapshot, pagination);
+        let mut cursor = self.series_cursor(series_id, start, end)?;
+        let mut page = RawSeriesScanPage::default();
+        while limit.is_none_or(|n| page.points.len() < n) {
+            let Some(point) = cursor.next_visible()? else {
+                page.reached_end = true;
+                break;
+            };
+            page.final_rows_seen = page.final_rows_seen.saturating_add(1);
+            if page.final_rows_seen > offset {
+                page.points.push(point);
+            }
         }
-
-        self.observability
-            .query
-            .append_sort_path_queries_total
-            .fetch_add(1, Ordering::Relaxed);
-        #[cfg(test)]
-        self.invoke_query_append_sort_in_memory_source_snapshot_hook();
-        self.collect_raw_series_page_with_append_sort(series_id, start, end, snapshot, pagination)
+        page.stats = cursor.reads();
+        Ok(page)
     }
 }
 
@@ -195,36 +198,4 @@ pub(super) fn apply_offset_limit_in_place(
     if let Some(limit) = limit {
         points.truncate(limit);
     }
-}
-
-fn points_are_sorted_by_timestamp(points: &[DataPoint]) -> bool {
-    points
-        .windows(2)
-        .all(|window| window[0].timestamp <= window[1].timestamp)
-}
-
-pub(super) fn dedupe_last_value_per_timestamp(points: &mut Vec<DataPoint>) {
-    if points.len() < 2 {
-        return;
-    }
-
-    points.dedup_by(|current, next| {
-        if current.timestamp == next.timestamp {
-            // `dedup_by` removes `next`; swap first so the latest value survives.
-            std::mem::swap(current, next);
-            true
-        } else {
-            false
-        }
-    });
-}
-
-fn dedupe_exact_duplicate_points(points: &mut Vec<DataPoint>) {
-    if points.len() < 2 {
-        return;
-    }
-
-    points.dedup_by(|current, next| {
-        current.timestamp == next.timestamp && current.value == next.value
-    });
 }

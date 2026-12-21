@@ -77,23 +77,6 @@ impl ChunkStorage {
         })
     }
 
-    pub(super) fn apply_tombstone_filter(&self, series_id: SeriesId, points: &mut Vec<DataPoint>) {
-        if points.is_empty() {
-            return;
-        }
-
-        self.tombstone_read_context()
-            .with_series_tombstone_ranges(series_id, |ranges| {
-                let Some(ranges) = ranges else {
-                    return;
-                };
-                if ranges.is_empty() {
-                    return;
-                }
-                points.retain(|point| !tombstone::timestamp_is_tombstoned(point.timestamp, ranges));
-            });
-    }
-
     #[cfg(test)]
     pub(super) fn invoke_tombstone_pre_publication_hook(&self) {
         let hook = self

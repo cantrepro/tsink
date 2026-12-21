@@ -13,6 +13,7 @@ pub mod encoder;
 pub mod fs_utils;
 /// Persisted index and postings lookup helpers.
 pub mod index;
+mod merge;
 /// Chunk decode and range helpers.
 pub mod query;
 /// Immutable on-disk segment format and segment loading.

@@ -140,7 +140,7 @@ enum ValueFamily {
     Histogram,
 }
 
-trait EncodablePoint {
+pub(super) trait EncodablePoint {
     fn ts(&self) -> i64;
     fn value(&self) -> &Value;
 }

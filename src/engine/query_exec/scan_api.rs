@@ -35,7 +35,10 @@ impl ChunkStorage {
                     row_offset.saturating_sub(stream_row_offset),
                     max_rows.and_then(|max| max.checked_sub(response.rows.len())),
                 )?,
-                None => RawSeriesScanPage::default(),
+                None => RawSeriesScanPage {
+                    reached_end: true,
+                    ..Default::default()
+                },
             };
             persisted_stats.accumulate(page.stats);
             stream_row_offset = stream_row_offset.saturating_add(page.final_rows_seen);

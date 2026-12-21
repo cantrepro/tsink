@@ -10,11 +10,6 @@ impl ChunkStorage {
             .active_retention_cutoff(self.retention_recency_reference_timestamp())
     }
 
-    pub(in super::super) fn apply_retention_filter(&self, points: &mut Vec<DataPoint>) {
-        self.retention_maintenance_context()
-            .apply_retention_filter(points, self.retention_recency_reference_timestamp());
-    }
-
     #[cfg(test)]
     pub(in super::super) fn set_post_flush_maintenance_stage_hook<F>(&self, hook: F)
     where

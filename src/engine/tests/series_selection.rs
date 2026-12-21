@@ -4090,6 +4090,23 @@ fn select_with_options_pagination_stops_before_decoding_full_persisted_history()
         before.query.range_queries_total + 1,
     );
 
+    for (aggregation, ts) in [
+        (crate::Aggregation::First, 0),
+        (crate::Aggregation::Last, 63),
+    ] {
+        persisted_decodes.store(0, Ordering::SeqCst);
+        let selected = storage
+            .select_with_options(
+                "cpu",
+                QueryOptions::new(0, 1000)
+                    .with_labels(vec![Label::new("host", "paged")])
+                    .with_aggregation(aggregation),
+            )
+            .unwrap();
+        assert_eq!(selected, [DataPoint::new(ts, ts as f64)]);
+        assert_eq!(persisted_decodes.load(Ordering::SeqCst), 1);
+    }
+
     storage.clear_query_persisted_chunk_decode_hook();
     let _ = storage.close();
 }

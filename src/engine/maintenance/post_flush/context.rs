@@ -63,17 +63,6 @@ impl<'a> RetentionMaintenanceContext<'a> {
         recency_reference.map(|reference| reference.saturating_sub(self.retention_window))
     }
 
-    pub(super) fn apply_retention_filter(
-        self,
-        points: &mut Vec<DataPoint>,
-        recency_reference: Option<i64>,
-    ) {
-        let Some(cutoff) = self.active_retention_cutoff(recency_reference) else {
-            return;
-        };
-        points.retain(|point| point.timestamp >= cutoff);
-    }
-
     pub(super) fn catalog_requires_refresh(self) -> bool {
         self.persisted_index_dirty() || self.has_known_persisted_segment_changes()
     }

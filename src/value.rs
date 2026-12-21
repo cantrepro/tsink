@@ -1,6 +1,7 @@
 //! Typed series values.
 
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::fmt;
 
 fn f64_eq(lhs: f64, rhs: f64) -> bool {
@@ -44,14 +45,14 @@ impl HistogramCount {
 }
 
 /// Sparse bucket span used by native histogram payloads.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct HistogramBucketSpan {
     pub offset: i32,
     pub length: u32,
 }
 
 /// Reset hint attached to a native histogram sample.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum HistogramResetHint {
     Unknown,
     Yes,
@@ -154,6 +155,61 @@ impl PartialEq for Value {
 }
 
 impl Eq for Value {}
+
+// A stable representation order for coincident samples and exact compression.
+// Public equality intentionally coalesces NaNs and signed zero. Storage must
+// distinguish their bit patterns to keep compression and replay lossless.
+impl Value {
+    pub(crate) fn storage_cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::F64(a), Self::F64(b)) => a.total_cmp(b),
+            (Self::I64(a), Self::I64(b)) => a.cmp(b),
+            (Self::U64(a), Self::U64(b)) => a.cmp(b),
+            (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
+            (Self::Bytes(a), Self::Bytes(b)) => a.cmp(b),
+            (Self::String(a), Self::String(b)) => a.cmp(b),
+            (Self::Histogram(a), Self::Histogram(b)) => a.storage_cmp(b),
+            _ => self.kind().cmp(other.kind()),
+        }
+    }
+}
+
+fn count_cmp(a: &Option<HistogramCount>, b: &Option<HistogramCount>) -> Ordering {
+    use HistogramCount::*;
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) | (Some(Int(_)), Some(Float(_))) => Ordering::Less,
+        (Some(_), None) | (Some(Float(_)), Some(Int(_))) => Ordering::Greater,
+        (Some(Int(x)), Some(Int(y))) => x.cmp(y),
+        (Some(Float(x)), Some(Float(y))) => x.total_cmp(y),
+    }
+}
+
+fn floats_cmp(a: &[f64], b: &[f64]) -> Ordering {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| x.total_cmp(y))
+        .find(|cmp| !cmp.is_eq())
+        .unwrap_or_else(|| a.len().cmp(&b.len()))
+}
+
+impl NativeHistogram {
+    fn storage_cmp(&self, other: &Self) -> Ordering {
+        count_cmp(&self.count, &other.count)
+            .then_with(|| self.sum.total_cmp(&other.sum))
+            .then_with(|| self.schema.cmp(&other.schema))
+            .then_with(|| self.zero_threshold.total_cmp(&other.zero_threshold))
+            .then_with(|| count_cmp(&self.zero_count, &other.zero_count))
+            .then_with(|| self.negative_spans.cmp(&other.negative_spans))
+            .then_with(|| self.negative_deltas.cmp(&other.negative_deltas))
+            .then_with(|| floats_cmp(&self.negative_counts, &other.negative_counts))
+            .then_with(|| self.positive_spans.cmp(&other.positive_spans))
+            .then_with(|| self.positive_deltas.cmp(&other.positive_deltas))
+            .then_with(|| floats_cmp(&self.positive_counts, &other.positive_counts))
+            .then_with(|| self.reset_hint.cmp(&other.reset_hint))
+            .then_with(|| floats_cmp(&self.custom_values, &other.custom_values))
+    }
+}
 
 impl Value {
     pub fn kind(&self) -> &'static str {

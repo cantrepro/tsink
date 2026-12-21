@@ -446,59 +446,26 @@ where
     let lane = infer_lane_for_refs(chunks)?;
     let point_cap = point_cap.max(1);
 
-    let mut cursors = Vec::with_capacity(chunks.len());
-    let mut heap = BinaryHeap::<MergeCursorKey>::new();
-
-    for (chunk_order, chunk) in chunks.iter().enumerate() {
-        let Some(cursor) = ChunkPointCursor::from_chunk(chunk_order, chunk)? else {
-            continue;
-        };
-
-        let cursor_idx = cursors.len();
-        let first_ts = cursor.current().map(|point| point.ts).unwrap_or_default();
-        cursors.push(cursor);
-        heap.push(MergeCursorKey {
-            ts: first_ts,
-            chunk_order,
-            cursor_idx,
-        });
-    }
-
-    if heap.is_empty() {
-        return Ok(());
-    }
-
+    let mut chunks = chunks.to_vec();
+    chunks.sort_unstable_by_key(|chunk| chunk.header.min_ts);
+    let mut chunks = chunks.into_iter().peekable();
+    let mut merge = crate::engine::merge::PointMerge::<ChunkPoint>::new();
     let mut chunk_points = Vec::with_capacity(point_cap);
-    let mut last_emitted_point: Option<ChunkPoint> = None;
 
-    while let Some(key) = heap.pop() {
-        let Some(cursor) = cursors.get_mut(key.cursor_idx) else {
-            return Err(TsinkError::DataCorruption(
-                "compaction cursor index out of bounds".to_string(),
-            ));
-        };
-
-        let Some(point) = cursor.current().cloned() else {
-            return Err(TsinkError::DataCorruption(
-                "compaction cursor missing point".to_string(),
-            ));
-        };
-
-        cursor.advance();
-        if let Some(next_point) = cursor.current() {
-            heap.push(MergeCursorKey {
-                ts: next_point.ts,
-                chunk_order: cursor.chunk_order,
-                cursor_idx: key.cursor_idx,
-            });
-        }
-
-        if last_emitted_point
-            .as_ref()
-            .is_some_and(|previous| previous.ts == point.ts && previous.value == point.value)
-        {
+    loop {
+        // Open all sources that can contain the next timestamp, and no more.
+        // Once the last point of a run is emitted its decode buffer is freed.
+        if let Some(chunk) = chunks.next_if(|chunk| {
+            merge
+                .peek()
+                .is_none_or(|head| chunk.header.min_ts <= head.ts)
+        }) {
+            merge.add(decode_chunk_points_for_compaction(chunk)?);
             continue;
         }
+        let Some(point) = merge.pop() else {
+            break;
+        };
         if tombstone_ranges.is_some_and(|ranges| timestamp_is_tombstoned(point.ts, ranges)) {
             continue;
         }
@@ -506,7 +473,6 @@ where
             continue;
         }
 
-        last_emitted_point = Some(point.clone());
         chunk_points.push(point);
         if chunk_points.len() >= point_cap {
             let points = std::mem::replace(&mut chunk_points, Vec::with_capacity(point_cap));
@@ -576,57 +542,4 @@ fn encode_compacted_chunk(
 
 pub(super) fn decode_chunk_points_for_compaction(chunk: &Chunk) -> Result<Vec<ChunkPoint>> {
     chunk.decode_points()
-}
-
-#[derive(Debug)]
-struct ChunkPointCursor {
-    chunk_order: usize,
-    points: Vec<ChunkPoint>,
-    point_idx: usize,
-}
-
-impl ChunkPointCursor {
-    fn from_chunk(chunk_order: usize, chunk: &Chunk) -> Result<Option<Self>> {
-        let points = decode_chunk_points_for_compaction(chunk)?;
-        if points.is_empty() {
-            return Ok(None);
-        }
-
-        Ok(Some(Self {
-            chunk_order,
-            points,
-            point_idx: 0,
-        }))
-    }
-
-    fn current(&self) -> Option<&ChunkPoint> {
-        self.points.get(self.point_idx)
-    }
-
-    fn advance(&mut self) {
-        self.point_idx = self.point_idx.saturating_add(1);
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct MergeCursorKey {
-    ts: i64,
-    chunk_order: usize,
-    cursor_idx: usize,
-}
-
-impl PartialOrd for MergeCursorKey {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for MergeCursorKey {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        other
-            .ts
-            .cmp(&self.ts)
-            .then_with(|| other.chunk_order.cmp(&self.chunk_order))
-            .then_with(|| other.cursor_idx.cmp(&self.cursor_idx))
-    }
 }

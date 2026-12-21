@@ -108,7 +108,10 @@ pub(super) fn infer_value_family<P: EncodablePoint>(
 
 fn encode_values_constant_rle<P: EncodablePoint>(points: &[P]) -> Option<Vec<u8>> {
     let first = points.first()?.value();
-    if points.iter().all(|point| point.value() == first) {
+    if points
+        .iter()
+        .all(|point| point.value().storage_cmp(first).is_eq())
+    {
         encode_single_value(first).ok()
     } else {
         None
