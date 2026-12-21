@@ -113,6 +113,11 @@ fn invalid_options_do_not_initialize_the_directory() -> Result<()> {
         Config::default().with_write_timeout(Duration::MAX),
         Config::default().with_retention(Duration::ZERO),
         Config::default().with_partition_duration(Duration::ZERO),
+        Config::default().with_partition_duration(Duration::MAX),
+        Config::default().with_durability(Durability::Periodic(Duration::ZERO)),
+        Config::default().with_chunk_points(0),
+        Config::default().with_chunk_points(65536),
+        Config::default().with_max_active_partition_heads_per_series(0),
     ] {
         assert!(matches!(
             config.open(&path),

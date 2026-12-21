@@ -555,7 +555,7 @@ fn startup_retention_runs_synchronously_when_background_fail_fast_is_enabled() {
         .with_retention(Duration::from_secs(20))
         .with_background_fail_fast(true)
         .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .build()
         .unwrap();
 

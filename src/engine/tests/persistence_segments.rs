@@ -32,7 +32,7 @@ fn disabling_wal_requires_recovery_and_preserves_previously_logged_samples() {
     wal.append_samples(&[stale_batch]).unwrap();
     drop(wal);
     let unavailable = Config::new()
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .open(temp_dir.path());
     assert!(matches!(
@@ -57,7 +57,7 @@ fn disabling_wal_requires_recovery_and_preserves_previously_logged_samples() {
     {
         let storage = Config::new()
             .with_data_path(temp_dir.path())
-            .with_wal_enabled(false)
+            .with_durability(crate::Durability::NoWal)
             .with_timestamp_precision(TimestampPrecision::Seconds)
             .with_chunk_points(2)
             .build()
@@ -96,7 +96,7 @@ fn reopens_from_segment_files_without_wal() {
     {
         let storage = Config::new()
             .with_data_path(temp_dir.path())
-            .with_wal_enabled(false)
+            .with_durability(crate::Durability::NoWal)
             .with_timestamp_precision(TimestampPrecision::Seconds)
             .with_chunk_points(2)
             .build()
@@ -114,7 +114,7 @@ fn reopens_from_segment_files_without_wal() {
 
     let reopened = Config::new()
         .with_data_path(temp_dir.path())
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
         .build()
@@ -202,7 +202,7 @@ fn reopen_rejects_registry_snapshot_that_conflicts_with_segment_series_metadata(
 
     let reopened = Config::new()
         .with_data_path(temp_dir.path())
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
         .build()
@@ -238,7 +238,7 @@ fn isolates_numeric_and_blob_segments_and_merges_in_queries() {
     {
         let storage = Config::new()
             .with_data_path(temp_dir.path())
-            .with_wal_enabled(false)
+            .with_durability(crate::Durability::NoWal)
             .with_timestamp_precision(TimestampPrecision::Seconds)
             .with_chunk_points(2)
             .build()
@@ -257,7 +257,7 @@ fn isolates_numeric_and_blob_segments_and_merges_in_queries() {
 
     let reopened = Config::new()
         .with_data_path(temp_dir.path())
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
         .build()

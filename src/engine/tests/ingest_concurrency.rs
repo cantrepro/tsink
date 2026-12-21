@@ -2156,7 +2156,6 @@ fn concurrent_new_series_writers_wait_for_logical_wal_commit_before_reopen() {
     let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_chunk_points(8)
-        .with_retention_enforced(false)
         .build()
         .unwrap();
 

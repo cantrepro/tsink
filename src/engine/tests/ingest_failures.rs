@@ -27,7 +27,7 @@ fn replace_numeric_lane_with_file(root: &Path) {
 #[test]
 fn rejects_mixed_numeric_insert_when_wal_is_disabled() {
     let storage = Config::new()
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .with_chunk_points(8)
         .build()
         .unwrap();
@@ -49,7 +49,7 @@ fn rejects_mixed_numeric_insert_when_wal_is_disabled() {
 #[test]
 fn rejects_mixed_numeric_insert_across_calls_when_wal_is_disabled() {
     let storage = Config::new()
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .with_chunk_points(8)
         .build()
         .unwrap();
@@ -309,7 +309,7 @@ fn wal_sync_failure_does_not_ingest_points_or_survive_reopen() {
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
-        .with_wal_sync_mode(WalSyncMode::PerAppend)
+        .with_durability(crate::Durability::Sync)
         .build()
         .unwrap();
 
@@ -426,8 +426,7 @@ fn committed_write_survives_post_commit_memory_pressure_failure() {
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
-        .with_retention_enforced(false)
-        .with_wal_sync_mode(WalSyncMode::PerAppend)
+        .with_durability(crate::Durability::Sync)
         .build()
         .unwrap();
 
@@ -530,7 +529,7 @@ fn post_wal_append_failure_aborts_staged_frames_and_does_not_survive_reopen() {
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
-        .with_wal_sync_mode(WalSyncMode::PerAppend)
+        .with_durability(crate::Durability::Sync)
         .build()
         .unwrap();
 
@@ -602,7 +601,7 @@ fn crash_after_wal_persist_before_memory_ingest_does_not_resurrect_write() {
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
-        .with_wal_sync_mode(WalSyncMode::PerAppend)
+        .with_durability(crate::Durability::Sync)
         .build()
         .unwrap();
 
@@ -689,7 +688,7 @@ fn crash_after_memory_ingest_before_wal_publish_does_not_resurrect_write() {
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
-        .with_wal_sync_mode(WalSyncMode::PerAppend)
+        .with_durability(crate::Durability::Sync)
         .build()
         .unwrap();
 

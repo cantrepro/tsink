@@ -5,69 +5,80 @@ use crate::engine::fs_utils::{
 };
 use crate::engine::segment::{LoadedSegmentIndexes, WalHighWatermark};
 
-#[path = "bootstrap/discovery.rs"]
-mod discovery;
-#[path = "bootstrap/finalize.rs"]
-mod finalize;
-#[path = "bootstrap/hydrate.rs"]
-mod hydrate;
-#[path = "bootstrap/planning.rs"]
-mod planning;
 #[path = "bootstrap/recovery.rs"]
 mod recovery;
-#[path = "bootstrap/wal_open.rs"]
-mod wal_open;
-
 #[cfg(test)]
 #[path = "bootstrap/tests.rs"]
 mod tests;
 
-use discovery::StartupDiscoveryPhase;
-use finalize::StartupFinalizePhase;
-use hydrate::StartupHydrationPhase;
-use planning::StartupPlanningPhase;
-use recovery::StartupRecoveryPhase;
-use wal_open::StartupWalOpenPhase;
+use super::config::StoragePathLayout;
 
-pub(super) fn build_storage(builder: Config) -> Result<Arc<ChunkStorage>> {
-    let plan = StartupPlanningPhase::prepare(&builder)?;
-    let discovered = StartupDiscoveryPhase::discover(&plan)?;
-    let recovered = StartupRecoveryPhase::recover(&plan, discovered)?;
-    let finalize_state = recovered.finalize_state();
-    let replay_highwater = recovered.loaded_segments().wal_replay_highwater;
-    let next_segment_id = recovered.loaded_segments().next_segment_id;
+pub(super) fn build_storage(config: Config) -> Result<Arc<ChunkStorage>> {
+    directory::preflight(&config)?;
+    let lock = config
+        .data_path()
+        .map(DataPathProcessLock::acquire)
+        .transpose()?;
+    directory::validate_locked(&config)?;
 
-    let wal = StartupWalOpenPhase::open(&builder, &plan, replay_highwater)?;
-    let mut storage_options = plan.storage_options().clone();
-    // A worker must not publish or remove segments until replay has succeeded.
-    let compaction_interval = storage_options.compaction_interval;
-    storage_options.background_threads_enabled = false;
-    let paths = plan.paths().clone();
-    let runtime_inputs = plan.into_runtime_inputs();
+    let paths = StoragePathLayout::from(&config);
+    let recovered = recovery::recover(&paths)?;
+    let replay_from = recovered.segments.wal_replay_highwater;
+    let wal = open_wal(&config, &paths, replay_from)?;
 
-    let storage = StartupHydrationPhase::create_storage(
-        builder.chunk_points(),
-        storage_options,
-        &paths,
-        next_segment_id,
+    // Neither compaction nor flushing may race with initial hydration and replay.
+    let mut options = ChunkStorageOptions::from(&config);
+    let background = options.background_threads_enabled;
+    let compaction_interval = options.compaction_interval;
+    options.background_threads_enabled = false;
+    let storage = Arc::new(ChunkStorage::new_with_data_path_and_options(
+        config.chunk_points,
         wal,
-    )?;
-    let opened = (|| -> Result<()> {
-        StartupHydrationPhase::hydrate(
-            storage.as_ref(),
-            recovered,
-            runtime_inputs.data_path_process_lock,
-        )?;
-        directory::record_identity(&builder)?;
-        StartupFinalizePhase::run(
-            &storage,
-            finalize_state,
-            runtime_inputs.background_threads_enabled,
-            runtime_inputs.background_fail_fast,
-        )?;
+        paths.numeric_lane_path,
+        paths.blob_lane_path,
+        recovered.segments.next_segment_id,
+        options,
+    )?);
+    if let Some(lock) = lock {
+        storage.install_data_path_process_lock(lock);
+    }
 
-        if runtime_inputs.background_threads_enabled {
+    let opened = (|| -> Result<()> {
+        storage.load_tombstones_index()?;
+        let reconcile = recovered.registry.is_some();
+        if let Some(loaded) = recovered.registry {
+            storage.replace_registry_from_persisted_state(
+                loaded.registry,
+                loaded.delta_series_count,
+            )?;
+        }
+        storage.apply_loaded_segment_indexes(recovered.segments, reconcile)?;
+        storage.replay_from_wal(replay_from)?;
+        storage.update_visible_segment_count();
+        directory::record_identity(&config)?;
+
+        let defer_maintenance = background && !config.background_fail_fast;
+        if !defer_maintenance {
+            storage.sweep_expired_persisted_segments()?;
+            storage.reconcile_live_metadata_indexes()?;
+        }
+        if recovered.checkpoint_registry {
+            storage.checkpoint_series_registry_index()?;
+        } else {
+            storage.persist_series_registry_index()?;
+        }
+        if storage.memory_budget_value() != usize::MAX {
+            storage.refresh_memory_usage();
+            storage.enforce_memory_budget_if_needed()?;
+        }
+
+        if background {
+            storage.start_background_flush_thread(DEFAULT_FLUSH_INTERVAL)?;
+            storage.start_background_persisted_refresh_thread()?;
             storage.start_background_compaction_thread(compaction_interval)?;
+            if defer_maintenance {
+                storage.schedule_startup_maintenance();
+            }
         }
         Ok(())
     })();
@@ -82,6 +93,20 @@ pub(super) fn build_storage(builder: Config) -> Result<Arc<ChunkStorage>> {
         return Err(err);
     }
     Ok(storage)
+}
+
+fn open_wal(
+    config: &Config,
+    paths: &StoragePathLayout,
+    replay_from: WalHighWatermark,
+) -> Result<Option<FramedWal>> {
+    let Some(path) = paths.wal_path.as_ref().filter(|_| config.wal_enabled()) else {
+        return Ok(None);
+    };
+    let wal =
+        FramedWal::open_with_buffer_size(path, config.wal_sync_mode(), config.wal_buffer_size)?;
+    wal.ensure_min_highwater(replay_from)?;
+    Ok(Some(wal))
 }
 
 pub(super) fn restore_storage_from_snapshot(snapshot_path: &Path, data_path: &Path) -> Result<()> {

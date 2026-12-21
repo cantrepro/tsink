@@ -182,7 +182,7 @@ fn memory_budget_stats_reflect_builder_configuration() {
 #[test]
 fn memory_budget_guard_rejects_writes_when_in_memory_budget_cannot_be_relaxed() {
     let storage = Config::new()
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .with_memory_limit(1)
         .with_write_timeout(Duration::ZERO)
         .with_current_time_override_for_tests(0)
@@ -364,7 +364,7 @@ fn restart_memory_reconciliation_counts_persisted_registry_and_index_state() {
         let storage = Config::new()
             .with_data_path(temp_dir.path())
             .with_chunk_points(1)
-            .with_wal_enabled(false)
+            .with_durability(crate::Durability::NoWal)
             .with_current_time_override_for_tests(0)
             .build()
             .unwrap();
@@ -387,7 +387,7 @@ fn restart_memory_reconciliation_counts_persisted_registry_and_index_state() {
 
     let reopened = Config::new()
         .with_data_path(temp_dir.path())
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .with_memory_limit(1_000_000)
         .with_current_time_override_for_tests(0)
         .build()
@@ -416,7 +416,7 @@ fn restart_memory_reconciliation_counts_persisted_registry_and_index_state() {
 
     let over_budget = Config::new()
         .with_data_path(temp_dir.path())
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .with_memory_limit(tightened_budget)
         .with_current_time_override_for_tests(0)
         .build()
@@ -437,7 +437,7 @@ fn restart_query_budget_counts_persisted_mmap_and_rejects_new_writes() {
         let storage = Config::new()
             .with_data_path(temp_dir.path())
             .with_chunk_points(1)
-            .with_wal_enabled(false)
+            .with_durability(crate::Durability::NoWal)
             .with_current_time_override_for_tests(0)
             .build()
             .unwrap();
@@ -462,7 +462,7 @@ fn restart_query_budget_counts_persisted_mmap_and_rejects_new_writes() {
 
     let baseline = Config::new()
         .with_data_path(temp_dir.path())
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .with_memory_limit(1_000_000)
         .with_current_time_override_for_tests(0)
         .build()
@@ -477,7 +477,7 @@ fn restart_query_budget_counts_persisted_mmap_and_rejects_new_writes() {
 
     let reopened = Config::new()
         .with_data_path(temp_dir.path())
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .with_memory_limit(tightened_budget)
         .with_write_timeout(Duration::ZERO)
         .with_current_time_override_for_tests(0)
@@ -529,7 +529,7 @@ fn runtime_persisted_segment_load_updates_memory_budget_accounting() {
         let storage = Config::new()
             .with_data_path(temp_dir.path())
             .with_chunk_points(1)
-            .with_wal_enabled(false)
+            .with_durability(crate::Durability::NoWal)
             .with_current_time_override_for_tests(0)
             .build()
             .unwrap();

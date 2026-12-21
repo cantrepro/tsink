@@ -960,7 +960,6 @@ fn background_flush_persists_sealed_and_live_series_together() {
 
     let reopened = Config::new()
         .with_data_path(temp_dir.path())
-        .with_retention_enforced(false)
         .with_chunk_points(2)
         .build()
         .unwrap();
@@ -2944,8 +2943,7 @@ fn wal_disabled_persistent_storage_still_runs_background_flush() {
 
     let storage = Config::new()
         .with_data_path(temp_dir.path())
-        .with_retention_enforced(false)
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
         .build()

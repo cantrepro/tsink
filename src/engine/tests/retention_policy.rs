@@ -71,7 +71,7 @@ fn chunk_storage_default_retention_enforcement_matches_builder_default() {
     let builder_default = Config::new();
     assert_eq!(
         chunk_defaults.retention_enforced,
-        builder_default.retention_enforced()
+        builder_default.retention.is_some()
     );
 }
 
@@ -123,10 +123,10 @@ fn default_builder_accepts_historical_backfill_points() {
 }
 
 #[test]
-fn enabling_default_retention_rejects_out_of_window_writes() {
+fn enabling_two_week_retention_rejects_out_of_window_writes() {
     let retention_secs = Duration::from_secs(14 * 24 * 3600).as_secs() as i64;
     let storage = builder_at_time(retention_secs + 1)
-        .with_retention_enforced(true)
+        .with_retention(Duration::from_secs(retention_secs as u64))
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .build()
         .unwrap();
@@ -172,8 +172,6 @@ fn explicitly_setting_default_retention_rejects_out_of_window_writes() {
 #[test]
 fn disabling_retention_enforcement_never_expires_or_rejects_points() {
     let storage = Config::new()
-        .with_retention(Duration::from_secs(1))
-        .with_retention_enforced(false)
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .build()
         .unwrap();
@@ -242,7 +240,7 @@ fn retention_sweeper_deletes_expired_persisted_segments_across_levels() {
 
     let storage = builder_at_time(110)
         .with_data_path(temp_dir.path())
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .with_retention(Duration::from_secs(10))
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .build()
@@ -395,9 +393,7 @@ fn retention_sweeper_is_disabled_when_retention_enforcement_is_off() {
 
     let storage = Config::new()
         .with_data_path(temp_dir.path())
-        .with_wal_enabled(false)
-        .with_retention(Duration::from_secs(1))
-        .with_retention_enforced(false)
+        .with_durability(crate::Durability::NoWal)
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .build()
         .unwrap();
@@ -438,7 +434,7 @@ fn retention_sweeper_rewrites_mixed_age_segments_and_persists_pruned_state_acros
         .with_data_path(temp_dir.path())
         .with_retention(Duration::from_secs(10))
         .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .build()
         .unwrap();
 
@@ -464,7 +460,7 @@ fn retention_sweeper_rewrites_mixed_age_segments_and_persists_pruned_state_acros
         .with_data_path(temp_dir.path())
         .with_retention(Duration::from_secs(10))
         .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .build()
         .unwrap();
 
@@ -499,7 +495,7 @@ fn retention_pruned_restart_does_not_reuse_tombstoned_series_ids() {
             .with_data_path(data_path)
             .with_retention(Duration::from_secs(5))
             .with_timestamp_precision(TimestampPrecision::Seconds)
-            .with_wal_enabled(false)
+            .with_durability(crate::Durability::NoWal)
             .build()
             .unwrap();
 
@@ -525,7 +521,7 @@ fn retention_pruned_restart_does_not_reuse_tombstoned_series_ids() {
             .with_data_path(data_path)
             .with_retention(Duration::from_secs(5))
             .with_timestamp_precision(TimestampPrecision::Seconds)
-            .with_wal_enabled(false)
+            .with_durability(crate::Durability::NoWal)
             .build()
             .unwrap();
 
@@ -540,7 +536,7 @@ fn retention_pruned_restart_does_not_reuse_tombstoned_series_ids() {
         .with_data_path(data_path)
         .with_retention(Duration::from_secs(5))
         .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .build()
         .unwrap();
     reopened
@@ -693,7 +689,7 @@ fn retention_sweeper_uses_repaired_recency_after_deleting_anchor() {
         .with_data_path(temp_dir.path())
         .with_retention(Duration::from_secs(15))
         .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .build()
         .unwrap();
 
@@ -881,7 +877,7 @@ fn future_skew_does_not_expire_retained_segments() {
         .with_data_path(data_dir.path())
         .with_retention(Duration::from_secs(7 * 24 * 3600))
         .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .build()
         .unwrap();
 

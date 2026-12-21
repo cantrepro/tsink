@@ -629,7 +629,7 @@ fn test_select_returns_sorted_points() {
     let storage = Config::new()
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_partition_duration(Duration::from_secs(2))
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .build()
         .unwrap();
 
@@ -674,7 +674,6 @@ fn test_persistence_with_existing_partitions_still_allows_writes() {
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_partition_duration(Duration::from_secs(1))
-        .with_wal_enabled(true)
         .build()
         .unwrap();
 
@@ -696,7 +695,7 @@ fn test_persistence_with_existing_partitions_still_allows_writes() {
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_partition_duration(Duration::from_secs(1))
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .build()
         .unwrap();
 
@@ -738,7 +737,6 @@ fn test_list_metrics_deduplicates_across_disk_memory_and_wal() {
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_partition_duration(Duration::from_secs(1))
-        .with_wal_enabled(true)
         .build()
         .unwrap();
 
@@ -792,7 +790,6 @@ fn test_list_metrics_ignores_runtime_wal_only_series() {
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_partition_duration(Duration::from_secs(1))
-        .with_wal_enabled(true)
         .build()
         .unwrap();
 
@@ -822,7 +819,6 @@ fn listing_ignores_uncommitted_series_definitions() {
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_partition_duration(Duration::from_secs(1))
-        .with_wal_enabled(true)
         .build()
         .unwrap();
 
@@ -839,7 +835,7 @@ fn test_build_with_new_data_path_and_wal_disabled() {
 
     let storage = Config::new()
         .with_data_path(&data_path)
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .build()
         .unwrap();
 
@@ -859,7 +855,11 @@ fn disabling_wal_does_not_erase_unknown_logs() {
     fs::write(dir.join("wal.log"), bytes).unwrap();
     for enabled in [false, true] {
         let result = Config::new()
-            .with_wal_enabled(enabled)
+            .with_durability(if enabled {
+                crate::Durability::Sync
+            } else {
+                crate::Durability::NoWal
+            })
             .open(temp_dir.path());
         assert!(matches!(result, Err(TsinkError::UnsupportedFormat(_))));
         assert_eq!(fs::read(dir.join("wal.log")).unwrap(), bytes);
@@ -880,13 +880,15 @@ fn disabling_wal_requires_clean_recovery_before_reenable() {
         })
         .unwrap();
     }
-    let result = Config::new().with_wal_enabled(false).open(temp_dir.path());
+    let result = Config::new()
+        .with_durability(crate::Durability::NoWal)
+        .open(temp_dir.path());
     assert!(matches!(result, Err(TsinkError::InvalidConfiguration(_))));
     let db = Config::new().open(temp_dir.path()).unwrap();
     db.insert("fresh_metric", 6, 6.0).unwrap();
     db.close().unwrap();
     let storage = Config::new()
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .open(temp_dir.path())
         .unwrap();
     assert_eq!(
@@ -927,7 +929,6 @@ fn test_wal_buffer_size_zero_still_recovers() {
     {
         let storage = Config::new()
             .with_data_path(temp_dir.path())
-            .with_wal_enabled(true)
             .with_wal_buffer_size(0)
             .build()
             .unwrap();
@@ -939,7 +940,6 @@ fn test_wal_buffer_size_zero_still_recovers() {
 
     let storage = Config::new()
         .with_data_path(temp_dir.path())
-        .with_wal_enabled(true)
         .with_wal_buffer_size(0)
         .build()
         .unwrap();
@@ -957,7 +957,7 @@ fn test_drop_without_close_persists_when_wal_disabled() {
     {
         let storage = Config::new()
             .with_data_path(temp_dir.path())
-            .with_wal_enabled(false)
+            .with_durability(crate::Durability::NoWal)
             .build()
             .unwrap();
 
@@ -968,7 +968,7 @@ fn test_drop_without_close_persists_when_wal_disabled() {
 
     let storage = Config::new()
         .with_data_path(temp_dir.path())
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .build()
         .unwrap();
 
@@ -982,16 +982,15 @@ fn test_drop_without_close_persists_when_wal_disabled() {
 #[test]
 fn test_wal_sync_mode_can_be_switched() {
     for mode in [
-        WalSyncMode::Periodic(Duration::from_millis(250)),
-        WalSyncMode::PerAppend,
+        crate::Durability::Periodic(Duration::from_millis(250)),
+        crate::Durability::Sync,
     ] {
         let temp_dir = TempDir::new().unwrap();
 
         {
             let storage = Config::new()
                 .with_data_path(temp_dir.path())
-                .with_wal_enabled(true)
-                .with_wal_sync_mode(mode)
+                .with_durability(mode)
                 .build()
                 .unwrap();
 
@@ -1003,8 +1002,7 @@ fn test_wal_sync_mode_can_be_switched() {
 
         let storage = Config::new()
             .with_data_path(temp_dir.path())
-            .with_wal_enabled(true)
-            .with_wal_sync_mode(mode)
+            .with_durability(mode)
             .build()
             .unwrap();
 
@@ -1020,7 +1018,7 @@ fn write_result_reports_volatile_without_wal() {
     let temp_dir = TempDir::new().unwrap();
     let storage = Config::new()
         .with_data_path(temp_dir.path())
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .build()
         .unwrap();
 
@@ -1035,17 +1033,16 @@ fn write_result_reports_volatile_without_wal() {
 #[test]
 fn write_result_reports_wal_acknowledgement_level() {
     for (mode, expected) in [
-        (WalSyncMode::PerAppend, WriteAcknowledgement::Durable),
+        (crate::Durability::Sync, WriteAcknowledgement::Durable),
         (
-            WalSyncMode::Periodic(Duration::from_secs(3600)),
+            crate::Durability::Periodic(Duration::from_secs(3600)),
             WriteAcknowledgement::Appended,
         ),
     ] {
         let temp_dir = TempDir::new().unwrap();
         let storage = Config::new()
             .with_data_path(temp_dir.path())
-            .with_wal_enabled(true)
-            .with_wal_sync_mode(mode)
+            .with_durability(mode)
             .build()
             .unwrap();
 
@@ -1156,7 +1153,7 @@ fn test_close_persists_partitions_with_same_time_bounds_without_overwrite() {
             .with_data_path(temp_dir.path())
             .with_timestamp_precision(TimestampPrecision::Seconds)
             .with_partition_duration(Duration::from_secs(1))
-            .with_wal_enabled(false)
+            .with_durability(crate::Durability::NoWal)
             .build()
             .unwrap();
 
@@ -1205,7 +1202,7 @@ fn test_close_persists_partitions_with_same_time_bounds_without_overwrite() {
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_partition_duration(Duration::from_secs(1))
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .build()
         .unwrap();
 

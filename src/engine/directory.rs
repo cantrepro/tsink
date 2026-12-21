@@ -140,7 +140,7 @@ pub(super) fn preflight(config: &Config) -> Result<()> {
     if path_exists_no_follow(&lock)? && !fs::symlink_metadata(&lock)?.is_file() {
         return Err(unsupported(&lock, "invalid lock file"));
     }
-    if read_identity(root, config.timestamp_precision())?.is_none() {
+    if read_identity(root, config.timestamp_precision)?.is_none() {
         check_legacy(root)?;
     }
     Ok(())
@@ -274,12 +274,12 @@ pub(super) fn validate_locked(config: &Config) -> Result<()> {
     let Some(path) = config.data_path() else {
         return Ok(());
     };
-    let flags = read_identity(path, config.timestamp_precision())?;
+    let flags = read_identity(path, config.timestamp_precision)?;
     if flags.is_none() {
         // Identify a new directory before creating WAL files so an interrupted
         // first open is recognizable even if it left an empty log.
         if !check_legacy(path)? {
-            write_identity(path, config.timestamp_precision(), false)?;
+            write_identity(path, config.timestamp_precision, false)?;
         }
     } else {
         check_tree(path)?;
@@ -312,10 +312,10 @@ pub(super) fn validate_locked(config: &Config) -> Result<()> {
 
 pub(super) fn record_identity(config: &Config) -> Result<()> {
     if let Some(root) = config.data_path() {
-        let previous = read_identity(root, config.timestamp_precision())?;
+        let previous = read_identity(root, config.timestamp_precision)?;
         let logged = config.wal_enabled() || previous.is_some_and(|flags| flags & HAS_LOG != 0);
         if previous != Some(u8::from(logged)) {
-            write_identity(root, config.timestamp_precision(), logged)?;
+            write_identity(root, config.timestamp_precision, logged)?;
         }
     }
     Ok(())

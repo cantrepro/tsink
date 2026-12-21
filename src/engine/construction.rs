@@ -1,41 +1,38 @@
 use super::*;
 
-#[path = "construction/assembly.rs"]
-mod assembly;
-#[path = "construction/resources.rs"]
-mod resources;
+#[derive(Debug, Default, Clone)]
+pub(super) struct PendingPersistedSegmentDiff {
+    pub(super) added_roots: BTreeSet<PathBuf>,
+    pub(super) removed_roots: BTreeSet<PathBuf>,
+}
 
-use self::assembly::StorageStateAssembly;
-use self::resources::StorageAssemblyResources;
+impl PendingPersistedSegmentDiff {
+    pub(super) fn is_empty(&self) -> bool {
+        self.added_roots.is_empty() && self.removed_roots.is_empty()
+    }
 
-pub(super) use self::resources::PendingPersistedSegmentDiff;
+    pub(super) fn record_changes<I, J>(&mut self, added_roots: I, removed_roots: J)
+    where
+        I: IntoIterator<Item = PathBuf>,
+        J: IntoIterator<Item = PathBuf>,
+    {
+        for root in added_roots {
+            self.removed_roots.remove(&root);
+            self.added_roots.insert(root);
+        }
+        for root in removed_roots {
+            self.added_roots.remove(&root);
+            self.removed_roots.insert(root);
+        }
+    }
+
+    pub(super) fn merge(&mut self, other: Self) {
+        self.record_changes(other.added_roots, other.removed_roots);
+    }
+}
 
 impl ChunkStorage {
     #[cfg(test)]
-    pub fn try_new_with_data_path(
-        chunk_point_cap: usize,
-        wal: Option<FramedWal>,
-        numeric_lane_path: Option<PathBuf>,
-        blob_lane_path: Option<PathBuf>,
-        next_segment_id: u64,
-    ) -> Result<Self> {
-        Self::reject_existing_storage_state(
-            numeric_lane_path.as_deref(),
-            blob_lane_path.as_deref(),
-        )?;
-        Self::new_with_data_path_and_options(
-            chunk_point_cap,
-            wal,
-            numeric_lane_path,
-            blob_lane_path,
-            next_segment_id,
-            ChunkStorageOptions::default(),
-        )
-    }
-
-    // Public callers should go through Config::build so durable startup
-    // always runs recovery and returns structured initialization errors.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(chunk_point_cap: usize, wal: Option<FramedWal>) -> Self {
         Self::new_with_data_path_and_options(
             chunk_point_cap,
@@ -48,80 +45,6 @@ impl ChunkStorage {
         .expect("failed to initialize chunk storage")
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn new_with_data_path(
-        chunk_point_cap: usize,
-        wal: Option<FramedWal>,
-        numeric_lane_path: Option<PathBuf>,
-        blob_lane_path: Option<PathBuf>,
-        next_segment_id: u64,
-    ) -> Self {
-        Self::new_with_data_path_and_options(
-            chunk_point_cap,
-            wal,
-            numeric_lane_path,
-            blob_lane_path,
-            next_segment_id,
-            ChunkStorageOptions::default(),
-        )
-        .expect("failed to initialize chunk storage")
-    }
-
-    #[cfg(test)]
-    fn reject_existing_storage_state(
-        numeric_lane_path: Option<&Path>,
-        blob_lane_path: Option<&Path>,
-    ) -> Result<()> {
-        for lane_path in [numeric_lane_path, blob_lane_path].into_iter().flatten() {
-            if Self::path_contains_storage_entries(lane_path)? {
-                return Err(Self::existing_storage_requires_builder_error());
-            }
-        }
-
-        let Some(data_path) = numeric_lane_path
-            .and_then(Path::parent)
-            .or_else(|| blob_lane_path.and_then(Path::parent))
-        else {
-            return Ok(());
-        };
-
-        let series_index_path = data_path.join(SERIES_INDEX_FILE_NAME);
-        if crate::engine::fs_utils::path_exists_no_follow(&series_index_path)? {
-            return Err(Self::existing_storage_requires_builder_error());
-        }
-
-        let wal_path = data_path.join(WAL_DIR_NAME);
-        if Self::path_contains_storage_entries(&wal_path)? {
-            return Err(Self::existing_storage_requires_builder_error());
-        }
-
-        Ok(())
-    }
-
-    #[cfg(test)]
-    fn path_contains_storage_entries(path: &Path) -> Result<bool> {
-        let mut entries = match std::fs::read_dir(path) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(err) => return Err(err.into()),
-        };
-
-        if let Some(entry) = entries.next() {
-            entry?;
-            return Ok(true);
-        }
-
-        Ok(false)
-    }
-
-    #[cfg(test)]
-    fn existing_storage_requires_builder_error() -> TsinkError {
-        TsinkError::InvalidConfiguration(
-            "opening existing on-disk ChunkStorage state requires Config::build() so startup recovery can run"
-                .to_string(),
-        )
-    }
-
     pub(super) fn new_with_data_path_and_options(
         chunk_point_cap: usize,
         wal: Option<FramedWal>,
@@ -130,42 +53,52 @@ impl ChunkStorage {
         next_segment_id: u64,
         options: ChunkStorageOptions,
     ) -> Result<Self> {
-        let resources = Self::prepare_construction_resources(
-            chunk_point_cap,
-            numeric_lane_path.as_ref(),
-            blob_lane_path.as_ref(),
-            next_segment_id,
-        )?;
-        let storage_state = StorageStateAssembly::build(
-            chunk_point_cap,
-            numeric_lane_path,
-            blob_lane_path,
-            wal,
-            &options,
-            resources,
-        );
-        let StorageStateAssembly {
-            catalog,
-            chunks,
-            visibility,
-            persisted,
-            runtime,
-            memory,
-            coordination,
-            background,
-            observability,
-        } = storage_state;
-
+        let series_index_path = numeric_lane_path
+            .as_deref()
+            .or(blob_lane_path.as_deref())
+            .and_then(Path::parent)
+            .map(|root| root.join(SERIES_INDEX_FILE_NAME));
+        let next_segment_id = Arc::new(AtomicU64::new(next_segment_id.max(1)));
+        let compactor = |path: &PathBuf| {
+            Compactor::new_with_segment_id_allocator(
+                path,
+                chunk_point_cap,
+                Arc::clone(&next_segment_id),
+            )
+        };
         let storage = Self {
-            catalog,
-            chunks,
-            visibility,
-            persisted,
-            runtime,
-            memory,
-            coordination,
-            background,
-            observability,
+            catalog: Self::build_catalog_state(),
+            chunks: Self::build_chunk_buffer_state(chunk_point_cap),
+            visibility: Self::build_visibility_state(),
+            persisted: PersistedStorageState {
+                persisted_index: RwLock::new(PersistedIndexState::default()),
+                persisted_index_dirty: Arc::new(AtomicBool::new(false)),
+                pending_persisted_segment_diff: Arc::new(Mutex::new(
+                    PendingPersistedSegmentDiff::default(),
+                )),
+                persisted_refresh_in_progress: AtomicBool::new(false),
+                numeric_compactor: numeric_lane_path.as_ref().map(compactor),
+                blob_compactor: blob_lane_path.as_ref().map(compactor),
+                numeric_lane_path,
+                blob_lane_path,
+                series_index_path,
+                next_segment_id,
+                wal,
+            },
+            runtime: Self::build_runtime_config_state(&options),
+            memory: Self::build_memory_accounting_state(&options),
+            coordination: CoordinationState {
+                post_flush_maintenance_pending: AtomicBool::new(false),
+                startup_metadata_reconcile_pending: AtomicBool::new(false),
+                lifecycle: Arc::new(AtomicU8::new(STORAGE_OPEN)),
+                background_maintenance_lock: Mutex::new(()),
+                compaction_lock: Arc::new(Mutex::new(())),
+                data_path_process_lock: Mutex::new(None),
+            },
+            background: Self::build_background_worker_supervision_state(
+                options.background_fail_fast,
+            ),
+            observability: Arc::new(StorageObservabilityCounters::default()),
             #[cfg(test)]
             current_time_override: AtomicI64::new(
                 options.current_time_override.unwrap_or(i64::MIN),
@@ -182,5 +115,72 @@ impl ChunkStorage {
             storage.start_background_compaction_thread(options.compaction_interval)?;
         }
         Ok(storage)
+    }
+
+    fn build_catalog_state() -> CatalogState {
+        CatalogState {
+            registry: RwLock::new(SeriesRegistry::new()),
+            pending_series_ids: RwLock::new(BTreeSet::new()),
+            delta_series_count: AtomicU64::new(0),
+            persistence_lock: Mutex::new(()),
+            write_txn_shards: std::array::from_fn(|_| Mutex::new(())),
+        }
+    }
+
+    fn build_chunk_buffer_state(chunk_point_cap: usize) -> ChunkBufferState {
+        ChunkBufferState {
+            active_builders: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+            sealed_chunks: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+            persisted_chunk_watermarks: RwLock::new(HashMap::new()),
+            next_chunk_sequence: AtomicU64::new(1),
+            chunk_point_cap: chunk_point_cap.clamp(1, u16::MAX as usize),
+        }
+    }
+
+    fn build_runtime_config_state(options: &ChunkStorageOptions) -> RuntimeConfigState {
+        RuntimeConfigState {
+            timestamp_precision: options.timestamp_precision,
+            retention_window: options.retention_window.max(0),
+            future_skew_window: options.future_skew_window.max(0),
+            retention_enforced: options.retention_enforced,
+            partition_window: options.partition_window.max(1),
+            max_active_partition_heads_per_series: options
+                .max_active_partition_heads_per_series
+                .max(1),
+            write_limiter: Semaphore::new(options.max_writers.max(1)),
+            write_timeout: options.write_timeout,
+            cardinality_limit: options.cardinality_limit,
+            wal_size_limit_bytes: options.wal_size_limit_bytes,
+            admission_poll_interval: options.admission_poll_interval,
+        }
+    }
+
+    fn build_memory_accounting_state(options: &ChunkStorageOptions) -> MemoryAccountingState {
+        MemoryAccountingState {
+            accounting_enabled: options.memory_budget_bytes != u64::MAX,
+            used_bytes: AtomicU64::new(0),
+            used_bytes_by_shard: std::array::from_fn(|_| AtomicU64::new(0)),
+            shared_used_bytes: AtomicU64::new(0),
+            registry_used_bytes: AtomicU64::new(0),
+            metadata_used_bytes: AtomicU64::new(0),
+            persisted_index_used_bytes: AtomicU64::new(0),
+            persisted_mmap_used_bytes: AtomicU64::new(0),
+            tombstone_used_bytes: AtomicU64::new(0),
+            budget_bytes: AtomicU64::new(options.memory_budget_bytes),
+            backpressure_lock: Mutex::new(()),
+            admission_backpressure_lock: Mutex::new(()),
+        }
+    }
+
+    fn build_background_worker_supervision_state(
+        background_fail_fast: bool,
+    ) -> BackgroundWorkerSupervisorState {
+        BackgroundWorkerSupervisorState {
+            compaction_thread: Mutex::new(None),
+            flush_thread: Mutex::new(None),
+            flush_thread_wakeup_requested: AtomicBool::new(false),
+            persisted_refresh_thread: Mutex::new(None),
+            fail_fast_enabled: background_fail_fast,
+        }
     }
 }

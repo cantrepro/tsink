@@ -2,11 +2,6 @@ use std::path::Path;
 
 use tempfile::TempDir;
 
-use super::discovery::StartupDiscoveryPhase;
-use super::finalize::{RegistryPersistenceAction, StartupFinalizeState};
-use super::planning::StartupPlanningPhase;
-use super::recovery::StartupRecoveryPhase;
-use super::wal_open::StartupWalOpenPhase;
 use super::*;
 
 fn startup_builder(data_path: &Path) -> Config {
@@ -17,17 +12,9 @@ fn startup_builder(data_path: &Path) -> Config {
 }
 
 #[test]
-fn try_new_with_data_path_succeeds_for_empty_data_path() {
+fn open_empty_directory_builds_empty_indexes() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = ChunkStorage::try_new_with_data_path(
-        2,
-        None,
-        Some(temp_dir.path().join(NUMERIC_LANE_ROOT)),
-        Some(temp_dir.path().join(BLOB_LANE_ROOT)),
-        1,
-    )
-    .unwrap();
-
+    let storage = startup_builder(temp_dir.path()).build().unwrap();
     assert!(storage
         .list_metrics()
         .expect("empty startup should succeed")
@@ -64,32 +51,16 @@ fn build_storage_recovers_rows_from_preexisting_data_path() {
 }
 
 #[test]
-fn try_new_with_data_path_rejects_preexisting_data_path() {
+fn incompatible_path_is_rejected_before_any_files_are_created() {
     let temp_dir = TempDir::new().unwrap();
-
-    {
-        let storage = startup_builder(temp_dir.path()).build().unwrap();
-        storage
-            .insert_rows(&[Row::new("startup_builder_reopen", DataPoint::new(1, 1.0))])
-            .unwrap();
-        storage.close().unwrap();
-    }
-
-    let err = match ChunkStorage::try_new_with_data_path(
-        2,
-        None,
-        Some(temp_dir.path().join(NUMERIC_LANE_ROOT)),
-        Some(temp_dir.path().join(BLOB_LANE_ROOT)),
-        1,
-    ) {
-        Ok(_) => panic!("expected constructor to reject existing on-disk state"),
-        Err(err) => err,
-    };
+    let file = temp_dir.path().join("legacy");
+    std::fs::write(&file, b"keep").unwrap();
     assert!(matches!(
-        err,
-        TsinkError::InvalidConfiguration(message)
-            if message.contains("Config::build()")
+        startup_builder(temp_dir.path()).build(),
+        Err(TsinkError::UnsupportedFormat(_))
     ));
+    assert_eq!(std::fs::read_dir(temp_dir.path()).unwrap().count(), 1);
+    assert_eq!(std::fs::read(&file).unwrap(), b"keep");
 }
 
 #[test]
@@ -131,15 +102,11 @@ fn recovery_phase_rebuilds_registry_from_segments_when_checkpoint_load_fails() {
     std::fs::write(&checkpoint_path, checkpoint_bytes).unwrap();
 
     let builder = startup_builder(temp_dir.path());
-    let plan = StartupPlanningPhase::prepare(&builder).unwrap();
-    let discovered = StartupDiscoveryPhase::discover(&plan).unwrap();
-    let recovered = StartupRecoveryPhase::recover(&plan, discovered).unwrap();
-    let finalize_state = recovered.finalize_state();
-
-    assert!(finalize_state.force_registry_checkpoint_after_startup);
-    assert!(!finalize_state.reconcile_registry_with_persisted);
+    let recovered = recovery::recover(&StoragePathLayout::from(&builder)).unwrap();
+    assert!(recovered.checkpoint_registry);
+    assert!(recovered.registry.is_none());
     assert!(recovered
-        .loaded_segments()
+        .segments
         .series
         .iter()
         .any(|series| series.metric == metric
@@ -150,9 +117,9 @@ fn recovery_phase_rebuilds_registry_from_segments_when_checkpoint_load_fails() {
 fn wal_open_phase_applies_replay_highwater_floor() {
     let temp_dir = TempDir::new().unwrap();
     let builder = startup_builder(temp_dir.path());
-    let plan = StartupPlanningPhase::prepare(&builder).unwrap();
+    let plan = StoragePathLayout::from(&builder);
 
-    let wal = StartupWalOpenPhase::open(
+    let wal = open_wal(
         &builder,
         &plan,
         WalHighWatermark {
@@ -187,39 +154,16 @@ fn wal_open_phase_applies_replay_highwater_floor() {
 }
 
 #[test]
-fn finalize_state_actions_cover_checkpoint_persist_and_maintenance_modes() {
-    let rebuild_actions = StartupFinalizeState {
-        force_registry_checkpoint_after_startup: true,
-        reconcile_registry_with_persisted: false,
-    }
-    .actions(false, false);
-    assert_eq!(
-        rebuild_actions.registry_persistence,
-        RegistryPersistenceAction::Checkpoint
-    );
-    assert!(rebuild_actions.run_sync_maintenance);
-    assert!(!rebuild_actions.start_background_threads);
-    assert!(!rebuild_actions.schedule_startup_maintenance);
-
-    let reconciled_actions = StartupFinalizeState {
-        force_registry_checkpoint_after_startup: false,
-        reconcile_registry_with_persisted: true,
-    }
-    .actions(true, false);
-    assert_eq!(
-        reconciled_actions.registry_persistence,
-        RegistryPersistenceAction::Persist
-    );
-    assert!(!reconciled_actions.run_sync_maintenance);
-    assert!(reconciled_actions.start_background_threads);
-    assert!(reconciled_actions.schedule_startup_maintenance);
-
-    let fail_fast_actions = StartupFinalizeState {
-        force_registry_checkpoint_after_startup: false,
-        reconcile_registry_with_persisted: true,
-    }
-    .actions(true, true);
-    assert!(fail_fast_actions.run_sync_maintenance);
-    assert!(fail_fast_actions.start_background_threads);
-    assert!(!fail_fast_actions.schedule_startup_maintenance);
+fn startup_writes_a_checkpoint_only_when_required() {
+    let temp_dir = TempDir::new().unwrap();
+    let config = startup_builder(temp_dir.path());
+    let paths = StoragePathLayout::from(&config);
+    assert!(recovery::recover(&paths).unwrap().checkpoint_registry);
+    let storage = config.open(temp_dir.path()).unwrap();
+    storage.insert("counter", 1, 1u64).unwrap();
+    storage.flush().unwrap();
+    storage.close().unwrap();
+    let recovered = recovery::recover(&paths).unwrap();
+    assert!(!recovered.checkpoint_registry);
+    assert!(recovered.registry.is_some());
 }

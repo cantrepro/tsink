@@ -541,7 +541,7 @@ fn restart_without_registry_snapshot_keeps_tombstoned_series_ids_reserved() {
         let storage = builder_at_time(10)
             .with_data_path(&data_path)
             .with_timestamp_precision(TimestampPrecision::Seconds)
-            .with_wal_enabled(false)
+            .with_durability(crate::Durability::NoWal)
             .build()
             .unwrap();
 
@@ -575,7 +575,7 @@ fn restart_without_registry_snapshot_keeps_tombstoned_series_ids_reserved() {
     let reopened = builder_at_time(11)
         .with_data_path(&data_path)
         .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .build()
         .unwrap();
     reopened
