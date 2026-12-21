@@ -14,7 +14,7 @@ use crate::{
 };
 
 impl ChunkStorage {
-    pub(in crate::engine::storage_engine) fn select_api(
+    pub fn select(
         &self,
         metric: &str,
         labels: &[Label],
@@ -62,7 +62,7 @@ impl ChunkStorage {
         }
     }
 
-    pub(in crate::engine::storage_engine) fn select_into_api(
+    pub fn select_into(
         &self,
         metric: &str,
         labels: &[Label],
@@ -79,11 +79,7 @@ impl ChunkStorage {
         Ok(())
     }
 
-    pub(in crate::engine::storage_engine) fn select_with_options_api(
-        &self,
-        metric: &str,
-        opts: QueryOptions,
-    ) -> Result<Vec<DataPoint>> {
+    pub fn select_with_options(&self, metric: &str, opts: QueryOptions) -> Result<Vec<DataPoint>> {
         self.observability
             .query
             .select_with_options_calls_total
@@ -209,7 +205,7 @@ impl ChunkStorage {
         }
     }
 
-    pub(in crate::engine::storage_engine) fn select_many_api(
+    pub fn select_many(
         &self,
         series: &[MetricSeries],
         start: i64,
@@ -245,7 +241,7 @@ impl ChunkStorage {
         Ok(out)
     }
 
-    pub(in crate::engine::storage_engine) fn select_all_api(
+    pub fn select_all(
         &self,
         metric: &str,
         start: i64,

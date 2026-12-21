@@ -52,10 +52,7 @@ impl ChunkStorage {
         self.notify_compaction_thread();
         Ok(updated_series_ids.len())
     }
-    pub(super) fn delete_series_api(
-        &self,
-        selection: &SeriesSelection,
-    ) -> Result<DeleteSeriesResult> {
+    pub fn delete_series(&self, selection: &SeriesSelection) -> Result<DeleteSeriesResult> {
         self.ensure_open()?;
         let tombstone = TombstoneRange::from_selection(selection)?;
         let matched_series = self.select_series_impl(selection)?;

@@ -29,7 +29,7 @@ use planning::StartupPlanningPhase;
 use recovery::StartupRecoveryPhase;
 use wal_open::StartupWalOpenPhase;
 
-pub(super) fn build_storage(builder: StorageBuilder) -> Result<Arc<dyn Storage>> {
+pub(super) fn build_storage(builder: StorageBuilder) -> Result<Arc<ChunkStorage>> {
     let plan = StartupPlanningPhase::prepare(&builder)?;
     let discovered = StartupDiscoveryPhase::discover(&plan)?;
     let recovered = StartupRecoveryPhase::recover(&plan, discovered)?;
@@ -62,7 +62,7 @@ pub(super) fn build_storage(builder: StorageBuilder) -> Result<Arc<dyn Storage>>
         runtime_inputs.background_fail_fast,
     )?;
 
-    Ok(storage as Arc<dyn Storage>)
+    Ok(storage)
 }
 
 pub(super) fn restore_storage_from_snapshot(snapshot_path: &Path, data_path: &Path) -> Result<()> {

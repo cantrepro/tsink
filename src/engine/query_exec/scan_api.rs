@@ -69,7 +69,7 @@ impl ChunkStorage {
         Ok(response)
     }
 
-    pub(in crate::engine::storage_engine) fn scan_series_rows_api(
+    pub fn scan_series_rows(
         &self,
         series: &[MetricSeries],
         start: i64,
@@ -91,7 +91,7 @@ impl ChunkStorage {
         self.scan_resolved_series_rows(&resolved, start, end, options)
     }
 
-    pub(in crate::engine::storage_engine) fn scan_metric_rows_api(
+    pub fn scan_metric_rows(
         &self,
         metric: &str,
         start: i64,

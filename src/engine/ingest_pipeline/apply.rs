@@ -356,7 +356,7 @@ mod tests {
     use crate::engine::storage_engine::{ChunkStorage, ChunkStorageOptions, WAL_DIR_NAME};
     use crate::engine::wal::{FramedWal, ReplayFrame};
     use crate::wal::WalSyncMode;
-    use crate::{DataPoint, Label, Row, Storage};
+    use crate::{DataPoint, Label, Row};
     use tempfile::TempDir;
 
     fn assert_engine_memory_usage_reconciled(storage: &ChunkStorage) {

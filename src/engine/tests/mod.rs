@@ -40,7 +40,7 @@ pub(super) use crate::engine::wal::{
 };
 pub(super) use crate::wal::{WalReplayMode, WalSyncMode};
 pub(super) use crate::{
-    DataPoint, Label, MetricSeries, Row, SeriesMatcher, SeriesPoints, SeriesSelection, Storage,
+    DataPoint, Label, MetricSeries, Row, SeriesMatcher, SeriesPoints, SeriesSelection,
     StorageBuilder, TimestampPrecision, TsinkError, Value,
 };
 

@@ -23,8 +23,8 @@ use tsink::engine::series::{SeriesRegistry, SeriesValueFamily};
 use tsink::engine::wal::FramedWal;
 use tsink::wal::WalSyncMode;
 use tsink::{
-    DataPoint, Label, Row, SeriesMatcher, SeriesSelection, Storage, StorageBuilder,
-    TimestampPrecision, Value,
+    DataPoint, Label, Row, SeriesMatcher, SeriesSelection, StorageBuilder, TimestampPrecision,
+    Value,
 };
 
 const LARGE_SELECT_SIZE: usize = 1_000_000;
@@ -47,7 +47,7 @@ const WAL_REPLAY_BENCH_METRIC: &str = "wal_replay_metric";
 const WAL_REPLAY_CHUNK_POINTS: usize = 256;
 
 struct LiveHeadSelectHarness {
-    storage: Arc<dyn Storage>,
+    storage: Arc<ChunkStorage>,
     metric: String,
     labels: Vec<Label>,
     start: i64,
@@ -56,7 +56,7 @@ struct LiveHeadSelectHarness {
 }
 
 struct LiveHeadSelectAllHarness {
-    storage: Arc<dyn Storage>,
+    storage: Arc<ChunkStorage>,
     metric: String,
     start: i64,
     end: i64,
@@ -85,13 +85,13 @@ struct MetadataOverlapTimeRangeHarness {
 
 struct PersistedMetadataTimeRangeHarness {
     _temp_dir: TempDir,
-    storage: Arc<dyn Storage>,
+    storage: Arc<ChunkStorage>,
     selection: SeriesSelection,
 }
 
 struct MetadataMatcherHarness {
     _temp_dir: TempDir,
-    storage: Arc<dyn Storage>,
+    storage: Arc<ChunkStorage>,
     exact_selection: SeriesSelection,
     broad_exact_selection: SeriesSelection,
     regex_selection: SeriesSelection,
@@ -101,7 +101,7 @@ struct MetadataMatcherHarness {
 
 struct PersistedMetadataMatcherHarness {
     _temp_dir: TempDir,
-    storage: Arc<dyn Storage>,
+    storage: Arc<ChunkStorage>,
     exact_selection: SeriesSelection,
     broad_exact_selection: SeriesSelection,
     regex_selection: SeriesSelection,
@@ -122,7 +122,7 @@ struct PersistedStartupHarness {
 
 struct PersistedMetadataSegmentScalingHarness {
     _fixture_dir: TempDir,
-    storage: Arc<dyn Storage>,
+    storage: Arc<ChunkStorage>,
     selection: SeriesSelection,
     series_count: usize,
 }
@@ -134,7 +134,7 @@ struct FlushHarness {
 
 struct RetainedCloseHarness {
     _temp_dir: TempDir,
-    storage: Arc<dyn Storage>,
+    storage: Arc<ChunkStorage>,
 }
 
 fn base_ts_seconds() -> i64 {
@@ -153,7 +153,7 @@ fn base_ts_nanos() -> i64 {
         - 1_000_000_000
 }
 
-fn build_storage() -> Arc<dyn Storage> {
+fn build_storage() -> Arc<ChunkStorage> {
     StorageBuilder::new()
         .with_timestamp_precision(TimestampPrecision::Seconds)
         // Keep all generated points in one partition to reduce cross-partition variance.
@@ -163,7 +163,7 @@ fn build_storage() -> Arc<dyn Storage> {
         .unwrap()
 }
 
-fn build_live_head_storage(chunk_points: usize) -> Arc<dyn Storage> {
+fn build_live_head_storage(chunk_points: usize) -> Arc<ChunkStorage> {
     StorageBuilder::new()
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(chunk_points)
@@ -210,7 +210,7 @@ fn make_persisted_numeric_chunk(series_id: u64, points: &[(i64, f64)]) -> Chunk 
     }
 }
 
-fn load_series(storage: &Arc<dyn Storage>, metric: &str, points: usize) {
+fn load_series(storage: &Arc<ChunkStorage>, metric: &str, points: usize) {
     let base_ts = base_ts_seconds();
     let mut loaded = 0usize;
     while loaded < points {
@@ -448,13 +448,13 @@ fn bench_live_head_merge_queries(c: &mut Criterion) {
     group.finish();
 }
 
-fn prepare_concurrent_storage() -> Arc<dyn Storage> {
+fn prepare_concurrent_storage() -> Arc<ChunkStorage> {
     let storage = build_storage();
     load_series(&storage, "concurrent_read_metric", CONCURRENT_READ_POINTS);
     storage
 }
 
-fn prepare_hot_metric_fanout_storage(max_writers: usize) -> Arc<dyn Storage> {
+fn prepare_hot_metric_fanout_storage(max_writers: usize) -> Arc<ChunkStorage> {
     StorageBuilder::new()
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_partition_duration(Duration::from_secs(10 * 365 * 24 * 60 * 60))
@@ -490,7 +490,7 @@ fn prepare_incremental_refresh_storage(history_segments: usize) -> IncrementalRe
     }
 }
 
-fn build_retained_close_storage(path: &Path) -> Arc<dyn Storage> {
+fn build_retained_close_storage(path: &Path) -> Arc<ChunkStorage> {
     StorageBuilder::new()
         .with_data_path(path)
         .with_timestamp_precision(TimestampPrecision::Seconds)
@@ -769,7 +769,7 @@ fn prepare_metadata_overlap_time_range_harness() -> MetadataOverlapTimeRangeHarn
     }
 }
 
-fn build_persisted_metadata_time_range_storage(path: &Path) -> Arc<dyn Storage> {
+fn build_persisted_metadata_time_range_storage(path: &Path) -> Arc<ChunkStorage> {
     StorageBuilder::new()
         .with_data_path(path)
         .with_timestamp_precision(TimestampPrecision::Seconds)
@@ -1148,7 +1148,7 @@ fn run_flush_once(harness: FlushHarness) {
     harness.storage.close().unwrap();
 }
 
-fn run_concurrent_rw_once(storage: Arc<dyn Storage>, writers: usize, readers: usize) {
+fn run_concurrent_rw_once(storage: Arc<ChunkStorage>, writers: usize, readers: usize) {
     let total_threads = writers + readers;
     let barrier = Arc::new(Barrier::new(total_threads + 1));
     let mut handles = Vec::with_capacity(total_threads);
@@ -1204,7 +1204,7 @@ fn run_concurrent_rw_once(storage: Arc<dyn Storage>, writers: usize, readers: us
 }
 
 fn run_hot_metric_fanout_writes_once(
-    storage: Arc<dyn Storage>,
+    storage: Arc<ChunkStorage>,
     writers: usize,
     labelsets_per_writer: usize,
 ) {

@@ -22,8 +22,8 @@ use crate::mmap::PlatformMmap;
 use crate::storage::{SeriesSelection, TimestampPrecision};
 use crate::validation::{validate_labels, validate_metric};
 use crate::{
-    DataPoint, DeleteSeriesResult, Label, MetricSeries, QueryOptions, Result, Row, SeriesPoints,
-    Storage, StorageBuilder, StorageObservabilitySnapshot, TsinkError, Value, WriteResult,
+    DataPoint, DeleteSeriesResult, Label, MetricSeries, Result, Row, StorageBuilder,
+    StorageObservabilitySnapshot, TsinkError, Value, WriteResult,
 };
 use parking_lot::{Mutex, MutexGuard, RwLock};
 
@@ -241,100 +241,21 @@ pub struct ChunkStorage {
     persist_test_hooks: PersistTestHooks,
 }
 
-impl Storage for ChunkStorage {
-    fn insert_rows(&self, rows: &[Row]) -> Result<()> {
+impl ChunkStorage {
+    pub fn insert_rows(&self, rows: &[Row]) -> Result<()> {
         self.insert_rows_impl(rows).map(|_| ())
     }
 
-    fn insert_rows_with_result(&self, rows: &[Row]) -> Result<WriteResult> {
+    pub fn insert_rows_with_result(&self, rows: &[Row]) -> Result<WriteResult> {
         self.insert_rows_impl(rows)
     }
 
-    fn select(
-        &self,
-        metric: &str,
-        labels: &[Label],
-        start: i64,
-        end: i64,
-    ) -> Result<Vec<DataPoint>> {
-        self.select_api(metric, labels, start, end)
-    }
-
-    fn select_into(
-        &self,
-        metric: &str,
-        labels: &[Label],
-        start: i64,
-        end: i64,
-        out: &mut Vec<DataPoint>,
-    ) -> Result<()> {
-        self.select_into_api(metric, labels, start, end, out)
-    }
-
-    fn select_many(
-        &self,
-        series: &[MetricSeries],
-        start: i64,
-        end: i64,
-    ) -> Result<Vec<SeriesPoints>> {
-        self.select_many_api(series, start, end)
-    }
-
-    fn select_with_options(&self, metric: &str, opts: QueryOptions) -> Result<Vec<DataPoint>> {
-        self.select_with_options_api(metric, opts)
-    }
-
-    fn select_all(
-        &self,
-        metric: &str,
-        start: i64,
-        end: i64,
-    ) -> Result<Vec<(Vec<Label>, Vec<DataPoint>)>> {
-        self.select_all_api(metric, start, end)
-    }
-
-    fn list_metrics(&self) -> Result<Vec<MetricSeries>> {
-        self.list_metrics_api()
-    }
-
-    fn list_metrics_with_wal(&self) -> Result<Vec<MetricSeries>> {
-        self.list_metrics_with_wal_api()
-    }
-
-    fn select_series(&self, selection: &SeriesSelection) -> Result<Vec<MetricSeries>> {
-        self.select_series_api(selection)
-    }
-
     #[cfg(test)]
-    fn sync_persisted_segments_from_disk_if_dirty_for_tests(&self) -> Result<()> {
+    pub fn sync_persisted_segments_from_disk_if_dirty_for_tests(&self) -> Result<()> {
         self.sync_persisted_segments_from_disk_if_dirty()
     }
 
-    fn scan_series_rows(
-        &self,
-        series: &[MetricSeries],
-        start: i64,
-        end: i64,
-        options: crate::storage::QueryRowsScanOptions,
-    ) -> Result<crate::storage::QueryRowsPage> {
-        self.scan_series_rows_api(series, start, end, options)
-    }
-
-    fn scan_metric_rows(
-        &self,
-        metric: &str,
-        start: i64,
-        end: i64,
-        options: crate::storage::QueryRowsScanOptions,
-    ) -> Result<crate::storage::QueryRowsPage> {
-        self.scan_metric_rows_api(metric, start, end, options)
-    }
-
-    fn delete_series(&self, selection: &SeriesSelection) -> Result<DeleteSeriesResult> {
-        self.delete_series_api(selection)
-    }
-
-    fn memory_used(&self) -> usize {
+    pub fn memory_used(&self) -> usize {
         if self.memory.accounting_enabled {
             self.memory_used_value()
         } else {
@@ -342,15 +263,15 @@ impl Storage for ChunkStorage {
         }
     }
 
-    fn memory_budget(&self) -> usize {
+    pub fn memory_budget(&self) -> usize {
         self.memory_budget_value()
     }
 
-    fn observability_snapshot(&self) -> StorageObservabilitySnapshot {
+    pub fn observability_snapshot(&self) -> StorageObservabilitySnapshot {
         self.observability_snapshot_impl()
     }
 
-    fn snapshot(&self, destination: &Path) -> Result<()> {
+    pub fn snapshot(&self, destination: &Path) -> Result<()> {
         self.ensure_open()?;
         let _background_maintenance_guard = self.background_maintenance_gate();
         let write_permits = self
@@ -443,7 +364,7 @@ impl Storage for ChunkStorage {
         Ok(())
     }
 
-    fn close(&self) -> Result<()> {
+    pub fn close(&self) -> Result<()> {
         self.close_impl()
     }
 }
@@ -455,7 +376,7 @@ impl Drop for ChunkStorage {
         }
 
         // Best-effort shutdown to avoid losing in-memory active chunks on last Arc drop.
-        let _ = <Self as Storage>::close(self);
+        let _ = self.close();
         self.coordination
             .lifecycle
             .store(STORAGE_CLOSED, Ordering::SeqCst);
@@ -465,7 +386,7 @@ impl Drop for ChunkStorage {
     }
 }
 
-pub fn build_storage(builder: StorageBuilder) -> Result<Arc<dyn Storage>> {
+pub fn build_storage(builder: StorageBuilder) -> Result<Arc<ChunkStorage>> {
     bootstrap::build_storage(builder)
 }
 

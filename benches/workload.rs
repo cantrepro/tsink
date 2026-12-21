@@ -16,11 +16,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tempfile::TempDir;
 use tsink::engine::chunk::{ChunkPoint, ValueLane};
+use tsink::engine::engine::ChunkStorage;
 use tsink::engine::wal::{FramedWal, SamplesBatchFrame, SeriesDefinitionFrame};
 use tsink::{
-    DataPoint, Label, Row, SeriesMatcher, SeriesSelection, Storage, StorageBuilder,
-    TimestampPrecision, TsinkError, Value, WalSyncMode,
-    DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+    DataPoint, Label, Row, SeriesMatcher, SeriesSelection, StorageBuilder, TimestampPrecision,
+    TsinkError, Value, WalSyncMode, DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
 };
 
 const SUITE_ACTIVE_SERIES_TARGET: usize = 1_000_000;
@@ -581,7 +581,7 @@ fn sample_from_range(rng: &mut XorShift64, range: &Range<usize>) -> usize {
 }
 
 fn insert_rows_with_late_write_retry(
-    storage: &dyn Storage,
+    storage: &ChunkStorage,
     rows: &[Row],
 ) -> Result<BenchInsertOutcome, String> {
     match storage.insert_rows(rows) {
@@ -686,7 +686,7 @@ fn run_once(cfg: &WorkloadConfig, run_id: usize) -> Result<RunResult, String> {
 }
 
 fn prime_missing_label_cache(
-    storage: &dyn Storage,
+    storage: &ChunkStorage,
     cached_label_names: usize,
 ) -> Result<(), String> {
     if cached_label_names == 0 {

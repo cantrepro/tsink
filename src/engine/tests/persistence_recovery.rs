@@ -254,7 +254,7 @@ fn startup_quarantined_segment_paths(level_root: &Path) -> Vec<PathBuf> {
 }
 
 fn assert_startup_segment_is_quarantined(
-    storage: &Arc<dyn Storage>,
+    storage: &Arc<ChunkStorage>,
     segment_root: &Path,
     metric: &str,
     expected_detail: &str,

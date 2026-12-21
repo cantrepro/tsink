@@ -20,9 +20,8 @@ pub use storage::{
     FlushObservabilitySnapshot, MemoryObservabilitySnapshot, MetricSeries,
     QueryObservabilitySnapshot, QueryOptions, QueryRowsPage, QueryRowsScanOptions,
     RetentionObservabilitySnapshot, SeriesMatcher, SeriesMatcherOp, SeriesPoints, SeriesSelection,
-    Storage, StorageBuilder, StorageObservabilitySnapshot, TimestampPrecision,
-    WalObservabilitySnapshot, WriteAcknowledgement, WriteResult,
-    DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+    StorageBuilder, StorageObservabilitySnapshot, TimestampPrecision, WalObservabilitySnapshot,
+    WriteAcknowledgement, WriteResult, DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
 };
 pub use value::{
     Aggregator, BytesAggregation, Codec, CodecAggregator, HistogramBucketSpan, HistogramCount,

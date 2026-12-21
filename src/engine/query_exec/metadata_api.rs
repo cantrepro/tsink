@@ -10,7 +10,7 @@ use super::{elapsed_nanos_u64, saturating_u64_from_usize, ChunkStorage, MetricSe
 const METADATA_LIST_PAGE_SIZE: usize = 4_096;
 
 impl ChunkStorage {
-    pub(in crate::engine::storage_engine) fn list_metrics_api(&self) -> Result<Vec<MetricSeries>> {
+    pub fn list_metrics(&self) -> Result<Vec<MetricSeries>> {
         self.ensure_open()?;
         self.request_background_persisted_refresh_if_needed();
         let generation_before = self.live_series_pruning_generation();
@@ -37,24 +37,16 @@ impl ChunkStorage {
         Ok(listed)
     }
 
-    pub(in crate::engine::storage_engine) fn list_metrics_with_wal_api(
-        &self,
-    ) -> Result<Vec<MetricSeries>> {
+    pub fn list_metrics_with_wal(&self) -> Result<Vec<MetricSeries>> {
         self.ensure_open()?;
-        let mut series = self
-            .list_metrics_api()?
-            .into_iter()
-            .collect::<BTreeSet<_>>();
+        let mut series = self.list_metrics()?.into_iter().collect::<BTreeSet<_>>();
         for definition in self.wal_metric_series()? {
             series.insert(definition);
         }
         Ok(series.into_iter().collect())
     }
 
-    pub(in crate::engine::storage_engine) fn select_series_api(
-        &self,
-        selection: &SeriesSelection,
-    ) -> Result<Vec<MetricSeries>> {
+    pub fn select_series(&self, selection: &SeriesSelection) -> Result<Vec<MetricSeries>> {
         self.observability
             .query
             .select_series_calls_total

@@ -65,7 +65,7 @@ mod tests {
     use crate::engine::storage_engine::{ChunkStorage, WAL_DIR_NAME};
     use crate::engine::wal::FramedWal;
     use crate::wal::WalSyncMode;
-    use crate::{DataPoint, Label, Row, Storage, WriteAcknowledgement};
+    use crate::{DataPoint, Label, Row, WriteAcknowledgement};
     use tempfile::TempDir;
 
     #[test]

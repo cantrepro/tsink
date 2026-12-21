@@ -13,7 +13,7 @@ pub enum WalSyncMode {
     ///
     /// This lowers fsync overhead, but acknowledged writes can still be lost in a crash window
     /// until a later WAL sync or segment flush makes them durable. Callers can observe that
-    /// distinction through [`crate::storage::Storage::insert_rows_with_result`].
+    /// distinction through the write acknowledgement.
     Periodic(Duration),
 }
 
