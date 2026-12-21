@@ -51,7 +51,6 @@ pub(super) fn build_storage(config: Config) -> Result<Arc<ChunkStorage>> {
     }
 
     let opened = (|| -> Result<()> {
-        storage.load_tombstones_index()?;
         let reconcile = recovered.registry.is_some();
         if let Some(loaded) = recovered.registry {
             storage.replace_registry_from_persisted_state(
@@ -59,6 +58,7 @@ pub(super) fn build_storage(config: Config) -> Result<Arc<ChunkStorage>> {
                 loaded.delta_series_count,
             )?;
         }
+        storage.load_tombstones_index()?;
         storage.apply_loaded_segment_indexes(recovered.segments, reconcile)?;
         storage.replay_from_wal(replay_from)?;
         storage.update_visible_segment_count();
@@ -70,6 +70,13 @@ pub(super) fn build_storage(config: Config) -> Result<Arc<ChunkStorage>> {
         .flatten()
         {
             crate::engine::segment::set::initialize(lane)?;
+        }
+        if let Some(path) = storage.tombstone_path() {
+            crate::engine::tombstone::initialize(
+                &path,
+                &storage.visibility.tombstones.read(),
+                &storage.catalog.registry.read(),
+            )?;
         }
         directory::record_identity(&config)?;
         if let Some(root) = config.data_path() {

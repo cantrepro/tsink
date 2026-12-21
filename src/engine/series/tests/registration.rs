@@ -195,3 +195,22 @@ fn rejects_invalid_input() {
     let oversized_err = registry.resolve_or_insert("m", &[oversized]).unwrap_err();
     assert!(matches!(oversized_err, TsinkError::InvalidLabel(_)));
 }
+
+#[test]
+fn conflicting_definitions_in_any_shard_fail_without_recursively_locking() {
+    let registry = SeriesRegistry::new();
+    registry.register_series_with_id(7, "ok", &[]).unwrap();
+    for i in 0..1024 {
+        assert!(matches!(
+            registry.register_series_with_id(7, &format!("different{i}"), &[]),
+            Err(TsinkError::DataCorruption(_))
+        ));
+    }
+    for id in [0, u64::MAX] {
+        assert!(matches!(
+            registry.register_series_with_id(id, "bad", &[]),
+            Err(TsinkError::DataCorruption(_))
+        ));
+    }
+    assert_eq!(registry.series_count(), 1);
+}

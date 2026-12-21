@@ -62,34 +62,15 @@ pub(super) fn encode_series_definition(definition: &SeriesDefinitionFrame) -> Re
     let mut payload = Vec::new();
     append_u64(&mut payload, definition.series_id);
 
-    write_string_u16(&mut payload, &definition.metric)?;
-
-    let labels_len = u16::try_from(definition.labels.len()).map_err(|_| {
-        TsinkError::InvalidConfiguration("too many labels in series definition".to_string())
-    })?;
-    append_u16(&mut payload, labels_len);
-
-    for label in &definition.labels {
-        write_string_u16(&mut payload, &label.name)?;
-        write_string_u16(&mut payload, &label.value)?;
-    }
-
+    crate::engine::series::write_key(&mut payload, &definition.metric, &definition.labels)?;
     Ok(payload)
 }
 
 pub(super) fn decode_series_definition(payload: &[u8]) -> Result<SeriesDefinitionFrame> {
     let mut pos = 0usize;
     let series_id = read_u64(payload, &mut pos)?;
-    let metric = read_string_u16(payload, &mut pos)?;
-
-    let labels_len = read_u16(payload, &mut pos)? as usize;
-    let mut labels = Vec::with_capacity(labels_len);
-    for _ in 0..labels_len {
-        let name = read_string_u16(payload, &mut pos)?;
-        let value = read_string_u16(payload, &mut pos)?;
-        labels.push(Label::new(name, value));
-    }
-
+    let crate::engine::series::SeriesKey { metric, labels } =
+        crate::engine::series::read_key(payload, &mut pos)?;
     if pos != payload.len() {
         return Err(TsinkError::DataCorruption(
             "series-definition payload has trailing bytes".to_string(),
@@ -176,22 +157,6 @@ pub(super) fn decode_samples_payload(payload: &[u8]) -> Result<Vec<SamplesBatchF
     }
 
     Ok(batches)
-}
-
-fn write_string_u16(out: &mut Vec<u8>, text: &str) -> Result<()> {
-    let bytes = text.as_bytes();
-    let len = u16::try_from(bytes.len()).map_err(|_| {
-        TsinkError::InvalidConfiguration("string too long for u16 encoding".to_string())
-    })?;
-    append_u16(out, len);
-    out.extend_from_slice(bytes);
-    Ok(())
-}
-
-fn read_string_u16(payload: &[u8], pos: &mut usize) -> Result<String> {
-    let len = read_u16(payload, pos)? as usize;
-    let bytes = read_bytes(payload, pos, len)?;
-    Ok(String::from_utf8(bytes.to_vec())?)
 }
 
 fn decode_lane(raw: u8) -> Result<ValueLane> {

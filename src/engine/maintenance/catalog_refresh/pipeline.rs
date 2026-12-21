@@ -38,7 +38,6 @@ impl<'a> CatalogRefreshContext<'a> {
                 inventory: loaded.inventory,
                 loaded_segments,
                 removed_roots,
-                tombstones: loaded.tombstones,
             },
         ))
     }
@@ -62,7 +61,6 @@ impl ChunkStorage {
                     visibility_fence: None,
                     loaded_segments: planned.loaded_segments,
                     removed_roots,
-                    tombstones: None,
                     registry_catalog_sources: Some(registry_catalog_sources),
                 })
             }
@@ -70,7 +68,6 @@ impl ChunkStorage {
                 visibility_fence: Some(planned.visibility_fence),
                 loaded_segments: planned.loaded_segments,
                 removed_roots: planned.removed_roots,
-                tombstones: Some(planned.tombstones),
                 registry_catalog_sources: Some(registry_catalog::inventory_sources(
                     &planned.inventory,
                 )),

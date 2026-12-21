@@ -55,6 +55,7 @@ impl ChunkStorage {
             .write_limiter
             .acquire_all(self.runtime.write_timeout)?;
         self.ensure_open()?;
+        self.sync_tombstones()?;
         self.flush_pipeline_once()
     }
 
@@ -68,6 +69,7 @@ impl ChunkStorage {
             .write_limiter
             .try_acquire_for(self.runtime.write_timeout)?;
         self.ensure_open()?;
+        self.sync_tombstones()?;
         wal.sync()
     }
 

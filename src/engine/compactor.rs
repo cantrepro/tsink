@@ -78,9 +78,18 @@ pub struct Compactor {
     l0_trigger: usize,
     l1_trigger: usize,
     next_segment_id: Arc<AtomicU64>,
+    tombstones: Option<Arc<parking_lot::RwLock<TombstoneMap>>>,
 }
 
 impl Compactor {
+    pub(super) fn with_tombstones(
+        mut self,
+        tombstones: Arc<parking_lot::RwLock<TombstoneMap>>,
+    ) -> Self {
+        self.tombstones = Some(tombstones);
+        self
+    }
+
     #[cfg(test)]
     pub fn new(data_path: impl AsRef<Path>, point_cap: usize) -> Self {
         let next = list_segment_dirs(&data_path)
@@ -105,6 +114,7 @@ impl Compactor {
             l0_trigger: DEFAULT_L0_TRIGGER,
             l1_trigger: DEFAULT_L1_TRIGGER,
             next_segment_id,
+            tombstones: None,
         }
     }
 

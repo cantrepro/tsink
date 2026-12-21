@@ -14,7 +14,6 @@ use crate::engine::segment::{
 struct PersistedCatalogRefreshSnapshot {
     visibility_fence: PersistedCatalogVisibilityFence,
     visible_roots: BTreeSet<PathBuf>,
-    tombstones: crate::engine::tombstone::TombstoneMap,
 }
 
 #[derive(Clone, Copy)]
@@ -100,28 +99,9 @@ impl<'a> CatalogRefreshContext<'a> {
             .keys()
             .cloned()
             .collect::<BTreeSet<_>>();
-        let mut tombstones = crate::engine::tombstone::TombstoneMap::new();
-        let mut paths = BTreeSet::new();
-        if let Some(path) = self.numeric_lane_path {
-            paths.insert(path.join(crate::engine::tombstone::TOMBSTONES_FILE_NAME));
-        }
-        if let Some(path) = self.blob_lane_path {
-            paths.insert(path.join(crate::engine::tombstone::TOMBSTONES_FILE_NAME));
-        }
-        for path in paths {
-            for (series_id, ranges) in crate::engine::tombstone::load_tombstones(&path)? {
-                for range in ranges {
-                    crate::engine::tombstone::merge_tombstone_range(
-                        tombstones.entry(series_id).or_default(),
-                        range,
-                    );
-                }
-            }
-        }
         Ok(PersistedCatalogRefreshSnapshot {
             visibility_fence,
             visible_roots,
-            tombstones,
         })
     }
 
@@ -158,7 +138,6 @@ impl<'a> CatalogRefreshContext<'a> {
         LoadedInventoryCatalogRefresh {
             visibility_fence: snapshot.visibility_fence,
             visible_roots: snapshot.visible_roots,
-            tombstones: snapshot.tombstones,
             inventory,
         }
     }

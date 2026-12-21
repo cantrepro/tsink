@@ -421,7 +421,6 @@ impl ChunkStorage {
             visibility_fence: None,
             loaded_segments,
             removed_roots: Vec::new(),
-            tombstones: None,
             registry_catalog_sources: None,
         };
         if let Err(err) = publication.publish_transition(flush_transition) {

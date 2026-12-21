@@ -374,7 +374,7 @@ fn delete_series_tombstones_persist_across_restart() {
     let numeric_tombstones_path = data_path.join(NUMERIC_LANE_ROOT).join(TOMBSTONES_FILE_NAME);
     let blob_tombstones_path = data_path.join(BLOB_LANE_ROOT).join(TOMBSTONES_FILE_NAME);
     assert!(numeric_tombstones_path.exists());
-    assert!(blob_tombstones_path.exists());
+    assert!(!blob_tombstones_path.exists());
     let reopened = builder_at_time(2)
         .with_data_path(&data_path)
         .with_timestamp_precision(TimestampPrecision::Milliseconds)
@@ -556,12 +556,24 @@ fn restart_without_registry_snapshot_keeps_tombstoned_series_ids_reserved() {
     let _ = std::fs::remove_file(&delta_path);
     let _ = std::fs::remove_dir_all(&delta_dir);
 
+    let replacement = deleted_labels.clone();
     let reopened = builder_at_time(11)
         .with_data_path(&data_path)
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_durability(crate::Durability::NoWal)
         .build()
         .unwrap();
+    reopened
+        .insert_rows(&[Row::with_labels(
+            "deleted_identity_metric",
+            replacement.clone(),
+            DataPoint::new(10, 3.0),
+        )])
+        .unwrap();
+    assert!(reopened
+        .select("deleted_identity_metric", &replacement, 0, 20)
+        .unwrap()
+        .is_empty());
     reopened
         .insert_rows(&[Row::with_labels(
             "replacement_identity_metric",
@@ -945,5 +957,95 @@ fn delete_series_reconciles_metadata_before_and_after_restart() {
         .unwrap()
         .is_empty());
 
+    reopened.close().unwrap();
+}
+
+#[test]
+fn mixed_lane_delete_remains_atomic_after_marker_sync_failure() {
+    let dir = TempDir::new().unwrap();
+    let open = || {
+        builder_at_time(2)
+            .with_data_path(dir.path())
+            .build()
+            .unwrap()
+    };
+    let storage = open();
+    storage
+        .insert_rows(&[
+            Row::new("amount", DataPoint::new(1, 1.0)),
+            Row::new("status", DataPoint::new(1, "a")),
+            Row::new("amount", DataPoint::new(2, 2.0)),
+            Row::new("status", DataPoint::new(2, "b")),
+        ])
+        .unwrap();
+    let lane = dir.path().join(NUMERIC_LANE_ROOT);
+    let shards = lane.join("tombstones.bin.store/shards");
+    crate::engine::fs_utils::create_dir_all_synced(&shards).unwrap();
+    let selection = SeriesSelection::new().with_range(1..2);
+    {
+        let _guard = crate::engine::fs_utils::fail_directory_sync_once(shards, "pre-publication");
+        assert!(storage.delete_series(&selection).is_err());
+    }
+    for metric in ["amount", "status"] {
+        assert_eq!(storage.select(metric, &[], 0, 3).unwrap().len(), 2);
+    }
+    {
+        let _guard = crate::engine::fs_utils::fail_directory_sync_once(lane, "post-publication");
+        assert!(matches!(
+            storage.delete_series(&selection),
+            Err(TsinkError::CommitUncertain { .. })
+        ));
+    }
+    let check = |db: &ChunkStorage| {
+        assert_eq!(
+            db.select("amount", &[], 0, 3).unwrap(),
+            [DataPoint::new(2, 2.0)]
+        );
+        assert_eq!(
+            db.select("status", &[], 0, 3).unwrap(),
+            [DataPoint::new(2, "b")]
+        );
+    };
+    check(&storage);
+    storage.sync().unwrap();
+    storage.close().unwrap();
+    let reopened = open();
+    check(&reopened);
+    reopened.close().unwrap();
+}
+
+#[test]
+fn missing_or_damaged_delete_state_does_not_resurrect_points() {
+    let dir = TempDir::new().unwrap();
+    let open = || builder_at_time(2).with_data_path(dir.path()).build();
+    let storage = open().unwrap();
+    storage
+        .insert_rows(&[Row::new("hidden", DataPoint::new(1, 1u64))])
+        .unwrap();
+    storage.delete_series(&SeriesSelection::new()).unwrap();
+    storage.close().unwrap();
+    let lane = dir.path().join(NUMERIC_LANE_ROOT);
+    let path = lane.join(TOMBSTONES_FILE_NAME);
+    let name = referenced_tombstone_shard_files(&path)
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .next()
+        .unwrap();
+    let shard = lane.join("tombstones.bin.store/shards").join(name);
+    for part in [path, shard] {
+        let mut bytes = std::fs::read(&part).unwrap();
+        std::fs::remove_file(&part).unwrap();
+        assert!(open().is_err());
+        assert!(!part.exists());
+        bytes[8] ^= 1;
+        std::fs::write(&part, &bytes).unwrap();
+        assert!(open().is_err());
+        assert_eq!(std::fs::read(&part).unwrap(), bytes);
+        bytes[8] ^= 1;
+        std::fs::write(&part, &bytes).unwrap();
+    }
+    let reopened = open().unwrap();
+    assert!(reopened.select("hidden", &[], 0, 5).unwrap().is_empty());
     reopened.close().unwrap();
 }

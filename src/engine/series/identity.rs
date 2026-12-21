@@ -438,6 +438,11 @@ impl SeriesRegistry {
         metric: &str,
         labels: &[Label],
     ) -> Result<SeriesResolution> {
+        if series_id == 0 || series_id == u64::MAX {
+            return Err(TsinkError::DataCorruption(format!(
+                "invalid series ID {series_id}"
+            )));
+        }
         validate_metric(metric)?;
         let normalized_labels = canonicalize_labels(labels)?;
 
@@ -465,19 +470,13 @@ impl SeriesRegistry {
             });
         }
 
-        if let Some(existing) = self.get_by_id(series_id) {
-            if existing.metric_id != metric_id || existing.label_pairs != label_pairs {
-                return Err(TsinkError::DataCorruption(format!(
-                    "series id {} already exists with a different series definition",
-                    series_id
-                )));
-            }
-            return Ok(SeriesResolution {
-                series_id,
-                metric_id,
-                label_pairs,
-                created: false,
-            });
+        // The key lookup above already ruled out an exact match. Looking
+        // the ID up via get_by_id would try to read a potentially identical
+        // shard while its write lock is held.
+        if self.load_series_registry_shard_idx(series_id).is_some() {
+            return Err(TsinkError::DataCorruption(format!(
+                "series id {series_id} already exists with a different series definition"
+            )));
         }
 
         shard.by_id.insert(

@@ -9,6 +9,11 @@ use crate::Label;
 
 mod dictionary;
 mod identity;
+mod key;
+pub(super) use key::{read_key, write_key};
+pub(super) use value_family::{
+    decode_optional_series_value_family, encode_optional_series_value_family,
+};
 mod persistence;
 mod postings;
 #[cfg(test)]

@@ -148,7 +148,9 @@ struct ChunkBufferState {
 
 /// Query-visible tombstones, visibility summaries, and publication fencing.
 struct VisibilityState {
-    tombstones: RwLock<HashMap<SeriesId, Vec<crate::engine::tombstone::TombstoneRange>>>,
+    tombstones: Arc<RwLock<crate::engine::tombstone::TombstoneMap>>,
+    /// Serializes delete commits. True while a renamed marker awaits directory sync.
+    delete_pending_sync: Mutex<bool>,
     materialized_series: RwLock<BTreeSet<SeriesId>>,
     series_visibility_summaries: RwLock<HashMap<SeriesId, state::SeriesVisibilitySummary>>,
     series_visible_max_timestamps: RwLock<HashMap<SeriesId, Option<i64>>>,

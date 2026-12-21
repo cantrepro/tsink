@@ -22,10 +22,6 @@ impl ChunkStorage {
         self.remove_persisted_segment_roots(&transition.removed_roots)?;
 
         self.update_visible_segment_count();
-        if let Some(tombstones) = transition.tombstones {
-            self.tombstone_publication_context()
-                .replace_loaded_tombstones_index_locked(self, tombstones)?;
-        }
         if let Some(registry_catalog_sources) = transition.registry_catalog_sources {
             self.persist_series_registry_index_with_catalog_sources(&registry_catalog_sources)?;
         }

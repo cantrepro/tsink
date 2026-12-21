@@ -37,7 +37,6 @@ impl Drop for PersistedRefreshClaim<'_> {
 pub(super) struct LoadedInventoryCatalogRefresh {
     visibility_fence: PersistedCatalogVisibilityFence,
     visible_roots: BTreeSet<PathBuf>,
-    tombstones: crate::engine::tombstone::TombstoneMap,
     inventory: SegmentInventory,
 }
 
@@ -62,7 +61,6 @@ pub(super) struct PlannedInventoryCatalogRefresh {
     inventory: SegmentInventory,
     loaded_segments: Vec<IndexedSegment>,
     removed_roots: Vec<PathBuf>,
-    tombstones: crate::engine::tombstone::TombstoneMap,
 }
 
 pub(super) enum PlannedPersistedCatalogRefresh {
@@ -74,7 +72,6 @@ pub(super) struct PersistedCatalogTransition {
     pub(super) visibility_fence: Option<PersistedCatalogVisibilityFence>,
     pub(super) loaded_segments: Vec<IndexedSegment>,
     pub(super) removed_roots: Vec<PathBuf>,
-    pub(super) tombstones: Option<crate::engine::tombstone::TombstoneMap>,
     pub(super) registry_catalog_sources:
         Option<Vec<registry_catalog::PersistedRegistryCatalogSource>>,
 }

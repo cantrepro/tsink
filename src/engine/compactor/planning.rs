@@ -3,7 +3,10 @@ use super::*;
 impl Compactor {
     pub(in crate::engine) fn compact_once_with_changes(&self) -> Result<CompactionOutcome> {
         crate::engine::segment::set::recover(&self.data_path)?;
-        let tombstones = load_tombstones(&self.data_path.join(TOMBSTONES_FILE_NAME))?;
+        let tombstones = match &self.tombstones {
+            Some(shared) => shared.read().clone(),
+            None => load_tombstones(&self.data_path.join(TOMBSTONES_FILE_NAME))?,
+        };
 
         if let Some(outcome) = self.try_compact_level(
             CompactionLevel::L0,

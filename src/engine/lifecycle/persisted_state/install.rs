@@ -176,7 +176,8 @@ impl ChunkStorage {
     }
 
     pub(super) fn reconcile_registry_with_persisted_series_ids(&self, series_ids: &[SeriesId]) {
-        let keep = series_ids.iter().copied().collect::<BTreeSet<_>>();
+        let mut keep = series_ids.iter().copied().collect::<BTreeSet<_>>();
+        keep.extend(self.visibility.tombstones.read().keys().copied());
         self.lifecycle_publication_context()
             .mutate_registry(|registry| registry.retain_series_ids(&keep));
     }

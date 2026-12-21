@@ -149,7 +149,7 @@ impl ChunkStorage {
                 }
             }
         }
-        self.persist_tombstones_index()?;
+        self.sync_tombstones()?;
         if deferred_dirty_refresh {
             self.checkpoint_series_registry_index_allow_invalid_catalog()?;
         } else {

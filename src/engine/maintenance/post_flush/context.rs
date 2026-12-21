@@ -140,14 +140,12 @@ impl<'a> RetentionMaintenanceContext<'a> {
                 visibility_fence: None,
                 loaded_segments: Vec::new(),
                 removed_roots: Vec::new(),
-                tombstones: None,
                 registry_catalog_sources: Some(self.persisted_registry_catalog_sources()),
             },
             MaintenanceInventorySource::Scanned => PersistedCatalogTransition {
                 visibility_fence: None,
                 loaded_segments: Vec::new(),
                 removed_roots: Vec::new(),
-                tombstones: None,
                 registry_catalog_sources: Some(registry_catalog::inventory_sources(inventory)),
             },
         }
@@ -164,7 +162,6 @@ impl<'a> RetentionMaintenanceContext<'a> {
             visibility_fence: None,
             loaded_segments,
             removed_roots,
-            tombstones: None,
             registry_catalog_sources: Some(registry_catalog_sources),
         }
     }

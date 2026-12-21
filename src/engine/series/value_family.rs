@@ -243,7 +243,9 @@ impl SeriesRegistry {
     }
 }
 
-pub(super) fn encode_optional_series_value_family(family: Option<SeriesValueFamily>) -> u16 {
+pub(in crate::engine) fn encode_optional_series_value_family(
+    family: Option<SeriesValueFamily>,
+) -> u16 {
     match family {
         None => 0,
         Some(SeriesValueFamily::F64) => 1,
@@ -255,7 +257,9 @@ pub(super) fn encode_optional_series_value_family(family: Option<SeriesValueFami
     }
 }
 
-pub(super) fn decode_optional_series_value_family(raw: u16) -> Result<Option<SeriesValueFamily>> {
+pub(in crate::engine) fn decode_optional_series_value_family(
+    raw: u16,
+) -> Result<Option<SeriesValueFamily>> {
     match raw {
         0 => Ok(None),
         1 => Ok(Some(SeriesValueFamily::F64)),

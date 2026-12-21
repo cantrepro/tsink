@@ -59,17 +59,20 @@ impl ChunkStorage {
             .and_then(Path::parent)
             .map(|root| root.join(SERIES_INDEX_FILE_NAME));
         let next_segment_id = Arc::new(AtomicU64::new(next_segment_id.max(1)));
+        let visibility = Self::build_visibility_state();
+        let tombstones = Arc::clone(&visibility.tombstones);
         let compactor = |path: &PathBuf| {
             Compactor::new_with_segment_id_allocator(
                 path,
                 chunk_point_cap,
                 Arc::clone(&next_segment_id),
             )
+            .with_tombstones(Arc::clone(&tombstones))
         };
         let storage = Self {
             catalog: Self::build_catalog_state(),
             chunks: Self::build_chunk_buffer_state(chunk_point_cap),
-            visibility: Self::build_visibility_state(),
+            visibility,
             persisted: PersistedStorageState {
                 persisted_index: RwLock::new(PersistedIndexState::default()),
                 persisted_index_dirty: Arc::new(AtomicBool::new(false)),

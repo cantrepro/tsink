@@ -135,8 +135,12 @@ impl ChunkStorage {
         let (in_memory, shard_snapshot_stats) =
             self.snapshot_in_memory_series_sources(series_id, start, end);
         let tombstones = self
-            .tombstone_read_context()
-            .with_series_tombstone_ranges(series_id, |ranges| ranges.unwrap_or_default().to_vec());
+            .visibility
+            .tombstones
+            .read()
+            .get(&series_id)
+            .cloned()
+            .unwrap_or_default();
         let cutoff = self.active_retention_cutoff();
         drop(visibility_guard);
         let InMemorySeriesSourceSnapshot {

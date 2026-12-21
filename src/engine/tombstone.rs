@@ -1,28 +1,62 @@
-use std::collections::{HashMap, HashSet};
+//! One commit point for deletions across both lanes. Shards are immutable
+//! and named by slot and generation. A synchronized manifest is installed
+//! only after all changed shards and their directory entries are durable.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde::{Deserialize, Serialize};
-
-use crate::engine::fs_utils::{
-    path_exists_no_follow, remove_path_if_exists, sync_dir, sync_parent_dir,
-    write_file_atomically_and_sync_parent,
+use crate::engine::binio::{
+    append_i64, append_u16, append_u32, append_u64, checksum32, read_i64, read_u16, read_u32,
+    read_u32_at, read_u64,
 };
-use crate::engine::series::SeriesId;
+use crate::engine::fs_utils::{
+    create_dir_all_synced, remove_file_if_exists, rename_tmp, sync_dir, sync_parent_dir,
+    write_tmp_and_sync,
+};
+use crate::engine::series::{
+    decode_optional_series_value_family, encode_optional_series_value_family, read_key, write_key,
+    SeriesId, SeriesKey, SeriesRegistry, SeriesValueFamily,
+};
 use crate::{Result, TsinkError};
 
-pub(crate) const TOMBSTONES_FILE_NAME: &str = "tombstones.json";
-const TOMBSTONES_FILE_VERSION: u16 = 1;
-const TOMBSTONE_STORE_VERSION: u16 = 2;
-const TOMBSTONE_STORE_SHARD_COUNT: usize = 256;
-const TOMBSTONE_STORE_MAGIC: &[u8; 8] = b"TSINKTM2";
-const TOMBSTONE_SHARD_MAGIC: &[u8; 8] = b"TSINKTS2";
-const TOMBSTONE_STORE_DIR_SUFFIX: &str = ".store";
-const TOMBSTONE_SHARDS_DIR_NAME: &str = "shards";
+mod legacy;
 
-static TOMBSTONE_SHARD_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
+pub(crate) const TOMBSTONES_FILE_NAME: &str = "tombstones.bin";
+const SHARDS: usize = 256;
+const MAX_FILE: usize = 64 * 1024 * 1024;
+const MANIFEST_LEN: usize = 8 + SHARDS * 8 + 4;
+const MANIFEST_MAGIC: &[u8] = b"TSINKTM3";
+const SHARD_MAGIC: &[u8] = b"TSINKTS3";
+type Manifest = [u64; SHARDS];
+type Identity = (SeriesKey, Option<SeriesValueFamily>);
+pub(super) type Identities = HashMap<SeriesId, Identity>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+// An older database may only have a numeric ID left after physical
+// reclamation. New deletes always preserve the key, even without a WAL.
+#[derive(Default)]
+struct Shard {
+    ranges: TombstoneMap,
+    keys: Identities,
+}
+
+pub(super) fn identities(registry: &SeriesRegistry, updates: &TombstoneMap) -> Identities {
+    updates
+        .keys()
+        .filter_map(|&id| {
+            Some((
+                id,
+                (
+                    registry.decode_series_key(id)?,
+                    registry.series_value_family(id),
+                ),
+            ))
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 pub(crate) struct TombstoneRange {
     pub(crate) start: i64,
     pub(crate) end: i64,
@@ -30,47 +64,14 @@ pub(crate) struct TombstoneRange {
 
 pub(crate) type TombstoneMap = HashMap<SeriesId, Vec<TombstoneRange>>;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct TombstoneFileV1 {
-    version: u16,
-    entries: Vec<TombstoneSeriesEntryV1>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct TombstoneSeriesEntryV1 {
-    series_id: SeriesId,
-    ranges: Vec<TombstoneRange>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct TombstoneStoreManifestV2 {
-    version: u16,
-    shard_count: u16,
-    shards: Vec<Option<String>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct TombstoneShardFileV2 {
-    version: u16,
-    entries: Vec<TombstoneSeriesEntryV1>,
-}
-
-pub(crate) fn merge_tombstone_range(ranges: &mut Vec<TombstoneRange>, new_range: TombstoneRange) {
-    ranges.push(new_range);
-    ranges.sort_by_key(|range| range.start);
-    let mut merged: Vec<TombstoneRange> = Vec::with_capacity(ranges.len());
-    for range in ranges.drain(..) {
-        if let Some(last) = merged.last_mut() {
-            if last.end >= range.start {
-                if range.end > last.end {
-                    last.end = range.end;
-                }
-                continue;
-            }
-        }
-        merged.push(range);
+pub(crate) fn merge_tombstone_range(ranges: &mut Vec<TombstoneRange>, mut range: TombstoneRange) {
+    let first = ranges.partition_point(|r| r.end < range.start);
+    let end = ranges.partition_point(|r| r.start <= range.end);
+    if first < end {
+        range.start = range.start.min(ranges[first].start);
+        range.end = range.end.max(ranges[end - 1].end);
     }
-    *ranges = merged;
+    ranges.splice(first..end, [range]);
 }
 
 pub(crate) fn timestamp_is_tombstoned(timestamp: i64, ranges: &[TombstoneRange]) -> bool {
@@ -98,380 +99,402 @@ pub(crate) fn interval_fully_tombstoned(
     ranges[idx - 1].end > end_inclusive
 }
 
+fn invalid(what: &str) -> TsinkError {
+    TsinkError::DataCorruption(format!("invalid tombstone {what}"))
+}
+
 fn normalize_tombstone_map(map: &mut TombstoneMap) -> Result<()> {
-    for ranges in map.values_mut() {
-        *ranges = normalize_tombstone_ranges(ranges.iter().copied())?;
+    for (&id, ranges) in map.iter_mut() {
+        if id == 0 || id == u64::MAX || ranges.iter().any(|r| r.start >= r.end) {
+            return Err(invalid("series ID or range"));
+        }
+        ranges.sort_unstable_by_key(|r| r.start);
+        let mut out = Vec::<TombstoneRange>::with_capacity(ranges.len());
+        for r in ranges.drain(..) {
+            match out.last_mut() {
+                Some(last) if last.end >= r.start => last.end = last.end.max(r.end),
+                _ => out.push(r),
+            }
+        }
+        *ranges = out;
     }
     map.retain(|_, ranges| !ranges.is_empty());
     Ok(())
 }
 
-fn normalize_tombstone_ranges(
-    ranges: impl IntoIterator<Item = TombstoneRange>,
-) -> Result<Vec<TombstoneRange>> {
-    let mut normalized = Vec::new();
-    for range in ranges {
-        if range.start >= range.end {
-            return Err(TsinkError::DataCorruption(
-                "invalid tombstone range: start must be strictly less than end".to_string(),
-            ));
-        }
-        merge_tombstone_range(&mut normalized, range);
+fn checked_len(n: u64) -> Result<usize> {
+    usize::try_from(n).map_err(|_| invalid("length"))
+}
+
+fn read_bounded(path: &Path, max: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .map_err(|source| TsinkError::IoWithPath {
+            path: path.into(),
+            source,
+        })?
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        return Err(invalid("file size"));
     }
-    Ok(normalized)
+    Ok(bytes)
 }
 
-fn tombstone_store_dir(path: &Path) -> PathBuf {
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| TOMBSTONES_FILE_NAME.to_string());
-    path.with_file_name(format!("{file_name}{TOMBSTONE_STORE_DIR_SUFFIX}"))
+fn shard_index(series_id: SeriesId) -> usize {
+    (series_id % SHARDS as u64) as usize
 }
 
-fn tombstone_shards_dir(path: &Path) -> PathBuf {
-    tombstone_store_dir(path).join(TOMBSTONE_SHARDS_DIR_NAME)
+fn shard_name(index: usize, generation: u64) -> String {
+    format!("shard-{index:03}-{generation:016x}.bin")
 }
 
-fn tombstone_shard_index(series_id: SeriesId) -> usize {
-    (series_id as usize) % TOMBSTONE_STORE_SHARD_COUNT
+fn shards(path: &Path) -> PathBuf {
+    path.with_file_name("tombstones.bin.store").join("shards")
 }
 
-fn validate_store_manifest(manifest: &TombstoneStoreManifestV2) -> Result<()> {
-    if manifest.version != TOMBSTONE_STORE_VERSION {
-        return Err(TsinkError::DataCorruption(format!(
-            "unsupported tombstone store version {}",
-            manifest.version
-        )));
+fn seal(bytes: &mut Vec<u8>) {
+    let crc = checksum32(bytes);
+    append_u32(bytes, crc);
+}
+
+fn check<'a>(bytes: &'a [u8], magic: &[u8]) -> Result<&'a [u8]> {
+    if bytes.len() < magic.len() + 4 || !bytes.starts_with(magic) {
+        return Err(invalid("header"));
     }
-    if usize::from(manifest.shard_count) != TOMBSTONE_STORE_SHARD_COUNT {
-        return Err(TsinkError::DataCorruption(format!(
-            "unsupported tombstone shard count {}",
-            manifest.shard_count
-        )));
+    let end = bytes.len() - 4;
+    if checksum32(&bytes[..end]) != read_u32_at(bytes, end)? {
+        return Err(invalid("checksum"));
     }
-    if manifest.shards.len() != TOMBSTONE_STORE_SHARD_COUNT {
-        return Err(TsinkError::DataCorruption(format!(
-            "invalid tombstone manifest shard count {}",
-            manifest.shards.len()
-        )));
-    }
-    Ok(())
+    Ok(&bytes[..end])
 }
 
-fn encode_store_manifest(manifest: &TombstoneStoreManifestV2) -> Result<Vec<u8>> {
-    let mut payload = Vec::with_capacity(TOMBSTONE_STORE_MAGIC.len() + 64);
-    payload.extend_from_slice(TOMBSTONE_STORE_MAGIC);
-    payload.extend_from_slice(&bincode::serialize(manifest).map_err(TsinkError::encode)?);
-    Ok(payload)
-}
-
-fn decode_store_manifest(bytes: &[u8]) -> Result<Option<TombstoneStoreManifestV2>> {
-    if !bytes.starts_with(TOMBSTONE_STORE_MAGIC) {
+fn read_manifest(path: &Path) -> Result<Option<Manifest>> {
+    if !path.try_exists()? {
         return Ok(None);
     }
-    let manifest: TombstoneStoreManifestV2 =
-        bincode::deserialize(&bytes[TOMBSTONE_STORE_MAGIC.len()..]).map_err(TsinkError::decode)?;
-    validate_store_manifest(&manifest)?;
+    let bytes = read_bounded(path, MANIFEST_LEN)?;
+    if bytes.len() != MANIFEST_LEN {
+        return Err(invalid("manifest size"));
+    }
+    let body = check(&bytes, MANIFEST_MAGIC)?;
+    let mut manifest = [0; SHARDS];
+    let mut pos = 8;
+    for generation in &mut manifest {
+        *generation = read_u64(body, &mut pos)?;
+    }
     Ok(Some(manifest))
 }
 
-fn encode_shard(entries: Vec<TombstoneSeriesEntryV1>) -> Result<Vec<u8>> {
-    let mut payload = Vec::with_capacity(TOMBSTONE_SHARD_MAGIC.len() + 128);
-    payload.extend_from_slice(TOMBSTONE_SHARD_MAGIC);
-    payload.extend_from_slice(
-        &bincode::serialize(&TombstoneShardFileV2 {
-            version: TOMBSTONE_STORE_VERSION,
-            entries,
-        })
-        .map_err(TsinkError::encode)?,
-    );
-    Ok(payload)
+fn publish(path: &Path, next: &Manifest) -> Result<()> {
+    let mut bytes = Vec::with_capacity(MANIFEST_LEN);
+    bytes.extend_from_slice(MANIFEST_MAGIC);
+    for &generation in next {
+        append_u64(&mut bytes, generation)
+    }
+    seal(&mut bytes);
+    let tmp = write_tmp_and_sync(path, &bytes)?;
+    if let Err(err) = rename_tmp(&tmp, path) {
+        let _ = remove_file_if_exists(&tmp);
+        return Err(err);
+    }
+    sync_parent_dir(path).map_err(|err| TsinkError::CommitUncertain {
+        path: path.into(),
+        source: Box::new(err),
+    })
 }
 
-fn decode_shard(bytes: &[u8]) -> Result<TombstoneShardFileV2> {
-    if !bytes.starts_with(TOMBSTONE_SHARD_MAGIC) {
-        return Err(TsinkError::DataCorruption(
-            "invalid tombstone shard header".to_string(),
-        ));
+fn read_shard(path: &Path, index: usize, generation: u64) -> Result<Shard> {
+    if generation == 0 {
+        return Ok(Shard::default());
     }
-    let shard: TombstoneShardFileV2 =
-        bincode::deserialize(&bytes[TOMBSTONE_SHARD_MAGIC.len()..]).map_err(TsinkError::decode)?;
-    if shard.version != TOMBSTONE_STORE_VERSION {
-        return Err(TsinkError::DataCorruption(format!(
-            "unsupported tombstone shard version {}",
-            shard.version
-        )));
+    let name = shards(path).join(shard_name(index, generation));
+    let bytes = read_bounded(&name, MAX_FILE)?;
+    decode_shard(&bytes, index, generation)
+}
+
+fn decode_shard(bytes: &[u8], index: usize, generation: u64) -> Result<Shard> {
+    let body = check(bytes, SHARD_MAGIC)?;
+    let mut p = 8;
+    if read_u16(body, &mut p)? as usize != index
+        || read_u16(body, &mut p)? != 0
+        || read_u64(body, &mut p)? != generation
+    {
+        return Err(invalid("shard identity"));
+    }
+    let count = read_u32(body, &mut p)? as usize;
+    if count == 0 || count > (body.len() - p) / 30 {
+        return Err(invalid("series count"));
+    }
+    let mut shard = Shard::default();
+    let mut last = 0;
+    for _ in 0..count {
+        let id = read_u64(body, &mut p)?;
+        let n = read_u32(body, &mut p)? as usize;
+        if id <= last
+            || id == u64::MAX
+            || shard_index(id) != index
+            || n == 0
+            || n > (body.len() - p) / 16
+        {
+            return Err(invalid("series entry"));
+        }
+        let tag = read_u16(body, &mut p)?;
+        if tag != u16::MAX {
+            let family = decode_optional_series_value_family(tag)?;
+            let key = read_key(body, &mut p)?;
+            shard.keys.insert(id, (key, family));
+        }
+        last = id;
+        let mut ranges = Vec::with_capacity(n);
+        let mut prior_end = None;
+        for _ in 0..n {
+            let start = read_i64(body, &mut p)?;
+            let end = read_i64(body, &mut p)?;
+            if start >= end || prior_end.is_some_and(|t| t >= start) {
+                return Err(invalid("range ordering"));
+            }
+            ranges.push(TombstoneRange { start, end });
+            prior_end = Some(end);
+        }
+        shard.ranges.insert(id, ranges);
+    }
+    if p != body.len() {
+        return Err(invalid("shard trailing data"));
     }
     Ok(shard)
 }
 
-fn empty_store_manifest() -> TombstoneStoreManifestV2 {
-    TombstoneStoreManifestV2 {
-        version: TOMBSTONE_STORE_VERSION,
-        shard_count: TOMBSTONE_STORE_SHARD_COUNT as u16,
-        shards: vec![None; TOMBSTONE_STORE_SHARD_COUNT],
-    }
-}
-
-fn shard_entries_from_map(mut map: TombstoneMap) -> Vec<TombstoneSeriesEntryV1> {
-    let mut entries = map
-        .drain()
-        .map(|(series_id, ranges)| TombstoneSeriesEntryV1 { series_id, ranges })
-        .collect::<Vec<_>>();
-    entries.sort_by_key(|entry| entry.series_id);
-    entries
-}
-
-fn read_shard_map(path: &Path) -> Result<TombstoneMap> {
-    let bytes = std::fs::read(path).map_err(|source| TsinkError::IoWithPath {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let shard = decode_shard(&bytes)?;
-    let mut tombstones = TombstoneMap::new();
-    for entry in shard.entries {
-        tombstones.insert(entry.series_id, entry.ranges);
-    }
-    normalize_tombstone_map(&mut tombstones)?;
-    Ok(tombstones)
-}
-
-fn load_sharded_tombstones(
-    path: &Path,
-    manifest: TombstoneStoreManifestV2,
-) -> Result<TombstoneMap> {
-    validate_store_manifest(&manifest)?;
-    let shards_dir = tombstone_shards_dir(path);
-    let mut tombstones = TombstoneMap::new();
-    for file_name in manifest.shards.into_iter().flatten() {
-        let shard_path = shards_dir.join(file_name);
-        let loaded = read_shard_map(&shard_path)?;
-        for (series_id, ranges) in loaded {
-            tombstones.insert(series_id, ranges);
-        }
-    }
-    normalize_tombstone_map(&mut tombstones)?;
-    Ok(tombstones)
-}
-
-fn write_shard_file(path: &Path, shard_index: usize, map: TombstoneMap) -> Result<Option<String>> {
-    if map.is_empty() {
-        return Ok(None);
-    }
-
-    let file_name = format!(
-        "shard-{shard_index:03}-{:016x}.bin",
-        TOMBSTONE_SHARD_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+fn append_count(bytes: &mut Vec<u8>, n: usize) -> Result<()> {
+    append_u32(
+        bytes,
+        u32::try_from(n).map_err(|_| invalid("too many entries"))?,
     );
-    let shard_path = tombstone_shards_dir(path).join(&file_name);
-    let payload = encode_shard(shard_entries_from_map(map))?;
-    write_file_atomically_and_sync_parent(&shard_path, &payload)?;
-    Ok(Some(file_name))
+    Ok(())
 }
 
-fn cleanup_replaced_shards(
-    path: &Path,
-    previous: &[Option<String>],
-    next: &[Option<String>],
-) -> Result<()> {
-    let shards_dir = tombstone_shards_dir(path);
-    let keep = next.iter().flatten().cloned().collect::<HashSet<_>>();
-    let mut removed_any = false;
-    for file_name in previous.iter().flatten() {
-        if keep.contains(file_name) {
-            continue;
+fn write_shard(path: &Path, index: usize, previous: u64, shard: Shard) -> Result<u64> {
+    let map = shard.ranges;
+    if map.is_empty() {
+        return Ok(0);
+    }
+    let dir = shards(path);
+    create_dir_all_synced(&dir)?;
+    let mut generation = previous;
+    let mut entries = map.into_iter().collect::<Vec<_>>();
+    entries.sort_unstable_by_key(|(id, _)| *id);
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(SHARD_MAGIC);
+    append_u16(&mut bytes, index as u16);
+    append_u16(&mut bytes, 0);
+    append_u64(&mut bytes, 0); // Filled with the exclusively reserved generation.
+    append_count(&mut bytes, entries.len())?;
+    for (id, ranges) in entries {
+        append_u64(&mut bytes, id);
+        append_count(&mut bytes, ranges.len())?;
+        if let Some((key, family)) = shard.keys.get(&id) {
+            append_u16(&mut bytes, encode_optional_series_value_family(*family));
+            write_key(&mut bytes, &key.metric, &key.labels)?;
+        } else {
+            append_u16(&mut bytes, u16::MAX);
         }
-        let shard_path = shards_dir.join(file_name);
-        let existed = path_exists_no_follow(&shard_path)?;
-        remove_path_if_exists(&shard_path)?;
-        removed_any |= existed;
+        for r in ranges {
+            append_i64(&mut bytes, r.start);
+            append_i64(&mut bytes, r.end);
+        }
+        if bytes.len() > MAX_FILE - 4 {
+            return Err(TsinkError::InvalidConfiguration(
+                "deletion shard exceeds 64 MiB".into(),
+            ));
+        }
     }
-    if removed_any {
-        sync_dir(&shards_dir)?;
-    }
-    Ok(())
-}
-
-fn remove_tombstone_store(path: &Path) -> Result<()> {
-    let store_dir = tombstone_store_dir(path);
-    let manifest_exists = path_exists_no_follow(path)?;
-    let store_exists = path_exists_no_follow(&store_dir)?;
-    remove_path_if_exists(path)?;
-    remove_path_if_exists(&store_dir)?;
-    if manifest_exists || store_exists {
-        sync_parent_dir(path)?;
-    }
-    Ok(())
-}
-
-fn write_full_sharded_store(
-    path: &Path,
-    tombstones: &TombstoneMap,
-    previous_manifest: Option<&TombstoneStoreManifestV2>,
-) -> Result<()> {
-    let mut shards = vec![TombstoneMap::new(); TOMBSTONE_STORE_SHARD_COUNT];
-    for (&series_id, ranges) in tombstones {
-        shards[tombstone_shard_index(series_id)].insert(series_id, ranges.clone());
-    }
-
-    let mut manifest = empty_store_manifest();
-    for (shard_index, shard_map) in shards.into_iter().enumerate() {
-        manifest.shards[shard_index] = write_shard_file(path, shard_index, shard_map)?;
-    }
-
-    let payload = encode_store_manifest(&manifest)?;
-    write_file_atomically_and_sync_parent(path, &payload)?;
-    if let Some(previous_manifest) = previous_manifest {
-        cleanup_replaced_shards(path, &previous_manifest.shards, &manifest.shards)?;
-    }
-    Ok(())
-}
-
-fn load_store_manifest_from_bytes(bytes: &[u8]) -> Result<Option<TombstoneStoreManifestV2>> {
-    match decode_store_manifest(bytes)? {
-        Some(manifest) => Ok(Some(manifest)),
-        None => Ok(None),
+    loop {
+        generation = generation
+            .checked_add(1)
+            .ok_or_else(|| invalid("generation exhausted"))?;
+        let file_path = dir.join(shard_name(index, generation));
+        let mut file = match File::create_new(&file_path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(source) => {
+                return Err(TsinkError::IoWithPath {
+                    path: file_path,
+                    source,
+                })
+            }
+        };
+        bytes[12..20].copy_from_slice(&generation.to_le_bytes());
+        seal(&mut bytes);
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        return Ok(generation);
     }
 }
 
 pub(crate) fn load_tombstones(path: &Path) -> Result<TombstoneMap> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(TombstoneMap::new()),
-        Err(err) => {
-            return Err(TsinkError::IoWithPath {
-                path: path.to_path_buf(),
-                source: err,
-            })
-        }
-    };
-
-    if let Some(manifest) = load_store_manifest_from_bytes(&bytes)? {
-        return load_sharded_tombstones(path, manifest);
-    }
-
-    let snapshot: TombstoneFileV1 = serde_json::from_slice(&bytes).map_err(TsinkError::decode)?;
-    if snapshot.version != TOMBSTONES_FILE_VERSION {
-        return Err(TsinkError::DataCorruption(format!(
-            "unsupported tombstone index version {}",
-            snapshot.version
-        )));
-    }
-
-    let mut tombstones = TombstoneMap::new();
-    for entry in snapshot.entries {
-        for range in entry.ranges {
-            merge_tombstone_range(tombstones.entry(entry.series_id).or_default(), range);
-        }
-    }
-    normalize_tombstone_map(&mut tombstones)?;
-    Ok(tombstones)
+    load_shards(path, None)
 }
 
-pub(crate) fn persist_tombstones(path: &Path, tombstones: &TombstoneMap) -> Result<()> {
-    let mut normalized = tombstones.clone();
-    normalize_tombstone_map(&mut normalized)?;
-    if normalized.is_empty() {
-        return remove_tombstone_store(path);
-    }
-    let previous_manifest = match std::fs::read(path) {
-        Ok(bytes) => load_store_manifest_from_bytes(&bytes)?,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => {
-            return Err(TsinkError::IoWithPath {
-                path: path.to_path_buf(),
-                source: err,
-            })
+fn load_shards(path: &Path, registry: Option<&SeriesRegistry>) -> Result<TombstoneMap> {
+    let mut map = TombstoneMap::new();
+    if let Some(manifest) = read_manifest(path)? {
+        for (index, generation) in manifest.into_iter().enumerate() {
+            let shard = read_shard(path, index, generation)?;
+            if let Some(registry) = registry {
+                for (id, (key, family)) in shard.keys {
+                    registry.register_series_with_id(id, &key.metric, &key.labels)?;
+                    if let Some(family) = family {
+                        registry.record_series_value_family(id, family)?;
+                    }
+                }
+            }
+            map.extend(shard.ranges);
         }
-    };
-    write_full_sharded_store(path, &normalized, previous_manifest.as_ref())
+    }
+    Ok(map)
 }
 
-pub(crate) fn persist_tombstone_updates(path: &Path, updates: &TombstoneMap) -> Result<()> {
-    let mut normalized_updates = updates.clone();
-    normalize_tombstone_map(&mut normalized_updates)?;
-    if normalized_updates.is_empty() {
+pub(crate) fn load_index(
+    numeric: Option<&Path>,
+    blob: Option<&Path>,
+    registry: &SeriesRegistry,
+) -> Result<TombstoneMap> {
+    let Some(lane) = numeric.or(blob) else {
+        return Ok(TombstoneMap::new());
+    };
+    let path = lane.join(TOMBSTONES_FILE_NAME);
+    if path.try_exists()? {
+        return load_shards(&path, Some(registry));
+    }
+    let mut result = TombstoneMap::new();
+    for base in [numeric, blob].into_iter().flatten() {
+        for (id, ranges) in legacy::load(base)? {
+            result.entry(id).or_default().extend(ranges);
+        }
+    }
+    normalize_tombstone_map(&mut result)?;
+    Ok(result)
+}
+
+/// No worker can hold a live manifest during this startup cleanup.
+pub(crate) fn initialize(
+    path: &Path,
+    initial: &TombstoneMap,
+    registry: &SeriesRegistry,
+) -> Result<()> {
+    let Some(manifest) = read_manifest(path)? else {
+        return commit(path, initial, identities(registry, initial), true);
+    };
+    sync_parent_dir(path)?;
+    let dir = shards(path);
+    if !dir.try_exists()? {
         return Ok(());
     }
-
-    let current_bytes = match std::fs::read(path) {
-        Ok(bytes) => Some(bytes),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => {
-            return Err(TsinkError::IoWithPath {
-                path: path.to_path_buf(),
-                source: err,
-            })
-        }
-    };
-
-    let previous_manifest = current_bytes
-        .as_deref()
-        .map(load_store_manifest_from_bytes)
-        .transpose()?
-        .flatten();
-
-    if previous_manifest.is_none() {
-        let mut merged = load_tombstones(path)?;
-        for (series_id, ranges) in normalized_updates {
-            merged.insert(series_id, ranges);
-        }
-        normalize_tombstone_map(&mut merged)?;
-        return write_full_sharded_store(path, &merged, None);
-    }
-
-    let previous_manifest = previous_manifest.unwrap_or_else(empty_store_manifest);
-    let mut next_manifest = previous_manifest.clone();
-    let mut updates_by_shard = vec![TombstoneMap::new(); TOMBSTONE_STORE_SHARD_COUNT];
-    for (series_id, ranges) in normalized_updates {
-        updates_by_shard[tombstone_shard_index(series_id)].insert(series_id, ranges);
-    }
-
-    for (shard_index, shard_updates) in updates_by_shard.into_iter().enumerate() {
-        if shard_updates.is_empty() {
+    let mut changed = false;
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // Never remove anything outside this format's exact namespace.
+        let Some((slot, hex)) = name
+            .strip_prefix("shard-")
+            .and_then(|n| n.strip_suffix(".bin"))
+            .and_then(|n| n.split_once('-'))
+        else {
             continue;
-        }
-
-        let mut shard_map = match &previous_manifest.shards[shard_index] {
-            Some(file_name) => read_shard_map(&tombstone_shards_dir(path).join(file_name))?,
-            None => TombstoneMap::new(),
         };
-        for (series_id, ranges) in shard_updates {
-            if ranges.is_empty() {
-                shard_map.remove(&series_id);
-            } else {
-                shard_map.insert(series_id, ranges);
+        let (Ok(index), Ok(generation)) = (slot.parse::<usize>(), u64::from_str_radix(hex, 16))
+        else {
+            continue;
+        };
+        if index < SHARDS
+            && name == shard_name(index, generation)
+            && manifest[index] != generation
+            && entry.file_type()?.is_file()
+        {
+            changed |= remove_file_if_exists(&entry.path())?;
+        }
+    }
+    if changed {
+        sync_dir(&dir)?
+    }
+    Ok(())
+}
+
+pub(super) fn persist_tombstone_updates(
+    path: &Path,
+    updates: &TombstoneMap,
+    keys: Identities,
+) -> Result<()> {
+    if keys.len() != updates.len() {
+        return Err(invalid("missing series definition"));
+    }
+    commit(path, updates, keys, false)
+}
+
+fn commit(path: &Path, updates: &TombstoneMap, mut keys: Identities, replace: bool) -> Result<()> {
+    let mut updates = updates.clone();
+    normalize_tombstone_map(&mut updates)?;
+    if !replace && updates.is_empty() {
+        return Ok(());
+    }
+    let prior = read_manifest(path)?.unwrap_or([0; SHARDS]);
+    let mut next = if replace { [0; SHARDS] } else { prior };
+    let mut changes = BTreeMap::<usize, TombstoneMap>::new();
+    for (id, ranges) in updates {
+        changes
+            .entry(shard_index(id))
+            .or_default()
+            .insert(id, ranges);
+    }
+    if let Some(parent) = path.parent() {
+        create_dir_all_synced(parent)?;
+    }
+    let any = !changes.is_empty();
+    for (index, delta) in changes {
+        let mut shard = if replace {
+            Shard::default()
+        } else {
+            read_shard(path, index, prior[index])?
+        };
+        for (id, ranges) in delta {
+            if let Some(key) = keys.remove(&id) {
+                shard.keys.insert(id, key);
+            }
+            shard.ranges.insert(id, ranges);
+        }
+        next[index] = write_shard(path, index, prior[index], shard)?;
+    }
+    let dir = shards(path);
+    if any {
+        sync_dir(&dir)?
+    }
+    publish(path, &next)?;
+    // Old generations are unreachable. Cleanup failure cannot invalidate a
+    // successful delete. Startup retries orphan removal after verifying the store.
+    for (index, &generation) in prior.iter().enumerate() {
+        if generation != 0 && generation != next[index] {
+            if let Err(err) = remove_file_if_exists(&dir.join(shard_name(index, generation))) {
+                tracing::warn!(error=%err,"could not reclaim old deletion shard");
             }
         }
-        normalize_tombstone_map(&mut shard_map)?;
-        next_manifest.shards[shard_index] = write_shard_file(path, shard_index, shard_map)?;
     }
-
-    let payload = encode_store_manifest(&next_manifest)?;
-    write_file_atomically_and_sync_parent(path, &payload)?;
-    cleanup_replaced_shards(path, &previous_manifest.shards, &next_manifest.shards)
+    Ok(())
 }
-
 
 #[cfg(test)]
-pub(crate) fn referenced_tombstone_shard_files(path: &Path) -> Result<Vec<Option<String>>> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => {
-            return Err(TsinkError::IoWithPath {
-                path: path.to_path_buf(),
-                source: err,
-            })
-        }
-    };
-
-    Ok(load_store_manifest_from_bytes(&bytes)?
-        .map(|manifest| manifest.shards)
-        .unwrap_or_default())
+pub(super) fn persist_tombstones(path: &Path, map: &TombstoneMap) -> Result<()> {
+    commit(path, map, Identities::new(), true)
 }
-
+#[cfg(test)]
+pub(crate) fn referenced_tombstone_shard_files(path: &Path) -> Result<Vec<Option<String>>> {
+    Ok(read_manifest(path)?
+        .unwrap_or([0; SHARDS])
+        .into_iter()
+        .enumerate()
+        .map(|(index, generation)| (generation != 0).then(|| shard_name(index, generation)))
+        .collect())
+}
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
@@ -485,6 +508,7 @@ mod tests {
         let mut tombstones = TombstoneMap::new();
         tombstones.insert(7, vec![TombstoneRange { start: 10, end: 20 }]);
 
+        create_dir_all_synced(&shards(&path)).unwrap();
         let _guard = crate::engine::fs_utils::fail_directory_sync_once(
             path.parent().unwrap().to_path_buf(),
             "injected parent directory sync failure",
@@ -510,7 +534,7 @@ mod tests {
         let path = temp_dir.path().join(TOMBSTONES_FILE_NAME);
         let mut first = TombstoneMap::new();
         first.insert(1, vec![TombstoneRange { start: 10, end: 20 }]);
-        persist_tombstone_updates(&path, &first).unwrap();
+        commit(&path, &first, Identities::new(), false).unwrap();
 
         let shard_files_after_first = referenced_tombstone_shard_files(&path).unwrap();
         assert_eq!(
@@ -521,7 +545,7 @@ mod tests {
 
         let mut second = TombstoneMap::new();
         second.insert(2, vec![TombstoneRange { start: 30, end: 40 }]);
-        persist_tombstone_updates(&path, &second).unwrap();
+        commit(&path, &second, Identities::new(), false).unwrap();
 
         let shard_files_after_second = referenced_tombstone_shard_files(&path).unwrap();
         assert_eq!(
@@ -530,13 +554,13 @@ mod tests {
             "second update should only add the newly touched shard"
         );
         assert_eq!(
-            shard_files_after_second[tombstone_shard_index(1)],
-            shard_files_after_first[tombstone_shard_index(1)],
+            shard_files_after_second[shard_index(1)],
+            shard_files_after_first[shard_index(1)],
             "untouched shard should not be rewritten"
         );
         assert_ne!(
-            shard_files_after_second[tombstone_shard_index(2)],
-            shard_files_after_first[tombstone_shard_index(2)],
+            shard_files_after_second[shard_index(2)],
+            shard_files_after_first[shard_index(2)],
             "changed shard should get a new file"
         );
         assert_eq!(
@@ -546,5 +570,36 @@ mod tests {
                 (2, vec![TombstoneRange { start: 30, end: 40 }]),
             ])
         );
+    }
+
+    #[test]
+    fn abandoned_generation_cannot_overwrite_committed_ranges() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join(TOMBSTONES_FILE_NAME);
+        let first = HashMap::from([(1, vec![TombstoneRange { start: 1, end: 2 }])]);
+        persist_tombstones(&file, &first).unwrap();
+        let orphan = shards(&file).join(shard_name(1, 2));
+        fs::write(&orphan, b"incomplete").unwrap();
+        let second = HashMap::from([(1, vec![TombstoneRange { start: 1, end: 3 }])]);
+        commit(&file, &second, Identities::new(), false).unwrap();
+        assert_eq!(read_manifest(&file).unwrap().unwrap()[1], 3);
+        assert_eq!(fs::read(&orphan).unwrap(), b"incomplete");
+        initialize(&file, &second, &SeriesRegistry::new()).unwrap();
+        assert!(!orphan.exists());
+        assert_eq!(load_tombstones(&file).unwrap(), second);
+    }
+
+    #[test]
+    fn shard_checks_limits_even_with_valid_checksum() {
+        let mut bytes = SHARD_MAGIC.to_vec();
+        append_u16(&mut bytes, 7);
+        append_u16(&mut bytes, 0);
+        append_u64(&mut bytes, 1);
+        append_u32(&mut bytes, u32::MAX);
+        seal(&mut bytes);
+        assert!(decode_shard(&bytes, 7, 1).is_err());
+        for end in 0..bytes.len() {
+            assert!(decode_shard(&bytes[..end], 7, 1).is_err());
+        }
     }
 }

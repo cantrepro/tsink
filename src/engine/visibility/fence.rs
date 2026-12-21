@@ -3,7 +3,8 @@ use super::*;
 impl ChunkStorage {
     pub(in crate::engine::storage_engine) fn build_visibility_state() -> VisibilityState {
         VisibilityState {
-            tombstones: RwLock::new(HashMap::new()),
+            tombstones: Arc::new(RwLock::new(HashMap::new())),
+            delete_pending_sync: Mutex::new(false),
             materialized_series: RwLock::new(BTreeSet::new()),
             series_visibility_summaries: RwLock::new(HashMap::new()),
             series_visible_max_timestamps: RwLock::new(HashMap::new()),
@@ -39,14 +40,6 @@ impl ChunkStorage {
         &self,
     ) -> RwLockWriteGuard<'_, ()> {
         self.visibility.flush_visibility_lock.write()
-    }
-
-    pub(in crate::engine::storage_engine) fn with_visibility_write_stage<R>(
-        &self,
-        f: impl FnOnce() -> Result<R>,
-    ) -> Result<R> {
-        let _visibility_guard = self.visibility_write_fence();
-        f()
     }
 
     fn update_atomic_max_timestamp(target: &AtomicI64, ts: i64) {

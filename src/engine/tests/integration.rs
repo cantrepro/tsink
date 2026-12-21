@@ -1085,19 +1085,16 @@ fn test_close_failure_can_be_retried_on_same_handle() {
         .unwrap();
 
     let numeric_lane_root = temp_dir.path().join("lane_numeric");
-    if numeric_lane_root.exists() {
-        if numeric_lane_root.is_dir() {
-            fs::remove_dir_all(&numeric_lane_root).unwrap();
-        } else {
-            fs::remove_file(&numeric_lane_root).unwrap();
-        }
-    }
+    // Preserve committed metadata while denying access to the lane.
+    let parked = temp_dir.path().join("parked");
+    fs::rename(&numeric_lane_root, &parked).unwrap();
     fs::write(&numeric_lane_root, b"conflict").unwrap();
 
     let first_close_err = storage.close().unwrap_err();
     assert!(matches!(first_close_err, TsinkError::Io(_)));
 
     fs::remove_file(&numeric_lane_root).unwrap();
+    fs::rename(&parked, &numeric_lane_root).unwrap();
     storage.close().unwrap();
 
     let reopened = Config::new()

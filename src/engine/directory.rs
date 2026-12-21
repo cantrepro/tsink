@@ -16,6 +16,7 @@ const VERSION: u16 = 1;
 const SIZE: usize = 12;
 const HAS_LOG: u8 = 1;
 const HAS_INVENTORY: u8 = 2;
+const HAS_DELETIONS: u8 = 4;
 
 fn precision_code(precision: TimestampPrecision) -> u8 {
     match precision {
@@ -51,7 +52,10 @@ fn read_identity(root: &Path, precision: TimestampPrecision) -> Result<Option<u8
         )));
     }
     let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-    if version != VERSION || bytes[7] & !(HAS_LOG | HAS_INVENTORY) != 0 || bytes[6] > 3 {
+    if version != VERSION
+        || bytes[7] & !(HAS_LOG | HAS_INVENTORY | HAS_DELETIONS) != 0
+        || bytes[6] > 3
+    {
         return Err(unsupported(
             &path,
             &format!(
@@ -84,6 +88,13 @@ pub(super) fn write_identity(
             .is_file()
     }) {
         bytes[7] |= HAS_INVENTORY;
+    }
+    if root
+        .join(NUMERIC_LANE_ROOT)
+        .join(crate::engine::tombstone::TOMBSTONES_FILE_NAME)
+        .is_file()
+    {
+        bytes[7] |= HAS_DELETIONS;
     }
     let crc = crc32fast::hash(&bytes[..8]);
     bytes[8..].copy_from_slice(&crc.to_le_bytes());
@@ -295,6 +306,17 @@ pub(super) fn validate_locked(config: &Config) -> Result<()> {
         check_segment_layout(path)?;
         check_log(path)?;
     }
+    if flags.is_some_and(|flags| flags & HAS_DELETIONS != 0) {
+        let file = path
+            .join(NUMERIC_LANE_ROOT)
+            .join(crate::engine::tombstone::TOMBSTONES_FILE_NAME);
+        if !file.is_file() {
+            return Err(TsinkError::DataCorruption(format!(
+                "missing deletion manifest {}",
+                file.display()
+            )));
+        }
+    }
     if flags.is_some_and(|flags| flags & HAS_INVENTORY != 0) {
         for lane in [NUMERIC_LANE_ROOT, BLOB_LANE_ROOT] {
             let set = path.join(lane).join(crate::engine::segment::set::FILE_NAME);
@@ -334,7 +356,7 @@ pub(super) fn record_identity(config: &Config) -> Result<()> {
     if let Some(root) = config.data_path() {
         let previous = read_identity(root, config.timestamp_precision)?;
         let logged = config.wal_enabled() || previous.is_some_and(|flags| flags & HAS_LOG != 0);
-        if previous != Some(u8::from(logged) | HAS_INVENTORY) {
+        if previous != Some(u8::from(logged) | HAS_INVENTORY | HAS_DELETIONS) {
             write_identity(root, config.timestamp_precision, logged)?;
         }
     }

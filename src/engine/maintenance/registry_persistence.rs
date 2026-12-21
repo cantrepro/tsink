@@ -11,7 +11,7 @@ impl ChunkStorage {
         self.registry_persistence_context()
             .replace_registry_from_persisted_state(
                 registry,
-                self.tombstone_read_context().max_tombstoned_series_id(),
+                self.visibility.tombstones.read().keys().copied().max(),
                 delta_series_count,
             )
     }

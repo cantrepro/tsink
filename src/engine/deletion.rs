@@ -16,38 +16,44 @@ impl ChunkStorage {
         tombstone: TombstoneRange,
         matched_series_ids: &[SeriesId],
     ) -> Result<usize> {
-        let updated_series_ids = self.with_visibility_write_stage(|| {
-            // Tombstone updates are read-modify-write operations. Recompute them after
-            // acquiring the visibility fence so concurrent deletes cannot overwrite one
-            // another with snapshots prepared before either publication committed.
-            let updated_tombstones = self.tombstone_read_context().with_tombstones(|current| {
-                let mut updates = TombstoneMap::with_capacity(matched_series_ids.len());
-                for series_id in matched_series_ids {
-                    let mut ranges = current.get(series_id).cloned().unwrap_or_default();
-                    tombstone::merge_tombstone_range(&mut ranges, tombstone);
-                    if current.get(series_id) != Some(&ranges) {
-                        updates.insert(*series_id, ranges);
-                    }
+        // Serialize the entire read-modify-write without holding the read
+        // visibility fence across storage I/O.
+        let mut pending = self.visibility.delete_pending_sync.lock();
+        self.retry_tombstone_sync(&mut pending)?;
+        let updates = {
+            let current = self.visibility.tombstones.read();
+            let mut updates = TombstoneMap::new();
+            for id in matched_series_ids {
+                let mut ranges = current.get(id).cloned().unwrap_or_default();
+                tombstone::merge_tombstone_range(&mut ranges, tombstone);
+                if current.get(id) != Some(&ranges) {
+                    updates.insert(*id, ranges);
                 }
-                updates
-            });
-            if updated_tombstones.is_empty() {
-                return Ok(Vec::new());
             }
-
-            let updated_series_ids = updated_tombstones.keys().copied().collect::<Vec<_>>();
-            self.tombstone_publication_context()
-                .publish_tombstone_updates_locked(
-                    self,
-                    self.tombstone_index_context(),
-                    updated_tombstones,
-                )?;
-            Ok(updated_series_ids)
-        })?;
-        if updated_series_ids.is_empty() {
+            updates
+        };
+        if updates.is_empty() {
             return Ok(0);
         }
-
+        let updated_series_ids = updates.keys().copied().collect::<Vec<_>>();
+        // Make the series definitions durable before referencing their IDs.
+        if let Some(wal) = &self.persisted.wal {
+            wal.sync_before_flush()?;
+        }
+        let commit = if let Some(path) = self.tombstone_path() {
+            let keys = tombstone::identities(&self.catalog.registry.read(), &updates);
+            tombstone::persist_tombstone_updates(&path, &updates, keys)
+        } else {
+            Ok(())
+        };
+        match commit {
+            Err(TsinkError::CommitUncertain { .. }) => *pending = true,
+            Err(err) => return Err(err),
+            Ok(()) => {}
+        }
+        self.apply_tombstones(updates)?;
+        drop(pending);
+        commit?;
         let _ = self.live_series_ids(updated_series_ids.iter().copied(), true)?;
         self.notify_compaction_thread();
         Ok(updated_series_ids.len())
@@ -68,6 +74,11 @@ impl ChunkStorage {
         let matched_series = saturating_u64_from_usize(series_ids.len());
         #[cfg(test)]
         self.invoke_tombstone_pre_publication_hook();
+        let _permit = self
+            .runtime
+            .write_limiter
+            .try_acquire_for(self.runtime.write_timeout)?;
+        self.ensure_open()?;
         let tombstones_applied =
             saturating_u64_from_usize(self.publish_tombstone_delete(tombstone, &series_ids)?);
 
