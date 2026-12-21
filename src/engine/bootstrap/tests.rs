@@ -168,3 +168,52 @@ fn startup_writes_a_checkpoint_only_when_required() {
     assert!(!recovered.checkpoint_registry);
     assert!(recovered.registry.is_some());
 }
+
+#[test]
+fn registry_io_and_incompatible_versions_fail_before_repair() {
+    let root = TempDir::new().unwrap();
+    let config = startup_builder(root.path());
+    config.clone().build().unwrap().close().unwrap();
+    let file = root.path().join(SERIES_INDEX_FILE_NAME);
+    let original = std::fs::read(&file).unwrap();
+    let mut future = original.clone();
+    future[4..6].copy_from_slice(&99u16.to_le_bytes());
+    std::fs::write(&file, &future).unwrap();
+    assert!(matches!(
+        config.clone().build(),
+        Err(TsinkError::UnsupportedFormat(_))
+    ));
+    assert_eq!(std::fs::read(&file).unwrap(), future);
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    assert!(
+        matches!(config.clone().build(), Err(TsinkError::IoWithPath { path, .. }) if path == file)
+    );
+    assert!(file.is_dir());
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, &original).unwrap();
+    config.build().unwrap().close().unwrap();
+}
+
+#[test]
+fn foreign_files_in_the_incremental_registry_are_never_cleaned_up() {
+    let root = TempDir::new().unwrap();
+    let config = startup_builder(root.path());
+    let storage = config.clone().build().unwrap();
+    let checkpoint = root.path().join(SERIES_INDEX_FILE_NAME);
+    let delta = SeriesRegistry::incremental_dir(&checkpoint);
+    std::fs::create_dir_all(&delta).unwrap();
+    let foreign = delta.join(".delta-not-tsink.bin.tmp-other");
+    std::fs::write(&foreign, b"keep").unwrap();
+    assert!(matches!(
+        storage.close(),
+        Err(TsinkError::UnsupportedFormat(_))
+    ));
+    drop(storage);
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"keep");
+    assert!(matches!(
+        config.build(),
+        Err(TsinkError::UnsupportedFormat(_))
+    ));
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"keep");
+}

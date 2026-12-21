@@ -200,7 +200,22 @@ fn registry_rejects_impossible_counts_and_invalid_series_ids() {
         .unwrap();
     registry.persist_to_path(&index).unwrap();
     let bytes = std::fs::read(&index).unwrap();
-    let logical = decode_optional_zstd_framed_file(&bytes, *b"RIDX", 2, "test").unwrap();
+    let mut logical = decode_optional_zstd_framed_file(&bytes, *b"RIDX", 3, "test")
+        .unwrap()
+        .into_owned();
+    // Check semantic validation independently of the v3 CRC using the v2
+    // encoding of the same registry. Every body edit must still be caught.
+    assert!(SeriesRegistry::decode_registry(&logical).is_ok());
+    for index in 8..logical.len() {
+        logical[index] ^= 1;
+        assert!(
+            SeriesRegistry::decode_registry(&logical).is_err(),
+            "offset {index}"
+        );
+        logical[index] ^= 1;
+    }
+    logical.truncate(logical.len() - 4);
+    logical[4..6].copy_from_slice(&2u16.to_le_bytes());
     let decode = SeriesRegistry::decode_registry;
     assert!(decode(&logical).is_ok());
     for end in 0..logical.len() {

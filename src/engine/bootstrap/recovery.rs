@@ -30,9 +30,10 @@ pub(super) fn recover(paths: &StoragePathLayout) -> Result<Recovered> {
     if let Some(index) = &paths.series_index_path {
         match SeriesRegistry::load_persisted_state(index) {
             Ok(loaded) => registry = loaded,
-            Err(err) => {
+            Err(err @ TsinkError::DataCorruption(_)) => {
                 warn!(path = %index.display(),error = %err,"Rebuilding damaged registry from segments")
             }
+            Err(err) => return Err(err),
         }
         if registry.is_some() {
             let sources = registry_catalog::inventory_sources(&inventory);

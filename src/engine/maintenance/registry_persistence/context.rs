@@ -137,6 +137,17 @@ impl<'a> RegistryPersistenceContext<'a> {
     where
         PersistCatalog: Fn(&Path) -> Result<()>,
     {
+        // Verify cleanup targets here too, in case the checkpoint is being
+        // rebuilt or a foreign file appeared since the database was opened.
+        SeriesRegistry::incremental_segment_paths(checkpoint_path)?;
+        if crate::engine::fs_utils::path_exists_no_follow(delta_path)?
+            && !std::fs::symlink_metadata(delta_path)?.is_file()
+        {
+            return Err(TsinkError::UnsupportedFormat(format!(
+                "invalid incremental registry {}",
+                delta_path.display()
+            )));
+        }
         self.persist_registry_snapshot(checkpoint_path)?;
         crate::engine::fs_utils::remove_path_if_exists_and_sync_parent(delta_path)?;
         crate::engine::fs_utils::remove_path_if_exists_and_sync_parent(delta_dir_path)?;

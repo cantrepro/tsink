@@ -301,6 +301,15 @@ pub(crate) fn copy_dir_contents(source: &Path, destination: &Path) -> Result<()>
     copy_tree(source, destination, 0)
 }
 
+/// Recognize only a temporary file created by `tmp_path_for`. Recovery must
+/// never discard an unrelated file just because its name contains ".tmp-".
+pub(crate) fn tmp_target(name: &str) -> Option<&str> {
+    let (target, suffix) = name.strip_prefix('.')?.rsplit_once(".tmp-")?;
+    let (pid, nonce) = suffix.split_once('-')?;
+    pid.parse::<u32>().ok()?;
+    (nonce.len() == 16 && nonce.bytes().all(|c| c.is_ascii_hexdigit())).then_some(target)
+}
+
 pub(crate) fn tmp_path_for(path: &Path) -> Result<PathBuf> {
     let Some(parent) = path.parent() else {
         return Err(TsinkError::InvalidConfiguration(format!(
