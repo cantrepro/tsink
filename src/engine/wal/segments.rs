@@ -139,19 +139,14 @@ impl FramedWal {
             next_seq: AtomicU64::new(active_last_seq.saturating_add(1)),
             total_size_bytes: AtomicU64::new(accounting.total_size_bytes),
             segment_count: AtomicU64::new(accounting.segment_count),
-            cached_series_definition_index: Mutex::new(CachedSeriesDefinitionIndex::default()),
-            cached_series_definition_index_ready: Condvar::new(),
             last_appended_highwater: Mutex::new(last_highwater),
             last_published_highwater: Mutex::new(published_highwater),
             last_durable_highwater: Mutex::new(last_highwater),
-            configured_replay_mode: Mutex::new(WalReplayMode::Strict),
             sync_mode,
             last_sync: Mutex::new(Instant::now()),
             segment_max_bytes: segment_max_bytes.max(1),
             #[cfg(test)]
             append_sync_hook: Mutex::new(None),
-            #[cfg(test)]
-            cached_series_definition_rebuild_hook: Mutex::new(None),
         };
 
         if existing_published_highwater.is_none() {
@@ -256,7 +251,6 @@ impl FramedWal {
         self.total_size_bytes.store(0, Ordering::Release);
         self.segment_count.store(1, Ordering::Release);
         self.active_segment_size_bytes.store(0, Ordering::Release);
-        self.clear_cached_series_definition_index_if_initialized();
         self.persist_published_highwater(reset_highwater, true)?;
         self.mark_published_through(reset_highwater);
         self.mark_durable_through(reset_highwater);

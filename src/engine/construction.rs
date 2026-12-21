@@ -174,7 +174,6 @@ impl ChunkStorage {
             persist_test_hooks: PersistTestHooks::default(),
         };
 
-        storage.prime_wal_registry_snapshot();
         if storage.memory.accounting_enabled {
             storage.refresh_memory_usage();
         }
@@ -183,13 +182,5 @@ impl ChunkStorage {
             storage.start_background_compaction_thread(options.compaction_interval)?;
         }
         Ok(storage)
-    }
-
-    fn prime_wal_registry_snapshot(&self) {
-        if let Some(wal) = &self.persisted.wal {
-            wal.prime_committed_series_definitions_snapshot(std::iter::empty::<
-                crate::engine::wal::SeriesDefinitionFrame,
-            >());
-        }
     }
 }

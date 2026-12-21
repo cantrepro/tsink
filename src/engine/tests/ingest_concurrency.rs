@@ -1747,7 +1747,7 @@ fn slow_metadata_time_range_query_releases_same_shard_writes_and_flushes() {
 }
 
 #[test]
-fn list_metrics_with_wal_hides_new_series_until_samples_are_committed() {
+fn list_metrics_hides_new_series_until_samples_are_committed() {
     use std::sync::Arc;
     use std::sync::Barrier;
     use std::thread;
@@ -1782,7 +1782,7 @@ fn list_metrics_with_wal_hides_new_series_until_samples_are_committed() {
     entered_hook.wait();
 
     let has_metric = storage
-        .list_metrics_with_wal()
+        .list_metrics()
         .unwrap()
         .into_iter()
         .any(|series| series.name == metric && series.labels == labels);
@@ -1794,7 +1794,7 @@ fn list_metrics_with_wal_hides_new_series_until_samples_are_committed() {
 }
 
 #[test]
-fn list_metrics_with_wal_hides_staged_series_until_memory_ingest_finishes() {
+fn list_metrics_hides_staged_series_until_memory_ingest_finishes() {
     use std::sync::Arc;
     use std::sync::Barrier;
     use std::thread;
@@ -1828,19 +1828,12 @@ fn list_metrics_with_wal_hides_staged_series_until_memory_ingest_finishes() {
 
     entered_hook.wait();
 
-    let has_metric_without_wal = storage
+    let has_metric = storage
         .list_metrics()
         .unwrap()
         .into_iter()
         .any(|series| series.name == metric && series.labels == labels);
-    assert!(!has_metric_without_wal);
-
-    let has_metric_with_wal = storage
-        .list_metrics_with_wal()
-        .unwrap()
-        .into_iter()
-        .any(|series| series.name == metric && series.labels == labels);
-    assert!(!has_metric_with_wal);
+    assert!(!has_metric);
 
     release_hook.wait();
     writer.join().unwrap().unwrap();
@@ -1848,86 +1841,7 @@ fn list_metrics_with_wal_hides_staged_series_until_memory_ingest_finishes() {
 }
 
 #[test]
-fn list_metrics_with_wal_uses_primed_storage_wal_cache_without_rebuild() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
-    use std::sync::Barrier;
-    use std::thread;
-
-    let temp_dir = TempDir::new().unwrap();
-    let wal = FramedWal::open(temp_dir.path().join(WAL_DIR_NAME), WalSyncMode::PerAppend).unwrap();
-    let storage = Arc::new(ChunkStorage::new(2, Some(wal)));
-    let labels = vec![Label::new("host", "a")];
-    let metric = "hooked_metric_cold_cache";
-    let entered_hook = Arc::new(Barrier::new(2));
-    let release_hook = Arc::new(Barrier::new(2));
-
-    storage.set_ingest_post_samples_hook({
-        let entered_hook = Arc::clone(&entered_hook);
-        let release_hook = Arc::clone(&release_hook);
-        move || {
-            entered_hook.wait();
-            release_hook.wait();
-        }
-    });
-
-    let writer_storage = Arc::clone(&storage);
-    let writer_labels = labels.clone();
-    let writer = thread::spawn(move || {
-        writer_storage.insert_rows(&[Row::with_labels(
-            metric,
-            writer_labels,
-            DataPoint::new(1, 1.0),
-        )])
-    });
-
-    entered_hook.wait();
-
-    let rebuild_called = Arc::new(AtomicBool::new(false));
-    storage
-        .persisted
-        .wal
-        .as_ref()
-        .unwrap()
-        .set_cached_series_definition_rebuild_hook({
-            let rebuild_called = Arc::clone(&rebuild_called);
-            move || {
-                rebuild_called.store(true, Ordering::SeqCst);
-            }
-        });
-
-    let first_reader_storage = Arc::clone(&storage);
-    let first_reader = thread::spawn(move || first_reader_storage.list_metrics_with_wal());
-
-    let second_reader_storage = Arc::clone(&storage);
-    let second_reader = thread::spawn(move || second_reader_storage.list_metrics_with_wal());
-
-    let first_reader_metrics = first_reader.join().unwrap().unwrap();
-    let second_reader_metrics = second_reader.join().unwrap().unwrap();
-    assert!(!first_reader_metrics
-        .iter()
-        .any(|series| series.name == metric && series.labels == labels));
-    assert!(!second_reader_metrics
-        .iter()
-        .any(|series| series.name == metric && series.labels == labels));
-    assert!(
-        !rebuild_called.load(Ordering::SeqCst),
-        "storage-owned WAL metadata listing should use the primed snapshot cache instead of replaying the WAL"
-    );
-
-    release_hook.wait();
-    writer.join().unwrap().unwrap();
-    storage.clear_ingest_post_samples_hook();
-    storage
-        .persisted
-        .wal
-        .as_ref()
-        .unwrap()
-        .clear_cached_series_definition_rebuild_hook();
-}
-
-#[test]
-fn list_metrics_with_wal_uses_cached_series_definitions_across_multi_segment_wal() {
+fn listing_uses_live_registry_with_multiple_wal_segments() {
     use std::sync::Arc;
     use std::sync::Barrier;
     use std::thread;
@@ -1971,10 +1885,10 @@ fn list_metrics_with_wal_uses_cached_series_definitions_across_multi_segment_wal
             .unwrap();
     }
 
-    let warmed = storage.list_metrics_with_wal().unwrap();
+    let warmed = storage.list_metrics().unwrap();
     assert!(
         warmed.len() >= 4,
-        "expected list_metrics_with_wal to warm the WAL cache with baseline series"
+        "expected baseline series in the live registry"
     );
 
     let mut wal_segments = std::fs::read_dir(temp_dir.path().join(WAL_DIR_NAME))
@@ -2017,19 +1931,12 @@ fn list_metrics_with_wal_uses_cached_series_definitions_across_multi_segment_wal
 
     entered_hook.wait();
 
-    let has_metric_without_wal = storage
+    let has_metric = storage
         .list_metrics()
         .unwrap()
         .into_iter()
         .any(|series| series.name == metric && series.labels == labels);
-    assert!(!has_metric_without_wal);
-
-    let has_metric_with_wal = storage
-        .list_metrics_with_wal()
-        .unwrap()
-        .into_iter()
-        .any(|series| series.name == metric && series.labels == labels);
-    assert!(!has_metric_with_wal);
+    assert!(!has_metric);
 
     release_hook.wait();
     writer.join().unwrap().unwrap();
@@ -2395,19 +2302,12 @@ fn def_only_wal_series_stays_hidden_across_reopen() {
             .build()
             .unwrap();
 
-        let has_phantom_without_wal = storage
+        let has_phantom = storage
             .list_metrics()
             .unwrap()
             .into_iter()
             .any(|series| series.name == metric && series.labels == labels);
-        assert!(!has_phantom_without_wal);
-
-        let has_phantom_with_wal = storage
-            .list_metrics_with_wal()
-            .unwrap()
-            .into_iter()
-            .any(|series| series.name == metric && series.labels == labels);
-        assert!(!has_phantom_with_wal);
+        assert!(!has_phantom);
 
         storage.close().unwrap();
     }
@@ -2421,13 +2321,6 @@ fn def_only_wal_series_stays_hidden_across_reopen() {
 
     let has_phantom = reopened
         .list_metrics()
-        .unwrap()
-        .into_iter()
-        .any(|series| series.name == metric && series.labels == labels);
-    assert!(!has_phantom);
-
-    let has_phantom = reopened
-        .list_metrics_with_wal()
         .unwrap()
         .into_iter()
         .any(|series| series.name == metric && series.labels == labels);

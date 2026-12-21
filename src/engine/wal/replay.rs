@@ -2,53 +2,14 @@ use super::codec::{decode_samples_payload, decode_series_definition};
 use super::segments::{collect_wal_segment_files, WalSegmentFile};
 use super::*;
 
-#[derive(Clone, Copy)]
-pub(super) enum SalvageRecovery {
-    SkipFrame,
-    SkipSegment,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum WalReplayContext {
-    General,
-    #[cfg(test)]
-    SeriesDefinitionCacheRebuild,
-}
-
-impl WalReplayContext {
-    fn log_label(self) -> &'static str {
-        match self {
-            Self::General => "general",
-            #[cfg(test)]
-            Self::SeriesDefinitionCacheRebuild => "series_definition_cache_rebuild",
-        }
-    }
-}
-
-impl SalvageRecovery {
-    fn log_action(self) -> &'static str {
-        match self {
-            Self::SkipFrame => "skip_frame",
-            Self::SkipSegment => "skip_segment",
-        }
-    }
-
-    fn apply(self, stream: &mut WalReplayStream) {
-        if matches!(self, Self::SkipSegment) {
-            stream.current_reader = None;
-        }
-    }
-}
-
+/// Streams framed writes. A WAL segment is validated in order, including
+/// frames covered by a checkpoint. Only complete, published writes are applied.
 pub struct WalReplayStream {
-    segments: Vec<WalSegmentFile>,
+    segments: std::vec::IntoIter<WalSegmentFile>,
     replay_highwater: WalHighWatermark,
-    replay_mode: WalReplayMode,
-    context: WalReplayContext,
-    next_segment_idx: usize,
-    current_segment_id: u64,
-    current_reader: Option<BufReader<File>>,
+    current: Option<(u64, BufReader<File>)>,
     last_frame_highwater: WalHighWatermark,
+    payload: Vec<u8>,
 }
 
 pub struct CommittedWalReplayStream {
@@ -59,247 +20,100 @@ pub struct CommittedWalReplayStream {
 }
 
 impl WalReplayStream {
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn new(
-        segments: Vec<WalSegmentFile>,
-        replay_highwater: WalHighWatermark,
-        replay_mode: WalReplayMode,
-    ) -> Self {
-        Self::new_with_context(
-            segments,
-            replay_highwater,
-            replay_mode,
-            WalReplayContext::General,
-        )
-    }
-
-    fn new_with_context(
-        segments: Vec<WalSegmentFile>,
-        replay_highwater: WalHighWatermark,
-        replay_mode: WalReplayMode,
-        context: WalReplayContext,
-    ) -> Self {
+    fn new(segments: Vec<WalSegmentFile>, replay_highwater: WalHighWatermark) -> Self {
         Self {
-            segments,
+            segments: segments.into_iter(),
             replay_highwater,
-            replay_mode,
-            context,
-            next_segment_idx: 0,
-            current_segment_id: 0,
-            current_reader: None,
+            current: None,
             last_frame_highwater: WalHighWatermark::default(),
-        }
-    }
-
-    fn recover_or_fail_corruption(
-        &mut self,
-        segment_id: u64,
-        frame_seq: Option<u64>,
-        reason: &str,
-        recovery: SalvageRecovery,
-    ) -> Result<()> {
-        if let Some(frame_seq) = frame_seq {
-            warn!(
-                context = self.context.log_label(),
-                segment = segment_id,
-                frame = frame_seq,
-                reason,
-                recovery = recovery.log_action(),
-                "WAL replay corruption"
-            );
-        } else {
-            warn!(
-                context = self.context.log_label(),
-                segment = segment_id,
-                reason,
-                recovery = recovery.log_action(),
-                "WAL replay corruption"
-            );
-        }
-
-        match self.replay_mode {
-            WalReplayMode::Salvage => {
-                recovery.apply(self);
-                Ok(())
-            }
-            WalReplayMode::Strict => {
-                Err(wal_replay_corruption_error(segment_id, frame_seq, reason))
-            }
-        }
-    }
-
-    fn recover_or_fail_decode_error(
-        &mut self,
-        segment_id: u64,
-        frame_seq: u64,
-        decode_err: TsinkError,
-        recovery: SalvageRecovery,
-    ) -> Result<()> {
-        warn!(
-            context = self.context.log_label(),
-            segment = segment_id,
-            frame = frame_seq,
-            error = %decode_err,
-            recovery = recovery.log_action(),
-            "WAL replay decode failure"
-        );
-        match self.replay_mode {
-            WalReplayMode::Salvage => {
-                recovery.apply(self);
-                Ok(())
-            }
-            WalReplayMode::Strict => Err(wal_replay_corruption_error(
-                segment_id,
-                Some(frame_seq),
-                &decode_err.to_string(),
-            )),
+            payload: Vec::new(),
         }
     }
 
     pub fn next_frame(&mut self) -> Result<Option<ReplayFrame>> {
         loop {
-            if self.current_reader.is_none() && !self.open_next_segment()? {
-                return Ok(None);
-            }
-
-            let segment_id = self.current_segment_id;
-            let reader = self.current_reader.as_mut().expect("reader set above");
-
-            let header = match read_header(reader)? {
-                HeaderRead::Eof => {
-                    self.current_reader = None;
-                    continue;
-                }
-                HeaderRead::Truncated => {
-                    self.recover_or_fail_corruption(
-                        segment_id,
-                        None,
-                        "truncated frame header",
-                        SalvageRecovery::SkipSegment,
-                    )?;
-                    continue;
-                }
-                HeaderRead::FrameHeader(header) => header,
-            };
-
-            let Some(parsed_header) = parse_frame_header(&header)? else {
-                self.recover_or_fail_corruption(
-                    segment_id,
-                    None,
-                    "frame with magic mismatch",
-                    SalvageRecovery::SkipSegment,
-                )?;
+            let Some((id, reader)) = self.current.as_mut() else {
+                let Some(segment) = self.segments.next() else {
+                    return Ok(None);
+                };
+                let file = File::open(&segment.path).map_err(|source| TsinkError::IoWithPath {
+                    path: segment.path,
+                    source,
+                })?;
+                self.current = Some((segment.id, BufReader::new(file)));
                 continue;
             };
-            let frame_type = parsed_header.frame_type;
-            let frame_seq = parsed_header.frame_seq;
-            let payload_len = parsed_header.payload_len;
-            let expected_crc32 = parsed_header.expected_crc32;
 
-            if payload_len > MAX_FRAME_PAYLOAD_BYTES {
-                self.recover_or_fail_corruption(
-                    segment_id,
-                    Some(frame_seq),
-                    "oversized frame payload",
-                    SalvageRecovery::SkipSegment,
-                )?;
+            let Some((frame, value)) = read_frame(reader, *id, &mut self.payload)? else {
+                self.current = None;
                 continue;
-            }
-
-            let mut payload = vec![0u8; payload_len];
-            if let Err(e) = reader.read_exact(&mut payload) {
-                if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                    self.recover_or_fail_corruption(
-                        segment_id,
-                        Some(frame_seq),
-                        "truncated frame payload",
-                        SalvageRecovery::SkipSegment,
-                    )?;
-                    continue;
-                }
-                return Err(e.into());
-            }
-
-            if checksum32(&payload) != expected_crc32 {
-                self.recover_or_fail_corruption(
-                    segment_id,
-                    Some(frame_seq),
-                    "frame with checksum mismatch",
-                    SalvageRecovery::SkipFrame,
-                )?;
-                continue;
-            }
-
-            let frame_pos = WalHighWatermark {
-                segment: segment_id,
-                frame: frame_seq,
             };
-            if frame_pos <= self.replay_highwater {
-                continue;
+            let last = self.last_frame_highwater;
+            if frame == 0
+                || (*id == last.segment
+                    && last.frame != 0
+                    && last.frame.checked_add(1) != Some(frame))
+            {
+                return Err(wal_replay_corruption_error(
+                    *id,
+                    Some(frame),
+                    "invalid frame sequence",
+                ));
             }
-
-            let frame = match frame_type {
-                FRAME_TYPE_SERIES_DEF => match decode_series_definition(&payload) {
-                    Ok(frame) => ReplayFrame::SeriesDefinition(frame),
-                    Err(err) => {
-                        self.recover_or_fail_decode_error(
-                            segment_id,
-                            frame_seq,
-                            err,
-                            SalvageRecovery::SkipFrame,
-                        )?;
-                        continue;
-                    }
-                },
-                FRAME_TYPE_SAMPLES => match decode_samples_payload(&payload) {
-                    Ok(frame) => ReplayFrame::Samples(frame),
-                    Err(err) => {
-                        self.recover_or_fail_decode_error(
-                            segment_id,
-                            frame_seq,
-                            err,
-                            SalvageRecovery::SkipFrame,
-                        )?;
-                        continue;
-                    }
-                },
-                _ => {
-                    self.recover_or_fail_corruption(
-                        segment_id,
-                        Some(frame_seq),
-                        "unknown frame type",
-                        SalvageRecovery::SkipFrame,
-                    )?;
-                    continue;
-                }
+            self.last_frame_highwater = WalHighWatermark {
+                segment: *id,
+                frame,
             };
-
-            self.last_frame_highwater = frame_pos;
-            return Ok(Some(frame));
+            if self.last_frame_highwater > self.replay_highwater {
+                return Ok(Some(value));
+            }
         }
     }
+}
 
-    fn last_frame_highwater(&self) -> WalHighWatermark {
-        self.last_frame_highwater
-    }
-
-    fn open_next_segment(&mut self) -> Result<bool> {
-        while let Some(segment) = self.segments.get(self.next_segment_idx) {
-            self.next_segment_idx += 1;
-
-            let file = match OpenOptions::new().read(true).open(&segment.path) {
-                Ok(file) => file,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
-            };
-
-            self.current_segment_id = segment.id;
-            self.current_reader = Some(BufReader::new(file));
-            return Ok(true);
+pub(super) fn read_frame(
+    reader: &mut BufReader<File>,
+    segment: u64,
+    payload: &mut Vec<u8>,
+) -> Result<Option<(u64, ReplayFrame)>> {
+    let header = match read_header(reader)? {
+        HeaderRead::Eof => return Ok(None),
+        HeaderRead::Truncated => {
+            return Err(wal_replay_corruption_error(
+                segment,
+                None,
+                "truncated frame header",
+            ))
         }
-
-        Ok(false)
+        HeaderRead::FrameHeader(header) => header,
+    };
+    let frame = parse_frame_header(&header)?
+        .ok_or_else(|| wal_replay_corruption_error(segment, None, "frame with magic mismatch"))?;
+    let corrupt =
+        |reason: &str| wal_replay_corruption_error(segment, Some(frame.frame_seq), reason);
+    if header[5..8] != [0; 3] {
+        return Err(corrupt("unsupported frame flags"));
     }
+    if frame.payload_len > MAX_FRAME_PAYLOAD_BYTES {
+        return Err(corrupt("oversized frame payload"));
+    }
+    payload.clear();
+    reader.take(frame.payload_len as u64).read_to_end(payload)?;
+    if payload.len() != frame.payload_len {
+        return Err(corrupt("truncated frame payload"));
+    }
+    if checksum32(payload) != frame.expected_crc32 {
+        return Err(corrupt("frame with checksum mismatch"));
+    }
+    let value = match frame.frame_type {
+        FRAME_TYPE_SERIES_DEF => {
+            decode_series_definition(payload).map(ReplayFrame::SeriesDefinition)
+        }
+        FRAME_TYPE_SAMPLES => decode_samples_payload(payload).map(ReplayFrame::Samples),
+        _ => return Err(corrupt("unknown frame type")),
+    }
+    .map_err(|err| corrupt(&err.to_string()))?;
+    Ok(Some((frame.frame_seq, value)))
 }
 
 impl CommittedWalReplayStream {
@@ -319,7 +133,7 @@ impl CommittedWalReplayStream {
 
         loop {
             let next_frame = self.raw.next_frame()?;
-            if self.raw.last_frame_highwater() > self.published_highwater {
+            if self.raw.last_frame_highwater > self.published_highwater {
                 self.pending_series_definitions.clear();
                 self.finished = true;
                 return Ok(None);
@@ -341,7 +155,7 @@ impl CommittedWalReplayStream {
                     return Ok(Some(CommittedWalWriteFrame {
                         series_definitions,
                         sample_batches,
-                        highwater: self.raw.last_frame_highwater(),
+                        highwater: self.raw.last_frame_highwater,
                     }));
                 }
                 None => {
@@ -408,6 +222,7 @@ pub(super) fn read_header(reader: &mut BufReader<File>) -> Result<HeaderRead> {
             Ok(read) => {
                 offset += read;
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.into()),
         }
     }
@@ -416,148 +231,59 @@ pub(super) fn read_header(reader: &mut BufReader<File>) -> Result<HeaderRead> {
 }
 
 impl FramedWal {
-    #[cfg(test)]
+    pub(super) fn replay_stream_after(
+        &self,
+        replay_highwater: WalHighWatermark,
+    ) -> Result<WalReplayStream> {
+        Ok(WalReplayStream::new(
+            collect_wal_segment_files(&self.dir)?,
+            replay_highwater,
+        ))
+    }
+
+    pub fn replay_committed_write_stream_after(
+        &self,
+        replay_highwater: WalHighWatermark,
+    ) -> Result<CommittedWalReplayStream> {
+        Ok(CommittedWalReplayStream::new(
+            self.replay_stream_after(replay_highwater)?,
+            self.current_published_highwater(),
+        ))
+    }
+}
+
+#[cfg(test)]
+impl FramedWal {
     pub fn replay_frames(&self) -> Result<Vec<ReplayFrame>> {
-        self.replay_frames_after_with_mode(WalHighWatermark::default(), WalReplayMode::Strict)
+        self.replay_frames_after(WalHighWatermark::default())
     }
 
-    #[cfg(test)]
-    pub fn replay_frames_with_mode(&self, replay_mode: WalReplayMode) -> Result<Vec<ReplayFrame>> {
-        self.replay_frames_after_with_mode(WalHighWatermark::default(), replay_mode)
-    }
-
-    #[cfg(test)]
     pub fn replay_frames_after(
         &self,
         replay_highwater: WalHighWatermark,
     ) -> Result<Vec<ReplayFrame>> {
-        self.replay_frames_after_with_mode(replay_highwater, WalReplayMode::Strict)
+        let mut stream = self.replay_stream_after(replay_highwater)?;
+        std::iter::from_fn(|| stream.next_frame().transpose()).collect()
     }
 
-    #[cfg(test)]
-    pub fn replay_frames_after_with_mode(
-        &self,
-        replay_highwater: WalHighWatermark,
-        replay_mode: WalReplayMode,
-    ) -> Result<Vec<ReplayFrame>> {
-        let mut stream = self.replay_stream_after_with_mode(replay_highwater, replay_mode)?;
-        let mut out = Vec::new();
-        while let Some(frame) = stream.next_frame()? {
-            out.push(frame);
-        }
-        Ok(out)
-    }
-
-    #[cfg(test)]
     pub fn replay_committed_writes(&self) -> Result<Vec<CommittedWalWriteFrame>> {
-        self.replay_committed_writes_after_with_mode(
-            WalHighWatermark::default(),
-            WalReplayMode::Strict,
-        )
+        self.replay_committed_writes_after(WalHighWatermark::default())
     }
 
-    #[cfg(test)]
     pub fn replay_committed_writes_after(
         &self,
         replay_highwater: WalHighWatermark,
     ) -> Result<Vec<CommittedWalWriteFrame>> {
-        self.replay_committed_writes_after_with_mode(replay_highwater, WalReplayMode::Strict)
+        let mut stream = self.replay_committed_write_stream_after(replay_highwater)?;
+        std::iter::from_fn(|| stream.next_write().transpose()).collect()
     }
 
-    #[cfg(test)]
-    pub fn replay_committed_writes_after_with_mode(
-        &self,
-        replay_highwater: WalHighWatermark,
-        replay_mode: WalReplayMode,
-    ) -> Result<Vec<CommittedWalWriteFrame>> {
-        let mut stream =
-            self.replay_committed_write_stream_after_with_mode(replay_highwater, replay_mode)?;
-        let mut out = Vec::new();
-        while let Some(write) = stream.next_write()? {
-            out.push(write);
-        }
-        Ok(out)
-    }
-
-    #[cfg(test)]
     pub fn replay_committed_series_definitions(&self) -> Result<Vec<SeriesDefinitionFrame>> {
-        self.replay_committed_series_definitions_after_with_mode(
-            WalHighWatermark::default(),
-            WalReplayMode::Strict,
-        )
-    }
-
-    #[cfg(test)]
-    pub fn replay_committed_series_definitions_after_with_mode(
-        &self,
-        replay_highwater: WalHighWatermark,
-        replay_mode: WalReplayMode,
-    ) -> Result<Vec<SeriesDefinitionFrame>> {
-        let writes = self.replay_committed_writes_after_with_mode(replay_highwater, replay_mode)?;
-        Ok(writes
+        Ok(self
+            .replay_committed_writes()?
             .into_iter()
             .flat_map(|write| write.series_definitions)
             .collect())
-    }
-
-    #[cfg(test)]
-    pub fn replay_stream_after(
-        &self,
-        replay_highwater: WalHighWatermark,
-    ) -> Result<WalReplayStream> {
-        self.replay_stream_after_with_mode(replay_highwater, WalReplayMode::Strict)
-    }
-
-    #[cfg(test)]
-    pub fn replay_stream_after_with_mode(
-        &self,
-        replay_highwater: WalHighWatermark,
-        replay_mode: WalReplayMode,
-    ) -> Result<WalReplayStream> {
-        self.replay_stream_after_with_context(
-            replay_highwater,
-            replay_mode,
-            WalReplayContext::General,
-        )
-    }
-
-    fn replay_stream_after_with_context(
-        &self,
-        replay_highwater: WalHighWatermark,
-        replay_mode: WalReplayMode,
-        context: WalReplayContext,
-    ) -> Result<WalReplayStream> {
-        let segments = collect_wal_segment_files(&self.dir)?;
-        Ok(WalReplayStream::new_with_context(
-            segments,
-            replay_highwater,
-            replay_mode,
-            context,
-        ))
-    }
-
-    pub fn replay_committed_write_stream_after_with_mode(
-        &self,
-        replay_highwater: WalHighWatermark,
-        replay_mode: WalReplayMode,
-    ) -> Result<CommittedWalReplayStream> {
-        self.replay_committed_write_stream_after_with_context(
-            replay_highwater,
-            replay_mode,
-            WalReplayContext::General,
-        )
-    }
-
-    pub(super) fn replay_committed_write_stream_after_with_context(
-        &self,
-        replay_highwater: WalHighWatermark,
-        replay_mode: WalReplayMode,
-        context: WalReplayContext,
-    ) -> Result<CommittedWalReplayStream> {
-        Ok(CommittedWalReplayStream::new(
-            self.replay_stream_after_with_context(replay_highwater, replay_mode, context)?,
-            self.current_published_highwater(),
-        ))
     }
 }
 
@@ -566,36 +292,12 @@ pub(super) fn replay_from_path(
     path: &Path,
     replay_highwater: WalHighWatermark,
 ) -> Result<Vec<ReplayFrame>> {
-    replay_from_path_with_mode(path, replay_highwater, WalReplayMode::Strict)
-}
-
-#[cfg(test)]
-pub(super) fn replay_from_path_with_mode(
-    path: &Path,
-    replay_highwater: WalHighWatermark,
-    replay_mode: WalReplayMode,
-) -> Result<Vec<ReplayFrame>> {
-    replay_from_segments_with_mode(
+    let mut stream = WalReplayStream::new(
         vec![WalSegmentFile {
             id: 0,
             path: path.to_path_buf(),
         }],
         replay_highwater,
-        replay_mode,
-    )
-}
-
-#[cfg(test)]
-fn replay_from_segments_with_mode(
-    segments: Vec<WalSegmentFile>,
-    replay_highwater: WalHighWatermark,
-    replay_mode: WalReplayMode,
-) -> Result<Vec<ReplayFrame>> {
-    let mut stream = WalReplayStream::new(segments, replay_highwater, replay_mode);
-    let mut out = Vec::new();
-    while let Some(frame) = stream.next_frame()? {
-        out.push(frame);
-    }
-
-    Ok(out)
+    );
+    std::iter::from_fn(|| stream.next_frame().transpose()).collect()
 }

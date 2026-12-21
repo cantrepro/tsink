@@ -38,7 +38,7 @@ pub(super) use crate::engine::series::{SeriesRegistry, SeriesValueFamily};
 pub(super) use crate::engine::wal::{
     FramedWal, ReplayFrame, SamplesBatchFrame, SeriesDefinitionFrame,
 };
-pub(super) use crate::wal::{WalReplayMode, WalSyncMode};
+pub(super) use crate::wal::WalSyncMode;
 pub(super) use crate::{
     Config, DataPoint, Label, MetricSeries, Row, SeriesMatcher, SeriesPoints, SeriesSelection,
     TimestampPrecision, TsinkError, Value,

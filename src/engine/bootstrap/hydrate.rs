@@ -23,7 +23,6 @@ impl StartupHydrationPhase {
 
     pub(super) fn hydrate(
         storage: &ChunkStorage,
-        builder: &Config,
         recovered: StartupRecoveryState,
         data_path_process_lock: Option<DataPathProcessLock>,
     ) -> Result<()> {
@@ -47,7 +46,7 @@ impl StartupHydrationPhase {
             loaded_segments,
             registry.reconcile_registry_with_persisted,
         )?;
-        storage.replay_from_wal(replay_highwater, builder.wal_replay_mode())?;
+        storage.replay_from_wal(replay_highwater)?;
         storage.update_visible_segment_count();
 
         Ok(())

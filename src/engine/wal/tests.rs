@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -10,8 +9,7 @@ use tempfile::TempDir;
 
 use super::{
     checksum32, collect_wal_segment_files, encode_series_definition, replay_from_path,
-    replay_from_path_with_mode, scan_last_seq, segment_path, CachedSeriesDefinitionFrame,
-    CachedSeriesDefinitionIndex, FramedWal, ReplayFrame, SamplesBatchFrame, SeriesDefinitionFrame,
+    scan_last_seq, segment_path, FramedWal, ReplayFrame, SamplesBatchFrame, SeriesDefinitionFrame,
     DEFAULT_WAL_SEGMENT_MAX_BYTES, FRAME_HEADER_LEN, FRAME_MAGIC, FRAME_TYPE_SERIES_DEF,
     WAL_FILE_NAME,
 };
@@ -19,9 +17,8 @@ use crate::engine::binio::{write_u32_at, write_u64_at};
 use crate::engine::chunk::{ChunkPoint, ValueLane};
 use crate::engine::segment::WalHighWatermark;
 use crate::{
-    wal::{WalReplayMode, WalSyncMode},
-    HistogramBucketSpan, HistogramCount, HistogramResetHint, Label, NativeHistogram, TsinkError,
-    Value,
+    wal::WalSyncMode, HistogramBucketSpan, HistogramCount, HistogramResetHint, Label,
+    NativeHistogram, TsinkError, Value,
 };
 
 fn series_def_frame_header(seq: u64, payload_len: usize, crc32: u32) -> [u8; FRAME_HEADER_LEN] {
@@ -266,7 +263,7 @@ fn wal_reopen_discards_persisted_writes_that_never_crossed_publish_boundary() {
     assert!(reopened.replay_frames().unwrap().is_empty());
     assert!(reopened.replay_committed_writes().unwrap().is_empty());
     assert!(reopened
-        .committed_series_definitions_snapshot()
+        .replay_committed_series_definitions()
         .unwrap()
         .is_empty());
 
@@ -432,232 +429,7 @@ fn published_highwater_marker_persists_across_reopen_after_logical_publish() {
 }
 
 #[test]
-fn cached_committed_series_definitions_snapshot_tracks_pending_then_commit() {
-    let temp_dir = TempDir::new().unwrap();
-    let wal = FramedWal::open(temp_dir.path(), WalSyncMode::PerAppend).unwrap();
-
-    wal.append_series_definition(&SeriesDefinitionFrame {
-        series_id: 1,
-        metric: "phantom".to_string(),
-        labels: vec![Label::new("host", "a")],
-    })
-    .unwrap();
-    wal.append_series_definition(&SeriesDefinitionFrame {
-        series_id: 2,
-        metric: "committed".to_string(),
-        labels: vec![Label::new("host", "b")],
-    })
-    .unwrap();
-
-    assert!(wal
-        .committed_series_definitions_snapshot()
-        .unwrap()
-        .is_empty());
-
-    wal.append_samples(&[SamplesBatchFrame::from_points(
-        2,
-        ValueLane::Numeric,
-        &[ChunkPoint {
-            ts: 10,
-            value: Value::F64(1.0),
-        }],
-    )
-    .unwrap()])
-        .unwrap();
-
-    let committed_series_defs = wal.committed_series_definitions_snapshot().unwrap();
-    assert_eq!(committed_series_defs.len(), 1);
-    assert_eq!(committed_series_defs[0].series_id, 2);
-}
-
-#[test]
-fn cached_committed_series_definitions_snapshot_waits_for_inflight_rebuild() {
-    use std::sync::mpsc;
-    use std::thread;
-    use std::time::Duration;
-
-    let temp_dir = TempDir::new().unwrap();
-    let wal = Arc::new(FramedWal::open(temp_dir.path(), WalSyncMode::PerAppend).unwrap());
-
-    wal.append_series_definition(&SeriesDefinitionFrame {
-        series_id: 9,
-        metric: "cpu".to_string(),
-        labels: vec![Label::new("host", "a")],
-    })
-    .unwrap();
-    wal.append_samples(&[SamplesBatchFrame::from_points(
-        9,
-        ValueLane::Numeric,
-        &[ChunkPoint {
-            ts: 10,
-            value: Value::F64(1.0),
-        }],
-    )
-    .unwrap()])
-        .unwrap();
-
-    let rebuild_entered = Arc::new(std::sync::Barrier::new(2));
-    let rebuild_release = Arc::new(std::sync::Barrier::new(2));
-    wal.set_cached_series_definition_rebuild_hook({
-        let rebuild_entered = Arc::clone(&rebuild_entered);
-        let rebuild_release = Arc::clone(&rebuild_release);
-        move || {
-            rebuild_entered.wait();
-            rebuild_release.wait();
-        }
-    });
-
-    let first_wal = Arc::clone(&wal);
-    let (first_tx, first_rx) = mpsc::channel();
-    let first = thread::spawn(move || {
-        first_tx
-            .send(first_wal.committed_series_definitions_snapshot())
-            .unwrap();
-    });
-
-    rebuild_entered.wait();
-
-    let second_wal = Arc::clone(&wal);
-    let (second_tx, second_rx) = mpsc::channel();
-    let second = thread::spawn(move || {
-        second_tx
-            .send(second_wal.committed_series_definitions_snapshot())
-            .unwrap();
-    });
-
-    assert!(
-        second_rx.recv_timeout(Duration::from_millis(200)).is_err(),
-        "concurrent readers should wait for the in-flight snapshot rebuild"
-    );
-
-    rebuild_release.wait();
-
-    let first_defs = first_rx
-        .recv_timeout(Duration::from_secs(1))
-        .unwrap()
-        .unwrap();
-    let second_defs = second_rx
-        .recv_timeout(Duration::from_secs(1))
-        .unwrap()
-        .unwrap();
-    assert_eq!(first_defs.len(), 1);
-    assert_eq!(second_defs.len(), 1);
-    assert_eq!(first_defs[0].series_id, 9);
-    assert_eq!(second_defs[0].series_id, 9);
-
-    first.join().unwrap();
-    second.join().unwrap();
-    wal.clear_cached_series_definition_rebuild_hook();
-}
-
-#[test]
-fn cached_committed_series_definitions_snapshot_clears_after_reset() {
-    let temp_dir = TempDir::new().unwrap();
-    let wal = FramedWal::open(temp_dir.path(), WalSyncMode::PerAppend).unwrap();
-
-    wal.append_series_definition(&SeriesDefinitionFrame {
-        series_id: 7,
-        metric: "cpu".to_string(),
-        labels: vec![Label::new("host", "a")],
-    })
-    .unwrap();
-    wal.append_samples(&[SamplesBatchFrame::from_points(
-        7,
-        ValueLane::Numeric,
-        &[ChunkPoint {
-            ts: 10,
-            value: Value::F64(1.0),
-        }],
-    )
-    .unwrap()])
-        .unwrap();
-
-    assert_eq!(
-        wal.committed_series_definitions_snapshot().unwrap().len(),
-        1
-    );
-
-    wal.reset().unwrap();
-    assert!(wal
-        .committed_series_definitions_snapshot()
-        .unwrap()
-        .is_empty());
-
-    wal.append_series_definition(&SeriesDefinitionFrame {
-        series_id: 8,
-        metric: "mem".to_string(),
-        labels: vec![Label::new("host", "b")],
-    })
-    .unwrap();
-    wal.append_samples(&[SamplesBatchFrame::from_points(
-        8,
-        ValueLane::Numeric,
-        &[ChunkPoint {
-            ts: 20,
-            value: Value::F64(2.0),
-        }],
-    )
-    .unwrap()])
-        .unwrap();
-
-    let committed_series_defs = wal.committed_series_definitions_snapshot().unwrap();
-    assert_eq!(committed_series_defs.len(), 1);
-    assert_eq!(committed_series_defs[0].series_id, 8);
-}
-
-#[test]
-fn appending_series_definitions_tracks_pending_cache_before_first_snapshot_build() {
-    let temp_dir = TempDir::new().unwrap();
-    let wal = FramedWal::open(temp_dir.path(), WalSyncMode::PerAppend).unwrap();
-
-    wal.append_series_definition(&SeriesDefinitionFrame {
-        series_id: 41,
-        metric: "cpu".to_string(),
-        labels: vec![Label::new("host", "a")],
-    })
-    .unwrap();
-
-    let index = wal.cached_series_definition_index.lock();
-    assert!(!index.initialized);
-    assert!(!index.building);
-    assert!(index.buffered_frames.is_empty());
-    assert_eq!(index.pending.len(), 1);
-    assert_eq!(index.pending.get(&41).unwrap().metric, "cpu");
-}
-
-#[test]
-fn cached_series_definition_rebuild_overlays_pending_definitions_before_buffered_samples() {
-    let definition = SeriesDefinitionFrame {
-        series_id: 17,
-        metric: "overlay".to_string(),
-        labels: vec![Label::new("host", "late")],
-    };
-    let mut live = CachedSeriesDefinitionIndex::default();
-    live.apply_frame(CachedSeriesDefinitionFrame::SeriesDefinition(
-        definition.clone(),
-    ));
-    live.building = true;
-    live.buffered_frames
-        .push(CachedSeriesDefinitionFrame::Samples(BTreeSet::from([
-            definition.series_id,
-        ])));
-
-    let mut rebuilt = CachedSeriesDefinitionIndex::default();
-    rebuilt.overlay_uninitialized_pending_from(&live);
-    for frame in live.buffered_frames.drain(..) {
-        rebuilt.apply_frame(frame);
-    }
-
-    let snapshot = rebuilt.snapshot();
-    assert_eq!(snapshot.len(), 1);
-    assert_eq!(snapshot[0].series_id, definition.series_id);
-    assert_eq!(snapshot[0].metric, definition.metric);
-    assert_eq!(snapshot[0].labels, definition.labels);
-    assert!(rebuilt.pending.is_empty());
-}
-
-#[test]
-fn committed_replay_helpers_default_to_strict_and_snapshot_uses_configured_mode_on_corruption() {
+fn committed_replay_rejects_corruption() {
     let temp_dir = TempDir::new().unwrap();
     let wal = FramedWal::open(temp_dir.path(), WalSyncMode::PerAppend).unwrap();
     let first_batch = SamplesBatchFrame::from_points(
@@ -746,7 +518,6 @@ fn committed_replay_helpers_default_to_strict_and_snapshot_uses_configured_mode_
     for err in [
         wal.replay_committed_writes().unwrap_err(),
         wal.replay_committed_series_definitions().unwrap_err(),
-        wal.committed_series_definitions_snapshot().unwrap_err(),
     ] {
         assert!(matches!(
             err,
@@ -755,27 +526,6 @@ fn committed_replay_helpers_default_to_strict_and_snapshot_uses_configured_mode_
                     && message.contains("checksum mismatch")
         ));
     }
-
-    let replayed_timestamps = wal
-        .replay_committed_writes_after_with_mode(
-            WalHighWatermark::default(),
-            WalReplayMode::Salvage,
-        )
-        .unwrap()
-        .into_iter()
-        .flat_map(|write| write.sample_batches)
-        .map(|batch| batch.decode_points().unwrap()[0].ts)
-        .collect::<Vec<_>>();
-    assert_eq!(replayed_timestamps, vec![1, 3]);
-
-    wal.set_configured_replay_mode(WalReplayMode::Salvage);
-    let salvaged_series_ids = wal
-        .committed_series_definitions_snapshot()
-        .unwrap()
-        .into_iter()
-        .map(|definition| definition.series_id)
-        .collect::<Vec<_>>();
-    assert_eq!(salvaged_series_ids, vec![1, 3]);
 }
 
 #[test]
@@ -1235,7 +985,7 @@ fn replay_default_mode_errors_at_truncated_tail_frame() {
 }
 
 #[test]
-fn replay_salvage_mode_skips_checksum_mismatch_and_continues_with_later_frames() {
+fn replay_rejects_checksum_mismatch_before_later_frames() {
     let temp_dir = TempDir::new().unwrap();
     let wal_path = temp_dir.path().join(WAL_FILE_NAME);
     let mut file = OpenOptions::new()
@@ -1283,34 +1033,6 @@ fn replay_salvage_mode_skips_checksum_mismatch_and_continues_with_later_frames()
     let default_err = replay_from_path(&wal_path, WalHighWatermark::default()).unwrap_err();
     assert!(matches!(
         default_err,
-        TsinkError::DataCorruption(message)
-            if message.contains("segment 0, frame 2")
-                && message.contains("checksum mismatch")
-    ));
-
-    let replay = replay_from_path_with_mode(
-        &wal_path,
-        WalHighWatermark::default(),
-        WalReplayMode::Salvage,
-    )
-    .unwrap();
-    let replayed_series_ids = replay
-        .into_iter()
-        .map(|frame| match frame {
-            ReplayFrame::SeriesDefinition(frame) => frame.series_id,
-            ReplayFrame::Samples(_) => panic!("expected series definition frame"),
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(replayed_series_ids, vec![1, 3]);
-
-    let err = replay_from_path_with_mode(
-        &wal_path,
-        WalHighWatermark::default(),
-        WalReplayMode::Strict,
-    )
-    .unwrap_err();
-    assert!(matches!(
-        err,
         TsinkError::DataCorruption(message)
             if message.contains("segment 0, frame 2")
                 && message.contains("checksum mismatch")
@@ -1384,16 +1106,10 @@ fn wal_open_quarantines_corrupt_active_segment_before_new_appends() {
         })
         .unwrap();
 
-    let replayed_series_ids = reopened
-        .replay_frames_with_mode(WalReplayMode::Salvage)
-        .unwrap()
-        .into_iter()
-        .map(|frame| match frame {
-            ReplayFrame::SeriesDefinition(frame) => frame.series_id,
-            ReplayFrame::Samples(_) => panic!("expected series definition frame"),
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(replayed_series_ids, vec![1, 3, 4]);
+    assert!(matches!(
+        reopened.replay_frames(),
+        Err(TsinkError::DataCorruption(_))
+    ));
 }
 
 #[test]
@@ -1414,19 +1130,14 @@ fn replay_strict_mode_errors_at_truncated_tail_frame() {
         file.flush().unwrap();
     }
 
-    let err = replay_from_path_with_mode(
-        &wal.path(),
-        WalHighWatermark::default(),
-        WalReplayMode::Strict,
-    )
-    .unwrap_err();
+    let err = replay_from_path(&wal.path(), WalHighWatermark::default()).unwrap_err();
     assert!(
         matches!(err, TsinkError::DataCorruption(message) if message.contains("truncated frame header"))
     );
 }
 
 #[test]
-fn replay_salvage_mode_stops_at_frame_with_magic_mismatch() {
+fn replay_rejects_frame_with_magic_mismatch() {
     let temp_dir = TempDir::new().unwrap();
     let wal = FramedWal::open(temp_dir.path(), WalSyncMode::PerAppend).unwrap();
 
@@ -1445,18 +1156,13 @@ fn replay_salvage_mode_stops_at_frame_with_magic_mismatch() {
         file.flush().unwrap();
     }
 
-    let replay = replay_from_path_with_mode(
-        &wal.path(),
-        WalHighWatermark::default(),
-        WalReplayMode::Salvage,
-    )
-    .unwrap();
-    assert_eq!(replay.len(), 1);
-    assert!(matches!(replay[0], ReplayFrame::SeriesDefinition(_)));
+    assert!(
+        matches!(replay_from_path(&wal.path(), WalHighWatermark::default()), Err(TsinkError::DataCorruption(message)) if message.contains("magic mismatch"))
+    );
 }
 
 #[test]
-fn replay_salvage_mode_handles_random_truncated_tails() {
+fn replay_rejects_random_truncated_tails_but_open_discards_unpublished_bytes() {
     for seed in 0u64..32 {
         let temp_dir = TempDir::new().unwrap();
         let wal = FramedWal::open(temp_dir.path(), WalSyncMode::PerAppend).unwrap();
@@ -1480,23 +1186,18 @@ fn replay_salvage_mode_handles_random_truncated_tails() {
             file.flush().unwrap();
         }
 
-        let replay = replay_from_path_with_mode(
-            &wal.path(),
-            WalHighWatermark::default(),
-            WalReplayMode::Salvage,
-        )
-        .unwrap();
-        assert_eq!(
-            replay.len(),
-            1,
-            "salvage replay should recover valid prefix for seed {seed}"
+        assert!(
+            matches!(replay_from_path(&wal.path(), WalHighWatermark::default()), Err(TsinkError::DataCorruption(message)) if message.contains("truncated frame header")),
+            "seed {seed}"
         );
-        assert!(matches!(replay[0], ReplayFrame::SeriesDefinition(_)));
+        drop(wal);
+        let reopened = FramedWal::open(temp_dir.path(), WalSyncMode::PerAppend).unwrap();
+        assert_eq!(reopened.replay_frames().unwrap().len(), 1);
     }
 }
 
 #[test]
-fn replay_salvage_mode_skips_corrupt_segment_tail_and_continues_to_later_segments() {
+fn replay_rejects_corrupt_segment_tail_before_later_segments() {
     let temp_dir = TempDir::new().unwrap();
     let definition = SeriesDefinitionFrame {
         series_id: 1,
@@ -1560,20 +1261,8 @@ fn replay_salvage_mode_skips_corrupt_segment_tail_and_continues_to_later_segment
         file.flush().unwrap();
     }
 
-    let replayed_timestamps = wal
-        .replay_committed_writes_after_with_mode(
-            WalHighWatermark::default(),
-            WalReplayMode::Salvage,
-        )
-        .unwrap()
-        .into_iter()
-        .flat_map(|write| write.sample_batches)
-        .map(|batch| batch.decode_points().unwrap()[0].ts)
-        .collect::<Vec<_>>();
-    assert_eq!(replayed_timestamps, vec![1, 2, 3]);
-
     let err = wal
-        .replay_committed_writes_after_with_mode(WalHighWatermark::default(), WalReplayMode::Strict)
+        .replay_committed_writes_after(WalHighWatermark::default())
         .unwrap_err();
     assert!(matches!(
         err,
@@ -1668,10 +1357,6 @@ fn failed_append_does_not_advance_next_seq() {
         next_seq: AtomicU64::new(7),
         total_size_bytes: AtomicU64::new(0),
         segment_count: AtomicU64::new(1),
-        cached_series_definition_index: parking_lot::Mutex::new(
-            CachedSeriesDefinitionIndex::default(),
-        ),
-        cached_series_definition_index_ready: parking_lot::Condvar::new(),
         last_appended_highwater: parking_lot::Mutex::new(WalHighWatermark {
             segment: 0,
             frame: 6,
@@ -1684,12 +1369,10 @@ fn failed_append_does_not_advance_next_seq() {
             segment: 0,
             frame: 6,
         }),
-        configured_replay_mode: parking_lot::Mutex::new(WalReplayMode::Strict),
         sync_mode: WalSyncMode::PerAppend,
         last_sync: parking_lot::Mutex::new(Instant::now()),
         segment_max_bytes: DEFAULT_WAL_SEGMENT_MAX_BYTES,
         append_sync_hook: parking_lot::Mutex::new(None),
-        cached_series_definition_rebuild_hook: parking_lot::Mutex::new(None),
     };
 
     let err = wal.append_series_definition(&SeriesDefinitionFrame {

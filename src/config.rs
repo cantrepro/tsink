@@ -6,7 +6,7 @@ use crate::engine::storage_engine::ChunkStorage;
 use crate::storage::{
     TimestampPrecision, DEFAULT_CHUNK_POINTS, DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
 };
-use crate::wal::{WalReplayMode, WalSyncMode};
+use crate::wal::WalSyncMode;
 use crate::{Database, Result, TsinkError};
 
 /// When inserts into a persistent database are acknowledged.
@@ -45,7 +45,6 @@ pub struct Config {
     wal_size_limit_bytes: usize,
     wal_buffer_size: usize,
     wal_sync_mode: WalSyncMode,
-    wal_replay_mode: WalReplayMode,
     background_fail_fast: bool,
     #[cfg(test)]
     current_time_override: Option<i64>,
@@ -69,7 +68,6 @@ impl Default for Config {
             wal_size_limit_bytes: usize::MAX,
             wal_buffer_size: 4096,
             wal_sync_mode: WalSyncMode::default(),
-            wal_replay_mode: WalReplayMode::Strict,
             background_fail_fast: true,
             #[cfg(test)]
             current_time_override: None,
@@ -230,17 +228,6 @@ impl Config {
         self
     }
 
-    /// Sets WAL replay policy when corruption is encountered mid-log.
-    ///
-    /// Builders default to [`WalReplayMode::Strict`] so durable startup never silently drops
-    /// corrupted WAL history unless salvage is opted into explicitly.
-    #[must_use]
-    #[cfg(test)]
-    pub(crate) fn with_wal_replay_mode(mut self, mode: WalReplayMode) -> Self {
-        self.wal_replay_mode = mode;
-        self
-    }
-
     /// Controls whether background durability worker failures fence service.
     ///
     /// Builders default to `true` so flush, compaction, and persisted-refresh failures stop
@@ -359,10 +346,6 @@ impl Config {
 
     pub(crate) fn wal_sync_mode(&self) -> WalSyncMode {
         self.wal_sync_mode
-    }
-
-    pub(crate) fn wal_replay_mode(&self) -> WalReplayMode {
-        self.wal_replay_mode
     }
 
     pub(crate) fn background_fail_fast(&self) -> bool {

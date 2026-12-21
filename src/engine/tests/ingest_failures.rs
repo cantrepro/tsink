@@ -516,7 +516,7 @@ fn post_wal_append_failure_aborts_staged_frames_and_does_not_survive_reopen() {
         );
         assert!(
             !storage
-                .list_metrics_with_wal()
+                .list_metrics()
                 .unwrap()
                 .into_iter()
                 .any(|series| series.name == metric && series.labels == labels),
@@ -537,7 +537,7 @@ fn post_wal_append_failure_aborts_staged_frames_and_does_not_survive_reopen() {
     assert!(reopened.select(metric, &labels, 0, 10).unwrap().is_empty());
     assert!(
         !reopened
-            .list_metrics_with_wal()
+            .list_metrics()
             .unwrap()
             .into_iter()
             .any(|series| series.name == metric && series.labels == labels),
@@ -609,7 +609,7 @@ fn crash_after_wal_persist_before_memory_ingest_does_not_resurrect_write() {
     assert!(reopened.select(metric, &labels, 0, 10).unwrap().is_empty());
     assert!(
         !reopened
-            .list_metrics_with_wal()
+            .list_metrics()
             .unwrap()
             .into_iter()
             .any(|series| series.name == metric && series.labels == labels),
@@ -696,7 +696,7 @@ fn crash_after_memory_ingest_before_wal_publish_does_not_resurrect_write() {
     assert!(reopened.select(metric, &labels, 0, 10).unwrap().is_empty());
     assert!(
         !reopened
-            .list_metrics_with_wal()
+            .list_metrics()
             .unwrap()
             .into_iter()
             .any(|series| series.name == metric && series.labels == labels),
@@ -933,7 +933,7 @@ fn wal_replay_rejects_family_drift_after_persisted_history() {
         .unwrap();
 
     let err = reopened
-        .replay_from_wal(WalHighWatermark::default(), WalReplayMode::Strict)
+        .replay_from_wal(WalHighWatermark::default())
         .unwrap_err();
     assert!(matches!(
         err,

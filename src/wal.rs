@@ -31,17 +31,3 @@ impl WalSyncMode {
         }
     }
 }
-
-/// Replay policy when WAL corruption is encountered mid-log.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum WalReplayMode {
-    /// Fail replay immediately with a corruption error.
-    ///
-    /// This is the default for durable startup and helper replays so corruption is surfaced
-    /// explicitly instead of silently skipping historical writes.
-    #[default]
-    Strict,
-    /// Skip corrupted frames when boundaries remain trustworthy, otherwise skip the damaged
-    /// segment and continue replaying later intact writes.
-    Salvage,
-}

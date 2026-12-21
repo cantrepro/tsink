@@ -803,7 +803,7 @@ fn test_list_metrics_ignores_runtime_wal_only_series() {
 }
 
 #[test]
-fn test_list_metrics_with_wal_ignores_uncommitted_series_definitions() {
+fn listing_ignores_uncommitted_series_definitions() {
     let temp_dir = TempDir::new().unwrap();
     let wal_only_metric = "wal_only_metric";
     let wal_only_labels = vec![Label::new("source", "wal")];
@@ -826,7 +826,7 @@ fn test_list_metrics_with_wal_ignores_uncommitted_series_definitions() {
         .build()
         .unwrap();
 
-    let metrics = storage.list_metrics_with_wal().unwrap();
+    let metrics = storage.list_metrics().unwrap();
     assert!(metrics.is_empty());
 
     storage.close().unwrap();

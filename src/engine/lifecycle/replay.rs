@@ -53,15 +53,6 @@ impl<'a> LifecycleReplayContext<'a> {
         Ok(())
     }
 
-    fn record_committed_series_definitions(
-        self,
-        definitions: Vec<crate::engine::wal::SeriesDefinitionFrame>,
-    ) {
-        if let Some(wal) = self.wal {
-            wal.record_committed_series_definitions_if_initialized(definitions);
-        }
-    }
-
     fn finish(
         self,
         started: Instant,
@@ -116,21 +107,18 @@ impl ChunkStorage {
     pub(in super::super) fn replay_from_wal(
         &self,
         replay_highwater: WalHighWatermark,
-        replay_mode: crate::wal::WalReplayMode,
     ) -> Result<()> {
         let replay = self.lifecycle_replay_context();
         let Some(wal) = replay.wal() else {
             return Ok(());
         };
 
-        wal.set_configured_replay_mode(replay_mode);
         replay.record_started();
         let started = Instant::now();
         let mut replay_stats = ReplayRunStats::default();
 
         let replay_result = (|| -> Result<()> {
-            let mut stream =
-                wal.replay_committed_write_stream_after_with_mode(replay_highwater, replay_mode)?;
+            let mut stream = wal.replay_committed_write_stream_after(replay_highwater)?;
             while let Some(write) = stream.next_write()? {
                 replay_stats.frames = replay_stats.frames.saturating_add(
                     saturating_u64_from_usize(write.series_definitions.len()).saturating_add(1),
@@ -138,7 +126,6 @@ impl ChunkStorage {
                 replay_stats.series_definitions = replay_stats
                     .series_definitions
                     .saturating_add(saturating_u64_from_usize(write.series_definitions.len()));
-                let replayed_series_definitions = write.series_definitions.clone();
                 replay.register_series_definitions(&write.series_definitions)?;
                 replay_stats.sample_batches = replay_stats
                     .sample_batches
@@ -146,7 +133,6 @@ impl ChunkStorage {
                 replay_stats.points = replay_stats.points.saturating_add(
                     self.replay_wal_sample_batches(write.sample_batches, write.highwater)?,
                 );
-                replay.record_committed_series_definitions(replayed_series_definitions);
             }
 
             Ok(())

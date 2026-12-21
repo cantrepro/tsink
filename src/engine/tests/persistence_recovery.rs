@@ -121,10 +121,7 @@ fn select_metric_series_sorted(storage: &ChunkStorage, metric: &str) -> Vec<Metr
 fn rewrite_wal_to_durable_writes(wal_dir: &Path, durable_highwater: WalHighWatermark) {
     let durable_writes = FramedWal::open(wal_dir, WalSyncMode::PerAppend)
         .unwrap()
-        .replay_committed_writes_after_with_mode(
-            WalHighWatermark::default(),
-            WalReplayMode::Salvage,
-        )
+        .replay_committed_writes_after(WalHighWatermark::default())
         .unwrap()
         .into_iter()
         .take_while(|write| write.highwater <= durable_highwater)
@@ -380,7 +377,7 @@ fn per_append_acknowledged_rows_survive_simulated_crash_window() {
 
     let reopened = new_wal_only_storage(&wal_dir, WalSyncMode::PerAppend);
     reopened
-        .replay_from_wal(WalHighWatermark::default(), WalReplayMode::Salvage)
+        .replay_from_wal(WalHighWatermark::default())
         .unwrap();
     assert_eq!(
         reopened
@@ -412,7 +409,7 @@ fn periodic_acknowledged_rows_can_be_lost_in_simulated_crash_window() {
 
     let reopened = new_wal_only_storage(&wal_dir, WalSyncMode::Periodic(Duration::from_secs(3600)));
     reopened
-        .replay_from_wal(WalHighWatermark::default(), WalReplayMode::Salvage)
+        .replay_from_wal(WalHighWatermark::default())
         .unwrap();
     assert!(
         reopened
@@ -550,7 +547,7 @@ fn batched_wal_replay_matches_direct_ingest_state_for_mixed_series_and_lanes() {
     )
     .unwrap();
     replayed
-        .replay_from_wal(WalHighWatermark::default(), WalReplayMode::Salvage)
+        .replay_from_wal(WalHighWatermark::default())
         .unwrap();
 
     assert_eq!(replay_storage_state_snapshot(&replayed), expected_snapshot);
@@ -565,7 +562,7 @@ fn batched_wal_replay_matches_direct_ingest_state_for_mixed_series_and_lanes() {
 }
 
 #[test]
-fn wal_replay_policy_strict_vs_salvage_applies_later_valid_frames_after_checksum_corruption() {
+fn interior_log_corruption_prevents_startup_even_with_later_valid_writes() {
     let labels = vec![Label::new("host", "a")];
     let seed_corrupt_wal = |data_path: &Path| {
         let wal_dir = data_path.join(WAL_DIR_NAME);
@@ -637,7 +634,7 @@ fn wal_replay_policy_strict_vs_salvage_applies_later_valid_frames_after_checksum
         Some(FramedWal::open(&wal_dir, WalSyncMode::PerAppend).unwrap()),
     );
     let strict_err = strict_storage
-        .replay_from_wal(WalHighWatermark::default(), WalReplayMode::Strict)
+        .replay_from_wal(WalHighWatermark::default())
         .unwrap_err();
     assert!(matches!(
         strict_err,
@@ -663,199 +660,6 @@ fn wal_replay_policy_strict_vs_salvage_applies_later_valid_frames_after_checksum
             if message.contains("segment 0, frame 3")
                 && message.contains("checksum mismatch")
     ));
-
-    let replayed_timestamps = FramedWal::open(&wal_dir, WalSyncMode::PerAppend)
-        .unwrap()
-        .replay_committed_writes_after_with_mode(
-            WalHighWatermark::default(),
-            WalReplayMode::Salvage,
-        )
-        .unwrap()
-        .into_iter()
-        .flat_map(|write| write.sample_batches)
-        .map(|batch| batch.decode_points().unwrap()[0].ts)
-        .collect::<Vec<_>>();
-    assert_eq!(replayed_timestamps, vec![1, 3]);
-
-    let reopened = ChunkStorage::new(
-        8,
-        Some(FramedWal::open(&wal_dir, WalSyncMode::PerAppend).unwrap()),
-    );
-    reopened
-        .replay_from_wal(WalHighWatermark::default(), WalReplayMode::Salvage)
-        .unwrap();
-    let series_id = reopened
-        .catalog
-        .registry
-        .read()
-        .resolve_existing("replay_policy", &labels)
-        .unwrap()
-        .series_id;
-    let active = reopened.active_shard(series_id).read();
-    let points = active
-        .get(&series_id)
-        .unwrap()
-        .points_in_partition_order()
-        .map(|point| DataPoint::new(point.ts, point.value.clone()))
-        .collect::<Vec<_>>();
-    assert_eq!(points, vec![DataPoint::new(1, 1.0), DataPoint::new(3, 3.0)]);
-
-    let salvage_startup_dir = TempDir::new().unwrap();
-    seed_corrupt_wal(salvage_startup_dir.path());
-    let salvaged = Config::new()
-        .with_data_path(salvage_startup_dir.path())
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_chunk_points(8)
-        .with_wal_replay_mode(WalReplayMode::Salvage)
-        .build()
-        .unwrap();
-    assert_eq!(
-        salvaged.select("replay_policy", &labels, 0, 10).unwrap(),
-        vec![DataPoint::new(1, 1.0), DataPoint::new(3, 3.0)]
-    );
-    salvaged
-        .insert_rows(&[Row::with_labels(
-            "replay_policy",
-            labels.clone(),
-            DataPoint::new(4, 4.0),
-        )])
-        .unwrap();
-    salvaged.close().unwrap();
-
-    let salvaged_reopened = Config::new()
-        .with_data_path(salvage_startup_dir.path())
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_chunk_points(8)
-        .with_wal_replay_mode(WalReplayMode::Salvage)
-        .build()
-        .unwrap();
-    assert_eq!(
-        salvaged_reopened
-            .select("replay_policy", &labels, 0, 10)
-            .unwrap(),
-        vec![
-            DataPoint::new(1, 1.0),
-            DataPoint::new(3, 3.0),
-            DataPoint::new(4, 4.0),
-        ]
-    );
-    salvaged_reopened.close().unwrap();
-}
-
-#[test]
-fn list_metrics_with_wal_rebuild_uses_configured_salvage_mode_on_corrupt_wal() {
-    let labels = vec![Label::new("host", "a")];
-    let metric = "replay_policy";
-    let seed_corrupt_wal = |data_path: &Path| {
-        let wal_dir = data_path.join(WAL_DIR_NAME);
-        let definition = SeriesDefinitionFrame {
-            series_id: 1,
-            metric: metric.to_string(),
-            labels: labels.clone(),
-        };
-        let first_batch = SamplesBatchFrame::from_points(
-            1,
-            ValueLane::Numeric,
-            &[ChunkPoint {
-                ts: 1,
-                value: Value::F64(1.0),
-            }],
-        )
-        .unwrap();
-        let corrupt_batch = SamplesBatchFrame::from_points(
-            1,
-            ValueLane::Numeric,
-            &[ChunkPoint {
-                ts: 2,
-                value: Value::F64(2.0),
-            }],
-        )
-        .unwrap();
-        let later_clean_batch = SamplesBatchFrame::from_points(
-            1,
-            ValueLane::Numeric,
-            &[ChunkPoint {
-                ts: 3,
-                value: Value::F64(3.0),
-            }],
-        )
-        .unwrap();
-        let wal = FramedWal::open(&wal_dir, WalSyncMode::PerAppend).unwrap();
-        wal.append_series_definition(&definition).unwrap();
-        wal.append_samples(std::slice::from_ref(&first_batch))
-            .unwrap();
-        wal.append_samples(&[corrupt_batch]).unwrap();
-        wal.append_samples(&[later_clean_batch]).unwrap();
-
-        let definition_frame_bytes =
-            FramedWal::estimate_series_definition_frame_bytes(&definition).unwrap();
-        let sample_frame_bytes =
-            FramedWal::estimate_samples_frame_bytes(std::slice::from_ref(&first_batch)).unwrap();
-        let checksum_offset = definition_frame_bytes + sample_frame_bytes + 20;
-        let corrupt_segment_path = wal.path();
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&corrupt_segment_path)
-            .unwrap();
-        file.seek(SeekFrom::Start(checksum_offset)).unwrap();
-        let mut checksum = [0u8; 4];
-        file.read_exact(&mut checksum).unwrap();
-        checksum[0] ^= 0xff;
-        file.seek(SeekFrom::Start(checksum_offset)).unwrap();
-        file.write_all(&checksum).unwrap();
-        file.flush().unwrap();
-        wal_dir
-    };
-
-    let temp_dir = TempDir::new().unwrap();
-    let wal_dir = seed_corrupt_wal(temp_dir.path());
-
-    let strict_storage = ChunkStorage::new(
-        8,
-        Some(FramedWal::open(&wal_dir, WalSyncMode::PerAppend).unwrap()),
-    );
-    strict_storage
-        .persisted
-        .wal
-        .as_ref()
-        .unwrap()
-        .invalidate_cached_series_definition_snapshot_for_test();
-    let strict_err = strict_storage.list_metrics_with_wal().unwrap_err();
-    assert!(matches!(
-        strict_err,
-        TsinkError::DataCorruption(message)
-            if message.contains("segment 0, frame 3")
-                && message.contains("checksum mismatch")
-    ));
-
-    let salvage_storage = ChunkStorage::new(
-        8,
-        Some(FramedWal::open(&wal_dir, WalSyncMode::PerAppend).unwrap()),
-    );
-    assert!(salvage_storage.list_metrics().unwrap().is_empty());
-    salvage_storage
-        .persisted
-        .wal
-        .as_ref()
-        .unwrap()
-        .set_configured_replay_mode(WalReplayMode::Salvage);
-    salvage_storage
-        .persisted
-        .wal
-        .as_ref()
-        .unwrap()
-        .invalidate_cached_series_definition_snapshot_for_test();
-    assert_eq!(
-        salvage_storage.list_metrics_with_wal().unwrap(),
-        vec![MetricSeries {
-            name: metric.to_string(),
-            labels: labels.clone(),
-        }]
-    );
-
-    strict_storage.close().unwrap();
-    salvage_storage.close().unwrap();
 }
 
 #[test]
@@ -1082,7 +886,7 @@ fn startup_replays_only_logically_published_wal_writes() {
     );
     assert!(
         !reopened
-            .list_metrics_with_wal()
+            .list_metrics()
             .unwrap()
             .into_iter()
             .any(|series| series.name == "wal_staged_boundary" && series.labels == labels),
@@ -1410,14 +1214,10 @@ fn startup_loads_persisted_metadata_without_decoding_chunk_payloads() {
 }
 
 #[test]
-fn startup_primes_list_metrics_with_wal_snapshot_without_replaying_wal_metadata() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
-
+fn startup_lists_recovered_series_from_the_registry() {
     let temp_dir = TempDir::new().unwrap();
     let numeric_lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
     let wal_path = temp_dir.path().join(WAL_DIR_NAME);
-    let rebuild_called = Arc::new(AtomicBool::new(false));
     let metric = "startup_wal_metric_listing";
     let labels = vec![Label::new("host", "startup")];
 
@@ -1462,36 +1262,13 @@ fn startup_primes_list_metrics_with_wal_snapshot_without_replaying_wal_metadata(
         .apply_loaded_segment_indexes(load_segment_indexes(&numeric_lane_path).unwrap(), false)
         .unwrap();
     reopened
-        .replay_from_wal(WalHighWatermark::default(), WalReplayMode::Strict)
+        .replay_from_wal(WalHighWatermark::default())
         .unwrap();
 
-    reopened
-        .persisted
-        .wal
-        .as_ref()
-        .unwrap()
-        .set_cached_series_definition_rebuild_hook({
-            let rebuild_called = Arc::clone(&rebuild_called);
-            move || {
-                rebuild_called.store(true, Ordering::SeqCst);
-            }
-        });
-
-    let metrics = reopened.list_metrics_with_wal().unwrap();
+    let metrics = reopened.list_metrics().unwrap();
     assert!(metrics
         .iter()
         .any(|series| series.name == metric && series.labels == labels));
-    assert!(
-        !rebuild_called.load(Ordering::SeqCst),
-        "first post-restart list_metrics_with_wal call should use the startup-primed WAL metadata snapshot"
-    );
-
-    reopened
-        .persisted
-        .wal
-        .as_ref()
-        .unwrap()
-        .clear_cached_series_definition_rebuild_hook();
     reopened.close().unwrap();
 }
 

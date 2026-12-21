@@ -178,13 +178,6 @@ pub(super) fn decode_samples_payload(payload: &[u8]) -> Result<Vec<SamplesBatchF
     Ok(batches)
 }
 
-pub(super) fn decode_samples_series_ids(payload: &[u8]) -> Result<BTreeSet<SeriesId>> {
-    Ok(decode_samples_payload(payload)?
-        .into_iter()
-        .map(|batch| batch.series_id)
-        .collect())
-}
-
 fn write_string_u16(out: &mut Vec<u8>, text: &str) -> Result<()> {
     let bytes = text.as_bytes();
     let len = u16::try_from(bytes.len()).map_err(|_| {

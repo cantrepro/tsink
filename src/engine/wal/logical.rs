@@ -39,7 +39,6 @@ impl LogicalWriteProgress {
 
 #[derive(Debug, Default)]
 struct LogicalWritePublication {
-    cached_series_definition_frames: Vec<CachedSeriesDefinitionFrame>,
     persisted: bool,
     synced: bool,
     closed: bool,
@@ -77,24 +76,14 @@ impl LogicalWalWrite<'_> {
         &mut self,
         payload: &[u8],
     ) -> Result<()> {
-        let definition = decode_series_definition(payload)?;
-        self.append_frame(FRAME_TYPE_SERIES_DEF, payload)?;
-        self.publication
-            .cached_series_definition_frames
-            .push(CachedSeriesDefinitionFrame::SeriesDefinition(definition));
-        Ok(())
+        self.append_frame(FRAME_TYPE_SERIES_DEF, payload)
     }
 
     pub(in crate::engine) fn append_samples_payload(&mut self, payload: &[u8]) -> Result<()> {
         if payload.is_empty() {
             return Ok(());
         }
-        let series_ids = decode_samples_series_ids(payload)?;
-        self.append_frame(FRAME_TYPE_SAMPLES, payload)?;
-        self.publication
-            .cached_series_definition_frames
-            .push(CachedSeriesDefinitionFrame::Samples(series_ids));
-        Ok(())
+        self.append_frame(FRAME_TYPE_SAMPLES, payload)
     }
 
     pub(in crate::engine) fn flush_pending(&mut self) -> Result<()> {
@@ -142,10 +131,6 @@ impl LogicalWalWrite<'_> {
         );
         self.wal
             .publish_committed_highwater(committed_highwater, self.publication.synced || rotated)?;
-        self.wal
-            .apply_cached_series_definition_frames_if_initialized(std::mem::take(
-                &mut self.publication.cached_series_definition_frames,
-            ));
         self.publication.closed = true;
 
         Ok(committed_highwater)
@@ -201,10 +186,6 @@ impl LogicalWalWrite<'_> {
             );
             self.wal
                 .publish_committed_highwater(committed_highwater, self.publication.synced)?;
-            self.wal
-                .apply_cached_series_definition_frames_if_initialized(std::mem::take(
-                    &mut self.publication.cached_series_definition_frames,
-                ));
         }
         self.publication.closed = true;
         Ok(committed_highwater)
@@ -309,12 +290,7 @@ impl Drop for LogicalWalWrite<'_> {
 impl FramedWal {
     #[cfg(test)]
     pub fn append_series_definition_payload(&self, payload: &[u8]) -> Result<()> {
-        let definition = decode_series_definition(payload)?;
-        self.append_frame(FRAME_TYPE_SERIES_DEF, payload)?;
-        self.apply_cached_series_definition_frame_if_initialized(
-            CachedSeriesDefinitionFrame::SeriesDefinition(definition),
-        );
-        Ok(())
+        self.append_frame(FRAME_TYPE_SERIES_DEF, payload)
     }
 
     #[cfg(test)]
@@ -323,12 +299,7 @@ impl FramedWal {
             return Ok(());
         }
 
-        let series_ids = decode_samples_series_ids(payload)?;
-        self.append_frame(FRAME_TYPE_SAMPLES, payload)?;
-        self.apply_cached_series_definition_frame_if_initialized(
-            CachedSeriesDefinitionFrame::Samples(series_ids),
-        );
-        Ok(())
+        self.append_frame(FRAME_TYPE_SAMPLES, payload)
     }
 
     #[cfg(test)]

@@ -1,6 +1,4 @@
 use super::SeriesId;
-#[cfg(test)]
-use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -36,16 +34,6 @@ impl ChunkStorage {
         self.prune_dead_materialized_series_ids_if_stable(dead_series_ids, Some(generation_before));
 
         Ok(listed)
-    }
-
-    #[cfg(test)]
-    pub fn list_metrics_with_wal(&self) -> Result<Vec<MetricSeries>> {
-        self.ensure_open()?;
-        let mut series = self.list_metrics()?.into_iter().collect::<BTreeSet<_>>();
-        for definition in self.wal_metric_series()? {
-            series.insert(definition);
-        }
-        Ok(series.into_iter().collect())
     }
 
     pub fn select_series(&self, selection: &SeriesSelection) -> Result<Vec<MetricSeries>> {
@@ -113,21 +101,5 @@ impl ChunkStorage {
         dead_series_ids.extend(dead_series_page);
         listed.extend(self.metric_series_for_ids(live_series_ids));
         Ok(())
-    }
-
-    #[cfg(test)]
-    fn wal_metric_series(&self) -> Result<Vec<MetricSeries>> {
-        let Some(wal) = &self.persisted.wal else {
-            return Ok(Vec::new());
-        };
-
-        let mut series = Vec::new();
-        for definition in wal.committed_series_definitions_snapshot()? {
-            series.push(MetricSeries {
-                name: definition.metric,
-                labels: definition.labels,
-            });
-        }
-        Ok(series)
     }
 }

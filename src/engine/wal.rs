@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use parking_lot::{Condvar, Mutex, MutexGuard};
+use parking_lot::{Mutex, MutexGuard};
 use tracing::warn;
 
 use crate::engine::binio::{
@@ -18,7 +18,7 @@ use crate::engine::chunk::{ChunkPoint, TimestampCodecId, ValueCodecId, ValueLane
 use crate::engine::encoder::{EncodedChunk, Encoder};
 use crate::engine::segment::WalHighWatermark;
 use crate::engine::series::SeriesId;
-use crate::wal::{WalReplayMode, WalSyncMode};
+use crate::wal::WalSyncMode;
 use crate::{Label, Result, TsinkError, Value};
 
 mod codec;
@@ -26,22 +26,17 @@ mod logical;
 mod replay;
 mod segments;
 pub(in crate::engine) use segments::{parse_segment_file_name, read_published_highwater};
-mod series_index;
 #[cfg(test)]
 mod tests;
 
 #[cfg(test)]
 use codec::encode_series_definition;
-use codec::{
-    decode_samples_series_ids, decode_series_definition, merge_encoded_payload,
-    split_encoded_payload,
-};
+use codec::{merge_encoded_payload, split_encoded_payload};
 pub(in crate::engine) use logical::LogicalWalWrite;
 #[cfg(test)]
-use replay::{replay_from_path, replay_from_path_with_mode};
+use replay::replay_from_path;
 #[cfg(test)]
 use segments::{collect_wal_segment_files, scan_last_seq, segment_path};
-use series_index::{CachedSeriesDefinitionFrame, CachedSeriesDefinitionIndex};
 
 const WAL_FILE_NAME: &str = "wal.log";
 const WAL_SEGMENT_FILE_PREFIX: &str = "wal-";
@@ -62,8 +57,6 @@ const FRAME_TYPE_SAMPLES: u8 = 2;
 
 #[cfg(test)]
 type WalAppendSyncHook = dyn Fn() -> Result<()> + Send + Sync + 'static;
-#[cfg(test)]
-type WalCachedSeriesDefinitionRebuildHook = dyn Fn() + Send + Sync + 'static;
 
 #[derive(Debug, Clone)]
 pub struct SeriesDefinitionFrame {
@@ -187,17 +180,12 @@ pub struct FramedWal {
     next_seq: AtomicU64,
     total_size_bytes: AtomicU64,
     segment_count: AtomicU64,
-    cached_series_definition_index: Mutex<CachedSeriesDefinitionIndex>,
-    cached_series_definition_index_ready: Condvar,
     last_appended_highwater: Mutex<WalHighWatermark>,
     last_published_highwater: Mutex<WalHighWatermark>,
     last_durable_highwater: Mutex<WalHighWatermark>,
-    configured_replay_mode: Mutex<WalReplayMode>,
     sync_mode: WalSyncMode,
     last_sync: Mutex<Instant>,
     segment_max_bytes: u64,
     #[cfg(test)]
     append_sync_hook: Mutex<Option<Arc<WalAppendSyncHook>>>,
-    #[cfg(test)]
-    cached_series_definition_rebuild_hook: Mutex<Option<Arc<WalCachedSeriesDefinitionRebuildHook>>>,
 }

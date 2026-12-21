@@ -55,7 +55,6 @@ pub(super) fn build_storage(builder: Config) -> Result<Arc<ChunkStorage>> {
     let opened = (|| -> Result<()> {
         StartupHydrationPhase::hydrate(
             storage.as_ref(),
-            &builder,
             recovered,
             runtime_inputs.data_path_process_lock,
         )?;
