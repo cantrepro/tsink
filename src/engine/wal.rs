@@ -25,6 +25,7 @@ mod codec;
 mod logical;
 mod replay;
 mod segments;
+pub(in crate::engine) use segments::{parse_segment_file_name, read_published_highwater};
 mod series_index;
 #[cfg(test)]
 mod tests;

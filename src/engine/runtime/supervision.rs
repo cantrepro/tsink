@@ -184,7 +184,7 @@ impl ChunkStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     fn test_background_supervisor() -> BackgroundWorkerSupervisorState {
         BackgroundWorkerSupervisorState {

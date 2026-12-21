@@ -4,7 +4,16 @@ use thiserror::Error;
 pub type Result<T> = std::result::Result<T, TsinkError>;
 
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum TsinkError {
+    /// The directory or file uses an unknown or incompatible layout.
+    #[error("Unsupported database format at {0}")]
+    UnsupportedFormat(String),
+
+    /// Another open handle or process owns this directory.
+    #[error("Database directory is already locked: {0}")]
+    DatabaseLocked(PathBuf),
+
     #[error("No data points found for metric '{metric}' in range [{start}, {end})")]
     NoDataPoints {
         metric: String,

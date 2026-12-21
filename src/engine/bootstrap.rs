@@ -38,7 +38,10 @@ pub(super) fn build_storage(builder: Config) -> Result<Arc<ChunkStorage>> {
     let next_segment_id = recovered.loaded_segments().next_segment_id;
 
     let wal = StartupWalOpenPhase::open(&builder, &plan, replay_highwater)?;
-    let storage_options = plan.storage_options().clone();
+    let mut storage_options = plan.storage_options().clone();
+    // A worker must not publish or remove segments until replay has succeeded.
+    let compaction_interval = storage_options.compaction_interval;
+    storage_options.background_threads_enabled = false;
     let paths = plan.paths().clone();
     let runtime_inputs = plan.into_runtime_inputs();
 
@@ -49,19 +52,36 @@ pub(super) fn build_storage(builder: Config) -> Result<Arc<ChunkStorage>> {
         next_segment_id,
         wal,
     )?;
-    StartupHydrationPhase::hydrate(
-        storage.as_ref(),
-        &builder,
-        recovered,
-        runtime_inputs.data_path_process_lock,
-    )?;
-    StartupFinalizePhase::run(
-        &storage,
-        finalize_state,
-        runtime_inputs.background_threads_enabled,
-        runtime_inputs.background_fail_fast,
-    )?;
+    let opened = (|| -> Result<()> {
+        StartupHydrationPhase::hydrate(
+            storage.as_ref(),
+            &builder,
+            recovered,
+            runtime_inputs.data_path_process_lock,
+        )?;
+        directory::record_identity(&builder)?;
+        StartupFinalizePhase::run(
+            &storage,
+            finalize_state,
+            runtime_inputs.background_threads_enabled,
+            runtime_inputs.background_fail_fast,
+        )?;
 
+        if runtime_inputs.background_threads_enabled {
+            storage.start_background_compaction_thread(compaction_interval)?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = opened {
+        // Drop must never checkpoint a partially hydrated view over the original.
+        storage
+            .coordination
+            .lifecycle
+            .store(STORAGE_CLOSED, Ordering::SeqCst);
+        storage.notify_background_threads();
+        storage.join_background_threads()?;
+        return Err(err);
+    }
     Ok(storage)
 }
 

@@ -1,8 +1,7 @@
 use super::{
-    elapsed_nanos_u64, Arc, AtomicBool, AtomicU8, BackgroundWorkerSupervisorState, ChunkStorage,
-    Compactor, Duration, Instant, Mutex, Ordering, PendingPersistedSegmentDiff, Result,
-    StorageObservabilityCounters, TsinkError, DEFAULT_FLUSH_INTERVAL, STORAGE_CLOSED,
-    STORAGE_CLOSING, STORAGE_OPEN,
+    elapsed_nanos_u64, Arc, AtomicU8, BackgroundWorkerSupervisorState, ChunkStorage, Duration,
+    Instant, Mutex, Ordering, Result, StorageObservabilityCounters, TsinkError,
+    DEFAULT_FLUSH_INTERVAL, STORAGE_CLOSED, STORAGE_CLOSING, STORAGE_OPEN,
 };
 
 #[path = "runtime/supervision.rs"]
@@ -186,63 +185,67 @@ impl ChunkStorage {
         self.persisted.numeric_lane_path.is_some() || self.persisted.blob_lane_path.is_some()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn spawn_background_compaction_thread(
-        lifecycle: std::sync::Weak<AtomicU8>,
-        compaction_lock: Arc<Mutex<()>>,
-        numeric_compactor: Option<Compactor>,
-        blob_compactor: Option<Compactor>,
-        persisted_index_dirty: Arc<AtomicBool>,
-        pending_persisted_segment_diff: Arc<Mutex<PendingPersistedSegmentDiff>>,
+    pub(super) fn start_background_compaction_thread(
+        &self,
         compaction_interval: Duration,
-        observability: Arc<StorageObservabilityCounters>,
-        background_fail_fast: bool,
-    ) -> Result<Option<std::thread::JoinHandle<()>>> {
-        if numeric_compactor.is_none() && blob_compactor.is_none() {
-            return Ok(None);
-        }
-
-        let handle = std::thread::Builder::new()
-            .name("tsink-compaction".to_string())
-            .spawn(move || loop {
-                std::thread::park_timeout(compaction_interval);
-
-                let Some(lifecycle) = lifecycle.upgrade() else {
-                    break;
-                };
-
-                let control = BackgroundWorkerControl::new(
-                    lifecycle.as_ref(),
-                    observability.as_ref(),
-                    background_fail_fast,
-                );
-                match Self::run_background_worker_pass(
-                    &control,
-                    "compaction",
-                    compaction_interval,
-                    || Self::lock_compaction_gate(compaction_lock.as_ref()),
-                    || {
-                        match Self::compact_compactors_with_changes(
-                            numeric_compactor.as_ref(),
-                            blob_compactor.as_ref(),
-                            Some(observability.as_ref()),
-                        ) {
-                            Ok(changes) if !changes.is_empty() => {
-                                pending_persisted_segment_diff.lock().merge(changes);
-                                persisted_index_dirty.store(true, Ordering::SeqCst);
-                            }
-                            Ok(_) => {}
-                            Err(err) => return Err(err),
-                        }
-                        Ok(())
-                    },
-                ) {
-                    BackgroundWorkerFlow::Continue | BackgroundWorkerFlow::Pause(_) => {}
-                    BackgroundWorkerFlow::Exit => break,
+    ) -> Result<()> {
+        self.background
+            .install_thread(BackgroundThreadKind::Compaction, || {
+                let lifecycle = Arc::downgrade(&self.coordination.lifecycle);
+                let compaction_lock = Arc::clone(&self.coordination.compaction_lock);
+                let numeric_compactor = self.persisted.numeric_compactor.clone();
+                let blob_compactor = self.persisted.blob_compactor.clone();
+                let persisted_index_dirty = Arc::clone(&self.persisted.persisted_index_dirty);
+                let pending_persisted_segment_diff =
+                    Arc::clone(&self.persisted.pending_persisted_segment_diff);
+                let observability = Arc::clone(&self.observability);
+                let background_fail_fast = self.background.fail_fast_enabled;
+                if numeric_compactor.is_none() && blob_compactor.is_none() {
+                    return Ok(None);
                 }
-            })?;
 
-        Ok(Some(handle))
+                let handle = std::thread::Builder::new()
+                    .name("tsink-compaction".to_string())
+                    .spawn(move || loop {
+                        std::thread::park_timeout(compaction_interval);
+
+                        let Some(lifecycle) = lifecycle.upgrade() else {
+                            break;
+                        };
+
+                        let control = BackgroundWorkerControl::new(
+                            lifecycle.as_ref(),
+                            observability.as_ref(),
+                            background_fail_fast,
+                        );
+                        match Self::run_background_worker_pass(
+                            &control,
+                            "compaction",
+                            compaction_interval,
+                            || Self::lock_compaction_gate(compaction_lock.as_ref()),
+                            || {
+                                match Self::compact_compactors_with_changes(
+                                    numeric_compactor.as_ref(),
+                                    blob_compactor.as_ref(),
+                                    Some(observability.as_ref()),
+                                ) {
+                                    Ok(changes) if !changes.is_empty() => {
+                                        pending_persisted_segment_diff.lock().merge(changes);
+                                        persisted_index_dirty.store(true, Ordering::SeqCst);
+                                    }
+                                    Ok(_) => {}
+                                    Err(err) => return Err(err),
+                                }
+                                Ok(())
+                            },
+                        ) {
+                            BackgroundWorkerFlow::Continue | BackgroundWorkerFlow::Pause(_) => {}
+                            BackgroundWorkerFlow::Exit => break,
+                        }
+                    })?;
+
+                Ok(Some(handle))
+            })
     }
 
     fn spawn_background_flush_thread(

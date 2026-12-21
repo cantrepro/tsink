@@ -112,13 +112,15 @@ fn test_empty_partition_handling() {
     }"#;
     fs::write(data_dir.join("meta.json"), meta).unwrap();
 
-    let storage = Config::new().open(temp_dir.path()).unwrap();
-
-    let result = storage.query("any_metric").range(1..2000).collect();
-    match result {
-        Ok(points) => assert_eq!(points.len(), 0),
-        Err(e) => panic!("Query failed with error: {:?}", e),
-    }
+    assert!(matches!(
+        Config::default().open(temp_dir.path()),
+        Err(tsink::TsinkError::UnsupportedFormat(_))
+    ));
+    assert_eq!(
+        fs::read_to_string(data_dir.join("meta.json")).unwrap(),
+        meta
+    );
+    assert_eq!(fs::read_dir(temp_dir.path()).unwrap().count(), 1);
 }
 
 #[test]
@@ -132,8 +134,10 @@ fn test_malformed_metadata_handling() {
 
     let storage = Config::new().open(temp_dir.path());
 
-    assert!(
-        storage.is_ok(),
-        "legacy malformed partition metadata should be ignored"
-    );
+    assert!(matches!(
+        storage,
+        Err(tsink::TsinkError::UnsupportedFormat(_))
+    ));
+    assert_eq!(fs::read(data_dir.join("data")).unwrap(), vec![0; 100]);
+    assert_eq!(fs::read_dir(temp_dir.path()).unwrap().count(), 1);
 }

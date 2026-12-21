@@ -637,8 +637,8 @@ pub(super) fn parse_manifest(bytes: &[u8]) -> Result<ParsedManifest> {
 
     let version = read_u16(bytes, &mut pos)?;
     if version != FORMAT_VERSION {
-        return Err(TsinkError::DataCorruption(format!(
-            "unsupported manifest version {version}"
+        return Err(TsinkError::UnsupportedFormat(format!(
+            "manifest version {version}"
         )));
     }
 

@@ -443,9 +443,48 @@ pub(crate) fn sync_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Persist each newly created directory entry as well as the leaf's contents.
+/// A bare relative path has the current directory as its parent.
+pub(crate) fn create_dir_all_synced(path: &Path) -> Result<()> {
+    let mut missing = Vec::new();
+    for dir in path.ancestors().take_while(|p| !p.as_os_str().is_empty()) {
+        if dir.try_exists()? {
+            if !dir.is_dir() {
+                return Err(TsinkError::IoWithPath {
+                    path: dir.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::NotADirectory,
+                        "expected a directory",
+                    ),
+                });
+            }
+            break;
+        }
+        missing.push(dir);
+    }
+    for dir in missing.into_iter().rev() {
+        match std::fs::create_dir(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+            Err(error) => {
+                return Err(TsinkError::IoWithPath {
+                    path: dir.to_path_buf(),
+                    source: error,
+                })
+            }
+        }
+        sync_parent_dir(dir)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn sync_parent_dir(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
-        sync_dir(parent)?;
+        sync_dir(if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        })?;
     }
     Ok(())
 }

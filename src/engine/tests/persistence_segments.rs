@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn reenable_wal_after_wal_disabled_run_ignores_stale_wal_generation() {
+fn disabling_wal_requires_recovery_and_preserves_previously_logged_samples() {
     let temp_dir = TempDir::new().unwrap();
     let stale_labels = vec![Label::new("host", "stale")];
     let fresh_labels = vec![Label::new("host", "fresh")];
@@ -31,6 +31,28 @@ fn reenable_wal_after_wal_disabled_run_ignores_stale_wal_generation() {
     .unwrap();
     wal.append_samples(&[stale_batch]).unwrap();
     drop(wal);
+    let unavailable = Config::new()
+        .with_wal_enabled(false)
+        .with_timestamp_precision(TimestampPrecision::Seconds)
+        .open(temp_dir.path());
+    assert!(matches!(
+        unavailable,
+        Err(TsinkError::InvalidConfiguration(_))
+    ));
+    let recovered = Config::new()
+        .with_timestamp_precision(TimestampPrecision::Seconds)
+        .open(temp_dir.path())
+        .unwrap();
+    let pending = vec![DataPoint::new(1, 1.0), DataPoint::new(2, 2.0)];
+    assert_eq!(
+        recovered
+            .query("metric")
+            .labels(&stale_labels)
+            .collect()
+            .unwrap(),
+        pending
+    );
+    recovered.close().unwrap();
 
     {
         let storage = Config::new()
@@ -61,7 +83,7 @@ fn reenable_wal_after_wal_disabled_run_ignores_stale_wal_generation() {
     let fresh = reopened.select("metric", &fresh_labels, 0, 20).unwrap();
     assert_eq!(fresh, vec![DataPoint::new(10, 10.0)]);
     let stale = reopened.select("metric", &stale_labels, 0, 20).unwrap();
-    assert!(stale.is_empty());
+    assert_eq!(stale, pending);
 
     reopened.close().unwrap();
 }

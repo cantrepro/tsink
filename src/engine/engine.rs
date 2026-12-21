@@ -36,6 +36,8 @@ mod construction;
 mod core_impl;
 #[path = "deletion.rs"]
 mod deletion;
+#[path = "directory.rs"]
+mod directory;
 #[path = "ingest.rs"]
 mod ingest;
 #[path = "inventory.rs"]
@@ -331,6 +333,11 @@ impl ChunkStorage {
             if let Some(path) = wal_dir.as_deref() {
                 crate::engine::fs_utils::copy_dir_if_exists(path, &staging.join(WAL_DIR_NAME))?;
             }
+            directory::write_identity(
+                &staging,
+                self.runtime.timestamp_precision,
+                wal_dir.is_some(),
+            )?;
             // Persist the current in-memory registry into the snapshot staging directory.
             // Copying the on-disk index can race with background refresh and capture a stale
             // mapping that omits series already present in WAL/segments.

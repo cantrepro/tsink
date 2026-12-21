@@ -17,6 +17,9 @@ pub(super) struct StartupPlanningPhase;
 
 impl StartupPlanningPhase {
     pub(super) fn prepare(builder: &Config) -> Result<StartupPlan> {
+        directory::preflight(builder)?;
+        let data_path_process_lock = acquire_startup_data_path_process_lock(builder)?;
+        directory::validate_locked(builder)?;
         let storage_options = ChunkStorageOptions::from(builder);
         Ok(StartupPlan {
             wal_enabled: builder.wal_enabled(),
@@ -24,7 +27,7 @@ impl StartupPlanningPhase {
             runtime_inputs: StartupRuntimeInputs {
                 background_threads_enabled: storage_options.background_threads_enabled,
                 background_fail_fast: storage_options.background_fail_fast,
-                data_path_process_lock: acquire_startup_data_path_process_lock(builder)?,
+                data_path_process_lock,
             },
             storage_options,
         })

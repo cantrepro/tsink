@@ -135,7 +135,7 @@ fn data_path_lock_rejects_second_open_while_first_is_alive() {
     };
     assert!(matches!(
         err,
-        TsinkError::InvalidConfiguration(message) if message.contains("already locked")
+        TsinkError::DatabaseLocked(path) if path == temp_dir.path()
     ));
 
     storage.close().unwrap();

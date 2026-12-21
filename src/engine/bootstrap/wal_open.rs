@@ -1,6 +1,5 @@
 use super::planning::StartupPlan;
 use super::*;
-use crate::engine::fs_utils::remove_path_if_exists;
 
 pub(super) struct StartupWalOpenPhase;
 
@@ -23,7 +22,6 @@ impl StartupWalOpenPhase {
             wal.ensure_min_highwater(replay_highwater)?;
             Ok(Some(wal))
         } else {
-            remove_path_if_exists(&wal_path)?;
             Ok(None)
         }
     }

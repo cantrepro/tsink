@@ -851,68 +851,55 @@ fn test_build_with_new_data_path_and_wal_disabled() {
 }
 
 #[test]
-fn test_wal_disabled_does_not_replay_stale_segments() {
+fn disabling_wal_does_not_erase_unknown_logs() {
     let temp_dir = TempDir::new().unwrap();
-    let wal_dir = temp_dir.path().join("wal");
-    fs::create_dir_all(&wal_dir).unwrap();
-    fs::write(wal_dir.join("wal.log"), [0xFF, 0x00, 0x13, 0x37]).unwrap();
-
-    let storage = Config::new()
-        .with_data_path(temp_dir.path())
-        .with_wal_enabled(false)
-        .build()
-        .unwrap();
-    assert!(storage
-        .select("stale_metric", &[], 0, 10)
-        .unwrap()
-        .is_empty());
-    assert!(storage.list_metrics().unwrap().is_empty());
-    storage.close().unwrap();
-
-    let storage = Config::new()
-        .with_data_path(temp_dir.path())
-        .with_wal_enabled(false)
-        .build()
-        .unwrap();
-    assert!(storage
-        .select("stale_metric", &[], 0, 10)
-        .unwrap()
-        .is_empty());
-    assert!(storage.list_metrics().unwrap().is_empty());
+    let dir = temp_dir.path().join("wal");
+    fs::create_dir_all(&dir).unwrap();
+    let bytes = [0xFF, 0x00, 0x13, 0x37];
+    fs::write(dir.join("wal.log"), bytes).unwrap();
+    for enabled in [false, true] {
+        let result = Config::new()
+            .with_wal_enabled(enabled)
+            .open(temp_dir.path());
+        assert!(matches!(result, Err(TsinkError::UnsupportedFormat(_))));
+        assert_eq!(fs::read(dir.join("wal.log")).unwrap(), bytes);
+        assert_eq!(fs::read_dir(temp_dir.path()).unwrap().count(), 1);
+    }
 }
 
 #[test]
-fn test_wal_disabled_cleans_stale_segments_before_reenable() {
+fn disabling_wal_requires_clean_recovery_before_reenable() {
     let temp_dir = TempDir::new().unwrap();
-    let wal_dir = temp_dir.path().join("wal");
-
-    fs::create_dir_all(&wal_dir).unwrap();
-    fs::write(wal_dir.join("wal.log"), [0xAA, 0xBB, 0xCC]).unwrap();
-
+    let dir = temp_dir.path().join("wal");
+    {
+        let wal = FramedWal::open(&dir, WalSyncMode::PerAppend).unwrap();
+        wal.append_series_definition(&SeriesDefinitionFrame {
+            series_id: 1,
+            metric: "pending".into(),
+            labels: vec![],
+        })
+        .unwrap();
+    }
+    let result = Config::new().with_wal_enabled(false).open(temp_dir.path());
+    assert!(matches!(result, Err(TsinkError::InvalidConfiguration(_))));
+    let db = Config::new().open(temp_dir.path()).unwrap();
+    db.insert("fresh_metric", 6, 6.0).unwrap();
+    db.close().unwrap();
     let storage = Config::new()
-        .with_data_path(temp_dir.path())
         .with_wal_enabled(false)
-        .build()
+        .open(temp_dir.path())
         .unwrap();
-    storage
-        .insert_rows(&[Row::new("fresh_metric", DataPoint::new(6, 6.0))])
-        .unwrap();
+    assert_eq!(
+        storage.query("fresh_metric").collect().unwrap(),
+        vec![DataPoint::new(6, 6.0)]
+    );
     storage.close().unwrap();
-
-    let reopened = Config::new()
-        .with_data_path(temp_dir.path())
-        .with_wal_enabled(true)
-        .build()
-        .unwrap();
-
-    assert!(reopened
-        .select("stale_metric", &[], 0, 10)
-        .unwrap()
-        .is_empty());
-    let fresh = reopened.select("fresh_metric", &[], 0, 10).unwrap();
-    assert_eq!(fresh.len(), 1);
-    assert_eq!(fresh[0].timestamp, 6);
-    assert!((fresh[0].value_as_f64().unwrap_or(f64::NAN) - 6.0).abs() < 1e-12);
+    let reopened = Config::new().open(temp_dir.path()).unwrap();
+    assert!(reopened.query("pending").collect().unwrap().is_empty());
+    assert_eq!(
+        reopened.query("fresh_metric").collect().unwrap(),
+        vec![DataPoint::new(6, 6.0)]
+    );
 }
 
 #[test]

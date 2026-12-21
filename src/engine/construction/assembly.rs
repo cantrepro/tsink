@@ -29,7 +29,6 @@ impl StorageStateAssembly {
             blob_compactor,
             lifecycle,
             compaction_lock,
-            compaction_thread,
             persisted_index_dirty,
             pending_persisted_segment_diff,
             observability,
@@ -54,7 +53,6 @@ impl StorageStateAssembly {
             memory: Self::build_memory_accounting_state(options),
             coordination: Self::build_coordination_state(lifecycle, compaction_lock),
             background: Self::build_background_worker_supervision_state(
-                compaction_thread,
                 options.background_fail_fast,
             ),
             observability,
@@ -158,11 +156,10 @@ impl StorageStateAssembly {
     }
 
     fn build_background_worker_supervision_state(
-        compaction_thread: Option<std::thread::JoinHandle<()>>,
         background_fail_fast: bool,
     ) -> BackgroundWorkerSupervisorState {
         BackgroundWorkerSupervisorState {
-            compaction_thread: Mutex::new(compaction_thread),
+            compaction_thread: Mutex::new(None),
             flush_thread: Mutex::new(None),
             flush_thread_wakeup_requested: AtomicBool::new(false),
             persisted_refresh_thread: Mutex::new(None),

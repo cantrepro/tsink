@@ -126,6 +126,14 @@ pub(super) fn build_segment_inventory_fail_on_invalid(
             TsinkError::DataCorruption(msg) => segment_validation_error(&root, context, &msg),
             err => err,
         })?;
+        let suffix = format!("L{}/seg-{:016x}", manifest.level, manifest.segment_id);
+        if !root.ends_with(suffix) {
+            return Err(segment_validation_error(
+                &root,
+                context,
+                "segment ID or level disagrees with directory name",
+            ));
+        }
         entries.push(SegmentInventoryEntry {
             lane,
             root,

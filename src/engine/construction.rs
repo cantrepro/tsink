@@ -135,7 +135,6 @@ impl ChunkStorage {
             numeric_lane_path.as_ref(),
             blob_lane_path.as_ref(),
             next_segment_id,
-            &options,
         )?;
         let storage_state = StorageStateAssembly::build(
             chunk_point_cap,
@@ -180,6 +179,9 @@ impl ChunkStorage {
             storage.refresh_memory_usage();
         }
 
+        if options.background_threads_enabled {
+            storage.start_background_compaction_thread(options.compaction_interval)?;
+        }
         Ok(storage)
     }
 

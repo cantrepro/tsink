@@ -391,9 +391,13 @@ fn decode_published_highwater(bytes: &[u8]) -> Result<WalHighWatermark> {
     })
 }
 
-fn read_published_highwater(path: &Path) -> Result<Option<WalHighWatermark>> {
-    match fs::read(path) {
-        Ok(bytes) => decode_published_highwater(&bytes).map(Some),
+pub(in crate::engine) fn read_published_highwater(path: &Path) -> Result<Option<WalHighWatermark>> {
+    let mut bytes = Vec::new();
+    match File::open(path).and_then(|file| {
+        file.take(PUBLISHED_HIGHWATER_RECORD_LEN as u64 + 1)
+            .read_to_end(&mut bytes)
+    }) {
+        Ok(_) => decode_published_highwater(&bytes).map(Some),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err.into()),
     }
@@ -638,7 +642,7 @@ fn scan_segments_for_open(segments: &[WalSegmentFile]) -> Result<WalOpenRecovery
     Ok(recovery)
 }
 
-fn parse_segment_file_name(file_name: &str) -> Option<u64> {
+pub(in crate::engine) fn parse_segment_file_name(file_name: &str) -> Option<u64> {
     if !file_name.starts_with(WAL_SEGMENT_FILE_PREFIX)
         || !file_name.ends_with(WAL_SEGMENT_FILE_SUFFIX)
     {

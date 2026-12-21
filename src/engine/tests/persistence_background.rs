@@ -115,8 +115,13 @@ fn background_compaction_reduces_l0_segments_while_storage_is_open() {
     let mut compacted = false;
 
     while Instant::now() < deadline {
-        let l0 = load_segments_for_level(&lane_path, 0).unwrap();
-        let l1 = load_segments_for_level(&lane_path, 1).unwrap();
+        let (l0, l1) = {
+            let _guard = storage.compaction_gate();
+            (
+                load_segments_for_level(&lane_path, 0).unwrap(),
+                load_segments_for_level(&lane_path, 1).unwrap(),
+            )
+        };
         if l0.len() < 4 && !l1.is_empty() {
             compacted = true;
             break;
@@ -197,8 +202,13 @@ fn background_compaction_refreshes_persisted_index_in_background() {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut compacted = false;
     while Instant::now() < deadline {
-        let l0 = load_segments_for_level(&lane_path, 0).unwrap();
-        let l1 = load_segments_for_level(&lane_path, 1).unwrap();
+        let (l0, l1) = {
+            let _guard = storage.compaction_gate();
+            (
+                load_segments_for_level(&lane_path, 0).unwrap(),
+                load_segments_for_level(&lane_path, 1).unwrap(),
+            )
+        };
         if l0.len() < 4 && !l1.is_empty() {
             compacted = true;
             break;

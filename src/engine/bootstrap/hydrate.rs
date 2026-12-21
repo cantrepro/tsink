@@ -33,10 +33,10 @@ impl StartupHydrationPhase {
         } = recovered;
         let replay_highwater = loaded_segments.wal_replay_highwater;
 
-        storage.load_tombstones_index()?;
         if let Some(data_path_process_lock) = data_path_process_lock {
             storage.install_data_path_process_lock(data_path_process_lock);
         }
+        storage.load_tombstones_index()?;
         if let Some(loaded_registry) = registry.persisted_registry {
             storage.replace_registry_from_persisted_state(
                 loaded_registry.registry,
