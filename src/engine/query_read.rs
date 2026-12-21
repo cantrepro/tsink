@@ -1,6 +1,5 @@
 use crate::engine::query::{
     decode_chunk_points_in_range_into, decode_encoded_chunk_payload_in_range_into,
-    EncodedChunkDescriptor,
 };
 use crate::engine::tombstone;
 

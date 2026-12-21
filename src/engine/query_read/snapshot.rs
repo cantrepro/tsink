@@ -42,6 +42,8 @@ impl InMemorySeriesSourceSnapshot {
 }
 
 pub(super) struct SeriesReadSnapshot {
+    pub(super) series_id: SeriesId,
+    pub(super) family: Option<SeriesValueFamily>,
     pub(super) persisted: PersistedSeriesSourceSnapshot,
     pub(super) sealed_chunks: Vec<Arc<Chunk>>,
     pub(super) active_points: ActiveSeriesSnapshot,
@@ -150,6 +152,14 @@ impl ChunkStorage {
 
         Ok((
             SeriesReadSnapshot {
+                series_id,
+                // Family is immutable for a series. Fetch it outside the
+                // visibility lock, and only for reads with disk inputs.
+                family: if persisted.chunks.is_empty() {
+                    None
+                } else {
+                    self.catalog.registry.read().series_value_family(series_id)
+                },
                 persisted,
                 sealed_chunks,
                 active_points,

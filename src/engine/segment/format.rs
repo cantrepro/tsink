@@ -1110,6 +1110,8 @@ pub(super) fn parse_chunk_index_file(bytes: &[u8]) -> Result<ChunkIndex> {
             || series_id == u64::MAX
             || level > 2
             || point_count == 0
+            || min_ts == i64::MIN
+            || max_ts == i64::MAX
             || min_ts > max_ts
             || previous.is_some_and(|p| p >= key)
         {

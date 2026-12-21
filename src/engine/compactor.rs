@@ -8,9 +8,9 @@ use crate::engine::chunk::{Chunk, ChunkHeader, ChunkPoint, ValueLane};
 use crate::engine::durability::WalHighWatermark;
 use crate::engine::encoder::Encoder;
 use crate::engine::segment::{
-    is_not_found_error, list_segment_dirs, load_segments_for_level, read_segment_manifest,
-    segment_validation_error, LoadedSegment, PersistedSeries, SegmentValidationContext,
-    SegmentWriter,
+    list_segment_dirs, load_segment_index, read_segment_manifest, segment_location,
+    segment_validation_error, IndexedSegment, PersistedSeries, SegmentLayout, SegmentManifest,
+    SegmentValidationContext, SegmentWriter,
 };
 use crate::engine::series::{SeriesId, SeriesRegistry};
 use crate::engine::tombstone::{
@@ -32,9 +32,6 @@ const DEFAULT_SOURCE_WINDOW_SEGMENTS: usize = 8;
 const DEFAULT_OUTPUT_SEGMENT_CHUNK_MULTIPLIER: usize = 512;
 const COMPACTION_REPLACEMENT_DIR: &str = ".compaction-replacements";
 const COMPACTION_REPLACEMENT_VERSION: u16 = 1;
-
-type SeriesChunkRefs<'a> = HashMap<SeriesId, Vec<&'a Chunk>>;
-type MergeSegmentsOutput<'a> = (Vec<PersistedSeries>, SeriesChunkRefs<'a>);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,13 +59,6 @@ pub(super) struct CompactionOutcome {
     pub(super) stats: CompactionRunStats,
     pub(super) source_roots: Vec<PathBuf>,
     pub(super) output_roots: Vec<PathBuf>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CompactionLevel {
-    L0,
-    L1,
-    L2,
 }
 
 #[derive(Debug, Clone)]

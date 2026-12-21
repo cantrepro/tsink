@@ -83,31 +83,22 @@ pub(super) fn record_replacement(
 impl Compactor {
     pub(in crate::engine) fn stage_segment_rewrite_with_retention(
         &self,
-        segment: &LoadedSegment,
+        segment: &IndexedSegment,
         retention_cutoff: i64,
     ) -> Result<CompactionOutcome> {
         self.rewrite_segments(
             segment.manifest.level,
-            &[segment],
+            std::slice::from_ref(segment),
             &TombstoneMap::new(),
             Some(retention_cutoff),
             false,
         )
     }
 
-    pub(super) fn compact_segments(
+    pub(super) fn rewrite_segments(
         &self,
         target_level: u8,
-        segments: &[&LoadedSegment],
-        tombstones: &TombstoneMap,
-    ) -> Result<CompactionOutcome> {
-        self.rewrite_segments(target_level, segments, tombstones, None, true)
-    }
-
-    fn rewrite_segments(
-        &self,
-        target_level: u8,
-        segments: &[&LoadedSegment],
+        segments: &[IndexedSegment],
         tombstones: &TombstoneMap,
         retention_cutoff: Option<i64>,
         apply_replacement: bool,
@@ -122,37 +113,20 @@ impl Compactor {
             .map(|segment| segment.root.clone())
             .collect::<Vec<_>>();
         let source_segments = segments.len();
-        let (series, chunks_by_series) = collect_series_and_chunk_refs(segments)?;
-        let source_chunks = chunks_by_series
-            .values()
-            .map(std::vec::Vec::len)
-            .sum::<usize>();
-        let source_points = chunks_by_series
-            .values()
-            .flat_map(|chunks| chunks.iter())
-            .map(|chunk| chunk.header.point_count as usize)
-            .sum::<usize>();
-
-        if chunks_by_series.is_empty() {
-            return Ok(CompactionOutcome {
-                stats: CompactionRunStats {
-                    compacted: false,
-                    source_level: None,
-                    target_level: Some(target_level),
-                    source_segments,
-                    output_segments: 0,
-                    source_chunks,
-                    output_chunks: 0,
-                    source_points,
-                    output_points: 0,
-                },
-                source_roots,
-                output_roots: Vec::new(),
-            });
+        let grouped = collect_inputs(segments)?;
+        let source_chunks = segments.iter().map(|s| s.manifest.chunk_count).sum();
+        let source_points = segments
+            .iter()
+            .try_fold(0usize, |sum, s| sum.checked_add(s.manifest.point_count))
+            .ok_or_else(|| TsinkError::DataCorruption("source point count overflow".into()))?;
+        if grouped.is_empty() {
+            return Err(TsinkError::DataCorruption(
+                "compaction input has no series".into(),
+            ));
         }
-
         let registry = SeriesRegistry::new();
-        for series_def in &series {
+        for inputs in grouped.values() {
+            let series_def = inputs.series;
             registry.register_series_with_id(
                 series_def.series_id,
                 &series_def.metric,
@@ -172,16 +146,12 @@ impl Compactor {
         let mut emitted_points = 0usize;
         let mut output_roots = Vec::<PathBuf>::new();
         let write_outputs_result = (|| -> Result<()> {
-            for series_def in &series {
-                let series_id = series_def.series_id;
-                let Some(chunks) = chunks_by_series.get(&series_id) else {
-                    continue;
-                };
+            for (series_id, inputs) in grouped {
                 let tombstone_ranges = tombstones.get(&series_id).map(|ranges| ranges.as_slice());
 
                 stream_merge_series_chunks(
                     series_id,
-                    chunks,
+                    inputs,
                     self.point_cap,
                     tombstone_ranges,
                     retention_cutoff,
@@ -284,41 +254,59 @@ impl Compactor {
     }
 }
 
-fn collect_series_and_chunk_refs<'a>(
-    segments: &[&'a LoadedSegment],
-) -> Result<MergeSegmentsOutput<'a>> {
-    let mut series_by_id = BTreeMap::<SeriesId, PersistedSeries>::new();
-    let mut chunks_by_series = SeriesChunkRefs::new();
+struct SeriesInputs<'a> {
+    series: &'a PersistedSeries,
+    chunks: Vec<Input<'a>>,
+    family: Option<crate::engine::series::SeriesValueFamily>,
+}
 
+struct Input<'a> {
+    file: &'a [u8],
+    entry: &'a crate::engine::index::ChunkIndexEntry,
+}
+
+fn collect_inputs(segments: &[IndexedSegment]) -> Result<BTreeMap<SeriesId, SeriesInputs<'_>>> {
+    let mut grouped = BTreeMap::new();
     for segment in segments {
-        for series in &segment.series {
-            match series_by_id.get(&series.series_id) {
-                Some(existing)
-                    if existing.metric == series.metric && existing.labels == series.labels => {}
-                Some(_) => {
-                    return Err(TsinkError::DataCorruption(format!(
-                        "series id {} conflicts during compaction",
-                        series.series_id
-                    )));
-                }
-                None => {
-                    series_by_id.insert(series.series_id, series.clone());
-                }
+        // check_series_index establishes one non-empty, lane-consistent
+        // chunk group for each row in the series table, in the same order.
+        let groups = segment
+            .chunk_index
+            .entries
+            .chunk_by(|a, b| a.series_id == b.series_id);
+        for (series, entries) in segment.series.iter().zip(groups) {
+            let input = grouped
+                .entry(series.series_id)
+                .or_insert_with(|| SeriesInputs {
+                    series,
+                    chunks: Vec::new(),
+                    family: series.value_family,
+                });
+            if input.series.metric != series.metric
+                || input.series.labels != series.labels
+                || input
+                    .family
+                    .zip(series.value_family)
+                    .is_some_and(|(a, b)| a != b)
+            {
+                return Err(TsinkError::DataCorruption(format!(
+                    "series id {} conflicts during compaction",
+                    series.series_id
+                )));
             }
-        }
-
-        for (series_id, chunks) in &segment.chunks_by_series {
-            let entry = chunks_by_series.entry(*series_id).or_default();
-            entry.extend(chunks.iter());
+            input.family = input.family.or(series.value_family);
+            input.chunks.extend(entries.iter().map(|entry| Input {
+                file: segment.chunks_mmap.as_slice(),
+                entry,
+            }));
         }
     }
-
-    Ok((series_by_id.into_values().collect(), chunks_by_series))
+    Ok(grouped)
 }
 
 fn stream_merge_series_chunks<F>(
     series_id: SeriesId,
-    chunks: &[&Chunk],
+    inputs: SeriesInputs<'_>,
     point_cap: usize,
     tombstone_ranges: Option<&[TombstoneRange]>,
     retention_cutoff: Option<i64>,
@@ -327,11 +315,18 @@ fn stream_merge_series_chunks<F>(
 where
     F: FnMut(Chunk) -> Result<()>,
 {
-    let lane = infer_lane_for_refs(chunks)?;
+    let SeriesInputs {
+        mut chunks,
+        mut family,
+        ..
+    } = inputs;
+    let lane = chunks
+        .first()
+        .ok_or_else(|| TsinkError::DataCorruption("empty compaction input".into()))?
+        .entry
+        .lane;
     let point_cap = point_cap.max(1);
-
-    let mut chunks = chunks.to_vec();
-    chunks.sort_unstable_by_key(|chunk| chunk.header.min_ts);
+    chunks.sort_unstable_by_key(|input| input.entry.min_ts);
     let mut chunks = chunks.into_iter().peekable();
     let mut merge = crate::engine::merge::PointMerge::<ChunkPoint>::new();
     let mut chunk_points = Vec::with_capacity(point_cap);
@@ -343,9 +338,34 @@ where
         if let Some(chunk) = chunks.next_if(|chunk| {
             merge
                 .peek()
-                .is_none_or(|head| chunk.header.min_ts <= head.ts)
+                .is_none_or(|head| chunk.entry.min_ts <= head.ts)
         }) {
-            merge.add(decode_chunk_points_for_compaction(chunk)?);
+            let entry = chunk.entry;
+            let payload = crate::engine::segment::chunk_payload_from_record(
+                chunk.file,
+                entry.chunk_offset,
+                entry.chunk_len,
+            )?;
+            if entry.lane != lane {
+                return Err(TsinkError::DataCorruption(format!(
+                    "series {series_id} uses multiple value lanes"
+                )));
+            }
+            let header = ChunkHeader {
+                series_id,
+                lane,
+                value_family: family,
+                point_count: entry.point_count,
+                min_ts: entry.min_ts,
+                max_ts: entry.max_ts,
+                ts_codec: entry.ts_codec,
+                value_codec: entry.value_codec,
+            };
+            let points = Encoder::decode_sorted(&header, &payload, i64::MIN..i64::MAX)?;
+            if family.is_none() {
+                family = Some(Encoder::infer_series_value_family(&points, lane)?);
+            }
+            merge.add(points);
             continue;
         }
         let Some(point) = merge.pop() else {
@@ -375,23 +395,6 @@ where
     }
 
     Ok(())
-}
-
-fn infer_lane_for_refs(chunks: &[&Chunk]) -> Result<ValueLane> {
-    let Some(first) = chunks.first() else {
-        return Ok(ValueLane::Numeric);
-    };
-
-    let expected = first.header.lane;
-    for chunk in chunks {
-        if chunk.header.lane != expected {
-            return Err(TsinkError::DataCorruption(
-                "series mixes numeric and blob lanes across chunks".to_string(),
-            ));
-        }
-    }
-
-    Ok(expected)
 }
 
 fn encode_compacted_chunk(
@@ -427,8 +430,4 @@ fn encode_compacted_chunk(
         points,
         encoded_payload: encoded.payload,
     })
-}
-
-pub(super) fn decode_chunk_points_for_compaction(chunk: &Chunk) -> Result<Vec<ChunkPoint>> {
-    chunk.decode_points()
 }

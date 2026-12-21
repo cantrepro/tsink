@@ -28,6 +28,8 @@ impl Input {
 }
 
 struct Sources {
+    series_id: SeriesId,
+    family: Option<SeriesValueFamily>,
     inputs: Vec<Input>,
     maps: HashMap<usize, Arc<PlatformMmap>>,
     range: std::ops::Range<i64>,
@@ -54,11 +56,15 @@ impl Sources {
                 }
                 let payload = persisted_chunk_payload(&self.maps, &chunk)?;
                 decode_encoded_chunk_payload_in_range_into(
-                    EncodedChunkDescriptor {
+                    &chunk::ChunkHeader {
+                        series_id: self.series_id,
+                        value_family: self.family,
+                        min_ts: chunk.min_ts,
+                        max_ts: chunk.max_ts,
                         lane: chunk.lane,
                         ts_codec: chunk.ts_codec,
                         value_codec: chunk.value_codec,
-                        point_count: chunk.point_count as usize,
+                        point_count: chunk.point_count,
                     },
                     payload.as_ref(),
                     start,
@@ -91,6 +97,8 @@ pub(in super::super) struct SeriesCursor {
 impl SeriesCursor {
     pub(super) fn new(snapshot: SeriesReadSnapshot, start: i64, end: i64) -> Self {
         let SeriesReadSnapshot {
+            series_id,
+            family,
             persisted,
             sealed_chunks,
             active_points,
@@ -110,6 +118,8 @@ impl SeriesCursor {
         // A reverse sorted vector lets us free sealed references as we go.
         inputs.sort_unstable_by_key(|input| std::cmp::Reverse(input.min_ts()));
         let sources = Sources {
+            series_id,
+            family,
             inputs,
             maps: persisted.segment_maps,
             range,

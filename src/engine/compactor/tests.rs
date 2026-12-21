@@ -12,7 +12,8 @@ use crate::engine::segment::{load_segments, load_segments_for_level, SegmentWrit
 use crate::engine::series::{SeriesRegistry, SeriesValueFamily};
 use crate::engine::tombstone::{persist_tombstones, TombstoneRange, TOMBSTONES_FILE_NAME};
 use crate::{
-    HistogramBucketSpan, HistogramCount, HistogramResetHint, Label, NativeHistogram, Value,
+    HistogramBucketSpan, HistogramCount, HistogramResetHint, Label, NativeHistogram, TsinkError,
+    Value,
 };
 
 fn sample_histogram() -> NativeHistogram {
@@ -81,7 +82,7 @@ fn compacts_overlapping_l0_segments_into_l1() {
     let chunks = loaded.chunks_by_series.get(&series_id).unwrap();
     assert_eq!(chunks.len(), 1);
     assert_eq!(chunks[0].header.point_count, 4);
-    let decoded = execution::decode_chunk_points_for_compaction(&chunks[0]).unwrap();
+    let decoded = chunks[0].decode_points().unwrap();
     assert_eq!(decoded[0].ts, 10);
     assert_eq!(decoded[3].ts, 30);
 }
@@ -122,7 +123,7 @@ fn compaction_preserves_histogram_payloads() {
     let chunks = loaded.chunks_by_series.get(&series_id).unwrap();
     let decoded = chunks
         .iter()
-        .flat_map(|chunk| execution::decode_chunk_points_for_compaction(chunk).unwrap())
+        .flat_map(|chunk| chunk.decode_points().unwrap())
         .collect::<Vec<_>>();
     assert_eq!(decoded.len(), 4);
     for (point, ts) in decoded.iter().zip([10, 20, 30, 40]) {
@@ -295,7 +296,7 @@ fn compactor_purges_tombstoned_points() {
 
     let loaded = load_segments(temp_dir.path()).unwrap();
     let chunks = loaded.chunks_by_series.get(&series_id).unwrap();
-    let decoded = execution::decode_chunk_points_for_compaction(&chunks[0]).unwrap();
+    let decoded = chunks[0].decode_points().unwrap();
     let timestamps = decoded
         .into_iter()
         .map(|point| point.ts)
@@ -564,4 +565,28 @@ fn fully_tombstoned_compaction_retires_inputs_once() {
     assert!(compactor.compact_once().unwrap());
     assert!(!compactor.compact_once().unwrap());
     assert!(load_segments(base).unwrap().chunks_by_series.is_empty());
+}
+
+#[test]
+fn compaction_rejects_misleading_bounds_even_with_matching_checksums() {
+    let base = TempDir::new().unwrap();
+    let registry = SeriesRegistry::new();
+    let series = registry.resolve_or_insert("x", &[]).unwrap().series_id;
+    for id in 1..=2 {
+        let mut chunk = make_numeric_chunk(series, &[(1, 1.0), (2, 2.0)]);
+        // A malformed producer wrote the same wrong maximum to the manifest,
+        // index and record header. The checksums all match those bytes.
+        if id == 2 {
+            chunk.header.max_ts = 42;
+        }
+        SegmentWriter::new(base.path(), 0, id)
+            .unwrap()
+            .write_segment(&registry, &HashMap::from([(series, vec![chunk])]))
+            .unwrap();
+    }
+    let compactor = Compactor::new(base.path(), 64);
+    let err = compactor.compact_once().unwrap_err();
+    assert!(matches!(err, TsinkError::DataCorruption(_)), "{err}");
+    assert_eq!(load_segments_for_level(base.path(), 0).unwrap().len(), 2);
+    assert!(load_segments_for_level(base.path(), 1).unwrap().is_empty());
 }

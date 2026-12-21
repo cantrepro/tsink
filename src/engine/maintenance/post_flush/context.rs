@@ -227,7 +227,7 @@ impl<'a> RetentionMaintenanceContext<'a> {
             self.chunk_point_cap,
             Arc::clone(self.next_segment_id),
         );
-        let loaded_segment = crate::engine::segment::load_segment(&entry.root)?;
+        let loaded_segment = crate::engine::segment::load_segment_index(&entry.root)?;
         let outcome = rewriter.stage_segment_rewrite_with_retention(&loaded_segment, cutoff)?;
         let mut final_entries = Vec::new();
         let mut promotions = Vec::new();

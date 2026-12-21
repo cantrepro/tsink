@@ -1,6 +1,8 @@
+#[cfg(test)]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
 use crate::engine::chunk::Chunk;
 use crate::engine::durability::WalHighWatermark;
 use crate::engine::index::ChunkIndex;
@@ -83,6 +85,7 @@ pub struct LoadedSegments {
     pub chunks_by_series: HashMap<SeriesId, Vec<Chunk>>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct LoadedSegment {
     pub root: PathBuf,

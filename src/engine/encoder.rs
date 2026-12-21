@@ -1,7 +1,7 @@
 use crate::{DataPoint, Result, TsinkError, Value};
 
 use super::binio::{read_array, read_bytes, read_i64, read_u32, read_u64};
-use super::chunk::{ChunkPoint, TimestampCodecId, ValueCodecId, ValueLane};
+use super::chunk::{ChunkHeader, ChunkPoint, TimestampCodecId, ValueCodecId, ValueLane};
 use super::series::SeriesValueFamily;
 
 // A chunk rolls after 8 MiB of variable data, plus at most one 64 MiB
@@ -276,26 +276,26 @@ impl Encoder {
         build_timestamp_search_index(ts_codec, point_count, ts_payload)
     }
 
-    pub fn decode_chunk_points_from_payload_in_range(
-        lane: ValueLane,
-        ts_codec: TimestampCodecId,
-        value_codec: ValueCodecId,
-        point_count: usize,
+    // Only sealed chunks are sorted. The WAL also accepts unordered input.
+    pub(super) fn decode_sorted(
+        header: &ChunkHeader,
         payload: &[u8],
-        start: i64,
-        end: i64,
+        range: std::ops::Range<i64>,
     ) -> Result<Vec<ChunkPoint>> {
-        if start >= end {
-            return Ok(Vec::new());
-        }
-
+        let point_count = usize::from(header.point_count);
         let (ts_payload, value_payload) = split_chunk_payload(payload)?;
-        let timestamps = decode_timestamps(ts_codec, ts_payload, point_count)?;
-        if !timestamps.is_sorted() {
-            return Err(TsinkError::DataCorruption(
-                "non-monotonic timestamps in sorted chunk".into(),
-            ));
+        let timestamps = decode_timestamps(header.ts_codec, ts_payload, point_count)?;
+        if timestamps.first() != Some(&header.min_ts)
+            || timestamps.last() != Some(&header.max_ts)
+            || !timestamps.is_sorted()
+        {
+            return Err(TsinkError::DataCorruption(format!(
+                "timestamps disagree with index for series {}",
+                header.series_id
+            )));
         }
+        let start = range.start;
+        let end = range.end;
         let first = timestamps.partition_point(|ts| *ts < start);
         let last = timestamps.partition_point(|ts| *ts < end);
 
@@ -304,8 +304,8 @@ impl Encoder {
         }
 
         let values = decode_values_in_index_range(
-            value_codec,
-            lane,
+            header.value_codec,
+            header.lane,
             value_payload,
             point_count,
             first,
@@ -318,6 +318,14 @@ impl Encoder {
             ));
         }
 
+        if let (Some(expected), Some(value)) = (header.value_family, values.first()) {
+            if expected != SeriesValueFamily::from_value(value, header.lane)? {
+                return Err(TsinkError::DataCorruption(format!(
+                    "value family disagrees with index for series {}",
+                    header.series_id
+                )));
+            }
+        }
         Ok(timestamps[first..last]
             .iter()
             .copied()

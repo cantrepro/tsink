@@ -1,15 +1,7 @@
 use crate::{DataPoint, Result};
 
-use super::chunk::Chunk;
+use super::chunk::{Chunk, ChunkHeader};
 use super::encoder::Encoder;
-
-#[derive(Debug, Clone, Copy)]
-pub struct EncodedChunkDescriptor {
-    pub lane: super::chunk::ValueLane,
-    pub ts_codec: super::chunk::TimestampCodecId,
-    pub value_codec: super::chunk::ValueCodecId,
-    pub point_count: usize,
-}
 
 #[cfg(test)]
 pub struct ChunkSeriesCursor<'a> {
@@ -63,12 +55,7 @@ pub fn decode_chunk_points_in_range_into(
 ) -> Result<()> {
     if chunk.points.is_empty() && !chunk.encoded_payload.is_empty() {
         return decode_encoded_chunk_payload_in_range_into(
-            EncodedChunkDescriptor {
-                lane: chunk.header.lane,
-                ts_codec: chunk.header.ts_codec,
-                value_codec: chunk.header.value_codec,
-                point_count: chunk.header.point_count as usize,
-            },
+            &chunk.header,
             &chunk.encoded_payload,
             start,
             end,
@@ -98,21 +85,13 @@ pub fn decode_chunk_points_in_range_into(
 }
 
 pub fn decode_encoded_chunk_payload_in_range_into(
-    descriptor: EncodedChunkDescriptor,
+    header: &ChunkHeader,
     payload: &[u8],
     start: i64,
     end: i64,
     out: &mut Vec<DataPoint>,
 ) -> Result<()> {
-    let decoded = Encoder::decode_chunk_points_from_payload_in_range(
-        descriptor.lane,
-        descriptor.ts_codec,
-        descriptor.value_codec,
-        descriptor.point_count,
-        payload,
-        start,
-        end,
-    )?;
+    let decoded = Encoder::decode_sorted(header, payload, start..end)?;
     out.reserve(decoded.len());
     for point in decoded {
         out.push(DataPoint {
@@ -218,6 +197,12 @@ mod tests {
         assert_eq!(decoded.len(), 2);
         assert_eq!(decoded[0], crate::DataPoint::new(2, 2.0));
         assert_eq!(decoded[1], crate::DataPoint::new(3, 3.0));
+        let mut corrupt = chunk;
+        corrupt.header.min_ts = 0;
+        assert!(decode_chunk_points_in_range(&corrupt, 2, 4).is_err());
+        corrupt.header.min_ts = 1;
+        corrupt.header.value_family = Some(SeriesValueFamily::I64);
+        assert!(decode_chunk_points_in_range(&corrupt, 2, 4).is_err());
     }
 
     fn chunk_with_bounds(series_id: u64, min_ts: i64, max_ts: i64) -> Chunk {

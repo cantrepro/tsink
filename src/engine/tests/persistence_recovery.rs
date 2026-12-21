@@ -1206,6 +1206,8 @@ fn startup_loads_persisted_metadata_without_decoding_chunk_payloads() {
         .select_series(&SeriesSelection::new().with_metric(metric))
         .unwrap();
 
+    let err = storage.select(metric, &labels, 0, 10).unwrap_err();
+    assert!(matches!(err, TsinkError::DataCorruption(_)), "{err}");
     let err = storage
         .insert_rows(&[Row::with_labels(metric, labels, DataPoint::new(3, 3i64))])
         .unwrap_err();

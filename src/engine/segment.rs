@@ -14,15 +14,14 @@ pub use crate::engine::durability::WalHighWatermark;
 #[cfg(test)]
 pub(crate) use self::loader::{
     collect_expired_segment_dirs, load_segment_index_with_series, load_segment_indexes,
-    load_segments,
+    load_segments, load_segments_for_level,
 };
-pub(crate) use self::loader::{
-    list_segment_dirs, load_segment, load_segment_index, read_segment_manifest,
-};
+pub(crate) use self::loader::{list_segment_dirs, load_segment_index, read_segment_manifest};
 pub(crate) use self::postings::SegmentPostingsIndex;
+#[cfg(test)]
+pub use self::types::LoadedSegment;
 pub use self::types::{
-    IndexedSegment, LoadedSegment, LoadedSegmentIndexes, PersistedSeries, SegmentLayout,
-    SegmentManifest,
+    IndexedSegment, LoadedSegmentIndexes, PersistedSeries, SegmentLayout, SegmentManifest,
 };
 pub(crate) use self::writer::retire_segment;
 pub use self::writer::SegmentWriter;
@@ -63,8 +62,7 @@ pub(crate) use self::format::CHUNK_FLAG_PAYLOAD_ZSTD;
 
 pub(crate) use self::loader::{
     load_segment_indexes_from_dirs_strict_with_series, load_segment_series_metadata,
-    load_segments_for_level, read_segment_manifest_fingerprint, restore_missing_indexes,
-    verify_segment_fingerprint,
+    read_segment_manifest_fingerprint, restore_missing_indexes, verify_segment_fingerprint,
 };
 pub(crate) use self::validation::{
     is_not_found_error, runtime_refresh_disappearance_error, segment_validation_error,

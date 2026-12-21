@@ -1,8 +1,11 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
 use crate::engine::chunk::{Chunk, ChunkHeader};
 use crate::engine::index::ChunkIndex;
 use crate::engine::series::SeriesId;
@@ -16,12 +19,12 @@ use super::format::{
     FILE_KIND_CHUNK_INDEX, FILE_KIND_POSTINGS, FILE_KIND_SERIES,
 };
 use super::postings::SegmentPostingsIndex;
-#[cfg(test)]
-use super::types::LoadedSegments;
 use super::types::{
-    IndexedSegment, LoadedSegment, LoadedSegmentIndexes, PersistedSeries,
-    SegmentContentFingerprint, SegmentFileFingerprint, SegmentLayout, SegmentManifest,
+    IndexedSegment, LoadedSegmentIndexes, PersistedSeries, SegmentContentFingerprint,
+    SegmentFileFingerprint, SegmentLayout, SegmentManifest,
 };
+#[cfg(test)]
+use super::types::{LoadedSegment, LoadedSegments};
 use super::validation::{
     segment_validation_error, segment_validation_error_message, SegmentValidationContext,
 };
@@ -166,6 +169,7 @@ fn finalize_loaded_segment_indexes(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn load_segments_for_level(
     base: impl AsRef<Path>,
     level: u8,
@@ -422,7 +426,8 @@ fn open_required_segment_file(segment_root: &Path, path: &Path) -> Result<File> 
 
 /// Compaction and retention consume the same validated index as readers.
 /// Materialize only the encoded payloads, with one owned copy per chunk.
-pub fn load_segment(path: impl AsRef<Path>) -> Result<LoadedSegment> {
+#[cfg(test)]
+fn load_segment(path: impl AsRef<Path>) -> Result<LoadedSegment> {
     let indexed = load_segment_index(path)?;
     let mut chunks_by_series = HashMap::with_capacity(indexed.series.len());
     let groups = indexed
@@ -598,6 +603,7 @@ fn merge_persisted_series(
     Ok(())
 }
 
+#[cfg(test)]
 fn sort_chunks_by_time(chunks: &mut [Chunk]) {
     chunks.sort_by(|a, b| {
         (a.header.min_ts, a.header.max_ts, a.header.point_count).cmp(&(
