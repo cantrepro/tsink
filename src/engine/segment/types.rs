@@ -75,6 +75,7 @@ pub struct PersistedSeries {
     pub value_family: Option<SeriesValueFamily>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub struct LoadedSegments {
     pub next_segment_id: u64,

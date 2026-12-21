@@ -1,13 +1,12 @@
 use tracing::warn;
 
 use super::super::inventory::{SegmentInventory, SegmentLaneFamily};
-use super::discovery::{StartupDiscoveredState, StartupInventoryState, StartupRegistryState};
+use super::discovery::{StartupDiscoveredState, StartupRegistryState};
 use super::finalize::StartupFinalizeState;
 use super::planning::StartupPlan;
 use super::*;
 use crate::engine::segment::{
-    load_segment_indexes_from_dirs_startup_recoverable_with_series, LoadedSegmentIndexes,
-    StartupQuarantinedSegment,
+    load_segment_indexes_from_dirs_strict_with_series, LoadedSegmentIndexes,
 };
 
 pub(super) struct StartupRecoveryPhase;
@@ -15,7 +14,6 @@ pub(super) struct StartupRecoveryPhase;
 pub(super) struct StartupRecoveryState {
     pub(super) registry: StartupRegistryState,
     pub(super) loaded_segments: LoadedSegmentIndexes,
-    pub(super) startup_quarantined: Vec<StartupQuarantinedSegment>,
 }
 
 impl StartupRecoveryPhase {
@@ -25,7 +23,7 @@ impl StartupRecoveryPhase {
     ) -> Result<StartupRecoveryState> {
         let StartupDiscoveredState {
             mut registry,
-            mut inventory,
+            inventory,
         } = discovered;
 
         let validated_catalog = validate_startup_registry_catalog(
@@ -33,17 +31,16 @@ impl StartupRecoveryPhase {
             &mut registry,
             &inventory,
         );
-        let mut loaded_segments = load_startup_segment_state(
+        let mut loaded_segments = load_startup_segments(
             plan,
-            &mut registry,
-            &mut inventory,
-            validated_catalog.as_ref(),
+            &inventory,
+            should_load_segment_series(validated_catalog.as_ref()),
         )?;
         reconcile_startup_registry_snapshot(
             plan.paths().series_index_path.as_deref(),
             plan,
             &mut registry,
-            &mut inventory,
+            &inventory,
             validated_catalog.as_ref(),
             &mut loaded_segments,
         )?;
@@ -51,7 +48,6 @@ impl StartupRecoveryPhase {
         Ok(StartupRecoveryState {
             registry,
             loaded_segments,
-            startup_quarantined: inventory.startup_quarantined,
         })
     }
 }
@@ -74,14 +70,14 @@ impl StartupRecoveryState {
 fn validate_startup_registry_catalog(
     series_index_path: Option<&Path>,
     registry: &mut StartupRegistryState,
-    inventory: &StartupInventoryState,
+    inventory: &SegmentInventory,
 ) -> Option<registry_catalog::ValidatedRegistryCatalog> {
     if !registry.reconcile_registry_with_persisted {
         return None;
     }
 
     let index_path = series_index_path.expect("persisted registry requires a snapshot path");
-    let catalog_sources = registry_catalog::inventory_sources(&inventory.segment_inventory);
+    let catalog_sources = registry_catalog::inventory_sources(inventory);
     match registry_catalog::validate_registry_catalog(index_path, &catalog_sources) {
         Ok(Some(validated_catalog)) => Some(validated_catalog),
         Ok(None) => {
@@ -100,46 +96,11 @@ fn validate_startup_registry_catalog(
     }
 }
 
-fn load_startup_segment_state(
-    plan: &StartupPlan,
-    registry: &mut StartupRegistryState,
-    inventory: &mut StartupInventoryState,
-    validated_catalog: Option<&registry_catalog::ValidatedRegistryCatalog>,
-) -> Result<LoadedSegmentIndexes> {
-    let (numeric_lane_enabled, blob_lane_enabled) = plan.lane_flags();
-    let load_segment_series = should_load_segment_series(validated_catalog);
-    let (mut loaded_segments, load_quarantined) = load_startup_segments_with_recovery(
-        &inventory.segment_inventory,
-        load_segment_series,
-        numeric_lane_enabled,
-        blob_lane_enabled,
-    )?;
-
-    if inventory.apply_quarantines(load_quarantined) {
-        registry.force_registry_checkpoint();
-        if registry.reconcile_registry_with_persisted || !load_segment_series {
-            registry.discard_persisted_registry();
-            let (reloaded_segments, reloaded_quarantined) = load_startup_segments_with_recovery(
-                &inventory.segment_inventory,
-                true,
-                numeric_lane_enabled,
-                blob_lane_enabled,
-            )?;
-            loaded_segments = reloaded_segments;
-            if inventory.apply_quarantines(reloaded_quarantined) {
-                registry.force_registry_checkpoint();
-            }
-        }
-    }
-
-    Ok(loaded_segments)
-}
-
 fn reconcile_startup_registry_snapshot(
     series_index_path: Option<&Path>,
     plan: &StartupPlan,
     registry: &mut StartupRegistryState,
-    inventory: &mut StartupInventoryState,
+    inventory: &SegmentInventory,
     validated_catalog: Option<&registry_catalog::ValidatedRegistryCatalog>,
     loaded_segments: &mut LoadedSegmentIndexes,
 ) -> Result<()> {
@@ -167,17 +128,7 @@ fn reconcile_startup_registry_snapshot(
         registry.force_registry_checkpoint();
         registry.discard_persisted_registry();
 
-        let (numeric_lane_enabled, blob_lane_enabled) = plan.lane_flags();
-        let (reloaded_segments, reloaded_quarantined) = load_startup_segments_with_recovery(
-            &inventory.segment_inventory,
-            true,
-            numeric_lane_enabled,
-            blob_lane_enabled,
-        )?;
-        *loaded_segments = reloaded_segments;
-        if inventory.apply_quarantines(reloaded_quarantined) {
-            registry.force_registry_checkpoint();
-        }
+        *loaded_segments = load_startup_segments(plan, inventory, true)?;
     }
 
     Ok(())
@@ -194,29 +145,22 @@ fn should_load_segment_series(
     )
 }
 
-fn load_startup_segments_with_recovery(
+fn load_startup_segments(
+    plan: &StartupPlan,
     inventory: &SegmentInventory,
     load_series: bool,
-    numeric_lane_enabled: bool,
-    blob_lane_enabled: bool,
-) -> Result<(LoadedSegmentIndexes, Vec<StartupQuarantinedSegment>)> {
-    let loaded_numeric = load_segment_indexes_from_dirs_startup_recoverable_with_series(
-        inventory.roots_for_lane(SegmentLaneFamily::Numeric),
-        load_series,
-    )?;
-    let loaded_blob = load_segment_indexes_from_dirs_startup_recoverable_with_series(
-        inventory.roots_for_lane(SegmentLaneFamily::Blob),
-        load_series,
-    )?;
-    let mut quarantined = loaded_numeric.quarantined;
-    quarantined.extend(loaded_blob.quarantined);
-    Ok((
-        super::merge_loaded_segment_indexes(
-            loaded_numeric.loaded,
-            loaded_blob.loaded,
-            numeric_lane_enabled,
-            blob_lane_enabled,
-        )?,
-        quarantined,
-    ))
+) -> Result<LoadedSegmentIndexes> {
+    let load = |lane| {
+        load_segment_indexes_from_dirs_strict_with_series(
+            inventory.roots_for_lane(lane),
+            load_series,
+        )
+    };
+    let (numeric, blob) = plan.lane_flags();
+    super::merge_loaded_segment_indexes(
+        load(SegmentLaneFamily::Numeric)?,
+        load(SegmentLaneFamily::Blob)?,
+        numeric,
+        blob,
+    )
 }

@@ -5,9 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{Result, TsinkError};
 use crate::engine::segment::{
-    list_segment_dirs, quarantine_invalid_startup_segment, read_segment_manifest,
-    segment_validation_error, segment_validation_error_message, SegmentManifest,
-    SegmentValidationContext, StartupQuarantinedSegment,
+    list_segment_dirs, read_segment_manifest, segment_validation_error, SegmentManifest,
+    SegmentValidationContext,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -63,16 +62,6 @@ impl SegmentInventory {
         roots.sort_by_key(|root| root.to_string_lossy().into_owned());
         roots
     }
-
-    pub(super) fn without_roots(&self, excluded_roots: &BTreeSet<PathBuf>) -> Self {
-        Self::from_entries(
-            self.entries
-                .iter()
-                .filter(|entry| !excluded_roots.contains(&entry.root))
-                .cloned()
-                .collect(),
-        )
-    }
 }
 
 #[derive(Default)]
@@ -101,11 +90,6 @@ impl SegmentInventory {
     }
 }
 
-pub(super) struct StartupRecoveredSegmentInventory {
-    pub(super) inventory: SegmentInventory,
-    pub(super) quarantined: Vec<StartupQuarantinedSegment>,
-}
-
 fn segment_roots(
     numeric: Option<&Path>,
     blob: Option<&Path>,
@@ -122,33 +106,6 @@ fn segment_roots(
         }
     }
     Ok(roots)
-}
-
-pub(super) fn build_segment_inventory_startup_recoverable(
-    numeric: Option<&Path>,
-    blob: Option<&Path>,
-) -> Result<StartupRecoveredSegmentInventory> {
-    let mut entries = Vec::new();
-    let mut quarantined = Vec::new();
-    for (lane, root) in segment_roots(numeric, blob)? {
-        match read_segment_manifest(&root) {
-            Ok(manifest) => entries.push(SegmentInventoryEntry {
-                lane,
-                root,
-                manifest,
-            }),
-            Err(err) => {
-                let Some(details) = segment_validation_error_message(&err) else {
-                    return Err(err);
-                };
-                quarantined.push(quarantine_invalid_startup_segment(&root, &details)?);
-            }
-        }
-    }
-    Ok(StartupRecoveredSegmentInventory {
-        inventory: SegmentInventory::from_entries(entries),
-        quarantined,
-    })
 }
 
 pub(super) fn build_segment_inventory_runtime_strict(

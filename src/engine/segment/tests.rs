@@ -9,9 +9,8 @@ use super::format::{
 use super::{
     chunk_payload_from_record, collect_expired_segment_dirs, load_segment_index_with_series,
     load_segment_indexes_from_dirs_strict_with_series, load_segment_series_metadata, load_segments,
-    load_segments_for_level, load_segments_runtime_strict, read_segment_manifest,
-    read_segment_manifest_fingerprint, verify_segment_fingerprint, SegmentWriter, WalHighWatermark,
-    CHUNK_FLAG_PAYLOAD_ZSTD,
+    load_segments_for_level, read_segment_manifest, read_segment_manifest_fingerprint,
+    verify_segment_fingerprint, SegmentWriter, WalHighWatermark, CHUNK_FLAG_PAYLOAD_ZSTD,
 };
 use crate::engine::chunk::{
     Chunk, ChunkHeader, ChunkPoint, TimestampCodecId, ValueCodecId, ValueLane,
@@ -116,7 +115,7 @@ fn segment_publish_returns_error_and_rolls_back_when_parent_sync_fails() {
 }
 
 #[test]
-fn runtime_strict_load_rejects_invalid_segment_that_skip_policy_ignores() {
+fn both_level_and_full_loads_reject_invalid_segments() {
     let tmp = TempDir::new().unwrap();
     let (registry, chunks_by_series) = sample_segment_input();
 
@@ -124,12 +123,8 @@ fn runtime_strict_load_rejects_invalid_segment_that_skip_policy_ignores() {
     writer.write_segment(&registry, &chunks_by_series).unwrap();
     fs::remove_file(writer.layout().postings_path.clone()).unwrap();
 
-    let loaded = load_segments(tmp.path()).unwrap();
-    assert!(loaded.series.is_empty());
-    assert!(loaded.chunks_by_series.is_empty());
-    assert_eq!(loaded.next_segment_id, 1);
-
-    let err = load_segments_runtime_strict(tmp.path()).unwrap_err();
+    assert!(load_segments_for_level(tmp.path(), 0).is_err());
+    let err = load_segments(tmp.path()).unwrap_err();
     match err {
         TsinkError::DataCorruption(message) => {
             assert!(message.contains("failed compaction validation"));
@@ -365,7 +360,7 @@ fn collect_expired_segment_dirs_finds_all_levels() {
 }
 
 #[test]
-fn strict_index_load_skips_segment_root_that_disappeared_after_inventory() {
+fn strict_index_load_rejects_segment_root_that_disappeared_after_inventory() {
     let tmp = TempDir::new().unwrap();
     let (registry, chunks_by_series) = sample_segment_input();
 
@@ -375,10 +370,10 @@ fn strict_index_load_skips_segment_root_that_disappeared_after_inventory() {
 
     fs::remove_dir_all(&segment_root).unwrap();
 
-    let loaded =
-        load_segment_indexes_from_dirs_strict_with_series(vec![segment_root], true).unwrap();
-    assert!(loaded.indexed_segments.is_empty());
-    assert_eq!(loaded.next_segment_id, 1);
+    let err = load_segment_indexes_from_dirs_strict_with_series(vec![segment_root], true)
+        .err()
+        .unwrap();
+    assert!(matches!(err,TsinkError::DataCorruption(msg) if msg.contains("disappeared")));
 }
 
 #[test]
@@ -496,4 +491,12 @@ fn make_numeric_chunk(series_id: u64, points: &[(i64, f64)]) -> Chunk {
         encoded_payload: encoded.payload,
         wal_highwater: WalHighWatermark::default(),
     }
+}
+
+#[test]
+fn allocation_never_wraps_at_the_last_id() {
+    let ids = std::sync::atomic::AtomicU64::new(u64::MAX - 1);
+    assert_eq!(super::allocate_id(&ids).unwrap(), u64::MAX - 1);
+    assert!(super::allocate_id(&ids).is_err());
+    assert!(super::allocate_id(&ids).is_err());
 }

@@ -40,7 +40,7 @@ impl Compactor {
             return Ok(None);
         }
 
-        let mut segments = load_segments_for_level_runtime_strict(&self.data_path, source_level)?;
+        let mut segments = load_segments_for_level(&self.data_path, source_level)?;
         if segments.len() < 2 {
             return Ok(None);
         }

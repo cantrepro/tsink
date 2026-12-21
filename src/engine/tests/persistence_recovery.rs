@@ -3,7 +3,6 @@ use crate::WriteAcknowledgement;
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 fn write_startup_persisted_segment(data_path: &Path, metric: &str) -> PathBuf {
     let lane_path = data_path.join(NUMERIC_LANE_ROOT);
@@ -226,73 +225,6 @@ fn replace_first_chunk_payload_with_invalid_encoded_payload(segment_root: &Path)
     let manifest_crc = crate::engine::binio::checksum32(&manifest_bytes[..crc_offset]);
     manifest_bytes[crc_offset..].copy_from_slice(&manifest_crc.to_le_bytes());
     std::fs::write(manifest_path, manifest_bytes).unwrap();
-}
-
-fn startup_quarantined_segment_paths(level_root: &Path) -> Vec<PathBuf> {
-    let prefix = format!(
-        ".tmp-tsink-{}-",
-        crate::engine::segment::STARTUP_SEGMENT_QUARANTINE_PURPOSE
-    );
-    let mut roots = match std::fs::read_dir(level_root) {
-        Ok(entries) => entries
-            .filter_map(|entry| {
-                let entry = entry.ok()?;
-                let file_type = entry.file_type().ok()?;
-                if !file_type.is_dir() {
-                    return None;
-                }
-                let name = entry.file_name();
-                let name = name.to_str()?;
-                name.starts_with(&prefix).then_some(entry.path())
-            })
-            .collect::<Vec<_>>(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(err) => panic!("failed to list {level_root:?}: {err}"),
-    };
-    roots.sort();
-    roots
-}
-
-fn assert_startup_segment_is_quarantined(
-    storage: &Arc<ChunkStorage>,
-    segment_root: &Path,
-    metric: &str,
-    expected_detail: &str,
-) {
-    let labels = vec![Label::new("host", "startup")];
-    assert!(
-        storage.select(metric, &labels, 0, 100).unwrap().is_empty(),
-        "quarantined startup segment should not remain queryable"
-    );
-    let quarantined = startup_quarantined_segment_paths(
-        segment_root
-            .parent()
-            .unwrap_or_else(|| panic!("missing parent for {}", segment_root.display())),
-    );
-    assert_eq!(quarantined.len(), 1);
-    assert!(
-        !segment_root.exists(),
-        "corrupt startup segment root should be moved out of the visible inventory"
-    );
-
-    let health = storage.observability_snapshot().health;
-    assert!(health.degraded);
-    assert_eq!(health.maintenance_errors_total, 1);
-    let message = health
-        .last_maintenance_error
-        .unwrap_or_else(|| "missing startup recovery error".to_string());
-    assert!(
-        message.contains(&segment_root.display().to_string()),
-        "expected startup recovery error to include segment path, got: {message}"
-    );
-    assert!(
-        message.contains(&quarantined[0].display().to_string()),
-        "expected startup recovery error to include quarantine path, got: {message}"
-    );
-    assert!(
-        message.contains(expected_detail),
-        "expected startup recovery error to include detail '{expected_detail}', got: {message}"
-    );
 }
 
 fn assert_runtime_refresh_failure(err: TsinkError, segment_root: &Path, expected_detail: &str) {
@@ -1291,7 +1223,7 @@ fn close_post_publish_load_failure_replays_wal_after_reopen() {
 }
 
 #[test]
-fn startup_quarantines_manifest_corruption_and_serves_healthy_data() {
+fn startup_rejects_manifest_corruption_without_modifying_either_segment() {
     let temp_dir = TempDir::new().unwrap();
     let labels = vec![Label::new("host", "startup")];
     let healthy_metric = "startup_manifest_healthy";
@@ -1304,6 +1236,25 @@ fn startup_quarantines_manifest_corruption_and_serves_healthy_data() {
         &[(3, 3.0)],
     );
     flip_first_byte(&segment_root.join("manifest.bin"));
+    let damaged = segment_root.join("manifest.bin");
+    let bytes = std::fs::read(&damaged).unwrap();
+    for _ in 0..2 {
+        let err = Config::default()
+            .with_timestamp_precision(TimestampPrecision::Seconds)
+            .open(temp_dir.path())
+            .err()
+            .expect("corrupt segment accepted");
+        assert!(matches!(err, TsinkError::DataCorruption(_)), "{err}");
+        assert!(err.to_string().contains("manifest crc32 mismatch"), "{err}");
+        assert!(
+            err.to_string()
+                .contains(&segment_root.display().to_string()),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&damaged).unwrap(), bytes);
+    }
+    // Repair the single damaged byte and verify both series in the original directory.
+    flip_first_byte(&segment_root.join("manifest.bin"));
 
     let storage = Config::new()
         .with_data_path(temp_dir.path())
@@ -1315,23 +1266,46 @@ fn startup_quarantines_manifest_corruption_and_serves_healthy_data() {
         storage.select(healthy_metric, &labels, 0, 10).unwrap(),
         vec![DataPoint::new(1, 1.0), DataPoint::new(2, 2.0)]
     );
-    assert_startup_segment_is_quarantined(
-        &storage,
-        &segment_root,
-        "startup_manifest_corrupt",
-        "manifest crc32 mismatch",
+    assert_eq!(
+        storage
+            .select("startup_manifest_corrupt", &labels, 0, 10)
+            .unwrap(),
+        vec![DataPoint::new(3, 3.0)]
     );
     storage.close().unwrap();
 }
 
 #[test]
-fn startup_quarantines_chunk_index_corruption_and_serves_healthy_data() {
+fn startup_rejects_chunk_index_corruption_without_modifying_either_segment() {
     let temp_dir = TempDir::new().unwrap();
     let labels = vec![Label::new("host", "startup")];
     let healthy_metric = "startup_index_healthy";
     write_runtime_refresh_segment(temp_dir.path(), healthy_metric, 1, 1, &[(1, 1.0), (2, 2.0)]);
     let segment_root =
         write_runtime_refresh_segment(temp_dir.path(), "startup_index_corrupt", 2, 2, &[(3, 3.0)]);
+    flip_first_byte(&segment_root.join("chunk_index.bin"));
+    let damaged = segment_root.join("chunk_index.bin");
+    let bytes = std::fs::read(&damaged).unwrap();
+    for _ in 0..2 {
+        let err = Config::default()
+            .with_timestamp_precision(TimestampPrecision::Seconds)
+            .open(temp_dir.path())
+            .err()
+            .expect("corrupt segment accepted");
+        assert!(matches!(err, TsinkError::DataCorruption(_)), "{err}");
+        assert!(
+            err.to_string()
+                .contains("manifest file hash mismatch for kind 2"),
+            "{err}"
+        );
+        assert!(
+            err.to_string()
+                .contains(&segment_root.display().to_string()),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&damaged).unwrap(), bytes);
+    }
+    // Repair the single damaged byte and verify both series in the original directory.
     flip_first_byte(&segment_root.join("chunk_index.bin"));
 
     let storage = Config::new()
@@ -1344,23 +1318,46 @@ fn startup_quarantines_chunk_index_corruption_and_serves_healthy_data() {
         storage.select(healthy_metric, &labels, 0, 10).unwrap(),
         vec![DataPoint::new(1, 1.0), DataPoint::new(2, 2.0)]
     );
-    assert_startup_segment_is_quarantined(
-        &storage,
-        &segment_root,
-        "startup_index_corrupt",
-        "manifest file hash mismatch for kind 2",
+    assert_eq!(
+        storage
+            .select("startup_index_corrupt", &labels, 0, 10)
+            .unwrap(),
+        vec![DataPoint::new(3, 3.0)]
     );
     storage.close().unwrap();
 }
 
 #[test]
-fn startup_quarantines_chunk_payload_corruption_and_serves_healthy_data() {
+fn startup_rejects_chunk_payload_corruption_without_modifying_either_segment() {
     let temp_dir = TempDir::new().unwrap();
     let labels = vec![Label::new("host", "startup")];
     let healthy_metric = "startup_chunk_healthy";
     write_runtime_refresh_segment(temp_dir.path(), healthy_metric, 1, 1, &[(1, 1.0), (2, 2.0)]);
     let segment_root =
         write_runtime_refresh_segment(temp_dir.path(), "startup_chunk_corrupt", 2, 2, &[(3, 3.0)]);
+    flip_last_byte(&segment_root.join("chunks.bin"));
+    let damaged = segment_root.join("chunks.bin");
+    let bytes = std::fs::read(&damaged).unwrap();
+    for _ in 0..2 {
+        let err = Config::default()
+            .with_timestamp_precision(TimestampPrecision::Seconds)
+            .open(temp_dir.path())
+            .err()
+            .expect("corrupt segment accepted");
+        assert!(matches!(err, TsinkError::DataCorruption(_)), "{err}");
+        assert!(
+            err.to_string()
+                .contains("manifest file hash mismatch for kind 1"),
+            "{err}"
+        );
+        assert!(
+            err.to_string()
+                .contains(&segment_root.display().to_string()),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&damaged).unwrap(), bytes);
+    }
+    // Repair the single damaged byte and verify both series in the original directory.
     flip_last_byte(&segment_root.join("chunks.bin"));
 
     let storage = Config::new()
@@ -1373,11 +1370,11 @@ fn startup_quarantines_chunk_payload_corruption_and_serves_healthy_data() {
         storage.select(healthy_metric, &labels, 0, 10).unwrap(),
         vec![DataPoint::new(1, 1.0), DataPoint::new(2, 2.0)]
     );
-    assert_startup_segment_is_quarantined(
-        &storage,
-        &segment_root,
-        "startup_chunk_corrupt",
-        "manifest file hash mismatch for kind 1",
+    assert_eq!(
+        storage
+            .select("startup_chunk_corrupt", &labels, 0, 10)
+            .unwrap(),
+        vec![DataPoint::new(3, 3.0)]
     );
     storage.close().unwrap();
 }

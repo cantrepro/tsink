@@ -37,40 +37,36 @@ fn test_memory_mapped_bounds_checking() {
         .expect("expected at least one persisted segment");
 
     let chunks_file = segment_dir.join("chunks.bin");
-    fs::write(&chunks_file, vec![0u8; 1]).unwrap();
-
+    let good = fs::read(&chunks_file).unwrap();
+    for size in [0, 1, good.len() - 1] {
+        fs::write(&chunks_file, &good[..size]).unwrap();
+        let error = Config::new().open(temp_dir.path()).err().unwrap();
+        assert!(
+            matches!(error, tsink::TsinkError::DataCorruption(_)),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains(&segment_dir.display().to_string()),
+            "{error}"
+        );
+        assert_eq!(fs::read(&chunks_file).unwrap(), &good[..size]);
+    }
+    fs::write(&chunks_file, good).unwrap();
     let storage = Config::new().open(temp_dir.path()).unwrap();
-
-    assert!(
+    assert_eq!(
         storage
             .query("test_metric")
             .range(0..4000)
             .collect()
-            .unwrap()
-            .is_empty(),
-        "corrupted startup segment should be quarantined instead of remaining queryable"
+            .unwrap(),
+        vec![
+            DataPoint::new(1000, 1.0),
+            DataPoint::new(2000, 2.0),
+            DataPoint::new(3000, 3.0)
+        ]
     );
-    assert!(
-        !segment_dir.exists(),
-        "corrupted startup segment root should be moved out of the visible inventory"
-    );
-    let quarantined = segment_dir
-        .parent()
-        .unwrap()
-        .read_dir()
-        .unwrap()
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_dir()
-                && path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with(".tmp-tsink-startup-segment-quarantine-"))
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(quarantined.len(), 1);
-
     storage.close().unwrap();
 }
 

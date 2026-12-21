@@ -3,8 +3,6 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use tracing::warn;
-
 use crate::engine::chunk::Chunk;
 use crate::engine::index::ChunkIndex;
 use crate::engine::series::SeriesId;
@@ -18,15 +16,26 @@ use super::format::{
     FILE_KIND_CHUNKS, FILE_KIND_CHUNK_INDEX, FILE_KIND_POSTINGS, FILE_KIND_SERIES,
 };
 use super::postings::SegmentPostingsIndex;
+#[cfg(test)]
+use super::types::LoadedSegments;
 use super::types::{
-    IndexedSegment, LoadedSegment, LoadedSegmentIndexes, LoadedSegments, PersistedSeries,
+    IndexedSegment, LoadedSegment, LoadedSegmentIndexes, PersistedSeries,
     SegmentContentFingerprint, SegmentFileFingerprint, SegmentLayout, SegmentManifest,
 };
 use super::validation::{
-    handle_segment_dir_load_error, is_not_found_error, segment_validation_error_message,
-    SegmentLoadPolicy, SegmentValidationContext,
+    segment_validation_error, segment_validation_error_message, SegmentValidationContext,
 };
-use super::{quarantine_invalid_startup_segment, StartupQuarantinedSegment, WalHighWatermark};
+use super::WalHighWatermark;
+
+fn validation_error(path: &Path, context: SegmentValidationContext, err: TsinkError) -> TsinkError {
+    if let Some(reason) = segment_validation_error_message(&err) {
+        segment_validation_error(path, context, &reason)
+    } else if super::is_not_found_error(&err) {
+        segment_validation_error(path, context, "segment disappeared after discovery")
+    } else {
+        err
+    }
+}
 
 #[derive(Debug)]
 struct ParsedSegment {
@@ -45,54 +54,18 @@ struct ParsedIndexedSegment {
     chunks_mmap: PlatformMmap,
 }
 
-#[derive(Clone, Copy)]
-enum IndexedSegmentLoadMode {
-    Standard(SegmentLoadPolicy),
-    StartupRecoverable,
-}
-
-enum IndexedSegmentLoadOutcome {
-    Loaded(ParsedIndexedSegment),
-    Skipped,
-    Quarantined(StartupQuarantinedSegment),
-}
-
-pub(crate) struct StartupRecoveredSegmentIndexes {
-    pub(crate) loaded: LoadedSegmentIndexes,
-    pub(crate) quarantined: Vec<StartupQuarantinedSegment>,
-}
-
 #[cfg(test)]
-pub fn load_segments(base: impl AsRef<Path>) -> Result<LoadedSegments> {
-    load_segments_with_policy(base, SegmentLoadPolicy::SkipInvalid)
-}
-
-pub(crate) fn load_segments_runtime_strict(base: impl AsRef<Path>) -> Result<LoadedSegments> {
-    load_segments_with_policy(
-        base,
-        SegmentLoadPolicy::FailOnInvalid(SegmentValidationContext::Compaction),
-    )
-}
-
-fn load_segments_with_policy(
-    base: impl AsRef<Path>,
-    policy: SegmentLoadPolicy,
-) -> Result<LoadedSegments> {
+pub(crate) fn load_segments(base: impl AsRef<Path>) -> Result<LoadedSegments> {
     let dirs = collect_segment_dirs(base.as_ref(), 0..=2u8)?;
 
     let mut parsed = Vec::new();
     let mut max_segment_id = 0u64;
 
     for dir in dirs {
-        if let Some(segment) = load_segment_dir_with_policy(
-            &dir,
-            policy,
-            "Segment directory disappeared during scan; skipping",
-            "Ignoring invalid segment directory",
-        )? {
-            max_segment_id = max_segment_id.max(segment.manifest.segment_id);
-            parsed.push(segment);
-        }
+        let segment = load_segment_dir(&dir)
+            .map_err(|e| validation_error(&dir, SegmentValidationContext::Compaction, e))?;
+        max_segment_id = max_segment_id.max(segment.manifest.segment_id);
+        parsed.push(segment);
     }
 
     parsed.sort_by_key(|segment| (segment.manifest.level, segment.manifest.segment_id));
@@ -116,7 +89,9 @@ fn load_segments_with_policy(
     }
 
     Ok(LoadedSegments {
-        next_segment_id: max_segment_id.saturating_add(1).max(1),
+        next_segment_id: max_segment_id
+            .checked_add(1)
+            .ok_or_else(|| TsinkError::DataCorruption("segment ID exhausted".into()))?,
         series: series_by_id.into_values().collect(),
         chunks_by_series,
     })
@@ -168,73 +143,24 @@ pub(crate) fn load_segment_series_metadata(path: impl AsRef<Path>) -> Result<Vec
 
 #[cfg(test)]
 pub fn load_segment_indexes(base: impl AsRef<Path>) -> Result<LoadedSegmentIndexes> {
-    load_segment_indexes_with_series(base, true)
+    load_segment_indexes_from_dirs_strict_with_series(list_segment_dirs(base)?, true)
 }
 
-#[cfg(test)]
-pub fn load_segment_indexes_with_series(
-    base: impl AsRef<Path>,
-    load_series: bool,
-) -> Result<LoadedSegmentIndexes> {
-    let dirs = collect_segment_dirs(base.as_ref(), 0..=2u8)?;
-    load_segment_indexes_from_dirs_with_series(dirs, load_series)
-}
-
-#[cfg(test)]
-pub fn load_segment_indexes_from_dirs_with_series(
+pub(crate) fn load_segment_indexes_from_dirs_strict_with_series(
     dirs: Vec<PathBuf>,
     load_series: bool,
 ) -> Result<LoadedSegmentIndexes> {
-    load_segment_indexes_from_dirs_impl(
-        dirs,
-        load_series,
-        IndexedSegmentLoadMode::Standard(SegmentLoadPolicy::SkipInvalid),
-    )
-}
-
-#[cfg(test)]
-pub fn load_segment_indexes_from_dirs_strict_with_series(
-    dirs: Vec<PathBuf>,
-    load_series: bool,
-) -> Result<LoadedSegmentIndexes> {
-    load_segment_indexes_from_dirs_impl(
-        dirs,
-        load_series,
-        IndexedSegmentLoadMode::Standard(SegmentLoadPolicy::FailOnInvalid(
-            SegmentValidationContext::Startup,
-        )),
-    )
-}
-
-pub(crate) fn load_segment_indexes_from_dirs_startup_recoverable_with_series(
-    dirs: Vec<PathBuf>,
-    load_series: bool,
-) -> Result<StartupRecoveredSegmentIndexes> {
-    let mut parsed = Vec::new();
-    let mut max_segment_id = 0u64;
+    let mut parsed = Vec::with_capacity(dirs.len());
+    let mut max_segment_id = 0;
     let mut max_wal_highwater = WalHighWatermark::default();
-    let mut quarantined = Vec::new();
-
     for dir in dirs {
-        match load_indexed_segment_dir_with_policy(
-            &dir,
-            load_series,
-            IndexedSegmentLoadMode::StartupRecoverable,
-        )? {
-            IndexedSegmentLoadOutcome::Loaded(segment) => {
-                max_segment_id = max_segment_id.max(segment.manifest.segment_id);
-                max_wal_highwater = max_wal_highwater.max(segment.manifest.wal_highwater);
-                parsed.push(segment);
-            }
-            IndexedSegmentLoadOutcome::Skipped => {}
-            IndexedSegmentLoadOutcome::Quarantined(segment) => quarantined.push(segment),
-        }
+        let segment = load_segment_dir_indexed(&dir, load_series)
+            .map_err(|err| validation_error(&dir, SegmentValidationContext::Startup, err))?;
+        max_segment_id = max_segment_id.max(segment.manifest.segment_id);
+        max_wal_highwater = max_wal_highwater.max(segment.manifest.wal_highwater);
+        parsed.push(segment);
     }
-
-    Ok(StartupRecoveredSegmentIndexes {
-        loaded: finalize_loaded_segment_indexes(parsed, max_segment_id, max_wal_highwater)?,
-        quarantined,
-    })
+    finalize_loaded_segment_indexes(parsed, max_segment_id, max_wal_highwater)
 }
 
 pub fn read_segment_manifest(path: impl AsRef<Path>) -> Result<SegmentManifest> {
@@ -284,35 +210,6 @@ pub(crate) fn verify_segment_fingerprint(
     Ok(segment_fingerprint_from_parsed_manifest(parsed_manifest))
 }
 
-#[cfg(test)]
-fn load_segment_indexes_from_dirs_impl(
-    dirs: Vec<PathBuf>,
-    load_series: bool,
-    policy: IndexedSegmentLoadMode,
-) -> Result<LoadedSegmentIndexes> {
-    let mut parsed = Vec::new();
-    let mut max_segment_id = 0u64;
-    let mut max_wal_highwater = WalHighWatermark::default();
-
-    for dir in dirs {
-        match load_indexed_segment_dir_with_policy(&dir, load_series, policy)? {
-            IndexedSegmentLoadOutcome::Loaded(segment) => {
-                max_segment_id = max_segment_id.max(segment.manifest.segment_id);
-                max_wal_highwater = max_wal_highwater.max(segment.manifest.wal_highwater);
-                parsed.push(segment);
-            }
-            IndexedSegmentLoadOutcome::Skipped => {}
-            IndexedSegmentLoadOutcome::Quarantined(_) => {
-                return Err(TsinkError::Other(
-                    "startup quarantine mode is only valid for startup recovery loads".to_string(),
-                ));
-            }
-        }
-    }
-
-    finalize_loaded_segment_indexes(parsed, max_segment_id, max_wal_highwater)
-}
-
 fn finalize_loaded_segment_indexes(
     mut parsed: Vec<ParsedIndexedSegment>,
     max_segment_id: u64,
@@ -337,53 +234,26 @@ fn finalize_loaded_segment_indexes(
     }
 
     Ok(LoadedSegmentIndexes {
-        next_segment_id: max_segment_id.saturating_add(1).max(1),
+        next_segment_id: max_segment_id
+            .checked_add(1)
+            .ok_or_else(|| TsinkError::DataCorruption("segment ID exhausted".into()))?,
         series: series_by_id.into_values().collect(),
         indexed_segments,
         wal_replay_highwater: max_wal_highwater,
     })
 }
 
-#[cfg(test)]
-pub fn load_segments_for_level(base: impl AsRef<Path>, level: u8) -> Result<Vec<LoadedSegment>> {
-    load_segments_for_level_with_policy(base, level, SegmentLoadPolicy::SkipInvalid)
-}
-
-pub(crate) fn load_segments_for_level_runtime_strict(
+pub(crate) fn load_segments_for_level(
     base: impl AsRef<Path>,
     level: u8,
-) -> Result<Vec<LoadedSegment>> {
-    load_segments_for_level_with_policy(
-        base,
-        level,
-        SegmentLoadPolicy::FailOnInvalid(SegmentValidationContext::Compaction),
-    )
-}
-
-fn load_segments_for_level_with_policy(
-    base: impl AsRef<Path>,
-    level: u8,
-    policy: SegmentLoadPolicy,
 ) -> Result<Vec<LoadedSegment>> {
     let dirs = collect_segment_dirs(base.as_ref(), std::iter::once(level))?;
-    let mut out = Vec::new();
-
+    let mut out = Vec::with_capacity(dirs.len());
     for dir in dirs {
-        if let Some(segment) = load_segment_dir_with_policy(
-            &dir,
-            policy,
-            "Segment directory disappeared while loading level; skipping",
-            "Ignoring invalid segment directory",
-        )? {
-            out.push(LoadedSegment {
-                root: segment.root,
-                manifest: segment.manifest,
-                series: segment.series,
-                chunks_by_series: segment.chunks_by_series,
-            });
-        }
+        let segment = load_segment(&dir)
+            .map_err(|err| validation_error(&dir, SegmentValidationContext::Compaction, err))?;
+        out.push(segment);
     }
-
     out.sort_by_key(|segment| segment.manifest.segment_id);
     Ok(out)
 }
@@ -397,33 +267,7 @@ pub fn collect_expired_segment_dirs(
     let mut expired = Vec::<(u8, u64, PathBuf)>::new();
 
     for dir in dirs {
-        let manifest_path = dir.join("manifest.bin");
-        let manifest_bytes = match fs::read(&manifest_path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                warn!(
-                    path = %manifest_path.display(),
-                    error = %err,
-                    "Segment manifest disappeared during retention scan; skipping"
-                );
-                continue;
-            }
-            Err(err) => return Err(err.into()),
-        };
-
-        let parsed_manifest = match parse_manifest(&manifest_bytes) {
-            Ok(manifest) => manifest,
-            Err(TsinkError::DataCorruption(msg)) => {
-                warn!(
-                    path = %manifest_path.display(),
-                    error = %msg,
-                    "Ignoring invalid segment manifest during retention scan"
-                );
-                continue;
-            }
-            Err(err) => return Err(err),
-        };
-
+        let parsed_manifest = read_segment_manifest(&dir)?;
         let Some(max_ts) = parsed_manifest.max_ts else {
             continue;
         };
@@ -511,61 +355,6 @@ fn collect_segment_dirs(base: &Path, levels: impl IntoIterator<Item = u8>) -> Re
     }
 
     Ok(dirs)
-}
-
-fn load_segment_dir_with_policy(
-    dir: &Path,
-    policy: SegmentLoadPolicy,
-    disappeared_message: &'static str,
-    invalid_message: &'static str,
-) -> Result<Option<ParsedSegment>> {
-    match load_segment_dir(dir) {
-        Ok(segment) => Ok(Some(segment)),
-        Err(err) => {
-            handle_segment_dir_load_error(dir, err, policy, disappeared_message, invalid_message)?;
-            Ok(None)
-        }
-    }
-}
-
-fn load_indexed_segment_dir_with_policy(
-    dir: &Path,
-    load_series: bool,
-    policy: IndexedSegmentLoadMode,
-) -> Result<IndexedSegmentLoadOutcome> {
-    match load_segment_dir_indexed(dir, load_series) {
-        Ok(segment) => Ok(IndexedSegmentLoadOutcome::Loaded(segment)),
-        Err(err) => match policy {
-            IndexedSegmentLoadMode::Standard(policy) => {
-                handle_segment_dir_load_error(
-                    dir,
-                    err,
-                    policy,
-                    "Segment directory disappeared during indexed scan; skipping",
-                    "Ignoring invalid segment directory",
-                )?;
-                Ok(IndexedSegmentLoadOutcome::Skipped)
-            }
-            IndexedSegmentLoadMode::StartupRecoverable => match err {
-                err if is_not_found_error(&err) => {
-                    warn!(
-                        path = %dir.display(),
-                        error = %err,
-                        "Segment directory disappeared during indexed startup scan; skipping"
-                    );
-                    Ok(IndexedSegmentLoadOutcome::Skipped)
-                }
-                err => {
-                    let Some(details) = segment_validation_error_message(&err) else {
-                        return Err(err);
-                    };
-                    Ok(IndexedSegmentLoadOutcome::Quarantined(
-                        quarantine_invalid_startup_segment(dir, &details)?,
-                    ))
-                }
-            },
-        },
-    }
 }
 
 fn map_required_segment_file_error(

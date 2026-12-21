@@ -2,28 +2,23 @@ use std::collections::BTreeSet;
 
 use tracing::warn;
 
-use super::super::inventory::{build_segment_inventory_startup_recoverable, SegmentInventory};
+use super::super::inventory::{build_segment_inventory_fail_on_invalid, SegmentInventory};
 use super::planning::StartupPlan;
 use super::*;
-use crate::engine::segment::StartupQuarantinedSegment;
+use crate::engine::segment::SegmentValidationContext;
 use crate::engine::series::LoadedSeriesRegistry;
 
 pub(super) struct StartupDiscoveryPhase;
 
 pub(super) struct StartupDiscoveredState {
     pub(super) registry: StartupRegistryState,
-    pub(super) inventory: StartupInventoryState,
+    pub(super) inventory: SegmentInventory,
 }
 
 pub(super) struct StartupRegistryState {
     pub(super) persisted_registry: Option<LoadedSeriesRegistry>,
     pub(super) reconcile_registry_with_persisted: bool,
     pub(super) force_registry_checkpoint_after_startup: bool,
-}
-
-pub(super) struct StartupInventoryState {
-    pub(super) segment_inventory: SegmentInventory,
-    pub(super) startup_quarantined: Vec<StartupQuarantinedSegment>,
 }
 
 impl StartupDiscoveryPhase {
@@ -33,8 +28,12 @@ impl StartupDiscoveryPhase {
             plan.paths().blob_lane_path.as_deref(),
         )?;
 
-        let mut registry = StartupRegistryState::load(plan.paths().series_index_path.as_deref())?;
-        let inventory = StartupInventoryState::discover(plan, &mut registry)?;
+        let registry = StartupRegistryState::load(plan.paths().series_index_path.as_deref())?;
+        let inventory = build_segment_inventory_fail_on_invalid(
+            plan.paths().numeric_lane_path.as_deref(),
+            plan.paths().blob_lane_path.as_deref(),
+            SegmentValidationContext::Startup,
+        )?;
 
         Ok(StartupDiscoveredState {
             registry,
@@ -79,53 +78,6 @@ impl StartupRegistryState {
     pub(super) fn force_registry_checkpoint(&mut self) {
         self.force_registry_checkpoint_after_startup = true;
     }
-}
-
-impl StartupInventoryState {
-    fn discover(plan: &StartupPlan, registry: &mut StartupRegistryState) -> Result<Self> {
-        let startup_inventory = build_segment_inventory_startup_recoverable(
-            plan.paths().numeric_lane_path.as_deref(),
-            plan.paths().blob_lane_path.as_deref(),
-        )?;
-        let inventory = Self {
-            segment_inventory: startup_inventory.inventory,
-            startup_quarantined: startup_inventory.quarantined,
-        };
-        if !inventory.startup_quarantined.is_empty() {
-            registry.discard_persisted_registry();
-            registry.force_registry_checkpoint();
-        }
-        Ok(inventory)
-    }
-
-    pub(super) fn apply_quarantines(
-        &mut self,
-        newly_quarantined: Vec<StartupQuarantinedSegment>,
-    ) -> bool {
-        apply_startup_segment_quarantines(
-            &mut self.segment_inventory,
-            &mut self.startup_quarantined,
-            newly_quarantined,
-        )
-    }
-}
-
-fn apply_startup_segment_quarantines(
-    inventory: &mut SegmentInventory,
-    startup_quarantined: &mut Vec<StartupQuarantinedSegment>,
-    newly_quarantined: Vec<StartupQuarantinedSegment>,
-) -> bool {
-    if newly_quarantined.is_empty() {
-        return false;
-    }
-
-    let excluded_roots = newly_quarantined
-        .iter()
-        .map(|entry| entry.original_root.clone())
-        .collect::<BTreeSet<_>>();
-    *inventory = inventory.without_roots(&excluded_roots);
-    startup_quarantined.extend(newly_quarantined);
-    true
 }
 
 fn finalize_pending_compaction_replacements_for_storage_paths(

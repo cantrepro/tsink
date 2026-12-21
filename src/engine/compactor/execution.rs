@@ -392,10 +392,7 @@ impl Compactor {
             ));
         }
 
-        let next_segment_id = match &self.next_segment_id {
-            Some(next_segment_id) => next_segment_id.fetch_add(1, Ordering::SeqCst),
-            None => load_segments_runtime_strict(&self.data_path)?.next_segment_id,
-        };
+        let next_segment_id = crate::engine::segment::allocate_id(&self.next_segment_id)?;
         let writer = SegmentWriter::new(&self.data_path, target_level, next_segment_id)?;
         writer.write_segment_with_wal_highwater(registry, chunks_by_series, wal_highwater)?;
         Ok(writer.layout().root.clone())

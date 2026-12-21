@@ -190,7 +190,7 @@ impl ChunkStorage {
         wal_highwater: WalHighWatermark,
         published_segment_roots: &mut Vec<PathBuf>,
     ) -> Result<()> {
-        let segment_id = snapshot_ctx.next_segment_id.fetch_add(1, Ordering::SeqCst);
+        let segment_id = crate::engine::segment::allocate_id(snapshot_ctx.next_segment_id)?;
         let writer = SegmentWriter::new(lane_path, 0, segment_id)?;
         writer.write_segment_with_wal_highwater(registry, chunks, wal_highwater)?;
         published_segment_roots.push(writer.layout().root.clone());

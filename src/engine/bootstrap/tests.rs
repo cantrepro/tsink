@@ -1,39 +1,19 @@
-use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use tempfile::TempDir;
 
-use super::super::inventory::{SegmentInventory, SegmentInventoryEntry, SegmentLaneFamily};
-use super::discovery::{StartupDiscoveryPhase, StartupInventoryState};
+use super::discovery::StartupDiscoveryPhase;
 use super::finalize::{RegistryPersistenceAction, StartupFinalizeState};
 use super::planning::StartupPlanningPhase;
 use super::recovery::StartupRecoveryPhase;
 use super::wal_open::StartupWalOpenPhase;
 use super::*;
-use crate::engine::segment::{QuarantinedSegmentRoot, SegmentManifest, StartupQuarantinedSegment};
 
 fn startup_builder(data_path: &Path) -> Config {
     Config::new()
         .with_data_path(data_path)
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
-}
-
-fn inventory_entry(root: impl Into<PathBuf>, segment_id: u64) -> SegmentInventoryEntry {
-    SegmentInventoryEntry {
-        lane: SegmentLaneFamily::Numeric,
-        root: root.into(),
-        manifest: SegmentManifest {
-            segment_id,
-            level: 0,
-            chunk_count: 1,
-            point_count: 1,
-            series_count: 1,
-            min_ts: Some(1),
-            max_ts: Some(1),
-            wal_highwater: WalHighWatermark::default(),
-        },
-    }
 }
 
 #[test]
@@ -164,36 +144,6 @@ fn recovery_phase_rebuilds_registry_from_segments_when_checkpoint_load_fails() {
         .iter()
         .any(|series| series.metric == metric
             && series.labels == vec![Label::new("host", "startup")]));
-}
-
-#[test]
-fn inventory_state_apply_quarantines_removes_roots_from_visible_inventory() {
-    let keep_root = PathBuf::from("/tmp/bootstrap-keep");
-    let bad_root = PathBuf::from("/tmp/bootstrap-bad");
-    let mut inventory = StartupInventoryState {
-        segment_inventory: SegmentInventory::from_entries(vec![
-            inventory_entry(keep_root.clone(), 1),
-            inventory_entry(bad_root.clone(), 2),
-        ]),
-        startup_quarantined: Vec::new(),
-    };
-
-    let changed = inventory.apply_quarantines(vec![StartupQuarantinedSegment {
-        original_root: bad_root.clone(),
-        quarantined: QuarantinedSegmentRoot {
-            path: PathBuf::from("/tmp/bootstrap-quarantine"),
-            sync_failed: false,
-        },
-        details: "manifest crc32 mismatch".to_string(),
-    }]);
-
-    assert!(changed);
-    assert_eq!(
-        inventory.segment_inventory.root_set(),
-        BTreeSet::from([keep_root])
-    );
-    assert_eq!(inventory.startup_quarantined.len(), 1);
-    assert_eq!(inventory.startup_quarantined[0].original_root, bad_root);
 }
 
 #[test]

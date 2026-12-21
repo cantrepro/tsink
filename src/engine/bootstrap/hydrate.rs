@@ -1,8 +1,5 @@
-use tracing::warn;
-
 use super::recovery::StartupRecoveryState;
 use super::*;
-use crate::engine::segment::StartupQuarantinedSegment;
 
 pub(super) struct StartupHydrationPhase;
 
@@ -33,7 +30,6 @@ impl StartupHydrationPhase {
         let StartupRecoveryState {
             registry,
             loaded_segments,
-            startup_quarantined,
         } = recovered;
         let replay_highwater = loaded_segments.wal_replay_highwater;
 
@@ -53,31 +49,7 @@ impl StartupHydrationPhase {
         )?;
         storage.replay_from_wal(replay_highwater, builder.wal_replay_mode())?;
         storage.update_visible_segment_count();
-        record_startup_segment_quarantines(storage, &startup_quarantined);
 
         Ok(())
-    }
-}
-
-fn record_startup_segment_quarantines(
-    storage: &ChunkStorage,
-    startup_quarantined: &[StartupQuarantinedSegment],
-) {
-    for quarantined in startup_quarantined {
-        warn!(
-            segment = %quarantined.original_root.display(),
-            quarantine = %quarantined.quarantined.path.display(),
-            details = %quarantined.details,
-            "Startup quarantined persisted segment"
-        );
-        storage.observability.record_maintenance_error(
-            "startup persisted segment recovery",
-            &TsinkError::DataCorruption(format!(
-                "quarantined invalid persisted segment {} at {}: {}",
-                quarantined.original_root.display(),
-                quarantined.quarantined.path.display(),
-                quarantined.details
-            )),
-        );
     }
 }
