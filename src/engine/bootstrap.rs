@@ -24,7 +24,14 @@ pub(super) fn build_storage(config: Config) -> Result<Arc<ChunkStorage>> {
     let paths = StoragePathLayout::from(&config);
     let recovered = recovery::recover(&paths)?;
     let replay_from = recovered.segments.wal_replay_highwater;
-    let wal = open_wal(&config, &paths, replay_from)?;
+    let max_checkpoint = recovered
+        .segments
+        .indexed_segments
+        .iter()
+        .map(|s| s.manifest.wal_highwater)
+        .max()
+        .unwrap_or_default();
+    let wal = open_wal(&config, &paths, replay_from, max_checkpoint)?;
 
     // Neither compaction nor flushing may race with initial hydration and replay.
     let mut options = ChunkStorageOptions::from(&config);
@@ -99,12 +106,17 @@ fn open_wal(
     config: &Config,
     paths: &StoragePathLayout,
     replay_from: WalHighWatermark,
+    max_checkpoint: WalHighWatermark,
 ) -> Result<Option<FramedWal>> {
     let Some(path) = paths.wal_path.as_ref().filter(|_| config.wal_enabled()) else {
         return Ok(None);
     };
-    let wal =
-        FramedWal::open_with_buffer_size(path, config.wal_sync_mode(), config.wal_buffer_size)?;
+    let wal = FramedWal::open_database_log(
+        path,
+        config.wal_sync_mode(),
+        config.wal_buffer_size,
+        max_checkpoint,
+    )?;
     wal.ensure_min_highwater(replay_from)?;
     Ok(Some(wal))
 }

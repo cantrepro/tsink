@@ -8,6 +8,8 @@ pub(in crate::engine::storage_engine) struct CatalogContext<'a> {
 
 #[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct ChunkContext<'a> {
+    pub(in crate::engine::storage_engine) batch_gate: &'a RwLock<()>,
+    pub(in crate::engine::storage_engine) visibility: &'a RwLock<()>,
     pub(in crate::engine::storage_engine) active_builders:
         &'a [ActiveBuilderShard; IN_MEMORY_SHARD_COUNT],
     pub(in crate::engine::storage_engine) sealed_chunks:
@@ -77,6 +79,8 @@ impl ChunkStorage {
 
     pub(in crate::engine::storage_engine) fn chunk_context(&self) -> ChunkContext<'_> {
         ChunkContext {
+            batch_gate: &self.chunks.batch_gate,
+            visibility: &self.visibility.flush_visibility_lock,
             active_builders: &self.chunks.active_builders,
             sealed_chunks: &self.chunks.sealed_chunks,
         }
@@ -361,6 +365,7 @@ impl ChunkStorage {
     pub(in crate::engine::storage_engine) fn write_commit_context(&self) -> WriteCommitContext<'_> {
         WriteCommitContext {
             stage: WriteCommitStageContext {
+                wal_size_limit_bytes: self.runtime.wal_size_limit_bytes,
                 chunks: self.chunk_context(),
                 wal: self.persisted.wal.as_ref(),
                 wal_metrics: self.wal_metrics_context(),
@@ -368,7 +373,6 @@ impl ChunkStorage {
                 test_hooks: self.write_commit_test_hooks_context(),
             },
             wal_completion: WriteCommitWalCompletionContext {
-                observability: self.observability.as_ref(),
                 wal: self.persisted.wal.as_ref(),
                 wal_metrics: self.wal_metrics_context(),
                 #[cfg(test)]

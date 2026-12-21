@@ -44,7 +44,7 @@ impl WalReplayStream {
                 continue;
             };
 
-            let Some((frame, value)) = read_frame(reader, *id, &mut self.payload)? else {
+            let Some((frame, value, _)) = read_frame(reader, *id, &mut self.payload)? else {
                 self.current = None;
                 continue;
             };
@@ -75,7 +75,7 @@ pub(super) fn read_frame(
     reader: &mut BufReader<File>,
     segment: u64,
     payload: &mut Vec<u8>,
-) -> Result<Option<(u64, ReplayFrame)>> {
+) -> Result<Option<(u64, ReplayFrame, [u8; FRAME_HEADER_LEN])>> {
     let header = match read_header(reader)? {
         HeaderRead::Eof => return Ok(None),
         HeaderRead::Truncated => {
@@ -113,7 +113,7 @@ pub(super) fn read_frame(
         _ => return Err(corrupt("unknown frame type")),
     }
     .map_err(|err| corrupt(&err.to_string()))?;
-    Ok(Some((frame.frame_seq, value)))
+    Ok(Some((frame.frame_seq, value, header)))
 }
 
 impl CommittedWalReplayStream {
@@ -235,10 +235,10 @@ impl FramedWal {
         &self,
         replay_highwater: WalHighWatermark,
     ) -> Result<WalReplayStream> {
-        Ok(WalReplayStream::new(
-            collect_wal_segment_files(&self.dir)?,
-            replay_highwater,
-        ))
+        let first = self.progress.lock().published.first_segment;
+        let mut segments = collect_wal_segment_files(&self.dir)?;
+        segments.retain(|s| s.id >= first);
+        Ok(WalReplayStream::new(segments, replay_highwater))
     }
 
     pub fn replay_committed_write_stream_after(

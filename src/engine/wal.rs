@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(test)]
 use std::sync::Arc;
 use std::time::Instant;
@@ -36,7 +35,7 @@ pub(in crate::engine) use logical::LogicalWalWrite;
 #[cfg(test)]
 use replay::replay_from_path;
 #[cfg(test)]
-use segments::{collect_wal_segment_files, scan_last_seq, segment_path};
+use segments::collect_wal_segment_files;
 
 const WAL_FILE_NAME: &str = "wal.log";
 const WAL_SEGMENT_FILE_PREFIX: &str = "wal-";
@@ -49,8 +48,6 @@ const DEFAULT_WAL_SEGMENT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const FRAME_MAGIC: [u8; 4] = *b"TSFR";
 const FRAME_HEADER_LEN: usize = 24;
 const MAX_FRAME_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
-const PUBLISHED_HIGHWATER_MAGIC: [u8; 4] = *b"TSHW";
-const PUBLISHED_HIGHWATER_RECORD_LEN: usize = 24;
 
 const FRAME_TYPE_SERIES_DEF: u8 = 1;
 const FRAME_TYPE_SAMPLES: u8 = 2;
@@ -169,23 +166,69 @@ pub struct CommittedWalWriteFrame {
     pub highwater: WalHighWatermark,
 }
 
+// The writer lock serializes append, commit, sync and retirement. Sampling
+// progress never requires waiting for a filesystem operation. Always take the
+// writer first if both locks are needed. A failed rollback disables the writer.
 pub struct FramedWal {
     dir: PathBuf,
-    path: Mutex<PathBuf>,
-    published_highwater_path: PathBuf,
-    published_highwater_tmp_path: PathBuf,
-    writer: Mutex<BufWriter<File>>,
-    active_segment: AtomicU64,
-    active_segment_size_bytes: AtomicU64,
-    next_seq: AtomicU64,
-    total_size_bytes: AtomicU64,
-    segment_count: AtomicU64,
-    last_appended_highwater: Mutex<WalHighWatermark>,
-    last_published_highwater: Mutex<WalHighWatermark>,
-    last_durable_highwater: Mutex<WalHighWatermark>,
+    writer: Mutex<Writer>,
+    progress: Mutex<Progress>,
     sync_mode: WalSyncMode,
-    last_sync: Mutex<Instant>,
     segment_max_bytes: u64,
     #[cfg(test)]
     append_sync_hook: Mutex<Option<Arc<WalAppendSyncHook>>>,
+}
+
+struct Writer {
+    file: Option<BufWriter<File>>,
+    last_sync: Instant,
+}
+
+impl Writer {
+    fn file(&mut self) -> Result<&mut BufWriter<File>> {
+        self.file.as_mut().ok_or_else(|| TsinkError::Wal {
+            operation: "access writer".into(),
+            details: "previous rollback failed, close and reopen the database".into(),
+        })
+    }
+}
+
+struct Progress {
+    active: segments::WalSegmentFile,
+    active_bytes: u64,
+    published: Boundary,
+    durable: WalHighWatermark,
+}
+
+/// The frames retained since the last completed reset. Each header includes a
+/// CRC of its payload. Chaining the headers also covers their type and sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Boundary {
+    first_segment: u64,
+    last: WalHighWatermark,
+    bytes: u64,
+    headers_crc: u32,
+}
+
+impl Boundary {
+    fn empty(at: WalHighWatermark) -> Self {
+        Self {
+            first_segment: at.segment,
+            last: at,
+            bytes: 0,
+            headers_crc: 0,
+        }
+    }
+
+    fn add(&mut self, segment: u64, frame: u64, header: &[u8], size: u64) -> Result<()> {
+        self.bytes = self
+            .bytes
+            .checked_add(size)
+            .ok_or_else(|| TsinkError::DataCorruption("WAL length overflow".into()))?;
+        let mut hash = crc32fast::Hasher::new_with_initial(self.headers_crc);
+        hash.update(header);
+        self.headers_crc = hash.finalize();
+        self.last = WalHighWatermark { segment, frame };
+        Ok(())
+    }
 }

@@ -192,6 +192,7 @@ pub(in crate::engine::storage_engine) struct WriteApplyPublicationContext<'a> {
 
 #[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct WriteCommitStageContext<'a> {
+    pub(in crate::engine::storage_engine) wal_size_limit_bytes: u64,
     pub(in crate::engine::storage_engine) chunks: ChunkContext<'a>,
     pub(in crate::engine::storage_engine) wal: Option<&'a FramedWal>,
     pub(in crate::engine::storage_engine) wal_metrics: WalMetricsContext<'a>,
@@ -201,7 +202,6 @@ pub(in crate::engine::storage_engine) struct WriteCommitStageContext<'a> {
 
 #[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct WriteCommitWalCompletionContext<'a> {
-    pub(in crate::engine::storage_engine) observability: &'a StorageObservabilityCounters,
     pub(in crate::engine::storage_engine) wal: Option<&'a FramedWal>,
     pub(in crate::engine::storage_engine) wal_metrics: WalMetricsContext<'a>,
     #[cfg(test)]

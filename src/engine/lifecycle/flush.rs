@@ -82,6 +82,7 @@ impl ChunkStorage {
     fn collect_flush_persist_snapshot(
         snapshot_ctx: FlushSnapshotContext<'_>,
     ) -> Result<FlushPersistSnapshot> {
+        let _batches = snapshot_ctx.chunks.batch_gate.write();
         let persisted = snapshot_ctx.persisted_chunk_watermarks.read();
         let active_wal_floor = snapshot_ctx.wal.and_then(|_| {
             snapshot_ctx
@@ -208,6 +209,12 @@ impl ChunkStorage {
         let flush_snapshot = Self::collect_flush_persist_snapshot(snapshot_ctx)?;
         if flush_snapshot.is_empty() {
             return Ok(None);
+        }
+
+        // A periodic batch may straddle several chunks or lanes. Persist its
+        // WAL boundary before making even the first of those chunks durable.
+        if let Some(wal) = snapshot_ctx.wal {
+            wal.sync_before_flush()?;
         }
 
         let FlushPersistSnapshot {
@@ -518,10 +525,6 @@ impl ChunkStorage {
                 publish_ctx,
                 &verified_flush.published_segment_roots,
             )?;
-
-            if let Some(wal) = snapshot_ctx.wal {
-                wal.mark_durable_through(verified_flush.wal_highwater);
-            }
 
             let planned_dirty_refresh = self.plan_flush_dirty_refresh_stage(publish_ctx);
             let (wal_highwater, outcome) = self.publish_verified_flush_visibility_stage(

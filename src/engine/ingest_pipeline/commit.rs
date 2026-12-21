@@ -47,12 +47,27 @@ impl<'a> WriteCommitter<'a> {
         }
     }
 
-    pub(super) fn publish_applied_write(&self, mut applied: AppliedWrite<'a>) -> CommittedWrite {
-        CommittedWrite {
-            acknowledgement: self
-                .engine
-                .wal_completion
-                .publish_wal_write(applied.prepared_wal.as_ref(), applied.staged_wal.take()),
+    pub(super) fn publish_applied_write(
+        &self,
+        applier: &WriteApplier<'a>,
+        mut applied: AppliedWrite<'a>,
+    ) -> Result<CommittedWrite> {
+        let result = self.engine.wal_completion.publish_wal_write(
+            applied.staged.prepared.prepared_wal.as_ref(),
+            &mut applied.staged.staged_wal,
+        );
+        match result {
+            Ok(acknowledgement) => {
+                applier.install(applied);
+                Ok(CommittedWrite { acknowledgement })
+            }
+            Err(err @ crate::TsinkError::CommitUncertain { .. }) => {
+                // The new marker is visible. Complete the in-memory handoff,
+                // but never report a durable acknowledgement.
+                applier.install(applied);
+                Err(err)
+            }
+            Err(err) => Err(applier.rollback_staged_write(applied.staged, err)),
         }
     }
 }
@@ -111,7 +126,7 @@ mod tests {
         };
         assert_eq!(
             storage.select(metric, &labels, 0, 10).unwrap(),
-            vec![DataPoint::new(1, 1.0)]
+            Vec::<DataPoint>::new()
         );
         assert!(
             storage
@@ -136,7 +151,11 @@ mod tests {
             "the stage phase should persist WAL bytes before publish"
         );
 
-        let committed = committer.publish_applied_write(applied);
+        let committed = committer.publish_applied_write(&applier, applied).unwrap();
+        assert_eq!(
+            storage.select(metric, &labels, 0, 10).unwrap(),
+            vec![DataPoint::new(1, 1.0)]
+        );
         assert!(matches!(
             committed.acknowledgement,
             WriteAcknowledgement::Durable | WriteAcknowledgement::Appended

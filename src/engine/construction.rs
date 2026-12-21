@@ -129,6 +129,7 @@ impl ChunkStorage {
 
     fn build_chunk_buffer_state(chunk_point_cap: usize) -> ChunkBufferState {
         ChunkBufferState {
+            batch_gate: RwLock::new(()),
             active_builders: std::array::from_fn(|_| RwLock::new(HashMap::new())),
             sealed_chunks: std::array::from_fn(|_| RwLock::new(HashMap::new())),
             persisted_chunk_watermarks: RwLock::new(HashMap::new()),

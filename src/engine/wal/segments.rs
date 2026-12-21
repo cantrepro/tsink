@@ -1,6 +1,9 @@
-use super::codec::{decode_samples_payload, decode_series_definition};
-use super::replay::{parse_frame_header, read_header, HeaderRead};
+//! Durable log boundaries and recovery. No truncation happens until the
+//! complete published prefix has been validated, including earlier segments.
+
+use super::replay::{read_frame, wal_replay_corruption_error};
 use super::*;
+use crate::engine::fs_utils::{create_dir_all_synced, remove_file_if_exists, rename_tmp, sync_dir};
 
 #[derive(Debug, Clone)]
 pub(super) struct WalSegmentFile {
@@ -8,50 +11,237 @@ pub(super) struct WalSegmentFile {
     pub(super) path: PathBuf,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct WalRuntimeAccounting {
-    pub(super) total_size_bytes: u64,
-    pub(super) segment_count: u64,
-    pub(super) active_segment_size_bytes: u64,
+const MARKER_LEN: usize = 44;
+
+enum Marker {
+    Legacy(WalHighWatermark),
+    Current(Boundary),
 }
 
-impl WalRuntimeAccounting {
-    fn from_segments(segments: &[WalSegmentFile]) -> Result<Self> {
-        let mut total_size_bytes = 0u64;
-        let mut active_segment_size_bytes = 0u64;
-        for (idx, segment) in segments.iter().enumerate() {
-            match fs::metadata(&segment.path) {
-                Ok(meta) => {
-                    let len = meta.len();
-                    total_size_bytes = total_size_bytes.saturating_add(len);
-                    if idx + 1 == segments.len() {
-                        active_segment_size_bytes = len;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
+impl Marker {
+    fn last(&self) -> WalHighWatermark {
+        match self {
+            Self::Legacy(last) => *last,
+            Self::Current(boundary) => boundary.last,
         }
-
-        Ok(Self {
-            total_size_bytes,
-            segment_count: segments.len() as u64,
-            active_segment_size_bytes,
-        })
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct RecoverableSegmentScan {
-    max_seq: u64,
-    encountered_corruption: bool,
+fn read_marker(path: &Path) -> Result<Option<Marker>> {
+    let mut bytes = Vec::new();
+    match File::open(path) {
+        Ok(file) => file.take(MARKER_LEN as u64 + 1).read_to_end(&mut bytes)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let invalid = || {
+        TsinkError::DataCorruption(format!(
+            "invalid WAL publish boundary or checksum at {}",
+            path.display()
+        ))
+    };
+    if !matches!(bytes.len(), 24 | MARKER_LEN) {
+        return Err(invalid());
+    }
+    let end = bytes.len() - 4;
+    if checksum32(&bytes[..end]) != read_u32_at(&bytes, end)? {
+        return Err(invalid());
+    }
+    let last = WalHighWatermark {
+        segment: read_u64_at(&bytes, 4)?,
+        frame: read_u64_at(&bytes, 12)?,
+    };
+    match (&bytes[..4], bytes.len()) {
+        (b"TSHW", 24) => Ok(Some(Marker::Legacy(last))),
+        (b"TSW2", MARKER_LEN) => Ok(Some(Marker::Current(Boundary {
+            last,
+            first_segment: read_u64_at(&bytes, 20)?,
+            bytes: read_u64_at(&bytes, 28)?,
+            headers_crc: read_u32_at(&bytes, 36)?,
+        }))),
+        _ => Err(invalid()),
+    }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct WalOpenRecoveryState {
-    last_highwater: WalHighWatermark,
-    active_segment_last_seq: u64,
-    quarantine_active_segment: bool,
+pub(in crate::engine) fn read_published_highwater(path: &Path) -> Result<Option<WalHighWatermark>> {
+    Ok(read_marker(path)?.map(|m| m.last()))
+}
+
+pub(super) fn publish_marker(dir: &Path, boundary: Boundary) -> Result<()> {
+    let path = dir.join(WAL_PUBLISHED_HIGHWATER_FILE_NAME);
+    let tmp = dir.join(WAL_PUBLISHED_HIGHWATER_TMP_FILE_NAME);
+    let mut bytes = Vec::with_capacity(MARKER_LEN);
+    bytes.extend_from_slice(b"TSW2");
+    append_u64(&mut bytes, boundary.last.segment);
+    append_u64(&mut bytes, boundary.last.frame);
+    append_u64(&mut bytes, boundary.first_segment);
+    append_u64(&mut bytes, boundary.bytes);
+    append_u32(&mut bytes, boundary.headers_crc);
+    let crc = checksum32(&bytes);
+    append_u32(&mut bytes, crc);
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|source| TsinkError::IoWithPath {
+            path: tmp.clone(),
+            source,
+        })?;
+    let result = (|| -> Result<()> {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        rename_tmp(&tmp, &path)?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = remove_file_if_exists(&tmp);
+        return Err(err);
+    }
+    // From this point onward the marker may be permanent. Never truncate
+    // bytes it references or turn this error into a successful acknowledgement.
+    sync_dir(dir).map_err(|source| TsinkError::CommitUncertain {
+        path,
+        source: Box::new(source),
+    })
+}
+
+pub(super) fn collect_wal_segment_files(dir: &Path) -> Result<Vec<WalSegmentFile>> {
+    let mut files = BTreeMap::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let id = if name == WAL_FILE_NAME {
+            0
+        } else if let Some(id) = parse_segment_file_name(&name) {
+            id
+        } else {
+            continue;
+        };
+        if !entry.file_type()?.is_file()
+            || files
+                .insert(
+                    id,
+                    WalSegmentFile {
+                        id,
+                        path: entry.path(),
+                    },
+                )
+                .is_some()
+        {
+            return Err(TsinkError::DataCorruption(format!(
+                "invalid or duplicate WAL segment {id} in {}",
+                dir.display()
+            )));
+        }
+    }
+    Ok(files.into_values().collect())
+}
+
+pub(super) fn create_segment(dir: &Path, id: u64) -> Result<(WalSegmentFile, File)> {
+    let path = segment_path(dir, id);
+    let file = OpenOptions::new()
+        .create_new(true)
+        .append(true)
+        .open(&path)
+        .map_err(|source| TsinkError::IoWithPath {
+            path: path.clone(),
+            source,
+        })?;
+    if let Err(err) = file
+        .sync_all()
+        .map_err(TsinkError::from)
+        .and_then(|_| sync_dir(dir))
+    {
+        drop(file);
+        let _ = remove_file_if_exists(&path);
+        return Err(err);
+    }
+    Ok((WalSegmentFile { id, path }, file))
+}
+
+fn validate_prefix(
+    segments: &[WalSegmentFile],
+    marker: Option<&Marker>,
+    checkpoint: WalHighWatermark,
+) -> Result<(Boundary, u64)> {
+    let Some(first) = segments.first() else {
+        return Err(TsinkError::DataCorruption(
+            "missing committed WAL segment".into(),
+        ));
+    };
+    let mut boundary = Boundary::empty(WalHighWatermark {
+        segment: first.id,
+        frame: 0,
+    });
+    let mut payload = Vec::new();
+    let mut active_len = 0;
+    let last = marker.map(Marker::last);
+    let mut expected_segment = Some(first.id);
+    for segment in segments {
+        let id = segment.id;
+        let corrupt = |why| wal_replay_corruption_error(id, None, why);
+        if Some(id) != expected_segment {
+            return Err(corrupt("missing segment in published log"));
+        }
+        expected_segment = id.checked_add(1);
+        let mut reader = BufReader::new(File::open(&segment.path)?);
+        let end = last.filter(|hw| hw.segment == id);
+        let empty = match marker {
+            Some(Marker::Current(b)) => b.bytes == 0,
+            // 0.10.2 truncated its sole remaining file at checkpoint without
+            // updating the marker. Accept only with independent segment evidence.
+            Some(Marker::Legacy(hw)) => {
+                segments.len() == 1 && checkpoint >= *hw && reader.get_ref().metadata()?.len() == 0
+            }
+            None => false,
+        };
+        if empty {
+            if let Some(hw) = end {
+                boundary.last = hw;
+                continue;
+            }
+        }
+        active_len = 0;
+        let mut seq = 0_u64;
+        while end.is_none_or(|hw| hw.frame > seq) {
+            let Some((frame, _, header)) = read_frame(&mut reader, id, &mut payload)? else {
+                break;
+            };
+            if frame == 0
+                || (seq != 0 && seq.checked_add(1) != Some(frame))
+                || (seq == 0 && id != first.id && frame != 1)
+            {
+                return Err(wal_replay_corruption_error(
+                    id,
+                    Some(frame),
+                    "invalid frame sequence",
+                ));
+            }
+            let size = FramedWal::frame_size_bytes_for_payload_len(payload.len());
+            boundary.add(id, frame, &header, size)?;
+            active_len += size;
+            seq = frame;
+        }
+        if end.is_some_and(|hw| hw.frame != seq) {
+            return Err(corrupt(
+                "log ends before the committed frame or skips its sequence",
+            ));
+        }
+        if seq == 0 && segments.len() > 1 {
+            return Err(corrupt("empty segment in published log"));
+        }
+    }
+    if last.is_some_and(|hw| hw != boundary.last)
+        || matches!(marker, Some(Marker::Current(b)) if b != &boundary)
+    {
+        return Err(TsinkError::DataCorruption(
+            "WAL does not match its published boundary".into(),
+        ));
+    }
+    Ok((boundary, active_len))
 }
 
 impl FramedWal {
@@ -60,6 +250,7 @@ impl FramedWal {
         Self::open_with_buffer_size(dir, sync_mode, DEFAULT_WAL_BUFFER_SIZE)
     }
 
+    #[cfg(test)]
     pub fn open_with_buffer_size(
         dir: impl AsRef<Path>,
         sync_mode: WalSyncMode,
@@ -68,572 +259,215 @@ impl FramedWal {
         Self::open_with_options(dir, sync_mode, buffer_size, DEFAULT_WAL_SEGMENT_MAX_BYTES)
     }
 
+    #[cfg(test)]
     pub(crate) fn open_with_options(
         dir: impl AsRef<Path>,
         sync_mode: WalSyncMode,
         buffer_size: usize,
         segment_max_bytes: u64,
     ) -> Result<Self> {
-        let dir = dir.as_ref().to_path_buf();
-        fs::create_dir_all(&dir)?;
-
-        let mut segments = collect_wal_segment_files(&dir)?;
-        if segments.is_empty() {
-            let path = segment_path(&dir, 0);
-            File::create(&path)?;
-            sync_dir_path(&dir)?;
-            segments.push(WalSegmentFile { id: 0, path });
-        }
-
-        let mut active = segments.last().cloned().ok_or_else(|| TsinkError::Wal {
-            operation: "open".to_string(),
-            details: "missing WAL segment after initialization".to_string(),
-        })?;
-        let published_highwater_path = published_highwater_path(&dir);
-        let published_highwater_tmp_path = published_highwater_tmp_path(&dir);
-        let existing_published_highwater = read_published_highwater(&published_highwater_path)?;
-        if let Some(published_highwater) = existing_published_highwater {
-            discard_unpublished_suffixes(&segments, published_highwater)?;
-        }
-        let recovery = scan_segments_for_open(&segments)?;
-        let mut active_last_seq = recovery.active_segment_last_seq;
-        let last_highwater = recovery.last_highwater;
-
-        let published_highwater = existing_published_highwater.unwrap_or(last_highwater);
-        let writer_file = if recovery.quarantine_active_segment {
-            let quarantined_segment = active.id;
-            let next_segment = quarantined_segment.saturating_add(1);
-            let next_path = segment_path(&dir, next_segment);
-            let (file, segment_created, _) = open_segment_for_append(&next_path)?;
-            if segment_created {
-                sync_dir_path(&dir)?;
-            }
-            warn!(
-                segment = quarantined_segment,
-                path = %active.path.display(),
-                next_segment,
-                "WAL open quarantined corrupted active segment"
-            );
-            active = WalSegmentFile {
-                id: next_segment,
-                path: next_path,
-            };
-            segments.push(active.clone());
-            active_last_seq = 0;
-            file
-        } else {
-            let (file, _, _) = open_segment_for_append(&active.path)?;
-            file
-        };
-        let accounting = WalRuntimeAccounting::from_segments(&segments)?;
-        let writer = BufWriter::with_capacity(buffer_size.max(1), writer_file);
-
-        let wal = Self {
-            dir,
-            path: Mutex::new(active.path.clone()),
-            published_highwater_path,
-            published_highwater_tmp_path,
-            writer: Mutex::new(writer),
-            active_segment: AtomicU64::new(active.id),
-            active_segment_size_bytes: AtomicU64::new(accounting.active_segment_size_bytes),
-            next_seq: AtomicU64::new(active_last_seq.saturating_add(1)),
-            total_size_bytes: AtomicU64::new(accounting.total_size_bytes),
-            segment_count: AtomicU64::new(accounting.segment_count),
-            last_appended_highwater: Mutex::new(last_highwater),
-            last_published_highwater: Mutex::new(published_highwater),
-            last_durable_highwater: Mutex::new(last_highwater),
+        Self::open_log(
+            dir.as_ref(),
             sync_mode,
-            last_sync: Mutex::new(Instant::now()),
+            buffer_size,
+            segment_max_bytes,
+            WalHighWatermark::default(),
+        )
+    }
+
+    pub(in crate::engine) fn open_database_log(
+        dir: &Path,
+        sync_mode: WalSyncMode,
+        buffer_size: usize,
+        checkpoint: WalHighWatermark,
+    ) -> Result<Self> {
+        Self::open_log(
+            dir,
+            sync_mode,
+            buffer_size,
+            DEFAULT_WAL_SEGMENT_MAX_BYTES,
+            checkpoint,
+        )
+    }
+
+    fn open_log(
+        dir: &Path,
+        sync_mode: WalSyncMode,
+        buffer_size: usize,
+        segment_max_bytes: u64,
+        checkpoint: WalHighWatermark,
+    ) -> Result<Self> {
+        create_dir_all_synced(dir)?;
+        let marker = read_marker(&dir.join(WAL_PUBLISHED_HIGHWATER_FILE_NAME))?;
+        let mut files = collect_wal_segment_files(dir)?;
+        if files.is_empty() && marker.is_none() {
+            files.push(create_segment(dir, 0)?.0);
+        }
+        let first = match &marker {
+            Some(Marker::Current(b)) => b.first_segment,
+            _ => 0,
+        };
+        let through = marker.as_ref().map_or(u64::MAX, |m| m.last().segment);
+        let start = files.partition_point(|s| s.id < first);
+        let end = files.partition_point(|s| s.id <= through);
+        let retained = files.get(start..end).unwrap_or_default();
+        let (published, active_bytes) = validate_prefix(retained, marker.as_ref(), checkpoint)?;
+        let active = retained
+            .last()
+            .ok_or_else(|| TsinkError::DataCorruption("missing active WAL segment".into()))?
+            .clone();
+        let file = OpenOptions::new().append(true).open(&active.path)?;
+        if file.metadata()?.len() != active_bytes {
+            file.set_len(active_bytes)?;
+            file.sync_all()?;
+        }
+        remove_file_if_exists(&dir.join(WAL_PUBLISHED_HIGHWATER_TMP_FILE_NAME))?;
+        if !matches!(marker, Some(Marker::Current(_))) {
+            // Upgrade only a verified prefix. A crash here leaves either
+            // format pointing at the identical logical writes.
+            for segment in retained {
+                OpenOptions::new()
+                    .append(true)
+                    .open(&segment.path)?
+                    .sync_all()?;
+            }
+            publish_marker(dir, published)?;
+        }
+        // A previous process may have died after rename and before syncing.
+        // Confirm the installed marker before deleting any retired file.
+        sync_dir(dir)?;
+        // The marker proves that earlier files were retired and later files
+        // belong to an interrupted rotation. Never replay either group.
+        for segment in files[..start].iter().chain(&files[end..]) {
+            remove_file_if_exists(&segment.path)?;
+        }
+        sync_dir(dir)?;
+        Ok(Self {
+            dir: dir.to_owned(),
+            writer: Mutex::new(Writer {
+                file: Some(BufWriter::with_capacity(buffer_size.max(1), file)),
+                last_sync: Instant::now(),
+            }),
+            progress: Mutex::new(Progress {
+                active,
+                active_bytes,
+                published,
+                durable: published.last,
+            }),
+            sync_mode,
             segment_max_bytes: segment_max_bytes.max(1),
             #[cfg(test)]
             append_sync_hook: Mutex::new(None),
-        };
-
-        if existing_published_highwater.is_none() {
-            wal.persist_published_highwater(published_highwater, true)?;
-        }
-
-        Ok(wal)
+        })
     }
 
     pub fn path(&self) -> PathBuf {
-        self.path.lock().clone()
-    }
-
-    fn store_runtime_accounting(&self, accounting: WalRuntimeAccounting) {
-        self.active_segment_size_bytes
-            .store(accounting.active_segment_size_bytes, Ordering::Release);
-        self.total_size_bytes
-            .store(accounting.total_size_bytes, Ordering::Release);
-        self.segment_count
-            .store(accounting.segment_count, Ordering::Release);
-    }
-
-    pub(super) fn refresh_runtime_accounting(&self) -> Result<()> {
-        self.store_runtime_accounting(scan_wal_runtime_accounting(&self.dir)?);
-        Ok(())
-    }
-
-    pub(super) fn record_segment_created(&self, initial_size_bytes: u64) {
-        self.segment_count.fetch_add(1, Ordering::AcqRel);
-        if initial_size_bytes > 0 {
-            self.total_size_bytes
-                .fetch_add(initial_size_bytes, Ordering::AcqRel);
-        }
-    }
-
-    pub(super) fn record_appended_bytes(&self, appended_bytes: u64) {
-        if appended_bytes > 0 {
-            self.total_size_bytes
-                .fetch_add(appended_bytes, Ordering::AcqRel);
-        }
-    }
-
-    pub(super) fn active_segment_size_bytes(&self) -> u64 {
-        self.active_segment_size_bytes.load(Ordering::Acquire)
+        self.progress.lock().active.path.clone()
     }
 
     pub fn total_size_bytes(&self) -> Result<u64> {
-        Ok(self.total_size_bytes.load(Ordering::Acquire))
+        Ok(self.progress.lock().published.bytes)
     }
 
     #[cfg(test)]
     pub fn active_segment(&self) -> u64 {
-        self.active_segment.load(Ordering::Acquire)
+        self.progress.lock().active.id
+    }
+
+    #[cfg(test)]
+    pub fn active_segment_size_bytes(&self) -> u64 {
+        self.progress.lock().active_bytes
     }
 
     #[cfg(test)]
     pub fn segment_count(&self) -> Result<u64> {
-        Ok(self.segment_count.load(Ordering::Acquire))
+        let p = self.progress.lock();
+        Ok(p.active
+            .id
+            .saturating_sub(p.published.first_segment)
+            .saturating_add(1))
     }
 
-    fn reset_locked(&self, mut writer: MutexGuard<'_, BufWriter<File>>) -> Result<()> {
-        writer.flush()?;
-        writer.get_mut().sync_data()?;
-        let active_path = self.path.lock().clone();
-        let replacement = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&active_path)?;
-        let capacity = writer.capacity();
-        let old_writer = std::mem::replace(
-            &mut *writer,
-            BufWriter::with_capacity(capacity, replacement),
-        );
-        let _ = old_writer.into_parts();
-        writer.get_ref().sync_data()?;
-        drop(writer);
-
-        let reset_result = (|| -> Result<()> {
-            for segment in collect_wal_segment_files(&self.dir)? {
-                if segment.path == active_path {
-                    continue;
-                }
-
-                match fs::remove_file(&segment.path) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
-                }
+    // Install an empty boundary before reclaiming any old bytes. The writer
+    // remains locked until cleanup completes so retirement cannot race append.
+    fn reset_locked(&self, writer: &mut Writer, at: WalHighWatermark) -> Result<()> {
+        let capacity = writer.file()?.capacity();
+        let (active, file) = create_segment(&self.dir, at.segment)?;
+        let published = Boundary::empty(at);
+        let result = publish_marker(&self.dir, published);
+        if let Err(err) = &result {
+            if !matches!(err, TsinkError::CommitUncertain { .. }) {
+                drop(file);
+                remove_file_if_exists(&active.path)?;
+                return result;
             }
-
-            sync_dir_path(&self.dir)?;
-            Ok(())
-        })();
-
-        if let Err(err) = reset_result {
-            let _ = self.refresh_runtime_accounting();
-            return Err(err);
         }
-
-        let reset_highwater = self.current_appended_highwater();
-        self.total_size_bytes.store(0, Ordering::Release);
-        self.segment_count.store(1, Ordering::Release);
-        self.active_segment_size_bytes.store(0, Ordering::Release);
-        self.persist_published_highwater(reset_highwater, true)?;
-        self.mark_published_through(reset_highwater);
-        self.mark_durable_through(reset_highwater);
-        *self.last_sync.lock() = Instant::now();
-        Ok(())
+        writer.file = Some(BufWriter::with_capacity(capacity, file));
+        writer.last_sync = Instant::now();
+        *self.progress.lock() = Progress {
+            active,
+            active_bytes: 0,
+            published,
+            durable: at,
+        };
+        result?;
+        for segment in collect_wal_segment_files(&self.dir)? {
+            if segment.id < at.segment {
+                remove_file_if_exists(&segment.path)?;
+            }
+        }
+        sync_dir(&self.dir)
     }
 
     #[cfg(test)]
     pub fn reset(&self) -> Result<()> {
-        self.reset_locked(self.writer.lock())
+        self.reset_if_current_highwater_at_most(self.current_highwater())?;
+        Ok(())
     }
 
     pub(crate) fn reset_if_current_highwater_at_most(
         &self,
         max_highwater: WalHighWatermark,
     ) -> Result<bool> {
-        let writer = self.writer.lock();
-        if *self.last_appended_highwater.lock() > max_highwater {
+        let mut writer = self.writer.lock();
+        let p = self.progress.lock();
+        if p.published.bytes == 0 || p.published.last > max_highwater {
             return Ok(false);
         }
-
-        self.reset_locked(writer)?;
+        let segment = next_segment_id(p.active.id)?;
+        drop(p);
+        self.reset_locked(&mut writer, WalHighWatermark { segment, frame: 0 })?;
         Ok(true)
     }
 
-    #[cfg(test)]
-    pub fn ensure_min_next_seq(&self, min_next_seq: u64) {
-        let mut current = self.next_seq.load(Ordering::SeqCst);
-        while current < min_next_seq {
-            match self.next_seq.compare_exchange_weak(
-                current,
-                min_next_seq,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => break,
-                Err(actual) => current = actual,
-            }
-        }
-
-        if min_next_seq == 0 {
-            return;
-        }
-
-        let floor = WalHighWatermark {
-            segment: self.active_segment.load(Ordering::SeqCst),
-            frame: min_next_seq.saturating_sub(1),
-        };
-        self.advance_highwater_floor(floor);
-    }
-
-    pub fn ensure_min_highwater(&self, min_highwater: WalHighWatermark) -> Result<()> {
+    pub fn ensure_min_highwater(&self, min: WalHighWatermark) -> Result<()> {
         let mut writer = self.writer.lock();
-        let mut active_segment = self.active_segment.load(Ordering::SeqCst);
-        let mut next_seq = self.next_seq.load(Ordering::SeqCst);
-
-        if active_segment < min_highwater.segment {
-            let path = segment_path(&self.dir, min_highwater.segment);
-            let (replacement, segment_created, initial_len) = open_segment_for_append(&path)?;
-            let capacity = writer.capacity();
-            let old_writer = std::mem::replace(
-                &mut *writer,
-                BufWriter::with_capacity(capacity, replacement),
-            );
-            let _ = old_writer.into_parts();
-
-            active_segment = min_highwater.segment;
-            next_seq = 1;
-            self.active_segment.store(active_segment, Ordering::SeqCst);
-            self.active_segment_size_bytes
-                .store(initial_len, Ordering::Release);
-            *self.path.lock() = path;
-            if segment_created {
-                self.record_segment_created(initial_len);
-            }
-            sync_dir_path(&self.dir)?;
+        let p = self.progress.lock();
+        if p.published.last >= min {
+            return Ok(());
         }
-
-        if active_segment == min_highwater.segment && next_seq <= min_highwater.frame {
-            next_seq = min_highwater.frame.saturating_add(1);
+        if p.published.bytes != 0 {
+            return Err(TsinkError::DataCorruption(
+                "nonempty WAL ends before the database checkpoint".into(),
+            ));
         }
-
-        self.next_seq.store(next_seq, Ordering::SeqCst);
-        self.advance_highwater_floor(min_highwater);
-
-        Ok(())
+        let segment = next_segment_id(p.active.id)?.max(min.segment);
+        drop(p);
+        self.reset_locked(
+            &mut writer,
+            WalHighWatermark {
+                segment,
+                frame: min.frame,
+            },
+        )
     }
 }
 
-fn published_highwater_path(dir: &Path) -> PathBuf {
-    dir.join(WAL_PUBLISHED_HIGHWATER_FILE_NAME)
-}
-
-fn published_highwater_tmp_path(dir: &Path) -> PathBuf {
-    dir.join(WAL_PUBLISHED_HIGHWATER_TMP_FILE_NAME)
-}
-
-fn encode_published_highwater(highwater: WalHighWatermark) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(PUBLISHED_HIGHWATER_RECORD_LEN);
-    bytes.extend_from_slice(&PUBLISHED_HIGHWATER_MAGIC);
-    append_u64(&mut bytes, highwater.segment);
-    append_u64(&mut bytes, highwater.frame);
-    let checksum = checksum32(&bytes);
-    append_u32(&mut bytes, checksum);
-    bytes
-}
-
-fn decode_published_highwater(bytes: &[u8]) -> Result<WalHighWatermark> {
-    if bytes.len() != PUBLISHED_HIGHWATER_RECORD_LEN {
-        return Err(TsinkError::DataCorruption(format!(
-            "WAL publish boundary record must be {PUBLISHED_HIGHWATER_RECORD_LEN} bytes, found {}",
-            bytes.len()
-        )));
-    }
-    if bytes[0..4] != PUBLISHED_HIGHWATER_MAGIC {
-        return Err(TsinkError::DataCorruption(
-            "WAL publish boundary marker has an invalid magic header".to_string(),
-        ));
-    }
-
-    let expected_checksum = read_u32_at(bytes, PUBLISHED_HIGHWATER_RECORD_LEN - 4)?;
-    let actual_checksum = checksum32(&bytes[..PUBLISHED_HIGHWATER_RECORD_LEN - 4]);
-    if expected_checksum != actual_checksum {
-        return Err(TsinkError::DataCorruption(
-            "WAL publish boundary marker checksum mismatch".to_string(),
-        ));
-    }
-
-    Ok(WalHighWatermark {
-        segment: read_u64_at(bytes, 4)?,
-        frame: read_u64_at(bytes, 12)?,
+pub(super) fn next_segment_id(current: u64) -> Result<u64> {
+    current.checked_add(1).ok_or_else(|| TsinkError::Wal {
+        operation: "rotate".into(),
+        details: "WAL segment IDs exhausted".into(),
     })
-}
-
-pub(in crate::engine) fn read_published_highwater(path: &Path) -> Result<Option<WalHighWatermark>> {
-    let mut bytes = Vec::new();
-    match File::open(path).and_then(|file| {
-        file.take(PUBLISHED_HIGHWATER_RECORD_LEN as u64 + 1)
-            .read_to_end(&mut bytes)
-    }) {
-        Ok(_) => decode_published_highwater(&bytes).map(Some),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err.into()),
-    }
-}
-
-fn discard_unpublished_suffixes(
-    segments: &[WalSegmentFile],
-    published_highwater: WalHighWatermark,
-) -> Result<()> {
-    for segment in segments {
-        let truncate_len = match segment.id.cmp(&published_highwater.segment) {
-            std::cmp::Ordering::Less => continue,
-            std::cmp::Ordering::Equal => {
-                published_prefix_len(&segment.path, published_highwater.frame)?
-            }
-            std::cmp::Ordering::Greater => Some(0),
-        };
-
-        let Some(truncate_len) = truncate_len else {
-            continue;
-        };
-        let current_len = match fs::metadata(&segment.path) {
-            Ok(metadata) => metadata.len(),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err.into()),
-        };
-        if current_len <= truncate_len {
-            continue;
-        }
-
-        let file = OpenOptions::new().write(true).open(&segment.path)?;
-        file.set_len(truncate_len)?;
-        file.sync_data()?;
-        warn!(
-            segment = segment.id,
-            path = %segment.path.display(),
-            published_segment = published_highwater.segment,
-            published_frame = published_highwater.frame,
-            discarded_bytes = current_len.saturating_sub(truncate_len),
-            "WAL open discarded unpublished suffix"
-        );
-    }
-
-    Ok(())
-}
-
-/// Returns the byte length of the physical prefix ending at `published_frame`.
-///
-/// A publish marker defines a prefix, not merely the latest frame to expose. Keeping
-/// later frames around would let a future publish marker retroactively commit a write
-/// that crashed before publication. An empty file is valid because WAL reset removes
-/// checkpointed frames while retaining their monotonic high-watermark.
-fn published_prefix_len(path: &Path, published_frame: u64) -> Result<Option<u64>> {
-    let file = OpenOptions::new().read(true).open(path)?;
-    let mut reader = BufReader::new(file);
-    let mut prefix_len = 0u64;
-    let mut saw_frame_at_or_before_boundary = false;
-
-    loop {
-        let header = match read_header(&mut reader)? {
-            HeaderRead::Eof => {
-                if !saw_frame_at_or_before_boundary {
-                    return Ok(Some(0));
-                }
-                return Err(TsinkError::DataCorruption(format!(
-                    "WAL publish boundary frame {published_frame} is missing from {}",
-                    path.display()
-                )));
-            }
-            HeaderRead::Truncated => return Ok(None),
-            HeaderRead::FrameHeader(header) => header,
-        };
-
-        let Some(parsed_header) = parse_frame_header(&header)? else {
-            return Ok(None);
-        };
-        if parsed_header.frame_seq > published_frame {
-            if saw_frame_at_or_before_boundary {
-                return Err(TsinkError::DataCorruption(format!(
-                    "WAL publish boundary frame {published_frame} is missing before frame {} in {}",
-                    parsed_header.frame_seq,
-                    path.display()
-                )));
-            }
-            return Ok(Some(0));
-        }
-        if parsed_header.payload_len > MAX_FRAME_PAYLOAD_BYTES {
-            return Ok(None);
-        }
-
-        let mut payload = vec![0u8; parsed_header.payload_len];
-        if let Err(err) = reader.read_exact(&mut payload) {
-            if err.kind() == std::io::ErrorKind::UnexpectedEof {
-                return Ok(None);
-            }
-            return Err(err.into());
-        }
-
-        saw_frame_at_or_before_boundary = true;
-        prefix_len = prefix_len.saturating_add(
-            (FRAME_HEADER_LEN as u64).saturating_add(parsed_header.payload_len as u64),
-        );
-        if parsed_header.frame_seq == published_frame {
-            return Ok(Some(prefix_len));
-        }
-    }
-}
-
-pub(super) fn write_published_highwater_marker(
-    dir: &Path,
-    path: &Path,
-    tmp_path: &Path,
-    highwater: WalHighWatermark,
-    sync: bool,
-) -> Result<()> {
-    let write_result = (|| -> Result<()> {
-        let bytes = encode_published_highwater(highwater);
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(tmp_path)?;
-        file.write_all(&bytes)?;
-        if sync {
-            file.sync_data()?;
-        }
-        drop(file);
-        crate::engine::fs_utils::rename_tmp(tmp_path, path)?;
-        if sync {
-            sync_dir_path(dir)?;
-        }
-        Ok(())
-    })();
-
-    if write_result.is_err() {
-        let _ = crate::engine::fs_utils::remove_file_if_exists(tmp_path);
-    }
-
-    write_result
-}
-
-#[cfg(not(windows))]
-pub(super) fn sync_dir_path(path: &Path) -> Result<()> {
-    let dir = File::open(path).map_err(|source| TsinkError::IoWithPath {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    dir.sync_all().map_err(|source| TsinkError::IoWithPath {
-        path: path.to_path_buf(),
-        source,
-    })
-}
-
-#[cfg(windows)]
-pub(super) fn sync_dir_path(_path: &Path) -> Result<()> {
-    // Windows does not support flushing directory handles directly.
-    Ok(())
-}
-
-pub(super) fn collect_wal_segment_files(dir: &Path) -> Result<Vec<WalSegmentFile>> {
-    let mut deduped = BTreeMap::<u64, WalSegmentFile>::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-
-        let file_name = entry.file_name();
-        let file_name = file_name.to_string_lossy();
-        let segment_id = if file_name == WAL_FILE_NAME {
-            Some(0)
-        } else {
-            parse_segment_file_name(&file_name)
-        };
-
-        let Some(segment_id) = segment_id else {
-            continue;
-        };
-        let path = entry.path();
-        let is_segment_file = file_name.starts_with(WAL_SEGMENT_FILE_PREFIX);
-        deduped
-            .entry(segment_id)
-            .and_modify(|existing| {
-                let existing_name = existing
-                    .path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or_default();
-                if is_segment_file || existing_name == WAL_FILE_NAME {
-                    *existing = WalSegmentFile {
-                        id: segment_id,
-                        path: path.clone(),
-                    };
-                }
-            })
-            .or_insert(WalSegmentFile {
-                id: segment_id,
-                path,
-            });
-    }
-
-    Ok(deduped.into_values().collect())
-}
-
-fn scan_wal_runtime_accounting(dir: &Path) -> Result<WalRuntimeAccounting> {
-    let segments = collect_wal_segment_files(dir)?;
-    WalRuntimeAccounting::from_segments(&segments)
-}
-
-pub(super) fn open_segment_for_append(path: &Path) -> Result<(File, bool, u64)> {
-    let segment_created = match fs::metadata(path) {
-        Ok(_) => false,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Err(e) => return Err(e.into()),
-    };
-    let file = OpenOptions::new().create(true).append(true).open(path)?;
-    let initial_len = file.metadata()?.len();
-    Ok((file, segment_created, initial_len))
-}
-
-fn scan_segments_for_open(segments: &[WalSegmentFile]) -> Result<WalOpenRecoveryState> {
-    let active_segment = segments
-        .last()
-        .map(|segment| segment.id)
-        .unwrap_or_default();
-    let mut recovery = WalOpenRecoveryState::default();
-
-    for segment in segments {
-        let scan = scan_recoverable_segment(&segment.path)?;
-        if scan.max_seq > 0 {
-            recovery.last_highwater = WalHighWatermark {
-                segment: segment.id,
-                frame: scan.max_seq,
-            };
-        }
-        if segment.id == active_segment {
-            recovery.active_segment_last_seq = scan.max_seq;
-            recovery.quarantine_active_segment = scan.encountered_corruption;
-        }
-    }
-
-    Ok(recovery)
 }
 
 pub(in crate::engine) fn parse_segment_file_name(file_name: &str) -> Option<u64> {
@@ -663,110 +497,4 @@ pub(super) fn segment_path(dir: &Path, segment_id: u64) -> PathBuf {
     dir.join(format!(
         "{WAL_SEGMENT_FILE_PREFIX}{segment_id:016x}{WAL_SEGMENT_FILE_SUFFIX}"
     ))
-}
-
-fn scan_recoverable_segment(path: &Path) -> Result<RecoverableSegmentScan> {
-    let file = OpenOptions::new().read(true).open(path)?;
-    let mut reader = BufReader::new(file);
-    let mut max_seq = 0u64;
-    let mut encountered_corruption = false;
-
-    loop {
-        let header = match read_header(&mut reader)? {
-            HeaderRead::Eof => break,
-            HeaderRead::Truncated => {
-                encountered_corruption = true;
-                break;
-            }
-            HeaderRead::FrameHeader(header) => header,
-        };
-
-        let Some(parsed_header) = parse_frame_header(&header)? else {
-            encountered_corruption = true;
-            break;
-        };
-        let frame_type = parsed_header.frame_type;
-        let frame_seq = parsed_header.frame_seq;
-        let payload_len = parsed_header.payload_len;
-        let expected_crc32 = parsed_header.expected_crc32;
-
-        if payload_len > MAX_FRAME_PAYLOAD_BYTES {
-            encountered_corruption = true;
-            break;
-        }
-
-        let mut payload = vec![0u8; payload_len];
-        if let Err(err) = reader.read_exact(&mut payload) {
-            if err.kind() == std::io::ErrorKind::UnexpectedEof {
-                encountered_corruption = true;
-                break;
-            }
-            return Err(err.into());
-        }
-
-        if checksum32(&payload) != expected_crc32 {
-            encountered_corruption = true;
-            continue;
-        }
-
-        let decoded = match frame_type {
-            FRAME_TYPE_SERIES_DEF => decode_series_definition(&payload).map(|_| ()),
-            FRAME_TYPE_SAMPLES => decode_samples_payload(&payload).map(|_| ()),
-            _ => Err(TsinkError::DataCorruption(
-                "unknown WAL frame type".to_string(),
-            )),
-        };
-        if decoded.is_err() {
-            encountered_corruption = true;
-            continue;
-        }
-
-        max_seq = max_seq.max(frame_seq);
-    }
-
-    Ok(RecoverableSegmentScan {
-        max_seq,
-        encountered_corruption,
-    })
-}
-
-#[cfg(test)]
-pub(super) fn scan_last_seq(path: &Path) -> Result<u64> {
-    let file = OpenOptions::new().read(true).open(path)?;
-    let mut reader = BufReader::new(file);
-    let mut last_seq = 0u64;
-    let mut payload = Vec::new();
-
-    loop {
-        let mut header = [0u8; FRAME_HEADER_LEN];
-        match reader.read_exact(&mut header) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(e.into()),
-        }
-
-        let Some(parsed_header) = parse_frame_header(&header)? else {
-            break;
-        };
-        let frame_seq = parsed_header.frame_seq;
-        let payload_len = parsed_header.payload_len;
-        let expected_crc32 = parsed_header.expected_crc32;
-
-        if payload_len > MAX_FRAME_PAYLOAD_BYTES {
-            break;
-        }
-
-        payload.resize(payload_len, 0);
-        if reader.read_exact(payload.as_mut_slice()).is_err() {
-            break;
-        }
-
-        if checksum32(payload.as_slice()) != expected_crc32 {
-            break;
-        }
-
-        last_seq = last_seq.max(frame_seq);
-    }
-
-    Ok(last_seq)
 }

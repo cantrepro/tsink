@@ -88,32 +88,35 @@ impl<'a> WriteApplier<'a> {
             Err(err) => return Err(Box::new((staged, err))),
         };
 
-        if let Err(err) = self.engine.shard_mutation.ingest_pending_points(
+        let mutation = self.engine.shard_mutation;
+        let stable = mutation.chunks.batch_gate.read();
+        let points = std::mem::take(&mut staged.prepared.resolved.pending_points);
+        let changes = match mutation.prepare_changes(points, false) {
+            Ok(changes) => changes,
+            Err(err) => return Err(Box::new((staged, err))),
+        };
+        Ok(AppliedWrite {
+            staged,
+            changes,
+            _stable: stable,
+        })
+    }
+
+    pub(super) fn install(&self, applied: AppliedWrite<'a>) {
+        self.engine.shard_mutation.install_changes(
             self.engine.memory,
             self.engine.publication,
-            std::mem::take(&mut staged.prepared.resolved.pending_points),
-        ) {
-            return Err(Box::new((staged, err)));
-        }
-
+            applied.changes,
+        );
         self.engine.publication.mark_series_pending(
-            staged
+            applied
+                .staged
                 .prepared
                 .resolved
                 .created_series
                 .iter()
                 .map(|resolution| resolution.series_id),
         );
-
-        let StagedWrite {
-            prepared,
-            staged_wal,
-            ..
-        } = staged;
-        Ok(AppliedWrite {
-            prepared_wal: prepared.prepared_wal,
-            staged_wal,
-        })
     }
 
     pub(super) fn apply_staged_write_or_rollback(
@@ -318,18 +321,21 @@ impl<'a> WriteApplier<'a> {
             }
         };
 
-        if let Err(err) = self.engine.shard_mutation.ingest_pending_points(
-            self.engine.memory,
-            self.engine.publication,
-            pending_points,
-        ) {
-            self.engine
-                .registry
-                .rollback_series_value_family_reservations(&assigned_series_families);
-            self.engine
-                .shard_mutation
-                .rollback_empty_series_lane_reservations(self.engine.memory, &reserved_series);
-            return Err(err);
+        let mutation = self.engine.shard_mutation;
+        let _stable = mutation.chunks.batch_gate.read();
+        match mutation.prepare_changes(pending_points, true) {
+            Ok(changes) => {
+                mutation.install_changes(self.engine.memory, self.engine.publication, changes)
+            }
+            Err(err) => {
+                self.engine
+                    .registry
+                    .rollback_series_value_family_reservations(&assigned_series_families);
+                self.engine
+                    .shard_mutation
+                    .rollback_empty_series_lane_reservations(self.engine.memory, &reserved_series);
+                return Err(err);
+            }
         }
 
         Ok(())

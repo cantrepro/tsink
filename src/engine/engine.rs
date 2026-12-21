@@ -135,6 +135,10 @@ struct CatalogState {
 
 /// In-memory active heads, sealed chunks, and per-series persisted watermarks.
 struct ChunkBufferState {
+    // A live batch holds a shared guard while preparing changed heads and
+    // installing them. Same-series writers are already fenced by the registry
+    // transaction. A drain or flush snapshot must see whole batches.
+    batch_gate: RwLock<()>,
     active_builders: [ActiveBuilderShard; IN_MEMORY_SHARD_COUNT],
     sealed_chunks: [SealedChunkShard; IN_MEMORY_SHARD_COUNT],
     persisted_chunk_watermarks: RwLock<HashMap<SeriesId, u64>>,

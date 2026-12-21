@@ -1,17 +1,15 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
 
 use tempfile::TempDir;
 
 use super::{
-    checksum32, collect_wal_segment_files, encode_series_definition, replay_from_path,
-    scan_last_seq, segment_path, FramedWal, ReplayFrame, SamplesBatchFrame, SeriesDefinitionFrame,
-    DEFAULT_WAL_SEGMENT_MAX_BYTES, FRAME_HEADER_LEN, FRAME_MAGIC, FRAME_TYPE_SERIES_DEF,
-    WAL_FILE_NAME,
+    checksum32, collect_wal_segment_files, encode_series_definition, replay_from_path, FramedWal,
+    ReplayFrame, SamplesBatchFrame, SeriesDefinitionFrame, FRAME_HEADER_LEN, FRAME_MAGIC,
+    FRAME_TYPE_SERIES_DEF, WAL_FILE_NAME,
 };
 use crate::engine::binio::{write_u32_at, write_u64_at};
 use crate::engine::chunk::{ChunkPoint, ValueLane};
@@ -378,7 +376,9 @@ fn wal_reopen_discards_unpublished_frames_from_a_later_segment() {
         .map(|batch| batch.series_id)
         .collect::<Vec<_>>();
     assert_eq!(committed_series_ids, vec![1]);
-    assert_eq!(std::fs::metadata(reopened.path()).unwrap().len(), 0);
+    assert_eq!(reopened.active_segment(), published_highwater.segment);
+    assert_runtime_accounting_matches_disk(&reopened, temp_dir.path());
+    assert_eq!(reopened.replay_frames().unwrap().len(), 2);
 }
 
 #[test]
@@ -620,15 +620,25 @@ fn wal_reset_preserves_monotonic_sequence() {
     })
     .unwrap();
 
-    assert_eq!(wal.current_highwater().frame, 2);
-    assert_eq!(wal.current_durable_highwater().frame, 2);
+    assert_eq!(
+        wal.current_highwater(),
+        WalHighWatermark {
+            segment: 1,
+            frame: 1
+        }
+    );
+    assert_eq!(wal.current_durable_highwater(), wal.current_highwater());
 }
 
 #[test]
 fn ensure_min_next_seq_sets_sequence_floor() {
     let temp_dir = TempDir::new().unwrap();
     let wal = FramedWal::open(temp_dir.path(), WalSyncMode::PerAppend).unwrap();
-    wal.ensure_min_next_seq(5);
+    wal.ensure_min_highwater(WalHighWatermark {
+        segment: 0,
+        frame: 4,
+    })
+    .unwrap();
 
     wal.append_series_definition(&SeriesDefinitionFrame {
         series_id: 7,
@@ -646,11 +656,11 @@ fn wal_open_with_buffer_size_configures_writer_capacity() {
     let temp_dir = TempDir::new().unwrap();
     let wal =
         FramedWal::open_with_buffer_size(temp_dir.path(), WalSyncMode::PerAppend, 128).unwrap();
-    assert_eq!(wal.writer.lock().capacity(), 128);
+    assert_eq!(wal.writer.lock().file().unwrap().capacity(), 128);
 
     let wal_zero =
         FramedWal::open_with_buffer_size(temp_dir.path(), WalSyncMode::PerAppend, 0).unwrap();
-    assert_eq!(wal_zero.writer.lock().capacity(), 1);
+    assert_eq!(wal_zero.writer.lock().file().unwrap().capacity(), 1);
 }
 
 #[test]
@@ -768,6 +778,11 @@ fn logical_wal_write_runtime_accounting_tracks_commit_rotation() {
             frame: 2,
         }
     );
+    // Rotation precedes the next write and never splits an oversized batch.
+    assert_eq!(wal.active_segment(), 0);
+    assert_eq!(wal.active_segment_size_bytes(), estimated_bytes);
+    let next = wal.begin_logical_write(estimated_bytes).unwrap();
+    next.abort().unwrap();
     assert_eq!(wal.active_segment(), 1);
     assert_eq!(wal.active_segment_size_bytes(), 0);
     assert_runtime_accounting_matches_disk(&wal, temp_dir.path());
@@ -816,7 +831,7 @@ fn logical_wal_write_abort_rolls_back_staged_frames() {
         WalHighWatermark::default()
     );
     assert_eq!(wal.current_durable_highwater(), WalHighWatermark::default());
-    assert_eq!(wal.next_seq.load(Ordering::SeqCst), 1);
+    assert_eq!(wal.progress.lock().published.bytes, 0);
     assert_eq!(std::fs::metadata(wal.path()).unwrap().len(), 0);
 }
 
@@ -857,7 +872,7 @@ fn logical_wal_write_sync_failure_restores_runtime_accounting() {
     assert!(wal.replay_frames().unwrap().is_empty());
     assert_eq!(wal.current_highwater(), WalHighWatermark::default());
     assert_eq!(wal.current_durable_highwater(), WalHighWatermark::default());
-    assert_eq!(wal.next_seq.load(Ordering::SeqCst), 1);
+    assert_eq!(wal.progress.lock().published.bytes, 0);
 }
 
 #[test]
@@ -894,11 +909,11 @@ fn wal_reopen_and_highwater_floor_bootstrap_runtime_accounting() {
             segment: reopened.active_segment().saturating_add(3),
             frame: 8,
         })
-        .unwrap();
+        .unwrap_err();
 
     assert_runtime_accounting_matches_disk(&reopened, temp_dir.path());
     assert_eq!(reopened.total_size_bytes().unwrap(), size_before);
-    assert_eq!(reopened.segment_count().unwrap(), count_before + 1);
+    assert_eq!(reopened.segment_count().unwrap(), count_before);
 
     drop(reopened);
 
@@ -1040,7 +1055,7 @@ fn replay_rejects_checksum_mismatch_before_later_frames() {
 }
 
 #[test]
-fn wal_open_quarantines_corrupt_active_segment_before_new_appends() {
+fn wal_open_preserves_corrupt_active_segment_and_refuses_new_appends() {
     let temp_dir = TempDir::new().unwrap();
     let wal_path = temp_dir.path().join(WAL_FILE_NAME);
     let mut file = OpenOptions::new()
@@ -1085,31 +1100,15 @@ fn wal_open_quarantines_corrupt_active_segment_before_new_appends() {
     write_frame(&mut file, 3, &payload_c, checksum32(&payload_c));
     file.flush().unwrap();
 
-    let reopened = FramedWal::open(temp_dir.path(), WalSyncMode::PerAppend).unwrap();
-    let recovery_segment = segment_path(temp_dir.path(), 1);
-    assert_eq!(
-        reopened.current_highwater(),
-        WalHighWatermark {
-            segment: 0,
-            frame: 3,
-        }
-    );
-    assert_eq!(reopened.active_segment(), 1);
-    assert_eq!(reopened.path(), recovery_segment);
-    assert_eq!(reopened.next_seq.load(Ordering::SeqCst), 1);
-
-    reopened
-        .append_series_definition(&SeriesDefinitionFrame {
-            series_id: 4,
-            metric: "cpu_d".to_string(),
-            labels: vec![Label::new("host", "d")],
-        })
-        .unwrap();
-
-    assert!(matches!(
-        reopened.replay_frames(),
-        Err(TsinkError::DataCorruption(_))
-    ));
+    let original = fs::read(&wal_path).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            FramedWal::open(temp_dir.path(), WalSyncMode::PerAppend),
+            Err(TsinkError::DataCorruption(_))
+        ));
+        assert_eq!(fs::read(&wal_path).unwrap(), original);
+        assert_eq!(collect_wal_segment_files(temp_dir.path()).unwrap().len(), 1);
+    }
 }
 
 #[test]
@@ -1273,7 +1272,7 @@ fn replay_rejects_corrupt_segment_tail_before_later_segments() {
 }
 
 #[test]
-fn scan_last_seq_uses_max_sequence_when_frames_are_out_of_order() {
+fn open_rejects_out_of_order_frames() {
     let temp_dir = TempDir::new().unwrap();
     let wal_path = temp_dir.path().join(WAL_FILE_NAME);
     let mut file = OpenOptions::new()
@@ -1300,11 +1299,14 @@ fn scan_last_seq_uses_max_sequence_when_frames_are_out_of_order() {
     write_frame(&mut file, 1, &payload);
     file.flush().unwrap();
 
-    assert_eq!(scan_last_seq(&wal_path).unwrap(), 2);
+    assert!(matches!(
+        FramedWal::open(temp_dir.path(), WalSyncMode::PerAppend),
+        Err(TsinkError::DataCorruption(_))
+    ));
 }
 
 #[test]
-fn scan_last_seq_stops_at_frame_with_checksum_mismatch() {
+fn open_rejects_frame_with_checksum_mismatch() {
     let temp_dir = TempDir::new().unwrap();
     let wal_path = temp_dir.path().join(WAL_FILE_NAME);
     let mut file = OpenOptions::new()
@@ -1336,7 +1338,10 @@ fn scan_last_seq_stops_at_frame_with_checksum_mismatch() {
     );
     file.flush().unwrap();
 
-    assert_eq!(scan_last_seq(&wal_path).unwrap(), 2);
+    assert!(matches!(
+        FramedWal::open(temp_dir.path(), WalSyncMode::PerAppend),
+        Err(TsinkError::DataCorruption(_))
+    ));
 }
 
 #[test]
@@ -1345,36 +1350,9 @@ fn failed_append_does_not_advance_next_seq() {
     let wal_path = temp_dir.path().join(WAL_FILE_NAME);
     std::fs::File::create(&wal_path).unwrap();
 
+    let wal = FramedWal::open(temp_dir.path(), WalSyncMode::PerAppend).unwrap();
     let writer_file = OpenOptions::new().read(true).open(&wal_path).unwrap();
-    let wal = FramedWal {
-        dir: temp_dir.path().to_path_buf(),
-        path: parking_lot::Mutex::new(PathBuf::from(&wal_path)),
-        published_highwater_path: temp_dir.path().join("wal.published"),
-        published_highwater_tmp_path: temp_dir.path().join("wal.published.tmp"),
-        writer: parking_lot::Mutex::new(std::io::BufWriter::new(writer_file)),
-        active_segment: AtomicU64::new(0),
-        active_segment_size_bytes: AtomicU64::new(0),
-        next_seq: AtomicU64::new(7),
-        total_size_bytes: AtomicU64::new(0),
-        segment_count: AtomicU64::new(1),
-        last_appended_highwater: parking_lot::Mutex::new(WalHighWatermark {
-            segment: 0,
-            frame: 6,
-        }),
-        last_published_highwater: parking_lot::Mutex::new(WalHighWatermark {
-            segment: 0,
-            frame: 6,
-        }),
-        last_durable_highwater: parking_lot::Mutex::new(WalHighWatermark {
-            segment: 0,
-            frame: 6,
-        }),
-        sync_mode: WalSyncMode::PerAppend,
-        last_sync: parking_lot::Mutex::new(Instant::now()),
-        segment_max_bytes: DEFAULT_WAL_SEGMENT_MAX_BYTES,
-        append_sync_hook: parking_lot::Mutex::new(None),
-    };
-
+    wal.writer.lock().file = Some(std::io::BufWriter::new(writer_file));
     let err = wal.append_series_definition(&SeriesDefinitionFrame {
         series_id: 11,
         metric: "cpu".to_string(),
@@ -1382,7 +1360,13 @@ fn failed_append_does_not_advance_next_seq() {
     });
 
     assert!(err.is_err());
-    assert_eq!(wal.next_seq.load(Ordering::SeqCst), 7);
+    assert_eq!(wal.current_highwater(), WalHighWatermark::default());
+    assert!(
+        wal.writer.lock().file.is_none(),
+        "failed rollback must disable writes"
+    );
+    assert!(wal.begin_logical_write(1).is_err());
+    assert!(wal.sync().is_err());
 }
 
 #[test]
@@ -1413,7 +1397,7 @@ fn sync_failure_after_flush_rolls_back_frame_and_preserves_replay_bookkeeping() 
     assert!(wal.replay_frames().unwrap().is_empty());
     assert_eq!(wal.current_highwater(), WalHighWatermark::default());
     assert_eq!(wal.current_durable_highwater(), WalHighWatermark::default());
-    assert_eq!(wal.next_seq.load(Ordering::SeqCst), 1);
+    assert_eq!(wal.progress.lock().published.bytes, 0);
 }
 
 #[test]
@@ -1466,11 +1450,10 @@ fn rollback_partial_append_clears_buffered_bytes_and_preserves_next_frame() {
 
     {
         let mut writer = wal.writer.lock();
-        writer.write_all(b"TSFRpartial").unwrap();
-        assert!(!writer.buffer().is_empty());
-        wal.rollback_partial_append(&mut writer, len_before_failure)
-            .unwrap();
-        assert!(writer.buffer().is_empty());
+        writer.file().unwrap().write_all(b"TSFRpartial").unwrap();
+        assert!(!writer.file().unwrap().buffer().is_empty());
+        writer.rollback(len_before_failure).unwrap();
+        assert!(writer.file().unwrap().buffer().is_empty());
     }
 
     assert_eq!(
@@ -1499,4 +1482,139 @@ fn rollback_partial_append_clears_buffered_bytes_and_preserves_next_frame() {
 
     assert_eq!(first.series_id, 1);
     assert_eq!(second.series_id, 2);
+}
+
+fn definition(id: u64) -> SeriesDefinitionFrame {
+    SeriesDefinitionFrame {
+        series_id: id,
+        metric: format!("cpu_{id}"),
+        labels: vec![],
+    }
+}
+
+#[test]
+fn open_rejects_every_shorter_committed_prefix_without_repairing_it() {
+    let root = TempDir::new().unwrap();
+    let dir = root.path();
+    let wal = FramedWal::open(dir, WalSyncMode::PerAppend).unwrap();
+    for id in 1..=2 {
+        wal.append_series_definition(&definition(id)).unwrap();
+    }
+    let path = wal.path();
+    drop(wal);
+    let data = fs::read(&path).unwrap();
+    let marker = fs::read(dir.join("wal.published")).unwrap();
+    for len in 0..data.len() {
+        fs::write(&path, &data[..len]).unwrap();
+        let result = FramedWal::open(dir, WalSyncMode::PerAppend);
+        assert!(
+            matches!(result, Err(TsinkError::DataCorruption(_))),
+            "length {len}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), &data[..len]);
+        assert_eq!(fs::read(dir.join("wal.published")).unwrap(), marker);
+    }
+    fs::write(&path, &data).unwrap();
+    assert!(FramedWal::open(dir, WalSyncMode::PerAppend).is_ok());
+}
+
+#[test]
+fn missing_committed_segment_is_detected_before_unpublished_bytes_are_removed() {
+    for missing in 0..3 {
+        let root = TempDir::new().unwrap();
+        let dir = root.path();
+        let wal = FramedWal::open_with_options(dir, WalSyncMode::PerAppend, 128, 1).unwrap();
+        for id in 1..=3 {
+            wal.append_series_definition(&definition(id)).unwrap();
+        }
+        let files = collect_wal_segment_files(dir).unwrap();
+        assert_eq!(files.len(), 3);
+        drop(wal);
+        fs::remove_file(&files[missing].path).unwrap();
+        let extra = super::segments::segment_path(dir, 3);
+        fs::write(&extra, b"TSFRpending").unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                FramedWal::open(dir, WalSyncMode::PerAppend),
+                Err(TsinkError::DataCorruption(_))
+            ));
+            assert!(!files[missing].path.exists());
+            assert_eq!(fs::read(&extra).unwrap(), b"TSFRpending");
+        }
+    }
+}
+
+#[test]
+fn wal_detects_changed_headers_even_if_frame_payload_crc_matches() {
+    let root = TempDir::new().unwrap();
+    let dir = root.path();
+    let wal = FramedWal::open(dir, WalSyncMode::PerAppend).unwrap();
+    wal.append_series_definition(&definition(1)).unwrap();
+    let path = wal.path();
+    drop(wal);
+    let replaced = encode_series_definition(&definition(2)).unwrap();
+    let header = series_def_frame_header(1, replaced.len(), checksum32(&replaced));
+    fs::write(path, [header.as_slice(), &replaced].concat()).unwrap();
+    assert!(matches!(
+        FramedWal::open(dir, WalSyncMode::PerAppend),
+        Err(TsinkError::DataCorruption(_))
+    ));
+}
+
+#[test]
+fn interrupted_periodic_append_preserves_last_synced_group() {
+    let root = TempDir::new().unwrap();
+    let dir = root.path();
+    let wal = FramedWal::open(
+        dir,
+        WalSyncMode::Periodic(std::time::Duration::from_secs(3600)),
+    )
+    .unwrap();
+    wal.append_series_definition(&definition(1)).unwrap();
+    wal.sync().unwrap();
+    let durable = wal.current_durable_highwater();
+    let bytes = fs::read(wal.path()).unwrap();
+    wal.append_series_definition(&definition(2)).unwrap();
+    assert!(wal.current_highwater() > durable);
+    let path = wal.path();
+    drop(wal);
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(bytes.len() as u64 + 7)
+        .unwrap();
+    let reopened = FramedWal::open(dir, WalSyncMode::PerAppend).unwrap();
+    assert_eq!(reopened.current_highwater(), durable);
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+fn interrupted_reset_keeps_old_log_until_new_empty_boundary_is_durable() {
+    use std::sync::atomic::AtomicUsize;
+    let root = TempDir::new().unwrap();
+    let dir = root.path().to_owned();
+    let wal = FramedWal::open(&dir, WalSyncMode::PerAppend).unwrap();
+    wal.append_series_definition(&definition(1)).unwrap();
+    let path = wal.path();
+    let bytes = fs::read(&path).unwrap();
+    let count = AtomicUsize::new(0);
+    let target = dir.clone();
+    let fault = crate::engine::fs_utils::fail_directory_sync_matching_once(
+        move |p| p == target && count.fetch_add(1, Ordering::Relaxed) == 1,
+        "injected checkpoint sync failure",
+    );
+    assert!(matches!(
+        wal.reset(),
+        Err(TsinkError::CommitUncertain { .. })
+    ));
+    drop(fault);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert!(wal.replay_frames().unwrap().is_empty());
+    drop(wal);
+    let reopened = FramedWal::open(&dir, WalSyncMode::PerAppend).unwrap();
+    assert!(reopened.replay_frames().unwrap().is_empty());
+    assert!(!path.exists());
+    reopened.append_series_definition(&definition(2)).unwrap();
+    assert_eq!(reopened.replay_frames().unwrap().len(), 1);
 }

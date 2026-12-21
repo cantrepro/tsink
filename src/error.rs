@@ -73,6 +73,16 @@ pub enum TsinkError {
     #[error("Memory map error at {path:?}: {details}")]
     MemoryMap { path: PathBuf, details: String },
 
+    /// The new state was installed, but synchronizing its directory failed.
+    /// Reopen or synchronize before relying on persistence. Retrying an exact
+    /// sample is safe because reads collapse identical points.
+    #[error("Commit installed but durability uncertain at {path:?}: {source}")]
+    CommitUncertain {
+        path: PathBuf,
+        #[source]
+        source: Box<TsinkError>,
+    },
+
     #[error("WAL error: {operation} failed: {details}")]
     Wal { operation: String, details: String },
 

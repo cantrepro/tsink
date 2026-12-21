@@ -126,6 +126,7 @@ fn wal_open_phase_applies_replay_highwater_floor() {
             segment: 4,
             frame: 9,
         },
+        WalHighWatermark::default(),
     )
     .unwrap()
     .expect("startup plan should include a WAL path");

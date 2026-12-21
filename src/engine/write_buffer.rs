@@ -99,6 +99,7 @@ impl ChunkStorage {
             .active_flush_runs_total
             .fetch_add(1, Ordering::Relaxed);
 
+        let _batches = self.chunks.batch_gate.write();
         let mut flushed_series = 0usize;
         let mut flushed_chunks = 0usize;
         let mut flushed_points = 0usize;

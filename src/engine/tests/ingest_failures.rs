@@ -619,7 +619,7 @@ fn crash_after_wal_persist_before_memory_ingest_does_not_resurrect_write() {
 }
 
 #[test]
-fn crash_after_memory_ingest_before_wal_publish_does_not_resurrect_write() {
+fn crash_after_staging_before_wal_publish_does_not_resurrect_write() {
     let temp_dir = TempDir::new().unwrap();
     let labels = vec![Label::new("host", "a")];
     let metric = "ingest_before_publish_crash";
@@ -643,7 +643,7 @@ fn crash_after_memory_ingest_before_wal_publish_does_not_resurrect_write() {
             .unwrap(),
         );
 
-        storage.set_ingest_crash_after_memory_ingest_before_publish();
+        storage.set_ingest_crash_after_staging_before_publish();
 
         let panic_result = catch_unwind(AssertUnwindSafe({
             let storage = Arc::clone(&storage);
@@ -657,8 +657,8 @@ fn crash_after_memory_ingest_before_wal_publish_does_not_resurrect_write() {
         assert!(panic_result.is_err());
         assert_eq!(
             storage.select(metric, &labels, 0, 10).unwrap(),
-            vec![DataPoint::new(1, 1.0)],
-            "the write should already be live in memory before the publish step crashes"
+            Vec::<DataPoint>::new(),
+            "staged points must stay private until WAL publication"
         );
         assert!(
             !storage

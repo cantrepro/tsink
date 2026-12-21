@@ -10,7 +10,7 @@ use super::super::super::{
     WriteCommitWalCompletionContext, WriteSeriesValidationContext, IN_MEMORY_SHARD_COUNT,
 };
 use super::super::lane_name;
-use super::phases::{PendingPoint, PreparedWalWrite, StagedWalWrite};
+use super::phases::{PendingPoint, PreparedShard, PreparedWalWrite, StagedWalWrite};
 use crate::WriteAcknowledgement;
 
 fn collect_pending_series_lanes(points: &[PendingPoint]) -> Result<BTreeMap<SeriesId, ValueLane>> {
@@ -293,98 +293,114 @@ impl<'a> WriteApplyShardMutationContext<'a> {
         }
     }
 
-    pub(super) fn ingest_pending_points(
+    // Finish all fallible rotations and encodes on private copies. Frozen
+    // blocks are Arc-backed. No reader, flush or failed marker write can
+    // expose a prefix of this batch. The caller holds the batch gate.
+    pub(super) fn prepare_changes(
         self,
-        memory: WriteApplyMemoryAccountingContext<'a>,
-        publication: WriteApplyPublicationContext<'a>,
         points: Vec<PendingPoint>,
-    ) -> Result<()> {
-        if points.is_empty() {
-            return Ok(());
-        }
-
-        let mut points_by_shard: [Vec<PendingPoint>; IN_MEMORY_SHARD_COUNT] =
+        replay: bool,
+    ) -> Result<Vec<PreparedShard>> {
+        let mut by_shard: [Vec<PendingPoint>; IN_MEMORY_SHARD_COUNT] =
             std::array::from_fn(|_| Vec::new());
         for point in points {
-            let shard_idx = ChunkStorage::series_shard_idx(point.series_id);
-            points_by_shard[shard_idx].push(point);
+            by_shard[ChunkStorage::series_shard_idx(point.series_id)].push(point);
         }
-
-        for (shard_idx, shard_points) in points_by_shard.into_iter().enumerate() {
-            if shard_points.is_empty() {
+        let mut changes = Vec::new();
+        for (index, points) in by_shard.into_iter().enumerate() {
+            if points.is_empty() {
                 continue;
             }
-            self.ingest_pending_points_for_shard(memory, publication, shard_idx, shard_points)?;
-        }
-
-        Ok(())
-    }
-
-    fn ingest_pending_points_for_shard(
-        self,
-        memory: WriteApplyMemoryAccountingContext<'a>,
-        publication: WriteApplyPublicationContext<'a>,
-        shard_idx: usize,
-        shard_points: Vec<PendingPoint>,
-    ) -> Result<()> {
-        if shard_points.is_empty() {
-            return Ok(());
-        }
-
-        let mut finalized = Vec::<(SeriesId, Chunk)>::new();
-        let mut materialized_series_ids = BTreeSet::new();
-        let mut observed_series_timestamps =
-            Vec::<(SeriesId, i64)>::with_capacity(shard_points.len());
-        let mut active_delta = MemoryDeltaBytes::default();
-        {
-            let mut active = self.chunks.active_builders[shard_idx].write();
-
-            for point in shard_points {
-                let state_bytes_before = active
-                    .get(&point.series_id)
-                    .map(|state| memory.active_state_bytes(state))
-                    .unwrap_or(0);
-                let state = active.entry(point.series_id).or_insert_with(|| {
-                    ActiveSeriesState::new(point.series_id, point.lane, self.chunk_point_cap)
+            let active = self.chunks.active_builders[index].read();
+            let mut states = BTreeMap::new();
+            let mut finalized = Vec::new();
+            let mut timestamps = Vec::with_capacity(points.len());
+            for point in points {
+                let id = point.series_id;
+                let state = states.entry(id).or_insert_with(|| {
+                    active.get(&id).cloned().unwrap_or_else(|| {
+                        ActiveSeriesState::new(id, point.lane, self.chunk_point_cap)
+                    })
                 });
-
                 if state.lane != point.lane {
                     return Err(TsinkError::ValueTypeMismatch {
                         expected: lane_name(state.lane).to_string(),
                         actual: lane_name(point.lane).to_string(),
                     });
                 }
-                materialized_series_ids.insert(point.series_id);
-                observed_series_timestamps.push((point.series_id, point.ts));
-
-                if let Some(chunk) = state.rotate_partition_if_needed(
-                    point.ts,
-                    self.partition_window,
-                    self.max_active_partition_heads_per_series,
-                )? {
-                    finalized.push((point.series_id, chunk));
+                let rotate = |state: &mut ActiveSeriesState| {
+                    state.rotate_partition_if_needed(
+                        point.ts,
+                        self.partition_window,
+                        self.max_active_partition_heads_per_series,
+                    )
+                };
+                let evicted = match rotate(state) {
+                    Err(TsinkError::LateWritePartitionFanoutExceeded { .. }) if replay => {
+                        // Admission already succeeded in the original process.
+                        // Recovery may have a smaller configured head limit.
+                        if let Some(chunk) = state.flush_partial()? {
+                            finalized.push((id, chunk));
+                        }
+                        rotate(state)?
+                    }
+                    result => result?,
+                };
+                if let Some(chunk) = evicted {
+                    finalized.push((id, chunk));
                 }
-
                 state.append_point(point.ts, point.value, point.wal_highwater);
-                self.timestamps.record_ingested_timestamp(point.ts);
-
+                timestamps.push((id, point.ts));
                 if let Some(chunk) = state.rotate_full_if_needed()? {
-                    finalized.push((point.series_id, chunk));
+                    finalized.push((id, chunk));
                 }
-
-                active_delta.record_change(state_bytes_before, memory.active_state_bytes(state));
             }
-
-            // Keep the active shard locked until finalized chunks are visible in sealed
-            // storage so readers never observe a committed handoff gap.
-            publication.publish_finalized_chunks(shard_idx, finalized);
+            changes.push(PreparedShard {
+                index,
+                states,
+                finalized,
+                timestamps,
+            });
         }
-        memory.account_shard_delta(shard_idx, active_delta);
+        Ok(changes)
+    }
 
-        self.timestamps
-            .note_series_timestamps(observed_series_timestamps);
-        publication.publish_materialized_series_ids(materialized_series_ids);
-        Ok(())
+    pub(super) fn install_changes(
+        self,
+        memory: WriteApplyMemoryAccountingContext<'a>,
+        publication: WriteApplyPublicationContext<'a>,
+        changes: Vec<PreparedShard>,
+    ) {
+        let _visibility = self.chunks.visibility.write();
+        let mut ids = BTreeSet::new();
+        for PreparedShard {
+            index,
+            states,
+            finalized,
+            timestamps,
+        } in changes
+        {
+            let mut delta = MemoryDeltaBytes::default();
+            {
+                let mut active = self.chunks.active_builders[index].write();
+                for (id, state) in states {
+                    let after = memory.active_state_bytes(&state);
+                    let before = active
+                        .insert(id, state)
+                        .as_ref()
+                        .map_or(0, |state| memory.active_state_bytes(state));
+                    delta.record_change(before, after);
+                    ids.insert(id);
+                }
+                publication.publish_finalized_chunks(index, finalized);
+            }
+            memory.account_shard_delta(index, delta);
+            for (_, ts) in &timestamps {
+                self.timestamps.record_ingested_timestamp(*ts);
+            }
+            self.timestamps.note_series_timestamps(timestamps);
+        }
+        publication.publish_materialized_series_ids(ids);
     }
 }
 
@@ -438,13 +454,14 @@ impl<'a> WriteCommitStageContext<'a> {
 
         self.synchronize_series_lanes_before_wal_stage(points)?;
 
-        let mut wal_write = match wal.begin_logical_write(prepared_wal.encoded_bytes) {
-            Ok(wal_write) => wal_write,
-            Err(err) => {
-                self.wal_metrics.record_append_error();
-                return Err(err);
-            }
-        };
+        let mut wal_write =
+            match wal.begin_write(prepared_wal.encoded_bytes, self.wal_size_limit_bytes) {
+                Ok(wal_write) => wal_write,
+                Err(err) => {
+                    self.wal_metrics.record_append_error();
+                    return Err(err);
+                }
+            };
 
         for payload in &prepared_wal.encoded_series_definition_payloads {
             if let Err(err) = wal_write.append_series_definition_payload(payload) {
@@ -493,55 +510,33 @@ impl<'a> WriteCommitWalCompletionContext<'a> {
     pub(super) fn publish_wal_write(
         self,
         prepared_wal: Option<&PreparedWalWrite>,
-        staged_wal: Option<StagedWalWrite<'a>>,
-    ) -> WriteAcknowledgement {
-        let mut acknowledgement = WriteAcknowledgement::Volatile;
+        staged_wal: &mut Option<StagedWalWrite<'a>>,
+    ) -> Result<WriteAcknowledgement> {
         #[cfg(test)]
-        let mut staged_wal = staged_wal;
-        #[cfg(not(test))]
-        let staged_wal = staged_wal;
-
-        #[cfg(test)]
-        {
-            if self.crash_before_publish_persisted.load(Ordering::SeqCst) {
-                if let Some(staged_wal) = staged_wal.take() {
-                    std::mem::forget(staged_wal.wal_write);
-                }
-                panic!("simulated crash after in-memory ingest before WAL publish");
+        if self.crash_before_publish_persisted.load(Ordering::SeqCst) {
+            if let Some(staged) = staged_wal.take() {
+                std::mem::forget(staged.wal_write);
             }
+            panic!("simulated crash after staging before WAL publish");
         }
-
-        if let (Some(wal), Some(prepared_wal), Some(staged_wal)) =
-            (self.wal, prepared_wal, staged_wal)
-        {
-            self.wal_metrics.record_committed_append(
-                prepared_wal.encoded_series_definition_payloads.len(),
-                prepared_wal.sample_batch_count,
-                prepared_wal.sample_point_count,
-                prepared_wal.encoded_bytes,
-            );
-
-            match staged_wal.wal_write.publish_persisted() {
-                Ok(published_highwater) => {
-                    debug_assert_eq!(published_highwater, staged_wal.committed_highwater);
-                    acknowledgement =
-                        if wal.current_durable_highwater() >= staged_wal.committed_highwater {
-                            WriteAcknowledgement::Durable
-                        } else {
-                            WriteAcknowledgement::Appended
-                        };
-                }
-                Err(err) => {
-                    self.observability
-                        .record_maintenance_error("publish logical WAL write", &err);
-                    tracing::warn!(
-                        error = %err,
-                        "Committed write failed to advance the WAL publish boundary; returning a volatile acknowledgement"
-                    );
-                }
-            }
-        }
-
-        acknowledgement
+        let (Some(wal), Some(prepared), Some(staged)) = (self.wal, prepared_wal, staged_wal) else {
+            return Ok(WriteAcknowledgement::Volatile);
+        };
+        let published = staged
+            .wal_write
+            .publish()
+            .inspect_err(|_| self.wal_metrics.record_append_error())?;
+        debug_assert_eq!(published, staged.committed_highwater);
+        self.wal_metrics.record_committed_append(
+            prepared.encoded_series_definition_payloads.len(),
+            prepared.sample_batch_count,
+            prepared.sample_point_count,
+            prepared.encoded_bytes,
+        );
+        Ok(if wal.current_durable_highwater() >= published {
+            WriteAcknowledgement::Durable
+        } else {
+            WriteAcknowledgement::Appended
+        })
     }
 }

@@ -3,6 +3,7 @@ use super::super::*;
 use super::snapshot::record_active_series_snapshot_point_count;
 use super::snapshot::{ActivePartitionSnapshot, ActiveSeriesSnapshot};
 
+#[derive(Clone)]
 pub(in crate::engine::storage_engine) struct ActiveSeriesState {
     pub(in crate::engine::storage_engine) series_id: SeriesId,
     pub(in crate::engine::storage_engine) lane: ValueLane,
@@ -11,6 +12,7 @@ pub(in crate::engine::storage_engine) struct ActiveSeriesState {
     pub(in crate::engine::storage_engine) current_partition_id: Option<i64>,
 }
 
+#[derive(Clone)]
 pub(in crate::engine::storage_engine) struct ActivePartitionHead {
     pub(in crate::engine::storage_engine) builder: ChunkBuilder,
     pub(in crate::engine::storage_engine) builder_value_heap_bytes: usize,

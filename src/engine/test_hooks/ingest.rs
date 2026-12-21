@@ -41,7 +41,7 @@ impl ChunkStorage {
         super::set_crash_flag(&self.persist_test_hooks.crash_after_samples_persisted);
     }
 
-    pub(in super::super) fn set_ingest_crash_after_memory_ingest_before_publish(&self) {
+    pub(in super::super) fn set_ingest_crash_after_staging_before_publish(&self) {
         super::set_crash_flag(&self.persist_test_hooks.crash_before_publish_persisted);
     }
 }

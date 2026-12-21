@@ -63,7 +63,7 @@ impl<'a> IngestPipeline<'a> {
             let prepared = preparer.prepare_resolved_write_or_rollback(&resolver, resolved)?;
             let staged = committer.stage_prepared_write_or_rollback(&applier, prepared)?;
             let applied = applier.apply_staged_write_or_rollback(staged)?;
-            committer.publish_applied_write(applied)
+            committer.publish_applied_write(&applier, applied)?
         };
 
         if self.storage.memory_budget_value() != usize::MAX {

@@ -51,9 +51,17 @@ pub(super) struct StagedWrite<'a> {
     pub(super) assigned_series_families: Vec<SeriesId>,
 }
 
+pub(super) struct PreparedShard {
+    pub(super) index: usize,
+    pub(super) states: BTreeMap<SeriesId, super::super::super::ActiveSeriesState>,
+    pub(super) finalized: Vec<(SeriesId, super::super::super::Chunk)>,
+    pub(super) timestamps: Vec<(SeriesId, i64)>,
+}
+
 pub(super) struct AppliedWrite<'a> {
-    pub(super) prepared_wal: Option<PreparedWalWrite>,
-    pub(super) staged_wal: Option<StagedWalWrite<'a>>,
+    pub(super) staged: StagedWrite<'a>,
+    pub(super) changes: Vec<PreparedShard>,
+    pub(super) _stable: parking_lot::RwLockReadGuard<'a, ()>,
 }
 
 pub(super) struct CommittedWrite {

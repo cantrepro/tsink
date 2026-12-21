@@ -629,13 +629,9 @@ fn interior_log_corruption_prevents_startup_even_with_later_valid_writes() {
     let temp_dir = TempDir::new().unwrap();
     let wal_dir = seed_corrupt_wal(temp_dir.path());
 
-    let strict_storage = ChunkStorage::new(
-        8,
-        Some(FramedWal::open(&wal_dir, WalSyncMode::PerAppend).unwrap()),
-    );
-    let strict_err = strict_storage
-        .replay_from_wal(WalHighWatermark::default())
-        .unwrap_err();
+    let strict_err = FramedWal::open(&wal_dir, WalSyncMode::PerAppend)
+        .err()
+        .unwrap();
     assert!(matches!(
         strict_err,
         TsinkError::DataCorruption(message)
@@ -1892,4 +1888,90 @@ fn query_preserves_distinct_values_when_generations_have_different_sizes() {
     );
 
     reopened.close().unwrap();
+}
+
+#[test]
+fn wal_marker_creation_failure_rolls_back_entire_batch_and_allows_retry() {
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join(WAL_DIR_NAME);
+    let first = DataPoint::new(1, 1.0);
+    let second = DataPoint::new(2, 2.0);
+    let other = DataPoint::new(2, "blob".to_string());
+    let batch = [
+        Row::new("cpu", second.clone()),
+        Row::new("label", other.clone()),
+    ];
+    let storage = new_wal_only_storage(&log, WalSyncMode::PerAppend);
+    storage
+        .insert_rows(&[Row::new("cpu", first.clone())])
+        .unwrap();
+    let wal = storage.persisted.wal.as_ref().unwrap();
+    let before = std::fs::read(wal.path()).unwrap();
+    let committed = wal.current_highwater();
+    let temp_path = log.join("wal.published.tmp");
+    std::fs::create_dir(&temp_path).unwrap();
+    let err = storage.insert_rows_with_result(&batch).unwrap_err();
+    assert!(matches!(err, TsinkError::IoWithPath { .. }));
+    assert_eq!(
+        storage.select("cpu", &[], 0, 3).unwrap(),
+        vec![first.clone()]
+    );
+    assert!(storage.select("label", &[], 0, 3).unwrap().is_empty());
+    assert_eq!(storage.list_metrics().unwrap().len(), 1);
+    assert_eq!(std::fs::read(wal.path()).unwrap(), before);
+    assert_eq!(wal.current_highwater(), committed);
+    assert_eq!(wal.current_durable_highwater(), committed);
+    assert_eq!(wal.replay_committed_writes().unwrap().len(), 1);
+    std::fs::remove_dir(&temp_path).unwrap();
+    let retry = storage.insert_rows_with_result(&batch).unwrap();
+    assert_eq!(retry.acknowledgement, WriteAcknowledgement::Durable);
+    drop(storage);
+    let recovered = new_wal_only_storage(&log, WalSyncMode::PerAppend);
+    recovered
+        .replay_from_wal(WalHighWatermark::default())
+        .unwrap();
+    assert_eq!(
+        recovered.select("cpu", &[], 0, 3).unwrap(),
+        vec![first, second]
+    );
+    assert_eq!(recovered.select("label", &[], 0, 3).unwrap(), vec![other]);
+}
+
+#[test]
+fn failed_wal_directory_sync_reports_uncertain_commit_without_truncation() {
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join(WAL_DIR_NAME);
+    let storage = new_wal_only_storage(&log, WalSyncMode::PerAppend);
+    let row = Row::new("ts", DataPoint::new(10, 7_u64));
+    let fault = crate::engine::fs_utils::fail_directory_sync_once(
+        log.clone(),
+        "injected marker sync failure",
+    );
+    let err = storage
+        .insert_rows_with_result(std::slice::from_ref(&row))
+        .unwrap_err();
+    drop(fault);
+    assert!(matches!(err, TsinkError::CommitUncertain { .. }));
+    let wal = storage.persisted.wal.as_ref().unwrap();
+    assert!(wal.current_highwater() > wal.current_durable_highwater());
+    assert_eq!(
+        storage.select("ts", &[], 0, 11).unwrap(),
+        vec![DataPoint::new(10, 7_u64)]
+    );
+    assert_eq!(wal.replay_committed_writes().unwrap().len(), 1);
+    storage.sync().unwrap();
+    assert_eq!(wal.current_highwater(), wal.current_durable_highwater());
+    storage.insert_rows(&[row]).unwrap();
+    drop(storage);
+
+    for _ in 0..2 {
+        let recovered = new_wal_only_storage(&log, WalSyncMode::PerAppend);
+        recovered
+            .replay_from_wal(WalHighWatermark::default())
+            .unwrap();
+        assert_eq!(
+            recovered.select("ts", &[], 0, 11).unwrap(),
+            vec![DataPoint::new(10, 7_u64)]
+        );
+    }
 }
