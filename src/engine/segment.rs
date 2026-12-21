@@ -24,8 +24,8 @@ pub use self::types::LoadedSegment;
 pub use self::types::{
     IndexedSegment, LoadedSegmentIndexes, PersistedSeries, SegmentLayout, SegmentManifest,
 };
-pub(crate) use self::writer::retire_segment;
 pub use self::writer::SegmentWriter;
+pub(super) use self::writer::{check_segment_files, retire_segment};
 
 pub(crate) fn segment_location(root: &std::path::Path) -> crate::Result<(u8, u64)> {
     let invalid =

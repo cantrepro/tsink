@@ -303,8 +303,17 @@ pub(crate) fn copy_dir_contents(source: &Path, destination: &Path) -> Result<()>
 pub(crate) fn tmp_target(name: &str) -> Option<&str> {
     let (target, suffix) = name.strip_prefix('.')?.rsplit_once(".tmp-")?;
     let (pid, nonce) = suffix.split_once('-')?;
-    pid.parse::<u32>().ok()?;
-    (nonce.len() == 16 && nonce.bytes().all(|c| c.is_ascii_hexdigit())).then_some(target)
+    if pid.parse::<u32>().ok()?.to_string() != pid || target.is_empty() {
+        return None;
+    }
+    canonical_counter(nonce).then_some(target)
+}
+
+pub(crate) fn canonical_counter(nonce: &str) -> bool {
+    nonce.len() == 16
+        && nonce
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
 pub(crate) fn tmp_path_for(path: &Path) -> Result<PathBuf> {
@@ -332,7 +341,7 @@ pub(crate) fn write_tmp_and_sync(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
             path.display()
         )));
     };
-    std::fs::create_dir_all(parent)?;
+    create_dir_all_synced(parent)?;
 
     for _ in 0..256 {
         let tmp_path = tmp_path_for(path)?;
@@ -345,10 +354,20 @@ pub(crate) fn write_tmp_and_sync(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err.into()),
         };
-        let mut writer = BufWriter::new(file);
-        writer.write_all(bytes)?;
-        writer.flush()?;
-        writer.get_ref().sync_all()?;
+        if let Err(source) = (|| {
+            let mut writer = BufWriter::new(file);
+            writer.write_all(bytes)?;
+            writer.flush()?;
+            writer.get_ref().sync_all()
+        })() {
+            // Preserve the original write error. Recovery will also
+            // recognize this exact path if removing it fails.
+            let _ = remove_file_if_exists(&tmp_path);
+            return Err(TsinkError::IoWithPath {
+                path: tmp_path,
+                source,
+            });
+        }
         return Ok(tmp_path);
     }
 

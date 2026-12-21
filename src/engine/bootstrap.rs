@@ -20,7 +20,7 @@ pub(super) fn open(config: Config, start_workers: bool) -> Result<Arc<ChunkStora
         .data_path()
         .map(DataPathProcessLock::acquire)
         .transpose()?;
-    directory::validate_locked(&config)?;
+    let stale = directory::validate_locked(&config)?;
 
     let paths = StoragePathLayout::from(&config);
     let recovered = recovery::recover(&paths)?;
@@ -83,9 +83,7 @@ pub(super) fn open(config: Config, start_workers: bool) -> Result<Arc<ChunkStora
             )?;
         }
         directory::record_identity(&config)?;
-        if let Some(root) = config.data_path() {
-            directory::clean_staging(root)?;
-        }
+        directory::clean_staging(stale)?;
 
         let defer_maintenance = background && !config.background_fail_fast;
         if !defer_maintenance {

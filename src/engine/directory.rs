@@ -1,8 +1,9 @@
 //! Ownership and compatibility checks for a local database directory.
 
+use crate::engine::fs_utils::{canonical_counter, tmp_target};
 use std::fs;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{BLOB_LANE_ROOT, NUMERIC_LANE_ROOT, SERIES_INDEX_FILE_NAME, WAL_DIR_NAME};
 use crate::engine::fs_utils::{path_exists_no_follow, write_file_atomically_and_sync_parent};
@@ -165,13 +166,7 @@ pub(super) fn check_legacy(root: &Path) -> Result<bool> {
             }
             SERIES_INDEX_FILE_NAME | "series_index.delta.bin" | "series_index.catalog.json"
                 if file_type.is_file() => {}
-            name if name.starts_with(".series_index.")
-                && name.contains(".tmp-")
-                && file_type.is_file() =>
-            {
-                continue
-            }
-            name if name.starts_with(".tsink.meta.tmp-") && file_type.is_file() => continue,
+            name if file_type.is_file() && tmp_target(name).is_some_and(root_target) => continue,
             _ => return Err(unsupported(&entry.path(), "unrecognized database contents")),
         }
         has_contents = true;
@@ -260,7 +255,8 @@ fn check_log(root: &Path) -> Result<bool> {
     Ok(identified)
 }
 
-fn check_segment_layout(root: &Path) -> Result<()> {
+fn check_segment_layout(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut stale = Vec::new();
     for lane in [NUMERIC_LANE_ROOT, BLOB_LANE_ROOT] {
         let levels = root.join(lane).join("segments");
         if !path_exists_no_follow(&levels)? {
@@ -277,21 +273,63 @@ fn check_segment_layout(root: &Path) -> Result<()> {
                 let segment = segment?;
                 let name = segment.file_name();
                 let name = name.to_string_lossy();
-                if !segment.file_type()?.is_dir()
-                    || !(has_counter_suffix(&name, "seg-")
-                        || has_counter_suffix(&name, ".tmp-seg-"))
+                let staging = has_counter_suffix(&name, ".tmp-seg-");
+                if !segment.file_type()?.is_dir() || !(has_counter_suffix(&name, "seg-") || staging)
                 {
                     return Err(unsupported(&segment.path(), "unexpected segment entry"));
                 }
+                let temporary = crate::engine::segment::check_segment_files(&segment.path())?;
+                if staging {
+                    stale.push(segment.path());
+                } else {
+                    stale.extend(temporary);
+                }
             }
+        }
+    }
+    Ok(stale)
+}
+
+fn root_target(target: &str) -> bool {
+    matches!(
+        target,
+        IDENTITY
+            | SERIES_INDEX_FILE_NAME
+            | "series_index.catalog"
+            | "series_index.delta.bin"
+            | "series_index.catalog.json"
+    )
+}
+
+fn collect_temporary_files(
+    dir: &Path,
+    known: impl Fn(&str) -> bool,
+    stale: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_file()
+            && entry
+                .file_name()
+                .to_str()
+                .and_then(tmp_target)
+                .is_some_and(&known)
+        {
+            stale.push(entry.path());
         }
     }
     Ok(())
 }
 
-pub(super) fn validate_locked(config: &Config) -> Result<()> {
+pub(super) fn validate_locked(config: &Config) -> Result<Vec<PathBuf>> {
+    let mut stale = Vec::new();
     let Some(path) = config.data_path() else {
-        return Ok(());
+        return Ok(stale);
     };
     let flags = read_identity(path, config.timestamp_precision)?;
     if flags.is_none() {
@@ -303,7 +341,7 @@ pub(super) fn validate_locked(config: &Config) -> Result<()> {
         write_identity(path, config.timestamp_precision, false)?;
     } else {
         check_tree(path)?;
-        check_segment_layout(path)?;
+        stale = check_segment_layout(path)?;
         check_log(path)?;
     }
     if flags.is_some_and(|flags| flags & HAS_DELETIONS != 0) {
@@ -350,7 +388,24 @@ pub(super) fn validate_locked(config: &Config) -> Result<()> {
             }
         }
     }
-    Ok(())
+    collect_temporary_files(path, root_target, &mut stale)?;
+    for lane in [NUMERIC_LANE_ROOT, BLOB_LANE_ROOT] {
+        collect_temporary_files(
+            &path.join(lane),
+            |name| {
+                name == crate::engine::segment::set::FILE_NAME
+                    || (lane == NUMERIC_LANE_ROOT
+                        && name == crate::engine::tombstone::TOMBSTONES_FILE_NAME)
+            },
+            &mut stale,
+        )?;
+    }
+    collect_temporary_files(
+        &path.join(crate::engine::series::REGISTRY_INCREMENTAL_DIR_NAME),
+        crate::engine::series::SeriesRegistry::is_incremental_segment,
+        &mut stale,
+    )?;
+    Ok(stale)
 }
 
 pub(super) fn record_identity(config: &Config) -> Result<()> {
@@ -365,47 +420,14 @@ pub(super) fn record_identity(config: &Config) -> Result<()> {
 }
 
 fn has_counter_suffix(name: &str, prefix: &str) -> bool {
-    name.strip_prefix(prefix)
-        .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|c| c.is_ascii_hexdigit()))
+    name.strip_prefix(prefix).is_some_and(canonical_counter)
 }
 
-/// Reclaim only scratch paths generated by this format. Called after identity
-/// checks and successful replay, before any background thread can create one.
-pub(super) fn clean_staging(root: &Path) -> Result<()> {
-    use crate::engine::fs_utils::remove_path_if_exists_and_sync_parent;
-    for lane in [NUMERIC_LANE_ROOT, BLOB_LANE_ROOT] {
-        for level in 0..=2 {
-            let parent = root.join(lane).join("segments").join(format!("L{level}"));
-            if !parent.try_exists()? {
-                continue;
-            }
-            for entry in fs::read_dir(parent)? {
-                let entry = entry?;
-                if !has_counter_suffix(&entry.file_name().to_string_lossy(), ".tmp-seg-") {
-                    continue;
-                }
-                for file in fs::read_dir(entry.path())? {
-                    let file = file?;
-                    let name = file.file_name();
-                    let name = name.to_string_lossy();
-                    let known = [
-                        "manifest.bin",
-                        "series.bin",
-                        "postings.bin",
-                        "chunks.bin",
-                        "chunk_index.bin",
-                    ];
-                    if !file.file_type()?.is_file()
-                        || !known.iter().any(|&expected| {
-                            name == expected || name.starts_with(&format!(".{expected}.tmp-"))
-                        })
-                    {
-                        return Err(unsupported(&file.path(), "unknown staging content"));
-                    }
-                }
-                remove_path_if_exists_and_sync_parent(&entry.path())?;
-            }
-        }
+/// Identification and replay must both succeed before removing scratch
+/// paths. The process lock is still held and no workers have started.
+pub(super) fn clean_staging(stale: Vec<PathBuf>) -> Result<()> {
+    for path in stale {
+        crate::engine::fs_utils::remove_path_if_exists_and_sync_parent(&path)?;
     }
     Ok(())
 }

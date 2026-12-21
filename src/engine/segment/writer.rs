@@ -188,6 +188,41 @@ fn ensure_publish_target_clear(layout: &SegmentLayout) -> Result<()> {
     Ok(())
 }
 
+// Both complete and interrupted directories may contain fewer than
+// five files. Missing required files are diagnosed by the manifest reader.
+// Refuse to recursively delete any file outside this reserved layout.
+pub(in crate::engine) fn check_segment_files(root: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let known = [
+        "manifest.bin",
+        "series.bin",
+        "postings.bin",
+        "chunks.bin",
+        "chunk_index.bin",
+    ];
+    let mut temporary = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_str().unwrap_or_default();
+        if entry.file_type()?.is_file() {
+            if known.contains(&name) {
+                continue;
+            }
+            if crate::engine::fs_utils::tmp_target(name)
+                .is_some_and(|target| known.contains(&target))
+            {
+                temporary.push(entry.path());
+                continue;
+            }
+        }
+        return Err(TsinkError::UnsupportedFormat(format!(
+            "unexpected segment entry {}",
+            entry.path().display()
+        )));
+    }
+    Ok(temporary)
+}
+
 /// Never recursively remove a discoverable segment. A crash during removal
 /// must leave either a whole input or an ignored staging directory.
 pub(crate) fn retire_segment(root: &Path) -> Result<()> {
@@ -195,6 +230,7 @@ pub(crate) fn retire_segment(root: &Path) -> Result<()> {
         return Ok(());
     }
     let (level, id) = super::segment_location(root)?;
+    check_segment_files(root)?;
     let staging = root.with_file_name(format!(".tmp-seg-{id:016x}"));
     if path_exists_no_follow(&staging)? {
         return Err(TsinkError::DataCorruption(format!(

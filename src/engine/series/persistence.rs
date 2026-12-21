@@ -394,6 +394,12 @@ impl SeriesRegistry {
         Ok(Some(loaded))
     }
 
+    pub(in crate::engine) fn is_incremental_segment(name: &str) -> bool {
+        name.strip_prefix(REGISTRY_INCREMENTAL_SEGMENT_PREFIX)
+            .and_then(|n| n.strip_suffix(REGISTRY_INCREMENTAL_SEGMENT_SUFFIX))
+            .is_some_and(crate::engine::fs_utils::canonical_counter)
+    }
+
     pub(in crate::engine) fn incremental_segment_paths(
         snapshot_path: &Path,
     ) -> Result<Vec<PathBuf>> {
@@ -416,17 +422,14 @@ impl SeriesRegistry {
             let entry = entry?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            let valid = |name: &str| {
-                name.strip_prefix(REGISTRY_INCREMENTAL_SEGMENT_PREFIX)
-                    .and_then(|n| n.strip_suffix(REGISTRY_INCREMENTAL_SEGMENT_SUFFIX))
-                    .is_some_and(|n| n.len() == 16 && n.bytes().all(|c| c.is_ascii_hexdigit()))
-            };
             if entry.file_type()?.is_file() {
-                if valid(&name) {
+                if Self::is_incremental_segment(&name) {
                     paths.push(entry.path());
                     continue;
                 }
-                if crate::engine::fs_utils::tmp_target(&name).is_some_and(valid) {
+                if crate::engine::fs_utils::tmp_target(&name)
+                    .is_some_and(Self::is_incremental_segment)
+                {
                     continue;
                 }
             }

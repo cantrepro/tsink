@@ -371,3 +371,57 @@ fn an_index_header_is_insufficient_evidence_for_a_migration() -> Result<()> {
     assert_eq!(files(dir.path()), before);
     Ok(())
 }
+
+#[test]
+fn recovery_removes_only_reserved_temporary_files_after_success() -> Result<()> {
+    let dir = TempDir::new()?;
+    let root = dir.path();
+    let db = Database::open(root)?;
+    db.insert("m", 1, 42_i64)?;
+    db.close()?;
+    let lane = root.join("lane_numeric");
+    let segment = fs::read_dir(lane.join("segments/L0"))?
+        .next()
+        .unwrap()?
+        .path();
+    let delta = root.join("series_index.delta.d");
+    fs::create_dir_all(&delta)?;
+    let scratch = [
+        root.join(".tsink.meta.tmp-13-000000000000000a"),
+        root.join(".series_index.catalog.tmp-13-000000000000000b"),
+        lane.join(".tombstones.bin.tmp-13-000000000000000c"),
+        lane.join(".segments.current.tmp-13-000000000000000d"),
+        segment.join(".postings.bin.tmp-13-000000000000000e"),
+        delta.join(".delta-0000000000000012.bin.tmp-13-000000000000000f"),
+    ];
+    let unrelated = [
+        root.join(".tsink.meta.tmp-me"),
+        root.join(".series_index.bin.tmp-+13-000000000000000a"),
+        root.join(".series_index.bin.tmp-013-000000000000000a"),
+        lane.join(".other.tmp-13-000000000000000f"),
+        lane.join(".segments.current.tmp-13-000000000000000F"),
+    ];
+    for path in scratch.iter().chain(&unrelated) {
+        fs::write(path, b"test")?;
+    }
+    let extra = segment.join(".postings.bin.tmp-personal");
+    fs::write(&extra, b"preserve")?;
+    assert!(matches!(
+        Database::open(root),
+        Err(TsinkError::UnsupportedFormat(_))
+    ));
+    assert_eq!(fs::read(&extra)?, b"preserve");
+    for path in &scratch {
+        assert!(path.try_exists()?);
+    }
+    fs::remove_file(extra)?;
+    let db = Database::open(root)?;
+    assert_eq!(db.query("m").collect()?, vec![DataPoint::new(1, 42_i64)]);
+    for path in scratch {
+        assert!(!path.try_exists()?, "{}", path.display());
+    }
+    for path in unrelated {
+        assert_eq!(fs::read(path)?, b"test");
+    }
+    db.close()
+}
