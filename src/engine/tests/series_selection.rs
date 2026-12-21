@@ -2394,7 +2394,7 @@ fn select_series_time_range_uses_chunk_indexes() {
         .select_series(
             &SeriesSelection::new()
                 .with_metric("cpu")
-                .with_time_range(100, 300),
+                .with_range(100..300),
         )
         .unwrap();
     assert_eq!(selected.len(), 1);
@@ -2448,11 +2448,7 @@ fn select_series_time_range_uses_visibility_summary_when_visible_cache_entries_a
 
     assert_eq!(
         storage
-            .select_series(
-                &SeriesSelection::new()
-                    .with_metric("cpu")
-                    .with_time_range(2, 3),
-            )
+            .select_series(&SeriesSelection::new().with_metric("cpu").with_range(2..3),)
             .unwrap(),
         vec![MetricSeries {
             name: "cpu".to_string(),
@@ -2505,7 +2501,7 @@ fn select_series_time_range_uses_visible_timestamp_cache_before_persisted_decode
             &SeriesSelection::new()
                 .with_metric("cpu")
                 .with_matcher(SeriesMatcher::equal("host", "a"))
-                .with_time_range(500, 501),
+                .with_range(500..501),
         )
         .unwrap();
 
@@ -2530,7 +2526,7 @@ fn select_series_time_range_uses_visible_timestamp_cache_before_persisted_decode
         .select_series(
             &SeriesSelection::new()
                 .with_metric("cpu")
-                .with_time_range(200, 300),
+                .with_range(200..300),
         )
         .unwrap()
         .is_empty());
@@ -2580,11 +2576,7 @@ fn select_series_time_range_sees_encoded_only_sealed_chunks_before_persistence()
 
     assert_eq!(
         storage
-            .select_series(
-                &SeriesSelection::new()
-                    .with_metric("cpu")
-                    .with_time_range(15, 25),
-            )
+            .select_series(&SeriesSelection::new().with_metric("cpu").with_range(15..25),)
             .unwrap(),
         vec![MetricSeries {
             name: "cpu".to_string(),
@@ -2631,9 +2623,7 @@ fn select_series_time_range_filters_multiple_encoded_series() {
     assert!(!chunks[0].encoded_payload.is_empty());
     drop(sealed);
 
-    let selection = SeriesSelection::new()
-        .with_metric("cpu")
-        .with_time_range(15, 25);
+    let selection = SeriesSelection::new().with_metric("cpu").with_range(15..25);
     assert_eq!(
         storage.select_series(&selection).unwrap(),
         vec![MetricSeries {
@@ -2686,25 +2676,17 @@ fn select_series_time_range_keeps_mixed_active_and_sealed_series_visible_across_
             &SeriesSelection::new()
                 .with_metric("cpu")
                 .with_matcher(SeriesMatcher::equal("host", "mixed"))
-                .with_time_range(39, 40),
+                .with_range(39..40),
         )
         .unwrap();
 
     assert!(storage
-        .select_series(
-            &SeriesSelection::new()
-                .with_metric("cpu")
-                .with_time_range(0, 35),
-        )
+        .select_series(&SeriesSelection::new().with_metric("cpu").with_range(0..35),)
         .unwrap()
         .is_empty());
     assert_eq!(
         storage
-            .select_series(
-                &SeriesSelection::new()
-                    .with_metric("cpu")
-                    .with_time_range(35, 40),
-            )
+            .select_series(&SeriesSelection::new().with_metric("cpu").with_range(35..40),)
             .unwrap(),
         vec![MetricSeries {
             name: "cpu".to_string(),
@@ -2712,11 +2694,7 @@ fn select_series_time_range_keeps_mixed_active_and_sealed_series_visible_across_
         }],
     );
     assert!(storage
-        .select_series(
-            &SeriesSelection::new()
-                .with_metric("cpu")
-                .with_time_range(38, 40),
-        )
+        .select_series(&SeriesSelection::new().with_metric("cpu").with_range(38..40),)
         .unwrap()
         .is_empty());
 
@@ -2749,25 +2727,17 @@ fn select_series_time_range_respects_tombstones_exactly_for_persisted_series() {
             &SeriesSelection::new()
                 .with_metric("cpu")
                 .with_matcher(SeriesMatcher::equal("host", "a"))
-                .with_time_range(3, 4),
+                .with_range(3..4),
         )
         .unwrap();
 
     assert!(reopened
-        .select_series(
-            &SeriesSelection::new()
-                .with_metric("cpu")
-                .with_time_range(2, 4),
-        )
+        .select_series(&SeriesSelection::new().with_metric("cpu").with_range(2..4),)
         .unwrap()
         .is_empty());
     assert_eq!(
         reopened
-            .select_series(
-                &SeriesSelection::new()
-                    .with_metric("cpu")
-                    .with_time_range(0, 2),
-            )
+            .select_series(&SeriesSelection::new().with_metric("cpu").with_range(0..2),)
             .unwrap(),
         vec![MetricSeries {
             name: "cpu".to_string(),
@@ -2819,20 +2789,12 @@ fn select_series_time_range_respects_retention_cutoff_exactly() {
         .unwrap();
 
     assert!(storage
-        .select_series(
-            &SeriesSelection::new()
-                .with_metric("cpu")
-                .with_time_range(0, 20),
-        )
+        .select_series(&SeriesSelection::new().with_metric("cpu").with_range(0..20),)
         .unwrap()
         .is_empty());
     assert_eq!(
         storage
-            .select_series(
-                &SeriesSelection::new()
-                    .with_metric("cpu")
-                    .with_time_range(35, 45),
-            )
+            .select_series(&SeriesSelection::new().with_metric("cpu").with_range(35..45),)
             .unwrap(),
         vec![MetricSeries {
             name: "cpu".to_string(),
@@ -2889,7 +2851,7 @@ fn select_series_time_range_stays_decode_free_across_many_series_and_segments() 
         .select_series(
             &SeriesSelection::new()
                 .with_metric("cpu")
-                .with_time_range(10_000, 20_000),
+                .with_range(10_000..20_000),
         )
         .unwrap()
         .is_empty());
@@ -2937,11 +2899,7 @@ fn select_series_time_range_uses_timestamp_search_index_for_partial_persisted_ov
     });
 
     assert!(reopened
-        .select_series(
-            &SeriesSelection::new()
-                .with_metric("cpu")
-                .with_time_range(50, 90),
-        )
+        .select_series(&SeriesSelection::new().with_metric("cpu").with_range(50..90),)
         .unwrap()
         .is_empty());
     assert_eq!(
@@ -2949,7 +2907,7 @@ fn select_series_time_range_uses_timestamp_search_index_for_partial_persisted_ov
             .select_series(
                 &SeriesSelection::new()
                     .with_metric("cpu")
-                    .with_time_range(90, 101),
+                    .with_range(90..101),
             )
             .unwrap(),
         vec![MetricSeries {
@@ -3191,7 +3149,7 @@ fn select_series_time_range_segment_prune_keeps_overlap_bitmap_bounded_to_candid
             &SeriesSelection::new()
                 .with_metric("cpu")
                 .with_matcher(SeriesMatcher::equal("tenant", "tenant-target"))
-                .with_time_range(0, 20),
+                .with_range(0..20),
         )
         .unwrap()
         .into_iter()
@@ -3293,11 +3251,7 @@ fn select_series_time_range_segment_prunes_persisted_exact_scans_at_high_cardina
     });
 
     let mut selected_hosts = reopened
-        .select_series(
-            &SeriesSelection::new()
-                .with_metric("cpu")
-                .with_time_range(0, 20),
-        )
+        .select_series(&SeriesSelection::new().with_metric("cpu").with_range(0..20))
         .unwrap()
         .into_iter()
         .map(|series| {
@@ -3409,11 +3363,7 @@ fn select_series_time_range_segment_series_summaries_prune_truncated_old_history
     });
 
     let mut selected_hosts = reopened
-        .select_series(
-            &SeriesSelection::new()
-                .with_metric("cpu")
-                .with_time_range(0, 20),
-        )
+        .select_series(&SeriesSelection::new().with_metric("cpu").with_range(0..20))
         .unwrap()
         .into_iter()
         .map(|series| {
@@ -3506,7 +3456,7 @@ fn select_series_time_range_segment_prune_preserves_tombstone_exactness() {
             &SeriesSelection::new()
                 .with_metric("cpu")
                 .with_matcher(SeriesMatcher::equal("host", "tombstoned"))
-                .with_time_range(0, 20),
+                .with_range(0..20),
         )
         .unwrap();
 
@@ -3526,11 +3476,7 @@ fn select_series_time_range_segment_prune_preserves_tombstone_exactness() {
     });
 
     assert!(reopened
-        .select_series(
-            &SeriesSelection::new()
-                .with_metric("cpu")
-                .with_time_range(0, 20),
-        )
+        .select_series(&SeriesSelection::new().with_metric("cpu").with_range(0..20),)
         .unwrap()
         .is_empty());
     assert!(
@@ -3637,7 +3583,7 @@ fn select_series_time_range_segment_prune_respects_retention_cutoff() {
         .select_series(
             &SeriesSelection::new()
                 .with_metric("cpu")
-                .with_time_range(0, 1_005),
+                .with_range(0..1_005),
         )
         .unwrap()
         .into_iter()
@@ -3753,7 +3699,7 @@ fn select_series_time_range_bucket_prunes_truncated_gap_history_at_high_cardinal
         .select_series(
             &SeriesSelection::new()
                 .with_metric("cpu")
-                .with_time_range(500, 520),
+                .with_range(500..520),
         )
         .unwrap()
         .into_iter()

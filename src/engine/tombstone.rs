@@ -162,7 +162,7 @@ fn validate_store_manifest(manifest: &TombstoneStoreManifestV2) -> Result<()> {
 fn encode_store_manifest(manifest: &TombstoneStoreManifestV2) -> Result<Vec<u8>> {
     let mut payload = Vec::with_capacity(TOMBSTONE_STORE_MAGIC.len() + 64);
     payload.extend_from_slice(TOMBSTONE_STORE_MAGIC);
-    payload.extend_from_slice(&bincode::serialize(manifest)?);
+    payload.extend_from_slice(&bincode::serialize(manifest).map_err(TsinkError::encode)?);
     Ok(payload)
 }
 
@@ -171,7 +171,7 @@ fn decode_store_manifest(bytes: &[u8]) -> Result<Option<TombstoneStoreManifestV2
         return Ok(None);
     }
     let manifest: TombstoneStoreManifestV2 =
-        bincode::deserialize(&bytes[TOMBSTONE_STORE_MAGIC.len()..])?;
+        bincode::deserialize(&bytes[TOMBSTONE_STORE_MAGIC.len()..]).map_err(TsinkError::decode)?;
     validate_store_manifest(&manifest)?;
     Ok(Some(manifest))
 }
@@ -179,10 +179,13 @@ fn decode_store_manifest(bytes: &[u8]) -> Result<Option<TombstoneStoreManifestV2
 fn encode_shard(entries: Vec<TombstoneSeriesEntryV1>) -> Result<Vec<u8>> {
     let mut payload = Vec::with_capacity(TOMBSTONE_SHARD_MAGIC.len() + 128);
     payload.extend_from_slice(TOMBSTONE_SHARD_MAGIC);
-    payload.extend_from_slice(&bincode::serialize(&TombstoneShardFileV2 {
-        version: TOMBSTONE_STORE_VERSION,
-        entries,
-    })?);
+    payload.extend_from_slice(
+        &bincode::serialize(&TombstoneShardFileV2 {
+            version: TOMBSTONE_STORE_VERSION,
+            entries,
+        })
+        .map_err(TsinkError::encode)?,
+    );
     Ok(payload)
 }
 
@@ -192,7 +195,8 @@ fn decode_shard(bytes: &[u8]) -> Result<TombstoneShardFileV2> {
             "invalid tombstone shard header".to_string(),
         ));
     }
-    let shard: TombstoneShardFileV2 = bincode::deserialize(&bytes[TOMBSTONE_SHARD_MAGIC.len()..])?;
+    let shard: TombstoneShardFileV2 =
+        bincode::deserialize(&bytes[TOMBSTONE_SHARD_MAGIC.len()..]).map_err(TsinkError::decode)?;
     if shard.version != TOMBSTONE_STORE_VERSION {
         return Err(TsinkError::DataCorruption(format!(
             "unsupported tombstone shard version {}",
@@ -347,7 +351,7 @@ pub(crate) fn load_tombstones(path: &Path) -> Result<TombstoneMap> {
         return load_sharded_tombstones(path, manifest);
     }
 
-    let snapshot: TombstoneFileV1 = serde_json::from_slice(&bytes)?;
+    let snapshot: TombstoneFileV1 = serde_json::from_slice(&bytes).map_err(TsinkError::decode)?;
     if snapshot.version != TOMBSTONES_FILE_VERSION {
         return Err(TsinkError::DataCorruption(format!(
             "unsupported tombstone index version {}",

@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 use super::super::super::{
-    lane_for_value, validate_labels, validate_metric, Label, Result, Row, SeriesDefinitionFrame,
-    SeriesRegistry, SeriesResolution, TsinkError, WalHighWatermark, WriteResolveContext,
+    lane_for_value, Label, Result, Row, SeriesDefinitionFrame, SeriesRegistry, SeriesResolution,
+    TsinkError, WalHighWatermark, WriteResolveContext,
 };
 use super::phases::{PendingPoint, ResolvedWrite};
 use crate::engine::series::SeriesKey;
@@ -115,9 +115,6 @@ impl<'a> WriteResolver<'a> {
 
         self.engine.with_registry(|registry| {
             for row in rows {
-                validate_metric(row.metric())?;
-                validate_labels(row.labels())?;
-
                 let data_point = row.data_point();
                 let lane = lane_for_value(&data_point.value);
 
@@ -155,8 +152,7 @@ impl<'a> WriteResolver<'a> {
                 });
                 pending_new_point_refs.push((point_idx, plan_idx));
             }
-            Ok::<(), TsinkError>(())
-        })?;
+        });
 
         if !pending_new_series_plans.is_empty() {
             let planned_series = pending_new_series_plans

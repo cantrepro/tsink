@@ -1408,11 +1408,7 @@ fn startup_reopens_from_registry_catalog_without_segment_series_files() {
         1
     );
     let selected = reopened
-        .select_series(
-            &SeriesSelection::new()
-                .with_metric(metric)
-                .with_time_range(0, 10),
-        )
+        .select_series(&SeriesSelection::new().with_metric(metric).with_range(0..10))
         .unwrap();
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].name, metric);

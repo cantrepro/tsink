@@ -877,7 +877,7 @@ fn slow_merge_query_releases_same_shard_writes_and_flushes() {
             &SeriesSelection::new()
                 .with_metric(query_metric)
                 .with_matcher(SeriesMatcher::equal("host", "gone"))
-                .with_time_range(0, 10),
+                .with_range(0..10),
         )
         .unwrap();
 

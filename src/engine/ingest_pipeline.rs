@@ -46,6 +46,9 @@ impl<'a> IngestPipeline<'a> {
         // A write may pass the first lifecycle check and then block on permits while close starts.
         // Re-check after acquiring a permit so shutdown cannot race new writes through.
         self.storage.ensure_open()?;
+        // Check the complete batch before hashing identities, taking registry
+        // locks, or assigning an ID. This also bounds work for invalid input.
+        rows.iter().try_for_each(crate::validation::validate_row)?;
         let committed = {
             // This outer transaction lock is only about series-definition visibility. Once a
             // writer creates a series id, same-shard followers must stay behind it until the
@@ -90,10 +93,9 @@ impl<'a> IngestPipeline<'a> {
             return Ok(0);
         }
 
-        let mut pending_points =
-            Vec::with_capacity(sample_batches.iter().fold(0usize, |acc, batch| {
-                acc.saturating_add(batch.point_count as usize)
-            }));
+        // Grow only as successful decodes produce actual points. Counts in
+        // a log record are untrusted until the payload has been validated.
+        let mut pending_points = Vec::new();
         for batch in sample_batches {
             let series_id = batch.series_id;
             let lane = batch.lane;

@@ -28,7 +28,8 @@ impl Label {
         }
     }
 
-    pub fn is_valid(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_valid(&self) -> bool {
         !self.name.is_empty()
     }
 }
@@ -49,6 +50,7 @@ impl PartialOrd for Label {
 }
 
 /// Computes a collision-safe canonical binary identity for a metric series.
+#[cfg(test)]
 pub fn canonical_series_identity(metric: &str, labels: &[Label]) -> Vec<u8> {
     marshal_metric_name(metric, labels)
 }
@@ -71,6 +73,7 @@ pub fn canonical_series_identity_key(metric: &str, labels: &[Label]) -> String {
 }
 
 /// Marshals a metric name and labels into a unique binary identifier.
+#[cfg(test)]
 pub fn marshal_metric_name(metric: &str, labels: &[Label]) -> Vec<u8> {
     let mut sorted_labels = labels.to_vec();
     sorted_labels.sort();
@@ -108,15 +111,20 @@ pub fn marshal_metric_name(metric: &str, labels: &[Label]) -> Vec<u8> {
     out
 }
 
-/// Computes a stable 64-bit hash for a metric series identity.
-pub fn stable_series_identity_hash(metric: &str, labels: &[Label]) -> u64 {
-    let canonical = canonical_series_identity(metric, labels);
-    let mut hash = 0xcbf29ce484222325u64;
-    for byte in canonical {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x100000001b3);
+/// Route equivalent label sets to the same transaction lock. This hash is
+/// process-local and never used to establish identity or stored on disk.
+pub(crate) fn stable_series_identity_hash(metric: &str, labels: &[Label]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hash = xxhash_rust::xxh64::Xxh64::new(0);
+    metric.hash(&mut hash);
+    if labels.is_sorted() {
+        labels.hash(&mut hash);
+    } else {
+        let mut ordered: Vec<_> = labels.iter().collect();
+        ordered.sort_unstable();
+        ordered.hash(&mut hash);
     }
-    hash
+    hash.finish()
 }
 
 /// Unmarshals a metric name back into metric and labels.
@@ -143,7 +151,7 @@ pub fn unmarshal_metric_name(marshaled: &[u8]) -> crate::Result<(String, Vec<Lab
     }
 
     let metric =
-        String::from_utf8(bytes[pos..pos + metric_len].to_vec()).map_err(TsinkError::Utf8)?;
+        String::from_utf8(bytes[pos..pos + metric_len].to_vec()).map_err(TsinkError::decode)?;
     pos += metric_len;
 
     let mut labels = Vec::new();
@@ -169,7 +177,7 @@ pub fn unmarshal_metric_name(marshaled: &[u8]) -> crate::Result<(String, Vec<Lab
             )));
         }
         let name =
-            String::from_utf8(bytes[pos..pos + name_len].to_vec()).map_err(TsinkError::Utf8)?;
+            String::from_utf8(bytes[pos..pos + name_len].to_vec()).map_err(TsinkError::decode)?;
         pos += name_len;
 
         if pos + 2 > bytes.len() {
@@ -187,7 +195,7 @@ pub fn unmarshal_metric_name(marshaled: &[u8]) -> crate::Result<(String, Vec<Lab
             )));
         }
         let value =
-            String::from_utf8(bytes[pos..pos + value_len].to_vec()).map_err(TsinkError::Utf8)?;
+            String::from_utf8(bytes[pos..pos + value_len].to_vec()).map_err(TsinkError::decode)?;
         pos += value_len;
 
         // Decode preserves encoded label bytes; max-length validation happens on write.

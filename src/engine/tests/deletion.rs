@@ -74,7 +74,7 @@ fn delete_series_tombstones_selected_time_range() {
     let selection = SeriesSelection::new()
         .with_metric("cpu_usage")
         .with_matcher(SeriesMatcher::equal("host", "a"))
-        .with_time_range(2, 4);
+        .with_range(2..4);
     let result = storage
         .delete_series(&selection)
         .expect("delete_series should succeed");
@@ -125,7 +125,7 @@ fn concurrent_deletes_merge_tombstones_at_the_visibility_boundary() {
         first_storage.delete_series(
             &SeriesSelection::new()
                 .with_metric("concurrent_delete_metric")
-                .with_time_range(1, 2),
+                .with_range(1..2),
         )
     });
     let second_storage = Arc::clone(&storage);
@@ -133,7 +133,7 @@ fn concurrent_deletes_merge_tombstones_at_the_visibility_boundary() {
         second_storage.delete_series(
             &SeriesSelection::new()
                 .with_metric("concurrent_delete_metric")
-                .with_time_range(3, 4),
+                .with_range(3..4),
         )
     });
 
@@ -337,7 +337,7 @@ fn deleting_newest_bounded_sample_repairs_recency_reference() {
         .delete_series(
             &SeriesSelection::new()
                 .with_metric("delete_recency_metric")
-                .with_time_range(current, current + 1),
+                .with_range(current..current + 1),
         )
         .unwrap();
 
@@ -381,7 +381,7 @@ fn delete_series_tombstones_persist_across_restart() {
                 &SeriesSelection::new()
                     .with_metric("restart_metric")
                     .with_matcher(SeriesMatcher::equal("host", "a"))
-                    .with_time_range(1, 2),
+                    .with_range(1..2),
             )
             .unwrap();
         storage.close().unwrap();
@@ -445,7 +445,7 @@ fn repeated_deletes_rewrite_only_changed_tombstone_shards_and_survive_restart() 
                 &SeriesSelection::new()
                     .with_metric("repeat_delete_metric")
                     .with_matcher(SeriesMatcher::equal("host", "a"))
-                    .with_time_range(0, 3),
+                    .with_range(0..3),
             )
             .unwrap();
 
@@ -466,7 +466,7 @@ fn repeated_deletes_rewrite_only_changed_tombstone_shards_and_survive_restart() 
                 &SeriesSelection::new()
                     .with_metric("repeat_delete_metric")
                     .with_matcher(SeriesMatcher::equal("host", "b"))
-                    .with_time_range(2, 3),
+                    .with_range(2..3),
             )
             .unwrap();
 
@@ -499,7 +499,7 @@ fn repeated_deletes_rewrite_only_changed_tombstone_shards_and_survive_restart() 
                 &SeriesSelection::new()
                     .with_metric("repeat_delete_metric")
                     .with_matcher(SeriesMatcher::equal("host", "b"))
-                    .with_time_range(2, 3),
+                    .with_range(2..3),
             )
             .unwrap();
         assert_eq!(repeated.matched_series, 0);
@@ -630,7 +630,7 @@ fn deleted_bounded_anchor_rebuilds_recency_across_restart() {
             .delete_series(
                 &SeriesSelection::new()
                     .with_metric("restart_delete_recency_metric")
-                    .with_time_range(current, current + 1),
+                    .with_range(current..current + 1),
             )
             .unwrap();
 
@@ -692,7 +692,7 @@ fn metadata_queries_reuse_cached_tombstone_liveness_without_persisted_payloads()
             &SeriesSelection::new()
                 .with_metric("cpu_usage")
                 .with_matcher(SeriesMatcher::equal("host", "a"))
-                .with_time_range(2, 4),
+                .with_range(2..4),
         )
         .unwrap();
 
@@ -746,7 +746,7 @@ fn metadata_queries_rebuild_tombstone_liveness_cache_across_restart() {
                 &SeriesSelection::new()
                     .with_metric("cpu_usage")
                     .with_matcher(SeriesMatcher::equal("host", "a"))
-                    .with_time_range(2, 4),
+                    .with_range(2..4),
             )
             .unwrap();
         storage.close().unwrap();

@@ -304,7 +304,7 @@ fn select_all(
     let series = db.series(
         &tsink::SeriesSelection::new()
             .with_metric(metric)
-            .with_time_range(start, end),
+            .with_range(start..end),
     )?;
     db.read_many(&series, start..end).map(|rows| {
         rows.into_iter()

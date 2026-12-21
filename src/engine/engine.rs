@@ -20,7 +20,6 @@ use crate::engine::series::{SeriesId, SeriesRegistry, SeriesResolution, SeriesVa
 use crate::engine::wal::{FramedWal, SamplesBatchFrame, SeriesDefinitionFrame};
 use crate::mmap::PlatformMmap;
 use crate::storage::{SeriesSelection, TimestampPrecision};
-use crate::validation::{validate_labels, validate_metric};
 use crate::{
     Config, DataPoint, DeleteSeriesResult, Label, MetricSeries, Result, Row, TsinkError, Value,
 };

@@ -67,14 +67,15 @@ pub(super) fn write_compaction_replacement_marker(
     let marker_dir = compaction_replacement_dir(data_path);
     fs::create_dir_all(&marker_dir)?;
     let marker_path = replacement_marker_path(data_path);
-    let payload = serde_json::to_vec(&marker)?;
+    let payload = serde_json::to_vec(&marker).map_err(TsinkError::encode)?;
     write_file_atomically_and_sync_parent(&marker_path, &payload)?;
     Ok(marker_path)
 }
 
 fn parse_compaction_replacement_marker(path: &Path) -> Result<CompactionReplacementMarker> {
     let bytes = fs::read(path)?;
-    let marker: CompactionReplacementMarker = serde_json::from_slice(&bytes)?;
+    let marker: CompactionReplacementMarker =
+        serde_json::from_slice(&bytes).map_err(TsinkError::decode)?;
     if marker.version != COMPACTION_REPLACEMENT_VERSION {
         return Err(TsinkError::DataCorruption(format!(
             "unsupported compaction replacement marker version {}",

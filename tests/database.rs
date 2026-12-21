@@ -198,3 +198,49 @@ fn byte_values_stay_lossless_and_can_be_reduced_by_the_application() -> Result<(
     assert!(db.query("bytes").aggregate(Aggregation::Sum).is_err());
     db.close()
 }
+
+#[test]
+fn reserved_timestamps_reject_the_whole_batch_in_all_modes() -> Result<()> {
+    for durability in [Durability::NoWal, Durability::Sync] {
+        let root = tempdir()?;
+        let db = Config::new()
+            .with_durability(durability)
+            .open(root.path())?;
+        for bound in [i64::MIN, i64::MAX] {
+            let result = db.insert_batch(&[
+                Row::new("valid", DataPoint::new(0, 1_i64)),
+                Row::new("invalid", DataPoint::new(bound, 2_i64)),
+            ]);
+            assert!(
+                matches!(result,Err(TsinkError::InvalidTimestamp(timestamp)) if timestamp==bound)
+            );
+            assert!(db.series(&SeriesSelection::new())?.is_empty());
+        }
+        db.insert("extreme", i64::MIN + 1, 1_i64)?;
+        db.insert("extreme", i64::MAX - 1, 2_i64)?;
+        db.close()?;
+        let db = Database::open(root.path())?;
+        assert_eq!(
+            db.query("extreme").collect()?,
+            [
+                DataPoint::new(i64::MIN + 1, 1_i64),
+                DataPoint::new(i64::MAX - 1, 2_i64)
+            ]
+        );
+        assert!(db.query("valid").collect()?.is_empty());
+        db.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn excessive_label_count_rejected_without_registering_series() -> Result<()> {
+    let db = Database::in_memory()?;
+    let labels = vec![Label::new("id", "x"); 65_536];
+    let result = db.insert_labeled("invalid", &labels, -1, true);
+    assert!(
+        matches!(result,Err(TsinkError::InvalidLabel(message)) if message.contains("too many"))
+    );
+    assert_eq!(db.stats().series, 0);
+    Ok(())
+}

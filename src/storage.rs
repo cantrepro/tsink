@@ -81,8 +81,7 @@ impl SeriesMatcher {
 pub struct SeriesSelection {
     pub(crate) metric: Option<String>,
     pub(crate) matchers: Vec<SeriesMatcher>,
-    pub(crate) start: Option<i64>,
-    pub(crate) end: Option<i64>,
+    pub(crate) range: Option<std::ops::Range<i64>>,
 }
 
 impl SeriesSelection {
@@ -109,27 +108,24 @@ impl SeriesSelection {
         self
     }
 
+    /// Restrict matches to series with points in the half-open timestamp range.
     #[must_use]
-    pub fn with_time_range(mut self, start: i64, end: i64) -> Self {
-        self.start = Some(start);
-        self.end = Some(end);
+    pub fn with_range(mut self, range: std::ops::Range<i64>) -> Self {
+        self.range = Some(range);
         self
     }
 
     pub(crate) fn normalized_time_range(&self) -> Result<Option<(i64, i64)>> {
-        match (self.start, self.end) {
-            (None, None) => Ok(None),
-            (Some(start), Some(end)) => {
-                if start >= end {
-                    return Err(TsinkError::InvalidTimeRange { start, end });
-                }
-                Ok(Some((start, end)))
-            }
-            _ => Err(TsinkError::InvalidConfiguration(
-                "series selection requires both start and end when time range filtering is enabled"
-                    .to_string(),
-            )),
+        let Some(range) = &self.range else {
+            return Ok(None);
+        };
+        if range.is_empty() {
+            return Err(TsinkError::InvalidTimeRange {
+                start: range.start,
+                end: range.end,
+            });
         }
+        Ok(Some((range.start, range.end)))
     }
 }
 

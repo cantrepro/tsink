@@ -78,7 +78,8 @@ pub(super) fn validate_registry_catalog(
     }
 
     let expected_segments = build_catalog_entries(sources)?;
-    let actual = serde_json::from_slice::<PersistedRegistryCatalogFile>(&std::fs::read(&path)?)?;
+    let actual = serde_json::from_slice::<PersistedRegistryCatalogFile>(&std::fs::read(&path)?)
+        .map_err(TsinkError::decode)?;
     if actual.segments != expected_segments {
         return Ok(None);
     }
@@ -93,7 +94,7 @@ pub(super) fn persist_registry_catalog(
     sources: &[PersistedRegistryCatalogSource],
 ) -> Result<()> {
     let path = catalog_path(snapshot_path);
-    let bytes = serde_json::to_vec_pretty(&build_catalog(sources)?)?;
+    let bytes = serde_json::to_vec_pretty(&build_catalog(sources)?).map_err(TsinkError::encode)?;
     write_file_atomically_and_sync_parent(&path, &bytes)
 }
 

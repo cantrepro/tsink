@@ -896,11 +896,11 @@ fn decode_single_value(bytes: &[u8]) -> Result<(Value, usize)> {
 }
 
 fn encode_histogram_payload(histogram: &NativeHistogram) -> Result<Vec<u8>> {
-    Ok(bincode::serialize(histogram)?)
+    bincode::serialize(histogram).map_err(TsinkError::encode)
 }
 
 fn decode_histogram_payload(bytes: &[u8]) -> Result<NativeHistogram> {
-    Ok(bincode::deserialize(bytes)?)
+    bincode::deserialize(bytes).map_err(TsinkError::decode)
 }
 
 struct BitWriter {
