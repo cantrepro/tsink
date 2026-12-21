@@ -35,7 +35,7 @@ impl<'a, P: super::MetadataPostingsProvider + ?Sized> MetadataCandidatePlanner<'
             })
     }
 
-    fn exact_lookup_bitmap_for_matcher(
+    pub(super) fn exact_lookup_bitmap_for_matcher(
         &self,
         matcher: &CompiledSeriesMatcher,
     ) -> Option<RoaringTreemap> {
@@ -46,9 +46,6 @@ impl<'a, P: super::MetadataPostingsProvider + ?Sized> MetadataCandidatePlanner<'
                         .series_id_postings_for_metric(&matcher.value)
                         .unwrap_or_default(),
                 ),
-                SeriesMatcherOp::RegexNoMatch if matcher.value == ".*" || matcher.value == ".+" => {
-                    Some(RoaringTreemap::new())
-                }
                 SeriesMatcherOp::RegexMatch => {
                     let values = matcher.finite_literal_values.as_ref()?;
                     let mut matched = RoaringTreemap::new();
@@ -67,32 +64,32 @@ impl<'a, P: super::MetadataPostingsProvider + ?Sized> MetadataCandidatePlanner<'
         }
 
         match matcher.op {
-            SeriesMatcherOp::Equal if !matcher.value.is_empty() => Some(
-                self.postings
+            SeriesMatcherOp::Equal => {
+                let mut matched = self
+                    .postings
                     .postings_for_label(&matcher.name, &matcher.value)
-                    .unwrap_or_default(),
-            ),
-            SeriesMatcherOp::Equal => Some(
-                self.missing_label_partition_for_matcher(matcher)
-                    .unwrap_or_default(),
-            ),
-            SeriesMatcherOp::NotEqual if matcher.value.is_empty() => Some(
-                self.postings
+                    .unwrap_or_default();
+                if let Some(missing) = self.missing_label_partition_for_matcher(matcher) {
+                    matched |= missing;
+                }
+                Some(matched)
+            }
+            SeriesMatcherOp::NotEqual if matcher.value.is_empty() => {
+                // Missing labels compare as "", but explicit empty values
+                // are also present in the name postings.
+                let mut matched = self
+                    .postings
                     .series_id_postings_for_label_name(&matcher.name)
-                    .unwrap_or_default(),
-            ),
-            SeriesMatcherOp::RegexMatch if matcher.value == ".+" => Some(
-                self.postings
-                    .series_id_postings_for_label_name(&matcher.name)
-                    .unwrap_or_default(),
-            ),
+                    .unwrap_or_default();
+                if let Some(empty) = self.postings.postings_for_label(&matcher.name, "") {
+                    matched -= empty;
+                }
+                Some(matched)
+            }
             SeriesMatcherOp::RegexMatch => {
                 let values = matcher.finite_literal_values.as_ref()?;
                 let mut matched = RoaringTreemap::new();
                 for value in values {
-                    if value.is_empty() {
-                        continue;
-                    }
                     if let Some(bitmap) = self.postings.postings_for_label(&matcher.name, value) {
                         matched |= bitmap;
                     }
@@ -102,11 +99,6 @@ impl<'a, P: super::MetadataPostingsProvider + ?Sized> MetadataCandidatePlanner<'
                 }
                 Some(matched)
             }
-            SeriesMatcherOp::RegexNoMatch if matcher.value == ".*" => Some(RoaringTreemap::new()),
-            SeriesMatcherOp::RegexNoMatch if matcher.value == ".+" => Some(
-                self.missing_label_partition_for_matcher(matcher)
-                    .unwrap_or_default(),
-            ),
             SeriesMatcherOp::NotEqual | SeriesMatcherOp::RegexNoMatch => None,
         }
     }
@@ -159,8 +151,6 @@ impl<'a, P: super::MetadataPostingsProvider + ?Sized> MetadataCandidatePlanner<'
                 matcher.op,
                 SeriesMatcherOp::RegexMatch | SeriesMatcherOp::RegexNoMatch
             )
-            && matcher.value != ".*"
-            && matcher.value != ".+"
             && matcher.finite_literal_values.is_none()
     }
 
@@ -173,13 +163,9 @@ impl<'a, P: super::MetadataPostingsProvider + ?Sized> MetadataCandidatePlanner<'
         }
 
         match matcher.op {
-            SeriesMatcherOp::Equal => self
-                .postings
-                .series_id_postings_for_label_name(&matcher.name),
             SeriesMatcherOp::NotEqual if !matcher.value.is_empty() => self
                 .postings
                 .postings_for_label(&matcher.name, &matcher.value),
-            SeriesMatcherOp::RegexMatch if matcher.value == ".*" => Some(RoaringTreemap::new()),
             SeriesMatcherOp::RegexNoMatch => {
                 if let Some(values) = matcher.finite_literal_values.as_ref() {
                     let mut rejected = RoaringTreemap::new();
@@ -208,7 +194,7 @@ impl<'a, P: super::MetadataPostingsProvider + ?Sized> MetadataCandidatePlanner<'
                         !matcher.matches_value(value)
                     }),
             ),
-            SeriesMatcherOp::NotEqual => None,
+            SeriesMatcherOp::Equal | SeriesMatcherOp::NotEqual => None,
         }
     }
 
@@ -218,10 +204,6 @@ impl<'a, P: super::MetadataPostingsProvider + ?Sized> MetadataCandidatePlanner<'
         matcher: &CompiledSeriesMatcher,
     ) {
         if candidates.is_empty() {
-            return;
-        }
-
-        if matcher.op == SeriesMatcherOp::RegexMatch && matcher.value == ".*" {
             return;
         }
 

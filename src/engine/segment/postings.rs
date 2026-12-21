@@ -1,8 +1,5 @@
-use std::collections::BTreeMap;
-use std::sync::Arc;
-
-use parking_lot::RwLock;
 use roaring::RoaringTreemap;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SegmentPostingsIndex {
@@ -10,11 +7,10 @@ pub(crate) struct SegmentPostingsIndex {
     pub(crate) metric_postings: BTreeMap<String, RoaringTreemap>,
     pub(crate) label_name_postings: BTreeMap<String, RoaringTreemap>,
     pub(crate) label_postings: BTreeMap<(String, String), RoaringTreemap>,
-    missing_label_postings_cache: Arc<RwLock<BTreeMap<String, RoaringTreemap>>>,
 }
 
 impl SegmentPostingsIndex {
-    pub(super) fn from_series_postings(series_postings: RoaringTreemap) -> Self {
+    pub(crate) fn from_series_postings(series_postings: RoaringTreemap) -> Self {
         Self {
             series_postings,
             ..Default::default()
@@ -47,12 +43,6 @@ impl SegmentPostingsIndex {
                 .saturating_add(label_value.capacity())
                 .saturating_add(Self::bitmap_memory_usage_bytes(series_ids));
         }
-        for (label_name, series_ids) in self.missing_label_postings_cache.read().iter() {
-            bytes = bytes
-                .saturating_add(std::mem::size_of::<(String, RoaringTreemap)>())
-                .saturating_add(label_name.capacity())
-                .saturating_add(Self::bitmap_memory_usage_bytes(series_ids));
-        }
         bytes
     }
 
@@ -61,27 +51,11 @@ impl SegmentPostingsIndex {
     }
 
     pub(crate) fn missing_label_postings_for_name(&self, label_name: &str) -> RoaringTreemap {
-        if let Some(cached) = self
-            .missing_label_postings_cache
-            .read()
-            .get(label_name)
-            .cloned()
-        {
-            return cached;
-        }
-
         let mut missing = self.series_postings.clone();
         if let Some(present) = self.label_name_postings.get(label_name) {
             missing -= present;
         }
-        self.missing_label_postings_cache
-            .write()
-            .insert(label_name.to_string(), missing.clone());
         missing
-    }
-
-    pub(crate) fn clear_missing_label_postings_cache(&self) {
-        self.missing_label_postings_cache.write().clear();
     }
 
     pub(crate) fn series_id_postings_for_label_name(

@@ -76,15 +76,15 @@ impl<'a, P: MetadataPostingsProvider + ?Sized> MetadataCandidatePlanner<'a, P> {
         selection: &SeriesSelection,
         compiled_matchers: &[CompiledSeriesMatcher],
     ) -> CandidatePlanningResult {
-        let ordered_matchers = self.ordered_compiled_matchers(compiled_matchers);
-        let (mut candidates, candidate_seed) =
+        let (mut candidates, candidate_seed, ordered_matchers) =
             self.initial_series_candidates(selection, compiled_matchers);
         #[cfg(test)]
         let used_all_series_seed = matches!(candidate_seed, CandidateSeed::AllSeries);
         let seeded_matcher_idx = candidate_seed.seeded_exact_matcher_idx();
         self.apply_selection_filters(&mut candidates, selection, candidate_seed);
 
-        for (idx, matcher) in ordered_matchers {
+        for idx in ordered_matchers {
+            let matcher = &compiled_matchers[idx];
             if seeded_matcher_idx == Some(idx) {
                 continue;
             }

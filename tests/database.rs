@@ -310,3 +310,96 @@ fn one_series_can_cross_the_wal_group_boundary_in_a_single_write() -> Result<()>
     check(&db)?;
     db.close()
 }
+
+#[test]
+fn indexed_matchers_agree_with_full_value_matching() -> Result<()> {
+    fn check(db: &Database) -> Result<()> {
+        let mut all = db.series(&SeriesSelection::new())?;
+        all.sort();
+        for name in ["zone", "__name__", "absent"] {
+            for pattern in ["", "a", "a|", ".*", ".+", "(?s:.+)", "a.*", "(a|b)?"] {
+                let regex = regex::Regex::new(&format!("^(?:{pattern})$")).unwrap();
+                let matchers = [
+                    SeriesMatcher::equal(name, pattern),
+                    SeriesMatcher::not_equal(name, pattern),
+                    SeriesMatcher::regex_match(name, pattern),
+                    SeriesMatcher::regex_no_match(name, pattern),
+                ];
+                for (op, matcher) in matchers.into_iter().enumerate() {
+                    for restrict in [false, true] {
+                        let mut selection = SeriesSelection::new().with_matcher(matcher.clone());
+                        if restrict {
+                            selection = selection.with_metric("metric");
+                        }
+                        let expected: Vec<_> = all
+                            .iter()
+                            .filter(|series| {
+                                if restrict && series.name != "metric" {
+                                    return false;
+                                }
+                                let value = if name == "__name__" {
+                                    &series.name
+                                } else {
+                                    series
+                                        .labels
+                                        .iter()
+                                        .find(|l| l.name == name)
+                                        .map_or("", |l| l.value.as_str())
+                                };
+                                let matches = if op < 2 {
+                                    value == pattern
+                                } else {
+                                    regex.is_match(value)
+                                };
+                                matches == (op % 2 == 0)
+                            })
+                            .cloned()
+                            .collect();
+                        let mut got = db.series(&selection)?;
+                        got.sort();
+                        assert_eq!(got, expected, "{selection:?}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    let dir = tempdir()?;
+    let db = Database::open(dir.path())?;
+    for metric in ["metric", "a\nb", "a"] {
+        db.insert(metric, 1, 1)?;
+        for zone in ["", "a", "a\nb", "b"] {
+            db.insert_labeled(metric, &[Label::new("zone", zone)], 1, 1)?;
+        }
+    }
+    assert_eq!(db.series(&SeriesSelection::new())?.len(), 15);
+    check(&db)?;
+    db.flush()?;
+    check(&db)?;
+    db.insert_labeled(
+        "metric",
+        &[Label::new("extra", "yes"), Label::new("zone", "")],
+        1,
+        1,
+    )?;
+    check(&db)?;
+    db.close()?;
+    check(&Database::open(dir.path())?)
+}
+
+#[test]
+fn regex_alternatives_cannot_escape_the_full_value_anchors() -> Result<()> {
+    let db = Database::in_memory()?;
+    db.insert("alphabet", 0, 1)?;
+    let select = |pattern| {
+        db.series(
+            &SeriesSelection::new().with_matcher(SeriesMatcher::regex_match("__name__", pattern)),
+        )
+    };
+    assert!(select("a)|(?:t").is_err());
+    assert!(select("a|t")?.is_empty());
+    assert!(select(r"alpha\bbet")?.is_empty());
+    assert_eq!(select("alphabe[tv]")?.len(), 1);
+    assert!(select("(a{8}){8}")?.is_empty());
+    Ok(())
+}
