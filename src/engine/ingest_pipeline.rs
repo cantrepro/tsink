@@ -45,7 +45,7 @@ impl<'a> IngestPipeline<'a> {
         self.storage.ensure_open()?;
         // Check the complete batch before hashing identities, taking registry
         // locks, or assigning an ID. This also bounds work for invalid input.
-        rows.iter().try_for_each(crate::validation::validate_row)?;
+        crate::validation::validate_batch(rows)?;
         let committed = {
             // This outer transaction lock is only about series-definition visibility. Once a
             // writer creates a series id, same-shard followers must stay behind it until the

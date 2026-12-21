@@ -12,6 +12,7 @@ use crate::engine::binio::{
 };
 use crate::engine::chunk::{Chunk, TimestampCodecId, ValueCodecId, ValueLane};
 use crate::engine::durability::WalHighWatermark;
+use crate::engine::encoder::MAX_CHUNK_BYTES;
 use crate::engine::index::{ChunkIndex, ChunkIndexEntry};
 use crate::engine::series::{LabelPairId, SeriesId, SeriesRegistry, SeriesValueFamily};
 use crate::{Label, Result, TsinkError};
@@ -856,7 +857,7 @@ pub(super) fn parse_series_file(bytes: &[u8]) -> Result<ParsedSeriesFile> {
     let mut previous = 0;
     for _ in 0..series_count {
         let series_id = read_u64(&bytes, &mut pos)?;
-        let lane = decode_lane(read_u8(&bytes, &mut pos)?)?;
+        let lane = ValueLane::try_from(read_u8(&bytes, &mut pos)?)?;
         let raw = read_u8(&bytes, &mut pos)?;
         let value_family = if flags & SERIES_FLAG_VALUE_FAMILY != 0 {
             let family = decode_series_value_family(raw)?;
@@ -1100,9 +1101,9 @@ pub(super) fn parse_chunk_index_file(bytes: &[u8]) -> Result<ChunkIndex> {
         let chunk_offset = read_u64(&bytes, &mut pos)?;
         let chunk_len = read_u32(&bytes, &mut pos)?;
         let point_count = read_u16(&bytes, &mut pos)?;
-        let lane = decode_lane(read_u8(&bytes, &mut pos)?)?;
-        let ts_codec = decode_ts_codec(read_u8(&bytes, &mut pos)?)?;
-        let value_codec = decode_value_codec(read_u8(&bytes, &mut pos)?)?;
+        let lane = ValueLane::try_from(read_u8(&bytes, &mut pos)?)?;
+        let ts_codec = TimestampCodecId::try_from(read_u8(&bytes, &mut pos)?)?;
+        let value_codec = ValueCodecId::try_from(read_u8(&bytes, &mut pos)?)?;
         let level = read_u8(&bytes, &mut pos)?;
         let key = (series_id, min_ts, max_ts, chunk_offset);
         if series_id == 0
@@ -1261,9 +1262,9 @@ pub(super) fn validate_chunk_index_against_chunks_file(
         let header_start = pos;
 
         let series_id = read_u64(bytes, &mut pos)?;
-        let lane = decode_lane(read_u8(bytes, &mut pos)?)?;
-        let ts_codec = decode_ts_codec(read_u8(bytes, &mut pos)?)?;
-        let value_codec = decode_value_codec(read_u8(bytes, &mut pos)?)?;
+        let lane = ValueLane::try_from(read_u8(bytes, &mut pos)?)?;
+        let ts_codec = TimestampCodecId::try_from(read_u8(bytes, &mut pos)?)?;
+        let value_codec = ValueCodecId::try_from(read_u8(bytes, &mut pos)?)?;
         let chunk_flags = read_u8(bytes, &mut pos)?;
         let point_count = read_u16(bytes, &mut pos)?;
         let min_ts = read_i64(bytes, &mut pos)?;
@@ -1291,6 +1292,11 @@ pub(super) fn validate_chunk_index_against_chunks_file(
         }
         validate_chunk_payload_flags(chunk_flags)?;
 
+        if payload_len > MAX_CHUNK_BYTES {
+            return Err(TsinkError::DataCorruption(
+                "oversized chunk in segment".into(),
+            ));
+        }
         let payload = read_bytes(bytes, &mut pos, payload_len)?;
         let payload_crc32 = read_u32(bytes, &mut pos)?;
         if checksum32(payload) != payload_crc32 {
@@ -1327,16 +1333,6 @@ pub(super) fn validate_chunk_index_against_chunks_file(
     Ok(())
 }
 
-fn decode_lane(raw: u8) -> Result<ValueLane> {
-    match raw {
-        0 => Ok(ValueLane::Numeric),
-        1 => Ok(ValueLane::Blob),
-        _ => Err(TsinkError::DataCorruption(format!(
-            "invalid value lane {raw}"
-        ))),
-    }
-}
-
 fn encode_series_value_family(family: SeriesValueFamily) -> u8 {
     match family {
         SeriesValueFamily::F64 => 1,
@@ -1362,36 +1358,16 @@ fn decode_series_value_family(raw: u8) -> Result<SeriesValueFamily> {
     }
 }
 
-fn decode_ts_codec(raw: u8) -> Result<TimestampCodecId> {
-    match raw {
-        1 => Ok(TimestampCodecId::FixedStepRle),
-        2 => Ok(TimestampCodecId::DeltaOfDeltaBitpack),
-        3 => Ok(TimestampCodecId::DeltaVarint),
-        _ => Err(TsinkError::DataCorruption(format!(
-            "invalid timestamp codec id {raw}"
-        ))),
-    }
-}
-
-fn decode_value_codec(raw: u8) -> Result<ValueCodecId> {
-    match raw {
-        1 => Ok(ValueCodecId::GorillaXorF64),
-        2 => Ok(ValueCodecId::ZigZagDeltaBitpackI64),
-        3 => Ok(ValueCodecId::DeltaBitpackU64),
-        4 => Ok(ValueCodecId::ConstantRle),
-        5 => Ok(ValueCodecId::BoolBitpack),
-        6 => Ok(ValueCodecId::BytesDeltaBlock),
-        _ => Err(TsinkError::DataCorruption(format!(
-            "invalid value codec id {raw}"
-        ))),
-    }
-}
-
 pub(super) fn hash64(bytes: &[u8]) -> u64 {
     xxhash_rust::xxh64::xxh64(bytes, 0)
 }
 
-fn encode_chunk_payload_for_storage(payload: &[u8]) -> Result<(u8, Vec<u8>)> {
+fn encode_chunk_payload_for_storage(payload: &[u8]) -> Result<(u8, Cow<'_, [u8]>)> {
+    if payload.len() > MAX_CHUNK_BYTES {
+        return Err(TsinkError::Codec(
+            "chunk exceeds segment payload limit".into(),
+        ));
+    }
     let compressed =
         zstd::bulk::compress(payload, CHUNK_PAYLOAD_ZSTD_LEVEL_FAST).map_err(|err| {
             TsinkError::Compression(format!("zstd compress chunk payload failed: {err}"))
@@ -1406,10 +1382,10 @@ fn encode_chunk_payload_for_storage(payload: &[u8]) -> Result<(u8, Vec<u8>)> {
     wrapped.extend_from_slice(&compressed);
 
     if wrapped.len() >= payload.len() {
-        return Ok((0u8, payload.to_vec()));
+        return Ok((0u8, Cow::Borrowed(payload)));
     }
 
-    Ok((CHUNK_FLAG_PAYLOAD_ZSTD, wrapped))
+    Ok((CHUNK_FLAG_PAYLOAD_ZSTD, Cow::Owned(wrapped)))
 }
 
 pub(crate) fn validate_chunk_payload_flags(chunk_flags: u8) -> Result<()> {
@@ -1435,18 +1411,7 @@ pub(crate) fn decompress_chunk_payload_zstd(payload: &[u8]) -> Result<Vec<u8>> {
 
     let expected_len = usize::try_from(read_u32_at(payload, 0)?).unwrap_or(usize::MAX);
     let compressed = &payload[CHUNK_PAYLOAD_ZSTD_ORIGINAL_LEN_PREFIX_BYTES..];
-    let decoded = zstd::bulk::decompress(compressed, expected_len).map_err(|err| {
-        TsinkError::Compression(format!("zstd decompress chunk payload failed: {err}"))
-    })?;
-
-    if decoded.len() != expected_len {
-        return Err(TsinkError::DataCorruption(format!(
-            "chunk payload decompressed length mismatch: expected {expected_len}, got {}",
-            decoded.len()
-        )));
-    }
-
-    Ok(decoded)
+    crate::engine::binio::decompress_exact(compressed, expected_len, MAX_CHUNK_BYTES, "chunk", &[])
 }
 
 pub(crate) fn chunk_payload_from_record<'a>(
@@ -1490,7 +1455,7 @@ pub(crate) fn chunk_payload_from_record<'a>(
     let payload_end = payload_start.saturating_add(payload_len);
     let chunk_flags = read_u8_at(record, 19)?;
 
-    if payload_end.saturating_add(4) != record.len() {
+    if payload_len > MAX_CHUNK_BYTES || payload_end.saturating_add(4) != record.len() {
         return Err(TsinkError::DataCorruption(format!(
             "chunk payload length mismatch at offset {}",
             chunk_offset

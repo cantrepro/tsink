@@ -14,11 +14,11 @@ use crate::engine::binio::{
     read_u16, read_u32, read_u32_at, read_u64, read_u64_at, read_u8, write_u32_at, write_u64_at,
 };
 use crate::engine::chunk::{ChunkPoint, TimestampCodecId, ValueCodecId, ValueLane};
-use crate::engine::encoder::{EncodedChunk, Encoder};
+use crate::engine::encoder::{EncodablePoint, Encoder};
 use crate::engine::segment::WalHighWatermark;
 use crate::engine::series::SeriesId;
 use crate::wal::WalSyncMode;
-use crate::{Label, Result, TsinkError, Value};
+use crate::{Label, Result, TsinkError};
 
 mod codec;
 mod logical;
@@ -33,7 +33,6 @@ mod tests;
 
 #[cfg(test)]
 use codec::encode_series_definition;
-use codec::{merge_encoded_payload, split_encoded_payload};
 pub(in crate::engine) use logical::LogicalWalWrite;
 #[cfg(test)]
 use replay::replay_from_path;
@@ -50,7 +49,7 @@ const DEFAULT_WAL_BUFFER_SIZE: usize = 4096;
 const DEFAULT_WAL_SEGMENT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const FRAME_MAGIC: [u8; 4] = *b"TSFR";
 const FRAME_HEADER_LEN: usize = 24;
-const MAX_FRAME_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+const MAX_FRAME_PAYLOAD_BYTES: usize = crate::validation::MAX_WRITE_BYTES;
 
 const FRAME_TYPE_SERIES_DEF: u8 = 1;
 const FRAME_TYPE_SAMPLES: u8 = 2;
@@ -78,74 +77,38 @@ pub struct SamplesBatchFrame {
 }
 
 impl SamplesBatchFrame {
-    #[cfg(test)]
-    pub fn from_points(
+    pub(in crate::engine) fn from_points<P: EncodablePoint>(
         series_id: SeriesId,
         lane: ValueLane,
-        points: &[ChunkPoint],
+        points: &[P],
     ) -> Result<Self> {
-        let encoded = Encoder::encode_chunk_points(points, lane)?;
-        let (ts_payload, value_payload) = split_encoded_payload(&encoded.payload)?;
-
-        let base_ts = points.first().map(|point| point.ts).ok_or_else(|| {
-            TsinkError::InvalidConfiguration("cannot WAL-encode empty batch".to_string())
-        })?;
-
-        let point_count = u16::try_from(points.len()).map_err(|_| {
-            TsinkError::InvalidConfiguration("WAL batch exceeds u16 point count".to_string())
-        })?;
-
+        let encoded = Encoder::encode_columns(points, lane)?;
         Ok(Self {
             series_id,
             lane,
             ts_codec: encoded.ts_codec,
             value_codec: encoded.value_codec,
-            point_count,
-            base_ts,
-            ts_payload,
-            value_payload,
-        })
-    }
-
-    pub fn from_timestamp_value_refs(
-        series_id: SeriesId,
-        lane: ValueLane,
-        points: &[(i64, &Value)],
-    ) -> Result<Self> {
-        let encoded = Encoder::encode_timestamp_value_refs(points, lane)?;
-        let (ts_payload, value_payload) = split_encoded_payload(&encoded.payload)?;
-
-        let base_ts = points.first().map(|point| point.0).ok_or_else(|| {
-            TsinkError::InvalidConfiguration("cannot WAL-encode empty batch".to_string())
-        })?;
-
-        let point_count = u16::try_from(points.len()).map_err(|_| {
-            TsinkError::InvalidConfiguration("WAL batch exceeds u16 point count".to_string())
-        })?;
-
-        Ok(Self {
-            series_id,
-            lane,
-            ts_codec: encoded.ts_codec,
-            value_codec: encoded.value_codec,
-            point_count,
-            base_ts,
-            ts_payload,
-            value_payload,
+            point_count: points.len() as u16,
+            base_ts: points[0].ts(),
+            ts_payload: encoded.ts_payload,
+            value_payload: encoded.value_payload,
         })
     }
 
     pub fn decode_points(&self) -> Result<Vec<ChunkPoint>> {
-        let payload = merge_encoded_payload(&self.ts_payload, &self.value_payload);
-        let encoded = EncodedChunk {
-            lane: self.lane,
-            ts_codec: self.ts_codec,
-            value_codec: self.value_codec,
-            point_count: self.point_count as usize,
-            payload,
-        };
-
-        let points = Encoder::decode_chunk_points(&encoded)?;
+        let points = Encoder::decode_columns(
+            self.lane,
+            self.ts_codec,
+            self.value_codec,
+            self.point_count as usize,
+            &self.ts_payload,
+            &self.value_payload,
+        )?;
+        if points.iter().any(|p| matches!(p.ts, i64::MIN | i64::MAX)) {
+            return Err(TsinkError::DataCorruption(
+                "reserved timestamp in WAL".into(),
+            ));
+        }
         if points.first().map(|point| point.ts) != Some(self.base_ts) {
             return Err(TsinkError::DataCorruption(
                 "WAL batch base_ts does not match decoded timestamps".to_string(),

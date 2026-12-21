@@ -555,7 +555,7 @@ fn wal_size_limit_rejects_writes_against_many_segment_wals() {
     let temp_dir = TempDir::new().unwrap();
     let wal_dir = temp_dir.path().join(WAL_DIR_NAME);
     let template_definition = SeriesDefinitionFrame {
-        series_id: 0,
+        series_id: 1,
         metric: "cpu_0000".to_string(),
         labels: vec![Label::new("host", "a")],
     };
@@ -565,7 +565,7 @@ fn wal_size_limit_rejects_writes_against_many_segment_wals() {
         FramedWal::open_with_options(&wal_dir, WalSyncMode::PerAppend, 128, segment_max_bytes)
             .unwrap();
 
-    for series_id in 0..64 {
+    for series_id in 1..=64 {
         wal.append_series_definition(&SeriesDefinitionFrame {
             series_id,
             metric: format!("cpu_{series_id:04}"),

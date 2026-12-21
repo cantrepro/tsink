@@ -166,6 +166,7 @@ impl Compactor {
             .max(self.point_cap);
         let mut pending_chunks = HashMap::<SeriesId, Vec<Chunk>>::new();
         let mut pending_points = 0usize;
+        let mut pending_bytes = 0usize;
         let mut emitted_segments = 0usize;
         let mut emitted_chunks = 0usize;
         let mut emitted_points = 0usize;
@@ -190,8 +191,14 @@ impl Compactor {
                             emitted_points.saturating_add(chunk.header.point_count as usize);
                         pending_points =
                             pending_points.saturating_add(chunk.header.point_count as usize);
-                        pending_chunks.entry(series_id).or_default().push(chunk);
-                        if pending_points >= output_segment_point_budget {
+                        pending_bytes = pending_bytes.saturating_add(chunk.encoded_payload.len());
+                        pending_chunks
+                            .entry(series_id)
+                            .or_default()
+                            .push(chunk.into_sealed_storage());
+                        if pending_points >= output_segment_point_budget
+                            || pending_bytes >= crate::engine::encoder::MAX_CHUNK_BYTES
+                        {
                             let output_root = self.flush_compacted_segment(
                                 target_level,
                                 &registry,
@@ -201,6 +208,7 @@ impl Compactor {
                             output_roots.push(output_root);
                             pending_chunks.clear();
                             pending_points = 0;
+                            pending_bytes = 0;
                             emitted_segments = emitted_segments.saturating_add(1);
                         }
                         Ok(())
@@ -327,6 +335,7 @@ where
     let mut chunks = chunks.into_iter().peekable();
     let mut merge = crate::engine::merge::PointMerge::<ChunkPoint>::new();
     let mut chunk_points = Vec::with_capacity(point_cap);
+    let mut variable_bytes = 0usize;
 
     loop {
         // Open all sources that can contain the next timestamp, and no more.
@@ -349,8 +358,13 @@ where
             continue;
         }
 
+        variable_bytes =
+            variable_bytes.saturating_add(crate::engine::encoder::variable_bytes(&point.value));
         chunk_points.push(point);
-        if chunk_points.len() >= point_cap {
+        if chunk_points.len() >= point_cap
+            || variable_bytes >= crate::engine::encoder::ROLL_VARIABLE_BYTES
+        {
+            variable_bytes = 0;
             let points = std::mem::replace(&mut chunk_points, Vec::with_capacity(point_cap));
             emit_chunk(encode_compacted_chunk(series_id, lane, points)?)?;
         }

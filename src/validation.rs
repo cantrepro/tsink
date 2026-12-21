@@ -52,7 +52,44 @@ pub(crate) fn validate_labels(labels: &[Label]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate_row(row: &crate::Row) -> Result<()> {
+pub(crate) const MAX_WRITE_ROWS: usize = 1 << 20;
+pub(crate) const MAX_WRITE_BYTES: usize = 64 * 1024 * 1024;
+
+// Bound work before cloning caller-owned rows. Charge each repeated key at
+// its full definition size so the total also bounds a transaction's WAL
+// definition records, regardless of which series already exist.
+pub(crate) fn validate_batch(rows: &[crate::Row]) -> Result<()> {
+    if rows.len() > MAX_WRITE_ROWS {
+        return Err(TsinkError::BatchTooLarge {
+            unit: "rows",
+            actual: rows.len(),
+            limit: MAX_WRITE_ROWS,
+        });
+    }
+    let mut bytes = 0usize;
+    for row in rows {
+        validate_row(row)?;
+        let key_bytes = row.labels().iter().fold(12 + row.metric().len(), |n, l| {
+            n.saturating_add(4 + l.name.len() + l.value.len())
+        });
+        bytes =
+            bytes
+                .saturating_add(key_bytes)
+                .saturating_add(crate::engine::encoder::variable_bytes(
+                    &row.data_point().value,
+                ));
+        if bytes > MAX_WRITE_BYTES {
+            return Err(TsinkError::BatchTooLarge {
+                unit: "bytes of keys and variable data",
+                actual: bytes,
+                limit: MAX_WRITE_BYTES,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_row(row: &crate::Row) -> Result<()> {
     validate_metric(row.metric())?;
     validate_labels(row.labels())?;
     let timestamp = row.data_point().timestamp;

@@ -37,6 +37,14 @@ pub enum TsinkError {
     #[error("Write timeout exceeded after {timeout_ms}ms with {workers} concurrent writers")]
     WriteTimeout { timeout_ms: u64, workers: usize },
 
+    /// A batch exceeds the row count, byte or frame limit. Split it into smaller writes.
+    #[error("Write batch has {actual} {unit}, limit {limit}")]
+    BatchTooLarge {
+        unit: &'static str,
+        limit: usize,
+        actual: usize,
+    },
+
     #[error("Memory budget exceeded: budget {budget} bytes, required at least {required} bytes")]
     MemoryBudgetExceeded { budget: usize, required: usize },
 

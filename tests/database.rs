@@ -260,3 +260,53 @@ fn no_wal_close_drains_later_partitions_after_a_full_head() -> Result<()> {
     assert_eq!(recovered.query("events").collect()?, points);
     recovered.close()
 }
+
+#[test]
+fn signed_values_and_timestamps_cover_the_complete_supported_range() -> Result<()> {
+    let points = [
+        DataPoint::new(i64::MIN + 1, i64::MAX),
+        DataPoint::new(i64::MAX - 2, i64::MIN),
+        DataPoint::new(i64::MAX - 1, i64::MAX),
+    ];
+    for durability in [Durability::Sync, Durability::NoWal] {
+        let root = tempdir()?;
+        let db = Config::new()
+            .with_durability(durability)
+            .open(root.path())?;
+        db.insert_batch(&[2, 0, 1].map(|idx| Row::new("extreme", points[idx].clone())))?;
+        assert_eq!(db.query("extreme").collect()?, points);
+        db.flush()?;
+        assert_eq!(
+            db.query("extreme").range(0..i64::MAX).collect()?,
+            points[1..]
+        );
+        db.close()?;
+        let db = Database::open(root.path())?;
+        assert_eq!(db.query("extreme").collect()?, points);
+        db.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn one_series_can_cross_the_wal_group_boundary_in_a_single_write() -> Result<()> {
+    let root = tempdir()?;
+    let db = Database::open(root.path())?;
+    let rows = (0..=u16::MAX)
+        .map(|i| Row::new("many", DataPoint::new(i64::from(i), u64::from(i))))
+        .collect::<Vec<_>>();
+    db.insert_batch(&rows)?;
+    let check = |db: &Database| -> Result<()> {
+        let points = db.query("many").collect()?;
+        assert_eq!(points.len(), rows.len());
+        for (point, row) in points.iter().zip(&rows) {
+            assert_eq!(point, row.data_point());
+        }
+        Ok(())
+    };
+    check(&db)?;
+    db.close()?;
+    let db = Database::open(root.path())?;
+    check(&db)?;
+    db.close()
+}

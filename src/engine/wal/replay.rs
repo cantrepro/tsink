@@ -15,6 +15,7 @@ pub struct WalReplayStream {
 pub struct CommittedWalReplayStream {
     raw: WalReplayStream,
     pending_series_definitions: Vec<SeriesDefinitionFrame>,
+    definition_bytes: usize,
     replay_after: WalHighWatermark,
     published_highwater: WalHighWatermark,
     finished: bool,
@@ -126,6 +127,7 @@ impl CommittedWalReplayStream {
         Self {
             raw,
             pending_series_definitions: Vec::new(),
+            definition_bytes: 0,
             replay_after,
             published_highwater,
             finished: false,
@@ -147,9 +149,21 @@ impl CommittedWalReplayStream {
 
             match next_frame {
                 Some(ReplayFrame::SeriesDefinition(definition)) => {
+                    self.definition_bytes =
+                        self.definition_bytes.saturating_add(self.raw.payload.len());
+                    if self.definition_bytes > MAX_FRAME_PAYLOAD_BYTES
+                        || self.pending_series_definitions.len() >= u16::MAX as usize
+                    {
+                        return Err(wal_replay_corruption_error(
+                            self.raw.last_frame_highwater.segment,
+                            Some(self.raw.last_frame_highwater.frame),
+                            "oversized transaction definition set",
+                        ));
+                    }
                     self.pending_series_definitions.push(definition);
                 }
                 Some(ReplayFrame::Samples(sample_batches)) => {
+                    self.definition_bytes = 0;
                     // A historical checkpoint may point inside a batch.
                     // Consume all definitions before deciding to skip it.
                     if self.raw.last_frame_highwater <= self.replay_after {

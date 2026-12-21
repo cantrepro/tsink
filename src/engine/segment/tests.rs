@@ -607,3 +607,21 @@ fn hostile_counts_offsets_and_duplicate_posting_containers_fail_closed() {
     extra.extend_from_slice(&postings[16..]);
     assert!(parse_postings_file(&extra, &parsed).is_err());
 }
+
+#[test]
+fn chunk_decompression_rejects_length_lies_truncation_and_extra_frames() {
+    use super::format::decompress_chunk_payload_zstd;
+    let raw = vec![42; 8192];
+    let compressed = zstd::bulk::compress(&raw, 1).unwrap();
+    let mut frame = (raw.len() as u32).to_le_bytes().to_vec();
+    frame.extend_from_slice(&compressed);
+    assert_eq!(decompress_chunk_payload_zstd(&frame).unwrap(), raw);
+    for end in 0..frame.len() {
+        assert!(decompress_chunk_payload_zstd(&frame[..end]).is_err());
+    }
+    let mut bad = frame.clone();
+    bad[..4].fill(255);
+    assert!(decompress_chunk_payload_zstd(&bad).is_err());
+    frame.extend_from_slice(&compressed);
+    assert!(decompress_chunk_payload_zstd(&frame).is_err());
+}

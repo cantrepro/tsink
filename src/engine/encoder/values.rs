@@ -5,117 +5,71 @@ pub(super) fn choose_best_value_codec<P: EncodablePoint>(
     lane: ValueLane,
 ) -> Result<(ValueCodecId, Vec<u8>)> {
     let family = infer_value_family(points, lane)?;
-    let mut candidates = Vec::new();
-
-    if let Some(payload) = encode_values_constant_rle(points) {
-        candidates.push((ValueCodecId::ConstantRle, payload));
+    // The single-value form is smallest for constant data, except for
+    // a single numeric point or up to eight packed booleans.
+    let first = points[0].value();
+    if (points.len() > 1 || lane == ValueLane::Blob)
+        && (family != SeriesValueFamily::Bool || points.len() > 8)
+        && points[1..]
+            .iter()
+            .all(|p| p.value().storage_cmp(first).is_eq())
+    {
+        let mut out = Vec::new();
+        encode_single_value(first, &mut out);
+        return Ok((ValueCodecId::ConstantRle, out));
     }
 
-    match family {
-        ValueFamily::F64 => {
-            candidates.push((ValueCodecId::GorillaXorF64, encode_values_f64_xor(points)?));
+    Ok(match family {
+        SeriesValueFamily::F64 => (ValueCodecId::GorillaXorF64, encode_values_f64_xor(points)?),
+        SeriesValueFamily::I64 => match encode_values_i64_delta(points) {
+            Ok(payload) => (ValueCodecId::DeltaVarintI64, payload),
+            Err(TsinkError::Codec(_)) => {
+                let mut out = Vec::with_capacity(points.len() * 8);
+                for point in points {
+                    let Value::I64(value) = point.value() else {
+                        return Err(TsinkError::Codec("expected i64 after validation".into()));
+                    };
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+                (ValueCodecId::RawI64, out)
+            }
+            Err(e) => return Err(e),
+        },
+        SeriesValueFamily::U64 => (
+            ValueCodecId::DeltaVarintU64,
+            encode_values_u64_delta(points)?,
+        ),
+        SeriesValueFamily::Bool => (
+            ValueCodecId::BoolBitpack,
+            encode_values_bool_bitpack(points)?,
+        ),
+        SeriesValueFamily::Blob | SeriesValueFamily::Histogram => {
+            let mut out = Vec::new();
+            for point in points {
+                encode_single_value(point.value(), &mut out);
+            }
+            (ValueCodecId::LengthPrefixed, out)
         }
-        ValueFamily::I64 => {
-            candidates.push((
-                ValueCodecId::ZigZagDeltaBitpackI64,
-                encode_values_i64_delta(points)?,
-            ));
-        }
-        ValueFamily::U64 => {
-            candidates.push((
-                ValueCodecId::DeltaBitpackU64,
-                encode_values_u64_delta(points)?,
-            ));
-        }
-        ValueFamily::Bool => {
-            candidates.push((
-                ValueCodecId::BoolBitpack,
-                encode_values_bool_bitpack(points)?,
-            ));
-        }
-        ValueFamily::Blob | ValueFamily::Histogram => {
-            candidates.push((
-                ValueCodecId::BytesDeltaBlock,
-                encode_values_blob_delta_block(points)?,
-            ));
-        }
-    }
-
-    choose_smallest(candidates)
+    })
 }
 
 pub(super) fn infer_value_family<P: EncodablePoint>(
     points: &[P],
     lane: ValueLane,
-) -> Result<ValueFamily> {
-    let Some(first) = points.first() else {
-        return Err(TsinkError::Codec(
-            "cannot infer value family from empty chunk".to_string(),
-        ));
-    };
-
-    let first_family = match (first.value(), lane) {
-        (Value::F64(_), ValueLane::Numeric) => ValueFamily::F64,
-        (Value::I64(_), ValueLane::Numeric) => ValueFamily::I64,
-        (Value::U64(_), ValueLane::Numeric) => ValueFamily::U64,
-        (Value::Bool(_), ValueLane::Numeric) => ValueFamily::Bool,
-        (Value::Bytes(_) | Value::String(_), ValueLane::Blob) => ValueFamily::Blob,
-        (Value::Histogram(_), ValueLane::Blob) => ValueFamily::Histogram,
-        (value, ValueLane::Numeric) => {
+) -> Result<SeriesValueFamily> {
+    let first = points
+        .first()
+        .ok_or_else(|| TsinkError::Codec("cannot infer value family from empty chunk".into()))?;
+    let family = SeriesValueFamily::from_value(first.value(), lane)?;
+    for point in &points[1..] {
+        if SeriesValueFamily::from_value(point.value(), lane)? != family {
             return Err(TsinkError::ValueTypeMismatch {
-                expected: "numeric lane value".to_string(),
-                actual: value.kind().to_string(),
-            });
-        }
-        (value, ValueLane::Blob) => {
-            return Err(TsinkError::ValueTypeMismatch {
-                expected: "blob lane value".to_string(),
-                actual: value.kind().to_string(),
-            });
-        }
-    };
-
-    for point in points.iter().skip(1) {
-        let ok = matches!(
-            (point.value(), first_family),
-            (Value::F64(_), ValueFamily::F64)
-                | (Value::I64(_), ValueFamily::I64)
-                | (Value::U64(_), ValueFamily::U64)
-                | (Value::Bool(_), ValueFamily::Bool)
-                | (Value::Bytes(_), ValueFamily::Blob)
-                | (Value::String(_), ValueFamily::Blob)
-                | (Value::Histogram(_), ValueFamily::Histogram)
-        );
-
-        if !ok {
-            return Err(TsinkError::ValueTypeMismatch {
-                expected: match first_family {
-                    ValueFamily::F64 => "f64",
-                    ValueFamily::I64 => "i64",
-                    ValueFamily::U64 => "u64",
-                    ValueFamily::Bool => "bool",
-                    ValueFamily::Blob => "bytes/string",
-                    ValueFamily::Histogram => "histogram",
-                }
-                .to_string(),
-                actual: point.value().kind().to_string(),
+                expected: family.name().into(),
+                actual: point.value().kind().into(),
             });
         }
     }
-
-    Ok(first_family)
-}
-
-fn encode_values_constant_rle<P: EncodablePoint>(points: &[P]) -> Option<Vec<u8>> {
-    let first = points.first()?.value();
-    if points
-        .iter()
-        .all(|point| point.value().storage_cmp(first).is_eq())
-    {
-        encode_single_value(first).ok()
-    } else {
-        None
-    }
+    Ok(family)
 }
 
 pub(super) fn encode_values_f64_xor<P: EncodablePoint>(points: &[P]) -> Result<Vec<u8>> {
@@ -190,7 +144,7 @@ pub(super) fn encode_values_f64_xor<P: EncodablePoint>(points: &[P]) -> Result<V
     Ok(out)
 }
 
-fn encode_values_i64_delta<P: EncodablePoint>(points: &[P]) -> Result<Vec<u8>> {
+pub(super) fn encode_values_i64_delta<P: EncodablePoint>(points: &[P]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let first = match points.first() {
         Some(point) => match point.value() {
@@ -282,55 +236,6 @@ fn encode_values_bool_bitpack<P: EncodablePoint>(points: &[P]) -> Result<Vec<u8>
     Ok(out)
 }
 
-fn encode_values_blob_delta_block<P: EncodablePoint>(points: &[P]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-
-    for point in points {
-        match point.value() {
-            Value::Bytes(bytes) => {
-                out.push(5);
-                encode_uvarint(bytes.len() as u64, &mut out);
-                out.extend_from_slice(bytes);
-            }
-            Value::String(text) => {
-                out.push(6);
-                let bytes = text.as_bytes();
-                encode_uvarint(bytes.len() as u64, &mut out);
-                out.extend_from_slice(bytes);
-            }
-            Value::Histogram(histogram) => {
-                out.push(7);
-                encode_uvarint(histogram::encoded_len(histogram) as u64, &mut out);
-                histogram::encode(histogram, &mut out);
-            }
-            other => {
-                return Err(TsinkError::ValueTypeMismatch {
-                    expected: "bytes|string|histogram".to_string(),
-                    actual: other.kind().to_string(),
-                });
-            }
-        }
-    }
-
-    Ok(out)
-}
-
-pub(super) fn decode_values(
-    codec: ValueCodecId,
-    lane: ValueLane,
-    payload: &[u8],
-    point_count: usize,
-) -> Result<Vec<Value>> {
-    match codec {
-        ValueCodecId::ConstantRle => decode_values_constant_rle(payload, point_count),
-        ValueCodecId::GorillaXorF64 => decode_values_f64_xor(payload, point_count),
-        ValueCodecId::ZigZagDeltaBitpackI64 => decode_values_i64_delta(payload, point_count),
-        ValueCodecId::DeltaBitpackU64 => decode_values_u64_delta(payload, point_count),
-        ValueCodecId::BoolBitpack => decode_values_bool_bitpack(payload, point_count),
-        ValueCodecId::BytesDeltaBlock => decode_values_blob_delta_block(payload, point_count, lane),
-    }
-}
-
 pub(super) fn decode_values_in_index_range(
     codec: ValueCodecId,
     lane: ValueLane,
@@ -339,75 +244,66 @@ pub(super) fn decode_values_in_index_range(
     start_idx: usize,
     end_idx: usize,
 ) -> Result<Vec<Value>> {
-    if point_count == 0 || start_idx >= end_idx {
-        return Ok(Vec::new());
+    if point_count > usize::from(u16::MAX)
+        || point_count == 0
+        || start_idx > end_idx
+        || end_idx > point_count
+        || payload.len() > MAX_CHUNK_BYTES
+    {
+        return Err(TsinkError::DataCorruption(
+            "invalid chunk count, value range or payload length".into(),
+        ));
     }
-    if end_idx > point_count {
-        return Err(TsinkError::DataCorruption(format!(
-            "value index range [{start_idx}, {end_idx}) exceeds point count {point_count}",
-        )));
-    }
-
+    let family = SeriesValueFamily::from_value_payload(lane, codec, payload)?;
     match codec {
-        ValueCodecId::ConstantRle => decode_values_constant_rle_range(payload, start_idx, end_idx),
+        ValueCodecId::ConstantRle => {
+            if payload.len().saturating_mul(point_count) > MAX_CHUNK_BYTES {
+                return Err(TsinkError::DataCorruption(
+                    "constant-rle expansion exceeds chunk limit".into(),
+                ));
+            }
+            let (value, used) = decode_single_value(payload)?;
+            if used != payload.len() {
+                return Err(TsinkError::DataCorruption(
+                    "constant-rle payload has trailing bytes".into(),
+                ));
+            }
+            Ok(std::iter::repeat_n(value, end_idx - start_idx).collect())
+        }
+        ValueCodecId::RawI64 => {
+            if payload.len() != point_count * 8 {
+                return Err(TsinkError::DataCorruption("raw i64 length mismatch".into()));
+            }
+            let (items, _) = payload.as_chunks::<8>();
+            Ok(items[start_idx..end_idx]
+                .iter()
+                .map(|raw| Value::I64(i64::from_le_bytes(*raw)))
+                .collect())
+        }
         ValueCodecId::GorillaXorF64 => {
             decode_values_f64_xor_range(payload, point_count, start_idx, end_idx)
         }
-        ValueCodecId::ZigZagDeltaBitpackI64 => {
+        ValueCodecId::DeltaVarintI64 => {
             decode_values_i64_delta_range(payload, point_count, start_idx, end_idx)
         }
-        ValueCodecId::DeltaBitpackU64 => {
+        ValueCodecId::DeltaVarintU64 => {
             decode_values_u64_delta_range(payload, point_count, start_idx, end_idx)
         }
         ValueCodecId::BoolBitpack => {
             decode_values_bool_bitpack_range(payload, point_count, start_idx, end_idx)
         }
-        ValueCodecId::BytesDeltaBlock => {
-            decode_values_blob_delta_block_range(payload, point_count, lane, start_idx, end_idx)
+        ValueCodecId::LengthPrefixed => {
+            decode_values_blob_delta_block_range(payload, point_count, family, start_idx, end_idx)
         }
     }
 }
 
-fn decode_values_constant_rle(payload: &[u8], point_count: usize) -> Result<Vec<Value>> {
-    let (value, used) = decode_single_value(payload)?;
-    if used != payload.len() {
-        return Err(TsinkError::DataCorruption(
-            "constant-rle payload has trailing bytes".to_string(),
-        ));
-    }
-
-    Ok(std::iter::repeat_n(value, point_count).collect())
-}
-
-fn decode_values_constant_rle_range(
-    payload: &[u8],
-    start_idx: usize,
-    end_idx: usize,
-) -> Result<Vec<Value>> {
-    let (value, used) = decode_single_value(payload)?;
-    if used != payload.len() {
-        return Err(TsinkError::DataCorruption(
-            "constant-rle payload has trailing bytes".to_string(),
-        ));
-    }
-
-    Ok(std::iter::repeat_n(value, end_idx.saturating_sub(start_idx)).collect())
-}
-
+#[cfg(test)]
 pub(super) fn decode_values_f64_xor(payload: &[u8], point_count: usize) -> Result<Vec<Value>> {
-    decode_values_f64_xor_in_range(payload, point_count, 0, point_count)
+    decode_values_f64_xor_range(payload, point_count, 0, point_count)
 }
 
 pub(super) fn decode_values_f64_xor_range(
-    payload: &[u8],
-    point_count: usize,
-    start_idx: usize,
-    end_idx: usize,
-) -> Result<Vec<Value>> {
-    decode_values_f64_xor_in_range(payload, point_count, start_idx, end_idx)
-}
-
-fn decode_values_f64_xor_in_range(
     payload: &[u8],
     point_count: usize,
     start_idx: usize,
@@ -488,41 +384,6 @@ fn decode_values_f64_xor_in_range(
     Ok(out)
 }
 
-fn decode_values_i64_delta(payload: &[u8], point_count: usize) -> Result<Vec<Value>> {
-    if point_count == 0 {
-        return Ok(Vec::new());
-    }
-    if payload.len() < 8 {
-        return Err(TsinkError::DataCorruption(
-            "i64 delta payload missing first value".to_string(),
-        ));
-    }
-
-    let mut pos = 0usize;
-    let first = read_i64(payload, &mut pos)?;
-
-    let mut out = Vec::with_capacity(point_count);
-    out.push(Value::I64(first));
-    let mut prev = first;
-
-    while out.len() < point_count {
-        let delta = decode_svarint(payload, &mut pos)?;
-        let next = prev.checked_add(delta).ok_or_else(|| {
-            TsinkError::DataCorruption("i64 delta overflow while decoding values".to_string())
-        })?;
-        out.push(Value::I64(next));
-        prev = next;
-    }
-
-    if pos != payload.len() {
-        return Err(TsinkError::DataCorruption(
-            "i64 delta payload has trailing bytes".to_string(),
-        ));
-    }
-
-    Ok(out)
-}
-
 fn decode_values_i64_delta_range(
     payload: &[u8],
     point_count: usize,
@@ -560,40 +421,6 @@ fn decode_values_i64_delta_range(
     if end_idx == point_count && pos != payload.len() {
         return Err(TsinkError::DataCorruption(
             "i64 delta payload has trailing bytes".to_string(),
-        ));
-    }
-
-    Ok(out)
-}
-
-fn decode_values_u64_delta(payload: &[u8], point_count: usize) -> Result<Vec<Value>> {
-    if point_count == 0 {
-        return Ok(Vec::new());
-    }
-    if payload.len() < 8 {
-        return Err(TsinkError::DataCorruption(
-            "u64 delta payload missing first value".to_string(),
-        ));
-    }
-
-    let mut pos = 0usize;
-    let first = read_u64(payload, &mut pos)?;
-
-    let mut out = Vec::with_capacity(point_count);
-    out.push(Value::U64(first));
-    let mut prev = first;
-
-    while out.len() < point_count {
-        let delta = decode_svarint(payload, &mut pos)?;
-        let next = prev.wrapping_add(delta as u64);
-
-        out.push(Value::U64(next));
-        prev = next;
-    }
-
-    if pos != payload.len() {
-        return Err(TsinkError::DataCorruption(
-            "u64 delta payload has trailing bytes".to_string(),
         ));
     }
 
@@ -641,26 +468,6 @@ fn decode_values_u64_delta_range(
     Ok(out)
 }
 
-fn decode_values_bool_bitpack(payload: &[u8], point_count: usize) -> Result<Vec<Value>> {
-    let expected_len = point_count.div_ceil(8);
-    if payload.len() != expected_len {
-        return Err(TsinkError::DataCorruption(format!(
-            "bool bitpack payload length mismatch: expected {expected_len}, got {}",
-            payload.len()
-        )));
-    }
-
-    let mut out = Vec::with_capacity(point_count);
-    for idx in 0..point_count {
-        let byte_idx = idx / 8;
-        let bit_idx = idx % 8;
-        let value = (payload[byte_idx] >> bit_idx) & 1 == 1;
-        out.push(Value::Bool(value));
-    }
-
-    Ok(out)
-}
-
 fn decode_values_bool_bitpack_range(
     payload: &[u8],
     point_count: usize,
@@ -675,6 +482,9 @@ fn decode_values_bool_bitpack_range(
         )));
     }
 
+    if !point_count.is_multiple_of(8) && payload[expected_len - 1] >> (point_count % 8) != 0 {
+        return Err(TsinkError::DataCorruption("non-zero bool padding".into()));
+    }
     let mut out = Vec::with_capacity(end_idx.saturating_sub(start_idx));
     for idx in start_idx..end_idx {
         let byte_idx = idx / 8;
@@ -686,111 +496,30 @@ fn decode_values_bool_bitpack_range(
     Ok(out)
 }
 
-fn decode_values_blob_delta_block(
-    payload: &[u8],
-    point_count: usize,
-    lane: ValueLane,
-) -> Result<Vec<Value>> {
-    if lane != ValueLane::Blob {
-        return Err(TsinkError::ValueTypeMismatch {
-            expected: "blob lane".to_string(),
-            actual: "numeric lane".to_string(),
-        });
-    }
-
-    let mut pos = 0usize;
-    let mut out = Vec::with_capacity(point_count);
-
-    while out.len() < point_count {
-        let tag = *payload.get(pos).ok_or_else(|| {
-            TsinkError::DataCorruption("blob payload truncated while reading tag".to_string())
-        })?;
-        pos += 1;
-
-        let len = decode_uvarint(payload, &mut pos)? as usize;
-        let bytes = read_bytes(payload, &mut pos, len)?;
-
-        let value = match tag {
-            5 => Value::Bytes(bytes.to_vec()),
-            6 => Value::String(String::from_utf8(bytes.to_vec())?),
-            7 => Value::from(histogram::decode(bytes)?),
-            other => {
-                return Err(TsinkError::DataCorruption(format!(
-                    "unknown blob value tag {other}"
-                )));
-            }
-        };
-
-        out.push(value);
-    }
-
-    if pos != payload.len() {
-        return Err(TsinkError::DataCorruption(
-            "blob payload has trailing bytes".to_string(),
-        ));
-    }
-
-    Ok(out)
-}
-
 fn decode_values_blob_delta_block_range(
     payload: &[u8],
     point_count: usize,
-    lane: ValueLane,
+    family: SeriesValueFamily,
     start_idx: usize,
     end_idx: usize,
 ) -> Result<Vec<Value>> {
-    if lane != ValueLane::Blob {
-        return Err(TsinkError::ValueTypeMismatch {
-            expected: "blob lane".to_string(),
-            actual: "numeric lane".to_string(),
-        });
-    }
-
-    let mut pos = 0usize;
-    let mut out = Vec::with_capacity(end_idx.saturating_sub(start_idx));
-    for idx in 0..end_idx.min(point_count) {
-        let tag = *payload.get(pos).ok_or_else(|| {
-            TsinkError::DataCorruption("blob payload truncated while reading tag".to_string())
-        })?;
-        pos += 1;
-
-        let len = decode_uvarint(payload, &mut pos)? as usize;
-        let bytes = read_bytes(payload, &mut pos, len)?;
-
-        if idx < start_idx {
-            match tag {
-                5 => {}
-                6 => {
-                    std::str::from_utf8(bytes).map_err(|err| {
-                        TsinkError::DataCorruption(format!(
-                            "blob string payload is not valid UTF-8: {err}"
-                        ))
-                    })?;
-                }
-                7 => {}
-                _ => {
-                    return Err(TsinkError::DataCorruption(format!(
-                        "unknown blob value tag {tag}"
-                    )));
-                }
-            }
-            continue;
+    let mut out = Vec::with_capacity(end_idx - start_idx);
+    let mut pos = 0;
+    for idx in 0..end_idx {
+        let tag = crate::engine::binio::read_u8(payload, &mut pos)?;
+        if !matches!(
+            (tag, family),
+            (5 | 6, SeriesValueFamily::Blob) | (7, SeriesValueFamily::Histogram)
+        ) {
+            return Err(TsinkError::DataCorruption(
+                "incorrect or mixed value tags in blob block".into(),
+            ));
         }
-
-        let value = match tag {
-            5 => Value::Bytes(bytes.to_vec()),
-            6 => Value::String(String::from_utf8(bytes.to_vec())?),
-            7 => Value::from(histogram::decode(bytes)?),
-            other => {
-                return Err(TsinkError::DataCorruption(format!(
-                    "unknown blob value tag {other}"
-                )));
-            }
-        };
-        out.push(value);
+        let bytes = read_blob(payload, &mut pos)?;
+        if idx >= start_idx {
+            out.push(decode_blob(tag, bytes)?);
+        }
     }
-
     if end_idx == point_count && pos != payload.len() {
         return Err(TsinkError::DataCorruption(
             "blob payload has trailing bytes".to_string(),
@@ -800,9 +529,7 @@ fn decode_values_blob_delta_block_range(
     Ok(out)
 }
 
-fn encode_single_value(value: &Value) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-
+fn encode_single_value(value: &Value, out: &mut Vec<u8>) {
     match value {
         Value::F64(v) => {
             out.push(1);
@@ -822,23 +549,38 @@ fn encode_single_value(value: &Value) -> Result<Vec<u8>> {
         }
         Value::Bytes(bytes) => {
             out.push(5);
-            encode_uvarint(bytes.len() as u64, &mut out);
+            encode_uvarint(bytes.len() as u64, out);
             out.extend_from_slice(bytes);
         }
         Value::String(text) => {
             out.push(6);
             let bytes = text.as_bytes();
-            encode_uvarint(bytes.len() as u64, &mut out);
+            encode_uvarint(bytes.len() as u64, out);
             out.extend_from_slice(bytes);
         }
         Value::Histogram(histogram) => {
             out.push(7);
-            encode_uvarint(histogram::encoded_len(histogram) as u64, &mut out);
-            histogram::encode(histogram, &mut out);
+            encode_uvarint(histogram::encoded_len(histogram) as u64, out);
+            histogram::encode(histogram, out);
         }
     }
+}
 
-    Ok(out)
+fn read_blob<'a>(payload: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
+    let len = usize::try_from(decode_uvarint(payload, pos)?)
+        .map_err(|_| TsinkError::DataCorruption("blob length exceeds address space".into()))?;
+    read_bytes(payload, pos, len)
+}
+
+fn decode_blob(tag: u8, bytes: &[u8]) -> Result<Value> {
+    match tag {
+        5 => Ok(Value::Bytes(bytes.to_vec())),
+        6 => Ok(Value::String(String::from_utf8(bytes.to_vec())?)),
+        7 => Ok(Value::from(histogram::decode(bytes)?)),
+        _ => Err(TsinkError::DataCorruption(format!(
+            "unknown blob tag {tag}"
+        ))),
+    }
 }
 
 fn decode_single_value(bytes: &[u8]) -> Result<(Value, usize)> {
@@ -869,23 +611,14 @@ fn decode_single_value(bytes: &[u8]) -> Result<(Value, usize)> {
                 TsinkError::DataCorruption("constant bool payload is truncated".to_string())
             })?;
             pos += 1;
-            Value::Bool(raw != 0)
+            if raw > 1 {
+                return Err(TsinkError::DataCorruption(
+                    "invalid constant boolean".into(),
+                ));
+            }
+            Value::Bool(raw == 1)
         }
-        5 => {
-            let len = decode_uvarint(bytes, &mut pos)? as usize;
-            let payload = read_bytes(bytes, &mut pos, len)?;
-            Value::Bytes(payload.to_vec())
-        }
-        6 => {
-            let len = decode_uvarint(bytes, &mut pos)? as usize;
-            let payload = read_bytes(bytes, &mut pos, len)?;
-            Value::String(String::from_utf8(payload.to_vec())?)
-        }
-        7 => {
-            let len = decode_uvarint(bytes, &mut pos)? as usize;
-            let payload = read_bytes(bytes, &mut pos, len)?;
-            Value::from(histogram::decode(payload)?)
-        }
+        5..=7 => decode_blob(tag, read_blob(bytes, &mut pos)?)?,
         _ => {
             return Err(TsinkError::DataCorruption(format!(
                 "unknown constant value tag {tag}"

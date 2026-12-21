@@ -189,7 +189,7 @@ fn failed_mixed_numeric_insert_does_not_resurrect_series_after_reopen() {
 }
 
 #[test]
-fn wal_append_failure_does_not_ingest_points_or_survive_reopen() {
+fn oversized_batch_rejected_before_registration_and_after_reopen() {
     let temp_dir = TempDir::new().unwrap();
     let metric = "wal_append_atomicity";
     let oversized_value = vec![0xAB; (64 * 1024 * 1024) + 1];
@@ -207,14 +207,14 @@ fn wal_append_failure_does_not_ingest_points_or_survive_reopen() {
             .unwrap_err();
         assert!(matches!(
             err,
-            TsinkError::InvalidConfiguration(message)
-                if message.contains("WAL frame payload too large")
+            TsinkError::BatchTooLarge { unit: "bytes of keys and variable data",actual,limit }
+                if limit==64*1024*1024 && actual==limit+1+metric.len()+12
         ));
 
         let points = storage.select(metric, &[], 0, 10).unwrap();
         assert!(
             points.is_empty(),
-            "failed WAL append must not expose ingested points in memory"
+            "oversized write must not expose ingested points in memory"
         );
 
         storage.close().unwrap();
@@ -230,7 +230,7 @@ fn wal_append_failure_does_not_ingest_points_or_survive_reopen() {
     let points = reopened.select(metric, &[], 0, 10).unwrap();
     assert!(
         points.is_empty(),
-        "failed WAL append must not leave points durable after reopen"
+        "oversized write must not leave points durable after reopen"
     );
 
     reopened.close().unwrap();

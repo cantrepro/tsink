@@ -4,139 +4,68 @@ use super::binio::{read_array, read_bytes, read_i64, read_u32, read_u64};
 use super::chunk::{ChunkPoint, TimestampCodecId, ValueCodecId, ValueLane};
 use super::series::SeriesValueFamily;
 
+// A chunk rolls after 8 MiB of variable data, plus at most one 64 MiB
+// value. Leave space for timestamp varints and per-value lengths.
+pub(in crate::engine) const ROLL_VARIABLE_BYTES: usize = 8 * 1024 * 1024;
+pub(in crate::engine) const MAX_CHUNK_BYTES: usize =
+    crate::validation::MAX_WRITE_BYTES + 2 * ROLL_VARIABLE_BYTES;
+
+pub(crate) fn variable_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(s) => s.len(),
+        Value::Bytes(b) => b.len(),
+        Value::Histogram(h) => histogram::encoded_len(h),
+        _ => 0,
+    }
+}
+
 mod histogram;
 mod timestamps;
 mod values;
 
-use self::timestamps::{
-    build_timestamp_search_index, candidate_anchor_block_for_ceiling, choose_best_timestamp_codec,
-    decode_delta_of_delta_timestamp_block, decode_delta_varint_timestamp_block,
-    decode_fixed_step_timestamp_block, decode_timestamps, split_chunk_payload,
-};
-use self::values::{
-    choose_best_value_codec, decode_values, decode_values_in_index_range, infer_value_family,
-};
+use self::values::{choose_best_value_codec, decode_values_in_index_range, infer_value_family};
 #[cfg(test)]
 use self::values::{decode_values_f64_xor, decode_values_f64_xor_range, encode_values_f64_xor};
+pub(crate) use timestamps::TimestampSearchIndex;
+use timestamps::{build_timestamp_search_index, choose_best_timestamp_codec, decode_timestamps};
 
 #[derive(Debug, Clone)]
 pub struct EncodedChunk {
+    #[cfg(test)]
     pub lane: ValueLane,
     pub ts_codec: TimestampCodecId,
     pub value_codec: ValueCodecId,
+    #[cfg(test)]
     pub point_count: usize,
     pub payload: Vec<u8>,
 }
 
-const TIMESTAMP_SEARCH_BLOCK_POINTS: usize = 64;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TimestampSearchIndex {
-    FixedStep { first_ts: i64, step: i64 },
-    DeltaVarint { anchors: Vec<DeltaVarintAnchor> },
-    DeltaOfDelta { anchors: Vec<DeltaOfDeltaAnchor> },
+pub(super) struct EncodedColumns {
+    pub ts_codec: TimestampCodecId,
+    pub value_codec: ValueCodecId,
+    pub ts_payload: Vec<u8>,
+    pub value_payload: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DeltaVarintAnchor {
-    point_idx: usize,
-    timestamp: i64,
-    payload_offset: usize,
-}
+pub(super) fn split_chunk_payload(payload: &[u8]) -> Result<(&[u8], &[u8])> {
+    if payload.len() > MAX_CHUNK_BYTES {
+        return Err(TsinkError::DataCorruption(
+            "chunk exceeds decoding limit".into(),
+        ));
+    }
+    let mut pos = 0usize;
+    let ts_len = read_u32(payload, &mut pos)? as usize;
+    let ts_payload = read_bytes(payload, &mut pos, ts_len)?;
+    let value_len = read_u32(payload, &mut pos)? as usize;
+    let value_payload = read_bytes(payload, &mut pos, value_len)?;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DeltaOfDeltaAnchor {
-    point_idx: usize,
-    timestamp: i64,
-    prev_delta: i64,
-    payload_offset: usize,
-}
-
-impl TimestampSearchIndex {
-    pub(crate) fn memory_usage_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
-            .saturating_sub(match self {
-                Self::FixedStep { .. } => 0,
-                Self::DeltaVarint { .. } => std::mem::size_of::<Vec<DeltaVarintAnchor>>(),
-                Self::DeltaOfDelta { .. } => std::mem::size_of::<Vec<DeltaOfDeltaAnchor>>(),
-            })
-            .saturating_add(match self {
-                Self::FixedStep { .. } => 0,
-                Self::DeltaVarint { anchors } => anchors
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<DeltaVarintAnchor>()),
-                Self::DeltaOfDelta { anchors } => anchors
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<DeltaOfDeltaAnchor>()),
-            })
+    if pos != payload.len() {
+        return Err(TsinkError::DataCorruption(
+            "encoded chunk payload has trailing bytes".to_string(),
+        ));
     }
 
-    pub(crate) fn candidate_block_for_ceiling(
-        &self,
-        point_count: usize,
-        ceiling_inclusive: i64,
-    ) -> Option<usize> {
-        if point_count == 0 {
-            return None;
-        }
-
-        match self {
-            Self::FixedStep { first_ts, step } => {
-                if *first_ts > ceiling_inclusive {
-                    return None;
-                }
-                let latest_idx = if *step <= 0 {
-                    point_count.saturating_sub(1)
-                } else {
-                    let max_steps = ceiling_inclusive
-                        .saturating_sub(*first_ts)
-                        .checked_div(*step)
-                        .unwrap_or(0);
-                    usize::try_from(max_steps)
-                        .unwrap_or(usize::MAX)
-                        .min(point_count.saturating_sub(1))
-                };
-                Some(latest_idx / TIMESTAMP_SEARCH_BLOCK_POINTS)
-            }
-            Self::DeltaVarint { anchors } => candidate_anchor_block_for_ceiling(
-                anchors.iter().map(|anchor| anchor.timestamp),
-                ceiling_inclusive,
-            ),
-            Self::DeltaOfDelta { anchors } => candidate_anchor_block_for_ceiling(
-                anchors.iter().map(|anchor| anchor.timestamp),
-                ceiling_inclusive,
-            ),
-        }
-    }
-
-    pub(crate) fn decode_block(
-        &self,
-        point_count: usize,
-        ts_payload: &[u8],
-        block_idx: usize,
-    ) -> Result<Vec<i64>> {
-        match self {
-            Self::FixedStep { first_ts, step } => {
-                decode_fixed_step_timestamp_block(*first_ts, *step, point_count, block_idx)
-            }
-            Self::DeltaVarint { anchors } => {
-                decode_delta_varint_timestamp_block(ts_payload, point_count, anchors, block_idx)
-            }
-            Self::DeltaOfDelta { anchors } => {
-                decode_delta_of_delta_timestamp_block(ts_payload, point_count, anchors, block_idx)
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ValueFamily {
-    F64,
-    I64,
-    U64,
-    Bool,
-    Blob,
-    Histogram,
+    Ok((ts_payload, value_payload))
 }
 
 pub(super) trait EncodablePoint {
@@ -161,6 +90,15 @@ impl EncodablePoint for ChunkPoint {
 
     fn value(&self) -> &Value {
         &self.value
+    }
+}
+
+impl EncodablePoint for (i64, &Value) {
+    fn ts(&self) -> i64 {
+        self.0
+    }
+    fn value(&self) -> &Value {
+        self.1
     }
 }
 
@@ -207,57 +145,46 @@ impl Encoder {
         Self::encode_points(points, lane)
     }
 
-    pub fn encode_timestamp_value_refs(
-        points: &[(i64, &Value)],
-        lane: ValueLane,
-    ) -> Result<EncodedChunk> {
-        #[derive(Clone, Copy)]
-        struct TimestampValueRef<'a> {
-            ts: i64,
-            value: &'a Value,
-        }
-
-        impl EncodablePoint for TimestampValueRef<'_> {
-            fn ts(&self) -> i64 {
-                self.ts
-            }
-
-            fn value(&self) -> &Value {
-                self.value
-            }
-        }
-
-        let refs = points
-            .iter()
-            .map(|(ts, value)| TimestampValueRef { ts: *ts, value })
-            .collect::<Vec<_>>();
-        Self::encode_points(&refs, lane)
-    }
-
     pub(crate) fn infer_series_value_family(
         points: &[ChunkPoint],
         lane: ValueLane,
     ) -> Result<SeriesValueFamily> {
-        Ok(match infer_value_family(points, lane)? {
-            ValueFamily::F64 => SeriesValueFamily::F64,
-            ValueFamily::I64 => SeriesValueFamily::I64,
-            ValueFamily::U64 => SeriesValueFamily::U64,
-            ValueFamily::Bool => SeriesValueFamily::Bool,
-            ValueFamily::Blob => SeriesValueFamily::Blob,
-            ValueFamily::Histogram => SeriesValueFamily::Histogram,
+        infer_value_family(points, lane)
+    }
+
+    pub(super) fn encode_columns<P: EncodablePoint>(
+        points: &[P],
+        lane: ValueLane,
+    ) -> Result<EncodedColumns> {
+        if points.is_empty() || points.len() > usize::from(u16::MAX) {
+            return Err(TsinkError::Codec(format!(
+                "invalid chunk length {}",
+                points.len()
+            )));
+        }
+        let (ts_codec, ts_payload) = choose_best_timestamp_codec(points)?;
+        let (value_codec, value_payload) = choose_best_value_codec(points, lane)?;
+        if 8 + ts_payload.len() + value_payload.len() > MAX_CHUNK_BYTES
+            || (value_codec == ValueCodecId::ConstantRle
+                && value_payload.len().saturating_mul(points.len()) > MAX_CHUNK_BYTES)
+        {
+            return Err(TsinkError::Codec("chunk exceeds encoding limit".into()));
+        }
+        Ok(EncodedColumns {
+            ts_codec,
+            ts_payload,
+            value_codec,
+            value_payload,
         })
     }
 
     fn encode_points<P: EncodablePoint>(points: &[P], lane: ValueLane) -> Result<EncodedChunk> {
-        if points.is_empty() {
-            return Err(TsinkError::InvalidConfiguration(
-                "cannot encode empty chunk".to_string(),
-            ));
-        }
-
-        let (ts_codec, ts_payload) = choose_best_timestamp_codec(points)?;
-        let (value_codec, value_payload) = choose_best_value_codec(points, lane)?;
-
+        let EncodedColumns {
+            ts_codec,
+            ts_payload,
+            value_codec,
+            value_payload,
+        } = Self::encode_columns(points, lane)?;
         let mut payload = Vec::with_capacity(8 + ts_payload.len() + value_payload.len());
         payload.extend_from_slice(&(ts_payload.len() as u32).to_le_bytes());
         payload.extend_from_slice(&ts_payload);
@@ -265,14 +192,17 @@ impl Encoder {
         payload.extend_from_slice(&value_payload);
 
         Ok(EncodedChunk {
+            #[cfg(test)]
             lane,
             ts_codec,
             value_codec,
+            #[cfg(test)]
             point_count: points.len(),
             payload,
         })
     }
 
+    #[cfg(test)]
     pub fn decode_chunk_points(encoded: &EncodedChunk) -> Result<Vec<ChunkPoint>> {
         Self::decode_chunk_points_from_payload(
             encoded.lane,
@@ -290,24 +220,34 @@ impl Encoder {
         point_count: usize,
         payload: &[u8],
     ) -> Result<Vec<ChunkPoint>> {
-        if point_count == 0 {
-            return Ok(Vec::new());
-        }
+        let (ts_payload, value_payload) = split_chunk_payload(payload)?;
+        Self::decode_columns(
+            lane,
+            ts_codec,
+            value_codec,
+            point_count,
+            ts_payload,
+            value_payload,
+        )
+    }
 
-        let mut pos = 0usize;
-        let ts_len = read_u32(payload, &mut pos)? as usize;
-        let ts_payload = read_bytes(payload, &mut pos, ts_len)?;
-        let value_len = read_u32(payload, &mut pos)? as usize;
-        let value_payload = read_bytes(payload, &mut pos, value_len)?;
-
-        if pos != payload.len() {
-            return Err(TsinkError::DataCorruption(
-                "encoded chunk payload has trailing bytes".to_string(),
-            ));
-        }
-
+    pub(super) fn decode_columns(
+        lane: ValueLane,
+        ts_codec: TimestampCodecId,
+        value_codec: ValueCodecId,
+        point_count: usize,
+        ts_payload: &[u8],
+        value_payload: &[u8],
+    ) -> Result<Vec<ChunkPoint>> {
         let timestamps = decode_timestamps(ts_codec, ts_payload, point_count)?;
-        let values = decode_values(value_codec, lane, value_payload, point_count)?;
+        let values = decode_values_in_index_range(
+            value_codec,
+            lane,
+            value_payload,
+            point_count,
+            0,
+            point_count,
+        )?;
 
         if timestamps.len() != values.len() {
             return Err(TsinkError::DataCorruption(
@@ -345,23 +285,17 @@ impl Encoder {
         start: i64,
         end: i64,
     ) -> Result<Vec<ChunkPoint>> {
-        if point_count == 0 || start >= end {
+        if start >= end {
             return Ok(Vec::new());
         }
 
-        let mut pos = 0usize;
-        let ts_len = read_u32(payload, &mut pos)? as usize;
-        let ts_payload = read_bytes(payload, &mut pos, ts_len)?;
-        let value_len = read_u32(payload, &mut pos)? as usize;
-        let value_payload = read_bytes(payload, &mut pos, value_len)?;
-
-        if pos != payload.len() {
+        let (ts_payload, value_payload) = split_chunk_payload(payload)?;
+        let timestamps = decode_timestamps(ts_codec, ts_payload, point_count)?;
+        if !timestamps.is_sorted() {
             return Err(TsinkError::DataCorruption(
-                "encoded chunk payload has trailing bytes".to_string(),
+                "non-monotonic timestamps in sorted chunk".into(),
             ));
         }
-
-        let timestamps = decode_timestamps(ts_codec, ts_payload, point_count)?;
         let first = timestamps.partition_point(|ts| *ts < start);
         let last = timestamps.partition_point(|ts| *ts < end);
 
@@ -423,6 +357,9 @@ fn decode_uvarint(bytes: &[u8], pos: &mut usize) -> Result<u64> {
         *pos += 1;
 
         if byte < 0x80 {
+            if shift != 0 && byte == 0 {
+                return Err(TsinkError::DataCorruption("non-canonical uvarint".into()));
+            }
             if shift == 63 && byte > 1 {
                 return Err(TsinkError::DataCorruption(
                     "uvarint overflow while decoding".to_string(),

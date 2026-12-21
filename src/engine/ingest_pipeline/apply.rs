@@ -264,17 +264,20 @@ impl<'a> WriteApplier<'a> {
     ) -> Result<Vec<SamplesBatchFrame>> {
         let mut batches = Vec::with_capacity(grouped.len());
         for (series_id, (lane, indexes)) in grouped {
-            let mut point_refs = Vec::with_capacity(indexes.len());
-            for idx in indexes {
-                let point = &points[*idx];
-                point_refs.push((point.ts, &point.value));
+            for group in indexes.chunks(usize::from(u16::MAX)) {
+                let point_refs = group
+                    .iter()
+                    .map(|&idx| {
+                        let point = &points[idx];
+                        (point.ts, &point.value)
+                    })
+                    .collect::<Vec<_>>();
+                batches.push(SamplesBatchFrame::from_points(
+                    *series_id,
+                    *lane,
+                    &point_refs,
+                )?);
             }
-
-            batches.push(SamplesBatchFrame::from_timestamp_value_refs(
-                *series_id,
-                *lane,
-                &point_refs,
-            )?);
         }
 
         Ok(batches)

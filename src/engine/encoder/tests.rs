@@ -160,7 +160,7 @@ fn roundtrip_u64_values_with_large_deltas() {
     ];
 
     let encoded = Encoder::encode(&points).unwrap();
-    assert_eq!(encoded.value_codec, ValueCodecId::DeltaBitpackU64);
+    assert_eq!(encoded.value_codec, ValueCodecId::DeltaVarintU64);
 
     let decoded = Encoder::decode(&encoded).unwrap();
     assert_eq!(decoded, points);
@@ -191,7 +191,7 @@ fn roundtrip_blob_values() {
     ];
 
     let encoded = Encoder::encode(&points).unwrap();
-    assert_eq!(encoded.value_codec, ValueCodecId::BytesDeltaBlock);
+    assert_eq!(encoded.value_codec, ValueCodecId::LengthPrefixed);
 
     let decoded = Encoder::decode(&encoded).unwrap();
     assert_eq!(decoded, points);
@@ -219,8 +219,11 @@ fn rejects_timestamp_delta_overflow() {
         DataPoint::new(i64::MAX, Value::I64(2)),
     ];
 
-    let err = Encoder::encode(&points).unwrap_err();
+    let err = super::timestamps::encode_timestamps_delta_varint(&points).unwrap_err();
     assert!(matches!(err, TsinkError::Codec(_)));
+    let encoded = Encoder::encode(&points).unwrap();
+    assert_eq!(encoded.ts_codec, TimestampCodecId::RawI64);
+    assert_eq!(Encoder::decode(&encoded).unwrap(), points);
 }
 
 #[test]
@@ -245,8 +248,11 @@ fn rejects_i64_delta_overflow() {
         DataPoint::new(2, Value::I64(i64::MAX)),
     ];
 
-    let err = Encoder::encode(&points).unwrap_err();
+    let err = super::values::encode_values_i64_delta(&points).unwrap_err();
     assert!(matches!(err, TsinkError::Codec(_)));
+    let encoded = Encoder::encode(&points).unwrap();
+    assert_eq!(encoded.value_codec, ValueCodecId::RawI64);
+    assert_eq!(Encoder::decode(&encoded).unwrap(), points);
 }
 
 #[test]
@@ -302,4 +308,116 @@ fn histogram_round_trips_bit_patterns() {
     assert!(Value::from(h)
         .storage_cmp(&Value::from(decode(&out).unwrap()))
         .is_eq());
+}
+
+#[test]
+fn indexed_timestamp_blocks_match_full_reads_across_the_signed_range() {
+    use super::timestamps::{build_timestamp_search_index, decode_timestamps};
+    let cases: Vec<_> = vec![
+        (
+            TimestampCodecId::FixedStepRle,
+            (0..200)
+                .map(|i| -9_000_000_000_000_000_000i128 + i * 90_000_000_000_000_000)
+                .map(|t| t as i64)
+                .collect::<Vec<_>>(),
+        ),
+        (
+            TimestampCodecId::RawI64,
+            (0..200)
+                .map(|i| {
+                    if i < 130 {
+                        i64::MIN + 1 + i
+                    } else {
+                        i64::MAX - 200 + i
+                    }
+                })
+                .collect(),
+        ),
+        (
+            TimestampCodecId::DeltaVarint,
+            (0..200).map(|i| i / 7).collect(),
+        ),
+        (
+            TimestampCodecId::DeltaOfDeltaVarint,
+            (0..200).map(|i| i * 20_000_000 + i / 7).collect(),
+        ),
+    ];
+    for (codec, times) in cases {
+        let points = chunk_points(&times, vec![Value::Bool(true); times.len()]);
+        let encoded = Encoder::encode_chunk_points(&points, ValueLane::Numeric).unwrap();
+        assert_eq!(encoded.ts_codec, codec);
+        let payload = Encoder::timestamp_payload_from_chunk_payload(&encoded.payload).unwrap();
+        assert_eq!(
+            decode_timestamps(codec, payload, times.len()).unwrap(),
+            times
+        );
+        let idx = build_timestamp_search_index(codec, times.len(), payload).unwrap();
+        for ceiling in times.iter().copied().chain([i64::MIN, -1, 0, 1, i64::MAX]) {
+            let expected = times.iter().rposition(|ts| *ts <= ceiling);
+            let found = idx.candidate_block_for_ceiling(times.len(), ceiling);
+            assert_eq!(found, expected.map(|n| n / 64), "{codec:?} at {ceiling}");
+            if let Some(block) = found {
+                let start = block * 64;
+                assert_eq!(
+                    idx.decode_block(times.len(), payload, block).unwrap(),
+                    times[start..times.len().min(start + 64)]
+                );
+            }
+        }
+        assert!(idx.decode_block(times.len(), payload, usize::MAX).is_err());
+        for len in 0..payload.len() {
+            assert!(decode_timestamps(codec, &payload[..len], times.len()).is_err());
+            assert!(build_timestamp_search_index(codec, times.len(), &payload[..len]).is_err());
+        }
+    }
+}
+
+#[test]
+fn value_and_timestamp_codecs_reject_invalid_bitstreams() {
+    use super::{decode_uvarint, decode_values_in_index_range, timestamps::decode_timestamps};
+    use ValueCodecId::*;
+    for varint in [
+        &[128, 0][..],
+        &[255; 10],
+        &[255, 255, 255, 255, 255, 255, 255, 255, 255, 2],
+    ] {
+        assert!(decode_uvarint(varint, &mut 0).is_err());
+    }
+    for (lane, codec, payload, n) in [
+        (ValueLane::Numeric, ConstantRle, &[4, 2][..], 2),
+        (ValueLane::Numeric, BoolBitpack, &[128], 2),
+        (ValueLane::Blob, BoolBitpack, &[1], 2),
+        (ValueLane::Blob, ConstantRle, &[4, 1], 1),
+        (ValueLane::Numeric, LengthPrefixed, &[5, 0], 1),
+        (ValueLane::Blob, LengthPrefixed, &[5, 0, 7, 0], 2),
+        (ValueLane::Blob, LengthPrefixed, &[6, 1, 255], 1),
+        (ValueLane::Numeric, RawI64, &[0; 9], 1),
+        (ValueLane::Numeric, ConstantRle, &[4, 1], usize::MAX),
+    ] {
+        assert!(
+            decode_values_in_index_range(codec, lane, payload, n, 0, n).is_err(),
+            "{codec:?}"
+        );
+    }
+    let mut overflow = i64::MAX.to_le_bytes().to_vec();
+    overflow.push(2); // +1 as a ZigZag varint
+    assert!(
+        decode_values_in_index_range(DeltaVarintI64, ValueLane::Numeric, &overflow, 2, 0, 2)
+            .is_err()
+    );
+    assert!(decode_timestamps(TimestampCodecId::DeltaVarint, &overflow, 2).is_err());
+    assert!(decode_timestamps(TimestampCodecId::DeltaOfDeltaVarint, &overflow, 1).is_err());
+    assert!(decode_timestamps(TimestampCodecId::FixedStepRle, &[0; 16], usize::MAX).is_err());
+    // A constant blob of 2 KiB would otherwise expand to almost 128 MiB.
+    let mut bomb = vec![5, 0x80, 0x10];
+    bomb.resize(2051, 0);
+    assert!(decode_values_in_index_range(
+        ConstantRle,
+        ValueLane::Blob,
+        &bomb,
+        u16::MAX as usize,
+        0,
+        1
+    )
+    .is_err());
 }

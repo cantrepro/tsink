@@ -674,7 +674,7 @@ fn wal_rotates_segments_and_replays_across_them() {
     )
     .unwrap();
 
-    for series_id in 0..10 {
+    for series_id in 1..=10 {
         wal.append_series_definition(&SeriesDefinitionFrame {
             series_id,
             metric: format!("cpu_{series_id}"),
@@ -708,7 +708,7 @@ fn wal_runtime_accounting_tracks_rotation_and_reset() {
     assert_eq!(wal.total_size_bytes().unwrap(), 0);
     assert_eq!(wal.segment_count().unwrap(), 1);
 
-    for series_id in 0..10 {
+    for series_id in 1..=10 {
         wal.append_series_definition(&SeriesDefinitionFrame {
             series_id,
             metric: format!("cpu_{series_id}"),
@@ -887,7 +887,7 @@ fn wal_reopen_and_highwater_floor_bootstrap_runtime_accounting() {
         )
         .unwrap();
 
-        for series_id in 0..6 {
+        for series_id in 1..=6 {
             wal.append_series_definition(&SeriesDefinitionFrame {
                 series_id,
                 metric: format!("cpu_{series_id}"),
@@ -1639,4 +1639,54 @@ fn legacy_checkpoint_in_a_write_preserves_definitions_needed_by_later_samples() 
     assert_eq!(writes.len(), 1);
     assert_eq!(writes[0].series_definitions.len(), 1);
     assert_eq!(writes[0].series_definitions[0].series_id, 1);
+}
+
+#[test]
+fn sample_group_fields_and_expansion_are_checked_before_replay() {
+    use super::codec::{decode_samples_payload, encode_samples_payload};
+    let group =
+        SamplesBatchFrame::from_points(1, ValueLane::Blob, &[(4, &Value::Bytes(vec![0; 1024]))])
+            .unwrap();
+    let encoded = encode_samples_payload(std::slice::from_ref(&group)).unwrap();
+    for end in 0..encoded.len() {
+        assert!(decode_samples_payload(&encoded[..end]).is_err(), "{end}");
+    }
+    // Two count bytes, then series id, lane, time/value codec and reserved byte.
+    for (at, bytes) in [
+        (0, &[0, 0][..]),
+        (0, &[255, 255]),
+        (2, &[0; 8]),
+        (2, &[255; 8]),
+        (10, &[2]),
+        (11, &[255]),
+        (12, &[255]),
+        (13, &[1]),
+        (14, &[0, 0]),
+        (16, &i64::MAX.to_le_bytes()),
+        (24, &[0; 4]),
+        (28, &[255; 4]),
+    ] {
+        let mut bad = encoded.clone();
+        bad[at..at + bytes.len()].copy_from_slice(bytes);
+        assert!(
+            decode_samples_payload(&bad).is_err(),
+            "invalid header at {at}"
+        );
+    }
+    let mut pair = encode_samples_payload(&[group.clone(), group]).unwrap();
+    for start in [2, encoded.len()] {
+        pair[start + 12..start + 14].copy_from_slice(&u16::MAX.to_le_bytes());
+    }
+    assert!(decode_samples_payload(&pair).is_err());
+}
+
+#[test]
+fn invalid_series_ids_do_not_round_trip_through_wal() {
+    use super::codec::decode_series_definition;
+    for id in [0, u64::MAX] {
+        assert!(encode_series_definition(&definition(id)).is_err());
+        let mut bad = encode_series_definition(&definition(1)).unwrap();
+        bad[..8].copy_from_slice(&id.to_le_bytes());
+        assert!(decode_series_definition(&bad).is_err());
+    }
 }

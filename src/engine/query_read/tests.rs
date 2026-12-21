@@ -80,7 +80,7 @@ fn unsorted_chunk(series_id: SeriesId, points: &[(i64, f64)]) -> Arc<Chunk> {
             point_count: u16::try_from(points.len()).unwrap_or(u16::MAX),
             min_ts,
             max_ts,
-            ts_codec: crate::engine::chunk::TimestampCodecId::DeltaOfDeltaBitpack,
+            ts_codec: crate::engine::chunk::TimestampCodecId::DeltaOfDeltaVarint,
             value_codec: crate::engine::chunk::ValueCodecId::GorillaXorF64,
         },
         points: chunk_points,

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::{value::Value, Result};
+use crate::{value::Value, Result, TsinkError};
 
 use super::encoder::Encoder;
 use super::series::SeriesId;
@@ -17,19 +17,65 @@ pub enum ValueLane {
 #[repr(u8)]
 pub enum TimestampCodecId {
     FixedStepRle = 1,
-    DeltaOfDeltaBitpack = 2,
+    DeltaOfDeltaVarint = 2,
     DeltaVarint = 3,
+    RawI64 = 4,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ValueCodecId {
     GorillaXorF64 = 1,
-    ZigZagDeltaBitpackI64 = 2,
-    DeltaBitpackU64 = 3,
+    DeltaVarintI64 = 2,
+    DeltaVarintU64 = 3,
     ConstantRle = 4,
     BoolBitpack = 5,
-    BytesDeltaBlock = 6,
+    LengthPrefixed = 6,
+    RawI64 = 7,
+}
+
+impl TryFrom<u8> for ValueLane {
+    type Error = crate::TsinkError;
+    fn try_from(raw: u8) -> Result<Self> {
+        match raw {
+            0 => Ok(ValueLane::Numeric),
+            1 => Ok(ValueLane::Blob),
+            _ => Err(TsinkError::DataCorruption(format!(
+                "invalid value lane {raw}"
+            ))),
+        }
+    }
+}
+impl TryFrom<u8> for TimestampCodecId {
+    type Error = crate::TsinkError;
+    fn try_from(raw: u8) -> Result<Self> {
+        match raw {
+            1 => Ok(TimestampCodecId::FixedStepRle),
+            2 => Ok(TimestampCodecId::DeltaOfDeltaVarint),
+            3 => Ok(TimestampCodecId::DeltaVarint),
+            4 => Ok(TimestampCodecId::RawI64),
+            _ => Err(TsinkError::DataCorruption(format!(
+                "invalid timestamp codec id {raw}"
+            ))),
+        }
+    }
+}
+impl TryFrom<u8> for ValueCodecId {
+    type Error = crate::TsinkError;
+    fn try_from(raw: u8) -> Result<Self> {
+        match raw {
+            1 => Ok(ValueCodecId::GorillaXorF64),
+            2 => Ok(ValueCodecId::DeltaVarintI64),
+            3 => Ok(ValueCodecId::DeltaVarintU64),
+            4 => Ok(ValueCodecId::ConstantRle),
+            5 => Ok(ValueCodecId::BoolBitpack),
+            6 => Ok(ValueCodecId::LengthPrefixed),
+            7 => Ok(ValueCodecId::RawI64),
+            _ => Err(TsinkError::DataCorruption(format!(
+                "invalid value codec id {raw}"
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -129,6 +175,7 @@ pub struct ChunkBuilder {
     frozen_point_blocks: Vec<FrozenPointBlock>,
     tail_points: Vec<ChunkPoint>,
     point_count: usize,
+    variable_bytes: usize,
     is_sorted_by_ts: bool,
     last_ts: Option<i64>,
 }
@@ -316,6 +363,7 @@ impl ChunkBuilder {
             frozen_point_blocks: Vec::new(),
             tail_points: Vec::with_capacity(point_block_max_points),
             point_count: 0,
+            variable_bytes: 0,
             is_sorted_by_ts: true,
             last_ts: None,
         }
@@ -328,6 +376,9 @@ impl ChunkBuilder {
             }
         }
         self.last_ts = Some(ts);
+        self.variable_bytes = self
+            .variable_bytes
+            .saturating_add(super::encoder::variable_bytes(&value));
         self.tail_points.push(ChunkPoint { ts, value });
         self.point_count = self.point_count.saturating_add(1);
         self.freeze_full_tail_if_needed();
@@ -335,6 +386,7 @@ impl ChunkBuilder {
 
     pub fn is_full(&self) -> bool {
         self.point_count >= self.max_points
+            || self.variable_bytes >= super::encoder::ROLL_VARIABLE_BYTES
     }
 
     pub fn len(&self) -> usize {

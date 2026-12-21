@@ -33,32 +33,10 @@ impl FramedWal {
     }
 }
 
-pub(super) fn split_encoded_payload(payload: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
-    let mut pos = 0usize;
-    let ts_len = read_u32(payload, &mut pos)? as usize;
-    let ts_payload = read_bytes(payload, &mut pos, ts_len)?.to_vec();
-    let value_len = read_u32(payload, &mut pos)? as usize;
-    let value_payload = read_bytes(payload, &mut pos, value_len)?.to_vec();
-
-    if pos != payload.len() {
-        return Err(TsinkError::DataCorruption(
-            "encoded chunk payload has trailing bytes".to_string(),
-        ));
-    }
-
-    Ok((ts_payload, value_payload))
-}
-
-pub(super) fn merge_encoded_payload(ts_payload: &[u8], value_payload: &[u8]) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(8 + ts_payload.len() + value_payload.len());
-    append_u32(&mut payload, ts_payload.len() as u32);
-    payload.extend_from_slice(ts_payload);
-    append_u32(&mut payload, value_payload.len() as u32);
-    payload.extend_from_slice(value_payload);
-    payload
-}
-
 pub(super) fn encode_series_definition(definition: &SeriesDefinitionFrame) -> Result<Vec<u8>> {
+    if matches!(definition.series_id, 0 | u64::MAX) {
+        return Err(TsinkError::Codec("reserved WAL series id".into()));
+    }
     let mut payload = Vec::new();
     append_u64(&mut payload, definition.series_id);
 
@@ -69,6 +47,9 @@ pub(super) fn encode_series_definition(definition: &SeriesDefinitionFrame) -> Re
 pub(super) fn decode_series_definition(payload: &[u8]) -> Result<SeriesDefinitionFrame> {
     let mut pos = 0usize;
     let series_id = read_u64(payload, &mut pos)?;
+    if matches!(series_id, 0 | u64::MAX) {
+        return Err(TsinkError::DataCorruption("reserved WAL series id".into()));
+    }
     let crate::engine::series::SeriesKey { metric, labels } =
         crate::engine::series::read_key(payload, &mut pos)?;
     if pos != payload.len() {
@@ -77,6 +58,8 @@ pub(super) fn decode_series_definition(payload: &[u8]) -> Result<SeriesDefinitio
         ));
     }
 
+    crate::validation::validate_metric(&metric).map_err(TsinkError::decode)?;
+    crate::validation::validate_labels(&labels).map_err(TsinkError::decode)?;
     Ok(SeriesDefinitionFrame {
         series_id,
         metric,
@@ -84,12 +67,28 @@ pub(super) fn decode_series_definition(payload: &[u8]) -> Result<SeriesDefinitio
     })
 }
 
-pub(super) fn encode_samples_payload(batches: &[SamplesBatchFrame]) -> Result<Vec<u8>> {
-    let mut payload = Vec::new();
+// Series id, lane, codecs, flags, count, base timestamp and two lengths.
+const SAMPLE_HEADER_BYTES: usize = 8 + 4 + 2 + 8 + 4 + 4;
 
-    let count = u16::try_from(batches.len()).map_err(|_| {
-        TsinkError::InvalidConfiguration("too many batches in WAL frame".to_string())
+pub(super) fn encode_samples_payload(batches: &[SamplesBatchFrame]) -> Result<Vec<u8>> {
+    let count = u16::try_from(batches.len()).map_err(|_| TsinkError::BatchTooLarge {
+        unit: "WAL sample groups",
+        actual: batches.len(),
+        limit: usize::from(u16::MAX),
     })?;
+    let total = batches.iter().fold(2usize, |len, b| {
+        len.saturating_add(SAMPLE_HEADER_BYTES)
+            .saturating_add(b.ts_payload.len())
+            .saturating_add(b.value_payload.len())
+    });
+    if total > MAX_FRAME_PAYLOAD_BYTES {
+        return Err(TsinkError::BatchTooLarge {
+            unit: "encoded WAL bytes",
+            actual: total,
+            limit: MAX_FRAME_PAYLOAD_BYTES,
+        });
+    }
+    let mut payload = Vec::with_capacity(total);
     append_u16(&mut payload, count);
 
     for batch in batches {
@@ -120,21 +119,50 @@ pub(super) fn encode_samples_payload(batches: &[SamplesBatchFrame]) -> Result<Ve
 pub(super) fn decode_samples_payload(payload: &[u8]) -> Result<Vec<SamplesBatchFrame>> {
     let mut pos = 0usize;
     let count = read_u16(payload, &mut pos)? as usize;
+    if count == 0 || count > (payload.len() - pos) / SAMPLE_HEADER_BYTES {
+        return Err(TsinkError::DataCorruption(
+            "impossible WAL sample group count".into(),
+        ));
+    }
     let mut batches = Vec::with_capacity(count);
+    let mut points = 0usize;
+    let mut expanded = 0usize;
 
     for _ in 0..count {
         let series_id = read_u64(payload, &mut pos)?;
 
-        let lane = decode_lane(read_u8(payload, &mut pos)?)?;
-        let ts_codec = decode_ts_codec(read_u8(payload, &mut pos)?)?;
-        let value_codec = decode_value_codec(read_u8(payload, &mut pos)?)?;
-        let _reserved = read_u8(payload, &mut pos)?;
+        let lane = ValueLane::try_from(read_u8(payload, &mut pos)?)?;
+        let ts_codec = TimestampCodecId::try_from(read_u8(payload, &mut pos)?)?;
+        let value_codec = ValueCodecId::try_from(read_u8(payload, &mut pos)?)?;
+        let flags = read_u8(payload, &mut pos)?;
 
         let point_count = read_u16(payload, &mut pos)?;
         let base_ts = read_i64(payload, &mut pos)?;
         let ts_len = read_u32(payload, &mut pos)? as usize;
         let value_len = read_u32(payload, &mut pos)? as usize;
 
+        // Bound the entire transaction, not only individual groups. One
+        // frame could otherwise describe billions of RLE-compressed points.
+        points = points.saturating_add(usize::from(point_count));
+        let copies = if value_codec == ValueCodecId::ConstantRle {
+            usize::from(point_count)
+        } else {
+            1
+        };
+        expanded = expanded.saturating_add(value_len.saturating_mul(copies));
+        if flags != 0
+            || matches!(series_id, 0 | u64::MAX)
+            || point_count == 0
+            || matches!(base_ts, i64::MIN | i64::MAX)
+            || ts_len < 8
+            || value_len == 0
+            || points > crate::validation::MAX_WRITE_ROWS
+            || expanded > crate::engine::encoder::MAX_CHUNK_BYTES
+        {
+            return Err(TsinkError::DataCorruption(
+                "invalid or oversized WAL sample group".into(),
+            ));
+        }
         let ts_payload = read_bytes(payload, &mut pos, ts_len)?.to_vec();
         let value_payload = read_bytes(payload, &mut pos, value_len)?.to_vec();
 
@@ -157,39 +185,4 @@ pub(super) fn decode_samples_payload(payload: &[u8]) -> Result<Vec<SamplesBatchF
     }
 
     Ok(batches)
-}
-
-fn decode_lane(raw: u8) -> Result<ValueLane> {
-    match raw {
-        0 => Ok(ValueLane::Numeric),
-        1 => Ok(ValueLane::Blob),
-        _ => Err(TsinkError::DataCorruption(format!(
-            "invalid value lane {raw} in WAL"
-        ))),
-    }
-}
-
-fn decode_ts_codec(raw: u8) -> Result<TimestampCodecId> {
-    match raw {
-        1 => Ok(TimestampCodecId::FixedStepRle),
-        2 => Ok(TimestampCodecId::DeltaOfDeltaBitpack),
-        3 => Ok(TimestampCodecId::DeltaVarint),
-        _ => Err(TsinkError::DataCorruption(format!(
-            "invalid timestamp codec id {raw} in WAL"
-        ))),
-    }
-}
-
-fn decode_value_codec(raw: u8) -> Result<ValueCodecId> {
-    match raw {
-        1 => Ok(ValueCodecId::GorillaXorF64),
-        2 => Ok(ValueCodecId::ZigZagDeltaBitpackI64),
-        3 => Ok(ValueCodecId::DeltaBitpackU64),
-        4 => Ok(ValueCodecId::ConstantRle),
-        5 => Ok(ValueCodecId::BoolBitpack),
-        6 => Ok(ValueCodecId::BytesDeltaBlock),
-        _ => Err(TsinkError::DataCorruption(format!(
-            "invalid value codec id {raw} in WAL"
-        ))),
-    }
 }
