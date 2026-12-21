@@ -1174,3 +1174,45 @@ fn a_legacy_samples_only_log_resolves_keys_before_registry_pruning() {
     );
     reopened.close().unwrap();
 }
+
+#[test]
+fn concurrent_write_survives_retention_rewrite_and_log_recovery() {
+    use std::sync::{mpsc, Mutex};
+    let temp = TempDir::new().unwrap();
+    let db = open_without_workers(temp.path(), 100);
+    let rows = |ts: i64| Row::new("sample", DataPoint::new(ts, ts));
+    db.insert_rows(&[95, 100, 105].map(rows)).unwrap();
+    db.flush_pipeline_once().unwrap();
+    let handle = crate::Database::from_storage(db.clone());
+    let old = handle.query("sample").iter().unwrap();
+    db.set_current_time_override(106);
+    let (tx, ready) = mpsc::sync_channel(1);
+    let (resume, rx) = mpsc::sync_channel(1);
+    let rx = Mutex::new(rx);
+    let timeout = Duration::from_secs(10);
+    db.set_post_flush_maintenance_stage_hook(move || {
+        tx.send(()).unwrap();
+        rx.lock()
+            .unwrap()
+            .recv_timeout(timeout)
+            .expect("concurrent insert finished");
+    });
+    let worker = db.clone();
+    let sweep = std::thread::spawn(move || worker.sweep_expired_persisted_segments());
+    ready.recv_timeout(timeout).expect("retention plan staged");
+    handle.insert_batch(&[98, 105, 106].map(rows)).unwrap();
+    let expected = [98, 100, 105, 106].map(|ts| DataPoint::new(ts, ts));
+    assert_eq!(handle.query("sample").collect().unwrap(), expected);
+    resume.send(()).unwrap();
+    sweep.join().unwrap().unwrap();
+    db.clear_post_flush_maintenance_stage_hook();
+    assert_eq!(
+        old.collect::<crate::Result<Vec<_>>>().unwrap(),
+        [95, 100, 105].map(|t| DataPoint::new(t, t))
+    );
+    assert_eq!(handle.query("sample").collect().unwrap(), expected);
+    db.stop_workers_and_release().unwrap();
+    let reopened = open_without_workers(temp.path(), 106);
+    assert_eq!(reopened.select("sample", &[], 0, 200).unwrap(), expected);
+    reopened.close().unwrap();
+}

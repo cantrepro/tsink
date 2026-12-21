@@ -1,5 +1,5 @@
 use std::fs;
-use std::sync::{Arc, Barrier};
+use std::sync::mpsc;
 use std::time::Duration;
 use tempfile::tempdir;
 use tsink::{
@@ -126,10 +126,9 @@ fn snapshots_racing_writes_and_flushes_contain_whole_batches() -> Result<()> {
     let db = Config::new()
         .with_chunk_points(2)
         .open(root.path().join("source"))?;
-    let start = Arc::new(Barrier::new(2));
+    let (start, ready) = mpsc::sync_channel(1);
     let writer = {
         let db = db.clone();
-        let start = Arc::clone(&start);
         std::thread::spawn(move || -> Result<()> {
             for i in 1..=40i64 {
                 db.insert_batch(&[
@@ -137,7 +136,7 @@ fn snapshots_racing_writes_and_flushes_contain_whole_batches() -> Result<()> {
                     Row::new("event", DataPoint::new(i, i.to_string())),
                 ])?;
                 if i == 1 {
-                    start.wait();
+                    start.send(()).unwrap();
                 }
                 if i % 2 == 0 {
                     db.flush()?;
@@ -146,7 +145,9 @@ fn snapshots_racing_writes_and_flushes_contain_whole_batches() -> Result<()> {
             Ok(())
         })
     };
-    start.wait();
+    ready
+        .recv_timeout(Duration::from_secs(15))
+        .expect("initial batch");
     let mut prior = 0;
     for step in 0..6 {
         let copy = root.path().join(format!("copy-{step}"));

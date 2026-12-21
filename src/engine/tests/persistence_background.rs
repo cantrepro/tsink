@@ -3285,3 +3285,61 @@ fn registry_checkpoint_does_not_clear_a_concurrent_new_series() {
     assert!(storage.catalog.pending_series_ids.read().is_empty());
     storage.close().unwrap();
 }
+
+#[test]
+fn paused_snapshot_drains_writers_and_allows_reads_in_each_mode() {
+    use crate::{Database, Durability};
+    use std::sync::{mpsc, Mutex};
+    for mode in [
+        Durability::Sync,
+        Durability::Periodic(Duration::from_secs(60)),
+        Durability::NoWal,
+    ] {
+        let temp = TempDir::new().unwrap();
+        let config = Config::new()
+            .with_durability(mode)
+            .with_write_timeout(Duration::ZERO)
+            .with_data_path(temp.path().join("db"));
+        let engine = super::super::bootstrap::open(config, false).unwrap();
+        let db = Database::from_storage(engine.clone());
+        db.insert("s", 1, true).unwrap();
+        let (tx, ready) = mpsc::sync_channel(1);
+        let (resume, rx) = mpsc::sync_channel(1);
+        let rx = Mutex::new(rx);
+        let timeout = Duration::from_secs(10);
+        engine.set_snapshot_pre_wal_copy_hook(move || {
+            tx.send(()).unwrap();
+            rx.lock()
+                .unwrap()
+                .recv_timeout(timeout)
+                .expect("checked admission");
+        });
+        let dest = temp.path().join("copy");
+        let task = {
+            let db = db.clone();
+            let dest = dest.clone();
+            std::thread::spawn(move || db.snapshot(dest))
+        };
+        ready.recv_timeout(timeout).expect("snapshot paused");
+        assert!(matches!(
+            db.insert("s", 2, false),
+            Err(TsinkError::WriteTimeout { .. })
+        ));
+        assert_eq!(db.query("s").collect().unwrap(), [DataPoint::new(1, true)]);
+        resume.send(()).unwrap();
+        task.join().unwrap().unwrap();
+        engine.clear_snapshot_pre_wal_copy_hook();
+        db.insert("s", 2, false).unwrap();
+        let copy = Database::open(dest).unwrap();
+        assert_eq!(
+            copy.query("s").collect().unwrap(),
+            [DataPoint::new(1, true)]
+        );
+        copy.close().unwrap();
+        assert_eq!(
+            db.query("s").collect().unwrap(),
+            [DataPoint::new(1, true), DataPoint::new(2, false)]
+        );
+        db.close().unwrap();
+    }
+}
