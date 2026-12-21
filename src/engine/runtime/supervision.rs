@@ -5,23 +5,16 @@ pub(super) enum BackgroundThreadKind {
     Compaction,
     Flush,
     PersistedRefresh,
-    Rollup,
 }
 
 impl BackgroundThreadKind {
-    const SHUTDOWN_ORDER: [Self; 4] = [
-        Self::Compaction,
-        Self::Flush,
-        Self::PersistedRefresh,
-        Self::Rollup,
-    ];
+    const SHUTDOWN_ORDER: [Self; 3] = [Self::Compaction, Self::Flush, Self::PersistedRefresh];
 
     fn worker_name(self) -> &'static str {
         match self {
             Self::Compaction => "compaction",
             Self::Flush => "flush",
             Self::PersistedRefresh => "persisted_refresh",
-            Self::Rollup => "rollup",
         }
     }
 }
@@ -35,7 +28,6 @@ impl BackgroundWorkerSupervisorState {
             BackgroundThreadKind::Compaction => &self.compaction_thread,
             BackgroundThreadKind::Flush => &self.flush_thread,
             BackgroundThreadKind::PersistedRefresh => &self.persisted_refresh_thread,
-            BackgroundThreadKind::Rollup => &self.rollup_thread,
         }
     }
 
@@ -137,10 +129,6 @@ impl ChunkStorage {
             .notify_worker(BackgroundThreadKind::PersistedRefresh);
     }
 
-    pub(in super::super) fn notify_rollup_thread(&self) {
-        self.background.notify_worker(BackgroundThreadKind::Rollup);
-    }
-
     pub(in super::super) fn join_background_threads(&self) -> Result<()> {
         self.background.join_all_threads()
     }
@@ -204,7 +192,6 @@ mod tests {
             flush_thread: Mutex::new(None),
             flush_thread_wakeup_requested: AtomicBool::new(false),
             persisted_refresh_thread: Mutex::new(None),
-            rollup_thread: Mutex::new(None),
             fail_fast_enabled: false,
         }
     }

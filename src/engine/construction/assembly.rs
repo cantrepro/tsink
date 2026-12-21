@@ -10,7 +10,6 @@ pub(super) struct StorageStateAssembly {
     pub(super) memory: MemoryAccountingState,
     pub(super) coordination: CoordinationState,
     pub(super) background: BackgroundWorkerSupervisorState,
-    pub(super) rollups: RollupState,
     pub(super) observability: Arc<StorageObservabilityCounters>,
 }
 
@@ -43,7 +42,7 @@ impl StorageStateAssembly {
             persisted: Self::build_persisted_storage_state(
                 numeric_lane_path,
                 blob_lane_path,
-                series_index_path.clone(),
+                series_index_path,
                 next_segment_id,
                 numeric_compactor,
                 blob_compactor,
@@ -61,7 +60,6 @@ impl StorageStateAssembly {
                 compaction_thread,
                 options.background_fail_fast,
             ),
-            rollups: Self::build_rollup_state(series_index_path),
             observability,
         }
     }
@@ -180,19 +178,7 @@ impl StorageStateAssembly {
             flush_thread: Mutex::new(None),
             flush_thread_wakeup_requested: AtomicBool::new(false),
             persisted_refresh_thread: Mutex::new(None),
-            rollup_thread: Mutex::new(None),
             fail_fast_enabled: background_fail_fast,
-        }
-    }
-
-    fn build_rollup_state(series_index_path: Option<PathBuf>) -> RollupState {
-        RollupState {
-            runtime: rollups::RollupRuntimeState::new(
-                series_index_path
-                    .as_ref()
-                    .and_then(|path| path.parent().map(|parent| parent.to_path_buf())),
-            ),
-            run_lock: Mutex::new(()),
         }
     }
 }

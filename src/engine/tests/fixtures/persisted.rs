@@ -93,59 +93,6 @@ pub(in crate::engine::storage_engine::tests) fn live_numeric_storage_with_config
     .unwrap()
 }
 
-pub(in crate::engine::storage_engine::tests) fn persistent_rollup_storage(
-    root: &Path,
-) -> Arc<ChunkStorage> {
-    let mut options = base_storage_test_options(TimestampPrecision::Milliseconds, None);
-    options.retention_enforced = false;
-
-    Arc::new(
-        ChunkStorage::new_with_data_path_and_options(
-            8,
-            None,
-            Some(root.join(NUMERIC_LANE_ROOT)),
-            Some(root.join(BLOB_LANE_ROOT)),
-            1,
-            options,
-        )
-        .unwrap(),
-    )
-}
-
-pub(in crate::engine::storage_engine::tests) fn reopen_persistent_rollup_storage(
-    root: &Path,
-) -> Arc<ChunkStorage> {
-    let storage = persistent_rollup_storage(root);
-    storage.load_tombstones_index().unwrap();
-
-    let snapshot_path = root.join(SERIES_INDEX_FILE_NAME);
-    let loaded_registry = SeriesRegistry::load_persisted_state(&snapshot_path).unwrap();
-    let reconcile_registry_with_persisted = loaded_registry.is_some();
-    if let Some(loaded_registry) = loaded_registry {
-        storage
-            .replace_registry_from_persisted_state(
-                loaded_registry.registry,
-                loaded_registry.delta_series_count,
-            )
-            .unwrap();
-    }
-
-    let loaded_segments = merge_loaded_segment_indexes(
-        load_segment_indexes(root.join(NUMERIC_LANE_ROOT)).unwrap(),
-        load_segment_indexes(root.join(BLOB_LANE_ROOT)).unwrap(),
-        true,
-        true,
-    )
-    .unwrap();
-    storage
-        .apply_loaded_segment_indexes(loaded_segments, reconcile_registry_with_persisted)
-        .unwrap();
-    storage.load_rollup_runtime_state().unwrap();
-    storage.reconcile_live_metadata_indexes().unwrap();
-    storage.refresh_segment_catalog_and_observability().unwrap();
-    storage
-}
-
 pub(in crate::engine::storage_engine::tests) fn open_raw_numeric_storage_from_data_path(
     data_path: &Path,
 ) -> ChunkStorage {

@@ -1,5 +1,5 @@
 use super::{
-    rollups, ChunkStorage, CompiledSeriesMatcher, MetadataShardScope, MetricSeries, Result,
+    ChunkStorage, CompiledSeriesMatcher, MetadataShardScope, MetricSeries, Result,
     RetentionTierPolicy, RoaringTreemap, SeriesId, SeriesSelection, TieredQueryPlan,
 };
 
@@ -313,9 +313,6 @@ impl ChunkStorage {
 
         let mut series = Vec::new();
         for definition in wal.committed_series_definitions_snapshot()? {
-            if rollups::is_internal_rollup_metric(&definition.metric) {
-                continue;
-            }
             series.push(MetricSeries {
                 name: definition.metric,
                 labels: definition.labels,

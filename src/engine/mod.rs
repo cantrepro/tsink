@@ -11,7 +11,7 @@
 //!   `shard_routing`, `metrics`, `observability`, and `process_lock`.
 //! - Owner modules: `bootstrap`, `ingest` + `ingest_pipeline`, `write_buffer`,
 //!   `lifecycle`, `maintenance` + `tiering` + `registry_catalog`,
-//!   `query_exec` + `query_read`, `deletion`, and `rollups`.
+//!   `query_exec` + `query_read`, `and `deletion`.
 //!
 //! Placement rules:
 //! - Keep new product logic in the owning subsystem; `engine.rs` and

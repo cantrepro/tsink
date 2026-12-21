@@ -194,8 +194,7 @@ impl<'a> TombstonePublicationContext<'a> {
         Ok(())
     }
 
-    // Caller must hold the visibility write fence so rollup invalidation and tombstone
-    // publication become visible to readers as one transition.
+    // The visibility fence spans both durable publication and the cache swap.
     pub(in crate::engine::storage_engine) fn publish_tombstone_updates_locked(
         self,
         storage: &ChunkStorage,

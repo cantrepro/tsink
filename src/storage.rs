@@ -331,7 +331,6 @@ pub struct StorageObservabilitySnapshot {
     pub flush: FlushObservabilitySnapshot,
     pub compaction: CompactionObservabilitySnapshot,
     pub query: QueryObservabilitySnapshot,
-    pub rollups: RollupObservabilitySnapshot,
     pub remote: RemoteStorageObservabilitySnapshot,
     pub health: StorageHealthSnapshot,
 }
@@ -476,9 +475,6 @@ pub struct QueryObservabilitySnapshot {
     pub cold_tier_persisted_chunks_read_total: u64,
     pub warm_tier_fetch_duration_nanos_total: u64,
     pub cold_tier_fetch_duration_nanos_total: u64,
-    pub rollup_query_plans_total: u64,
-    pub partial_rollup_query_plans_total: u64,
-    pub rollup_points_read_total: u64,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -529,47 +525,6 @@ pub struct StorageHealthSnapshot {
     pub fail_fast_triggered: bool,
     pub last_background_error: Option<String>,
     pub last_maintenance_error: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RollupPolicy {
-    pub id: String,
-    pub metric: String,
-    #[serde(default)]
-    pub match_labels: Vec<Label>,
-    pub interval: i64,
-    pub aggregation: Aggregation,
-    #[serde(default)]
-    pub bucket_origin: i64,
-}
-
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RollupPolicyStatus {
-    pub policy: RollupPolicy,
-    pub matched_series: u64,
-    pub materialized_series: u64,
-    pub materialized_through: Option<i64>,
-    pub lag: Option<i64>,
-    pub last_run_started_at_ms: Option<u64>,
-    pub last_run_completed_at_ms: Option<u64>,
-    pub last_run_duration_nanos: u64,
-    pub last_error: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RollupObservabilitySnapshot {
-    pub worker_runs_total: u64,
-    pub worker_success_total: u64,
-    pub worker_errors_total: u64,
-    pub policy_runs_total: u64,
-    pub buckets_materialized_total: u64,
-    pub points_materialized_total: u64,
-    pub last_run_duration_nanos: u64,
-    #[serde(default)]
-    pub policies: Vec<RollupPolicyStatus>,
 }
 
 pub trait Storage: Send + Sync {
@@ -962,21 +917,6 @@ pub trait Storage: Send + Sync {
 
     fn observability_snapshot(&self) -> StorageObservabilitySnapshot {
         StorageObservabilitySnapshot::default()
-    }
-
-    fn apply_rollup_policies(
-        &self,
-        _policies: Vec<RollupPolicy>,
-    ) -> Result<RollupObservabilitySnapshot> {
-        Err(TsinkError::InvalidConfiguration(
-            "rollup policies are not implemented for this storage backend".to_string(),
-        ))
-    }
-
-    fn trigger_rollup_run(&self) -> Result<RollupObservabilitySnapshot> {
-        Err(TsinkError::InvalidConfiguration(
-            "rollup runtime is not implemented for this storage backend".to_string(),
-        ))
     }
 
     /// Writes an atomic on-disk snapshot to `destination`.

@@ -62,13 +62,9 @@ impl ChunkStorage {
             .filter_map(|series_id| {
                 registry
                     .decode_series_key(series_id)
-                    .and_then(|series_key| {
-                        (!rollups::is_internal_rollup_metric(&series_key.metric)).then_some(
-                            MetricSeries {
-                                name: series_key.metric,
-                                labels: series_key.labels,
-                            },
-                        )
+                    .map(|series_key| MetricSeries {
+                        name: series_key.metric,
+                        labels: series_key.labels,
                     })
             })
             .collect()

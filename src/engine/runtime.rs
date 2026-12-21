@@ -203,39 +203,6 @@ impl ChunkStorage {
         DEFAULT_FLUSH_INTERVAL
     }
 
-    fn spawn_background_rollup_thread(
-        storage: std::sync::Weak<Self>,
-        rollup_interval: Duration,
-    ) -> Result<Option<std::thread::JoinHandle<()>>> {
-        let handle = std::thread::Builder::new()
-            .name("tsink-rollups".to_string())
-            .spawn(move || loop {
-                std::thread::park_timeout(rollup_interval);
-
-                let Some(storage) = storage.upgrade() else {
-                    break;
-                };
-
-                let control = BackgroundWorkerControl::for_storage(storage.as_ref());
-                match Self::run_background_worker_pass(
-                    &control,
-                    "rollup",
-                    rollup_interval,
-                    || storage.background_maintenance_gate(),
-                    || {
-                        // The rollup pipeline shares `rollup_run_lock` with policy mutations, so
-                        // background runs only execute against a fully persisted policy/runtime snapshot.
-                        storage.run_rollup_pipeline_once()
-                    },
-                ) {
-                    BackgroundWorkerFlow::Continue | BackgroundWorkerFlow::Pause(_) => {}
-                    BackgroundWorkerFlow::Exit => break,
-                }
-            })?;
-
-        Ok(Some(handle))
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn spawn_background_compaction_thread(
         lifecycle: std::sync::Weak<AtomicU8>,
@@ -428,20 +395,6 @@ impl ChunkStorage {
         self.background
             .install_thread(BackgroundThreadKind::PersistedRefresh, || {
                 Self::spawn_background_persisted_refresh_thread(Arc::downgrade(self))
-            })
-    }
-
-    pub(super) fn start_background_rollup_thread(
-        self: &Arc<Self>,
-        rollup_interval: Duration,
-    ) -> Result<()> {
-        if self.rollups.runtime.dir_path().is_none() {
-            return Ok(());
-        }
-
-        self.background
-            .install_thread(BackgroundThreadKind::Rollup, || {
-                Self::spawn_background_rollup_thread(Arc::downgrade(self), rollup_interval)
             })
     }
 

@@ -51,22 +51,7 @@ impl<'a> IngestPipeline<'a> {
         // A write may pass the first lifecycle check and then block on permits while close starts.
         // Re-check after acquiring a permit so shutdown cannot race new writes through.
         self.storage.ensure_open()?;
-        let pending_rollup_rebuilds = self
-            .storage
-            .rollup_policy_ids_needing_rebuild_for_rows(rows);
-
         let committed = {
-            // Historical raw writes must serialize with the rollup worker so an invalidation
-            // cannot race a checkpoint advance or a generation switch.
-            let _rollup_guard =
-                (!pending_rollup_rebuilds.is_empty()).then(|| self.storage.rollups.run_lock.lock());
-            let pending_rollup_rebuilds = if _rollup_guard.is_some() {
-                self.storage
-                    .rollup_policy_ids_needing_rebuild_for_rows(rows)
-            } else {
-                pending_rollup_rebuilds
-            };
-
             // This outer transaction lock is only about series-definition visibility. Once a
             // writer creates a series id, same-shard followers must stay behind it until the
             // defining WAL entry is either published or rolled back.
@@ -79,14 +64,6 @@ impl<'a> IngestPipeline<'a> {
 
             let resolved = resolver.resolve_write_rows(rows)?;
             let prepared = preparer.prepare_resolved_write_or_rollback(&resolver, resolved)?;
-            if !pending_rollup_rebuilds.is_empty() {
-                if let Err(err) = self
-                    .storage
-                    .invalidate_rollup_policy_ids(&pending_rollup_rebuilds)
-                {
-                    return Err(applier.rollback_prepared_write_error(prepared, err));
-                }
-            }
             let staged = committer.stage_prepared_write_or_rollback(&applier, prepared)?;
             let applied = applier.apply_staged_write_or_rollback(staged)?;
             committer.publish_applied_write(applied)
@@ -106,7 +83,6 @@ impl<'a> IngestPipeline<'a> {
         }
 
         self.storage.notify_flush_thread();
-        self.storage.notify_rollup_thread();
         Ok(WriteResult::new(committed.acknowledgement))
     }
 

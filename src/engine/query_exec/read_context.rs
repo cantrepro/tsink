@@ -2,8 +2,8 @@ use super::metadata_context::QueryPlanningContext;
 use super::{
     ChunkContext, ChunkStorage, DataPoint, Label, MetricSeries, PersistedChunkRef,
     PersistedIndexState, PersistedTierFetchStats, RawSeriesPagination, RawSeriesScanPage, Result,
-    RoaringTreemap, RollupQueryCandidate, RwLock, RwLockReadGuard, SeriesId, SeriesRegistry,
-    TieredQueryPlan, VisibilityCacheReadContext,
+    RoaringTreemap, RwLock, RwLockReadGuard, SeriesId, SeriesRegistry, TieredQueryPlan,
+    VisibilityCacheReadContext,
 };
 
 trait SeriesQueryReadOps {
@@ -53,35 +53,18 @@ trait SeriesQueryReadOps {
         offset: u64,
         limit: Option<usize>,
     ) -> Result<RawSeriesScanPage>;
-
-    fn rollup_query_candidate(
-        &self,
-        metric: &str,
-        labels: &[Label],
-        interval: i64,
-        aggregation: crate::Aggregation,
-        start: i64,
-        end: i64,
-    ) -> Option<RollupQueryCandidate>;
-
-    fn record_rollup_query_use(&self, points_read: usize, partial: bool);
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct SeriesQueryContext<'a> {
     planning: QueryPlanningContext<'a>,
     registry: &'a RwLock<SeriesRegistry>,
-    visibility_fence: &'a RwLock<()>,
     ops: &'a dyn SeriesQueryReadOps,
 }
 
 impl<'a> SeriesQueryContext<'a> {
     pub(super) fn query_tier_plan(self, start: i64, end: i64) -> TieredQueryPlan {
         self.planning.query_tier_plan(start, end)
-    }
-
-    pub(super) fn visibility_read_fence(self) -> RwLockReadGuard<'a, ()> {
-        self.visibility_fence.read()
     }
 
     pub(super) fn resolve_series_batch(
@@ -191,23 +174,6 @@ impl<'a> SeriesQueryContext<'a> {
         self.ops
             .collect_raw_series_page_with_plan(series_id, start, end, plan, offset, limit)
     }
-
-    pub(super) fn rollup_query_candidate(
-        self,
-        metric: &str,
-        labels: &[Label],
-        interval: i64,
-        aggregation: crate::Aggregation,
-        start: i64,
-        end: i64,
-    ) -> Option<RollupQueryCandidate> {
-        self.ops
-            .rollup_query_candidate(metric, labels, interval, aggregation, start, end)
-    }
-
-    pub(super) fn record_rollup_query_use(self, points_read: usize, partial: bool) {
-        self.ops.record_rollup_query_use(points_read, partial);
-    }
 }
 
 pub(super) trait TimeRangeFilterOps {
@@ -261,7 +227,6 @@ impl ChunkStorage {
         SeriesQueryContext {
             planning: self.query_planning_context(),
             registry: &self.catalog.registry,
-            visibility_fence: &self.visibility.flush_visibility_lock,
             ops: self,
         }
     }
@@ -341,30 +306,6 @@ impl SeriesQueryReadOps for ChunkStorage {
         ChunkStorage::collect_raw_series_page_with_plan(
             self, series_id, start, end, plan, offset, limit,
         )
-    }
-
-    fn rollup_query_candidate(
-        &self,
-        metric: &str,
-        labels: &[Label],
-        interval: i64,
-        aggregation: crate::Aggregation,
-        start: i64,
-        end: i64,
-    ) -> Option<RollupQueryCandidate> {
-        ChunkStorage::rollup_query_candidate(
-            self,
-            metric,
-            labels,
-            interval,
-            aggregation,
-            start,
-            end,
-        )
-    }
-
-    fn record_rollup_query_use(&self, points_read: usize, partial: bool) {
-        ChunkStorage::record_rollup_query_use(self, points_read, partial);
     }
 }
 

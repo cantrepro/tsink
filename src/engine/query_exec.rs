@@ -14,18 +14,16 @@ use crate::{DataPoint, Label, MetricSeries, Result, SeriesSelection};
 
 use super::core_impl::VisibilityCacheReadContext;
 use super::query_read::{
-    apply_offset_limit_in_place, dedupe_last_value_per_timestamp, PersistedTierFetchStats,
-    RawSeriesPagination, RawSeriesScanPage,
+    apply_offset_limit_in_place, PersistedTierFetchStats, RawSeriesPagination, RawSeriesScanPage,
 };
-use super::rollups::RollupQueryCandidate;
 #[cfg(test)]
 use super::tiering;
 use super::tiering::RetentionTierPolicy;
 #[cfg(test)]
 use super::IngestCommitHook;
 use super::{
-    elapsed_nanos_u64, rollups, saturating_u64_from_usize, state, Chunk, ChunkContext,
-    ChunkStorage, PersistedChunkRef, PersistedIndexState, SealedChunkKey, SeriesRegistry,
+    elapsed_nanos_u64, saturating_u64_from_usize, state, Chunk, ChunkContext, ChunkStorage,
+    PersistedChunkRef, PersistedIndexState, SealedChunkKey, SeriesRegistry,
     SeriesVisibilitySummary,
 };
 

@@ -2,12 +2,11 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use super::{
-    apply_offset_limit_in_place, dedupe_last_value_per_timestamp, elapsed_nanos_u64,
-    saturating_u64_from_usize, ChunkStorage, PersistedTierFetchStats, RawSeriesPagination,
+    apply_offset_limit_in_place, elapsed_nanos_u64, saturating_u64_from_usize, ChunkStorage,
+    PersistedTierFetchStats, RawSeriesPagination,
 };
 use crate::query_aggregation::{
     aggregate_series, downsample_points, downsample_points_with_custom,
-    downsample_points_with_origin,
 };
 use crate::validation::{validate_labels, validate_metric};
 use crate::{
@@ -170,105 +169,31 @@ impl ChunkStorage {
                         .collect::<Vec<DataPoint>>()
                 }
             } else {
-                let _visibility_guard = context.visibility_read_fence();
-                let mut rollup_stats = PersistedTierFetchStats::default();
-                let mut used_rollup = false;
-                let mut partial_rollup = false;
-                let mut rollup_points_read = 0usize;
-                let mut processed = None;
-
+                let mut points = Vec::new();
+                let stats = context.select_into(
+                    metric,
+                    &opts.labels,
+                    opts.start,
+                    opts.end,
+                    plan,
+                    &mut points,
+                )?;
+                self.record_persisted_tier_fetch_stats(stats);
                 if let Some(downsample) = opts.downsample {
-                    if let Some(candidate) = context.rollup_query_candidate(
-                        metric,
-                        &opts.labels,
+                    downsample_points(
+                        &points,
                         downsample.interval,
                         aggregation,
                         opts.start,
                         opts.end,
-                    ) {
-                        let covered_end = candidate.materialized_through.min(opts.end);
-                        if covered_end > opts.start {
-                            let rollup_plan = context.query_tier_plan(opts.start, covered_end);
-                            let mut rollup_points = Vec::new();
-                            rollup_stats.accumulate(context.select_into(
-                                candidate.metric.as_str(),
-                                &opts.labels,
-                                opts.start,
-                                covered_end,
-                                rollup_plan,
-                                &mut rollup_points,
-                            )?);
-                            rollup_points.sort_by_key(|point| point.timestamp);
-                            dedupe_last_value_per_timestamp(&mut rollup_points);
-
-                            used_rollup = true;
-                            partial_rollup = covered_end < opts.end;
-                            rollup_points_read = rollup_points.len();
-
-                            if partial_rollup {
-                                let tail_plan = context.query_tier_plan(covered_end, opts.end);
-                                let mut raw_tail = Vec::new();
-                                rollup_stats.accumulate(context.select_into(
-                                    metric,
-                                    &opts.labels,
-                                    covered_end,
-                                    opts.end,
-                                    tail_plan,
-                                    &mut raw_tail,
-                                )?);
-                                let mut tail_points = downsample_points_with_origin(
-                                    &raw_tail,
-                                    downsample.interval,
-                                    aggregation,
-                                    candidate.policy.bucket_origin,
-                                    covered_end,
-                                    opts.end,
-                                )?;
-                                rollup_points.append(&mut tail_points);
-                            }
-
-                            processed = Some(rollup_points);
-                        }
-                    }
-                }
-
-                let mut processed = if let Some(processed) = processed {
-                    context.record_rollup_query_use(rollup_points_read, partial_rollup);
-                    self.record_persisted_tier_fetch_stats(rollup_stats);
-                    processed
+                    )?
+                } else if aggregation != Aggregation::None {
+                    aggregate_series(&points, aggregation)?
+                        .into_iter()
+                        .collect::<Vec<DataPoint>>()
                 } else {
-                    let mut points = Vec::new();
-                    let stats = context.select_into(
-                        metric,
-                        &opts.labels,
-                        opts.start,
-                        opts.end,
-                        plan,
-                        &mut points,
-                    )?;
-                    self.record_persisted_tier_fetch_stats(stats);
-                    if let Some(downsample) = opts.downsample {
-                        downsample_points(
-                            &points,
-                            downsample.interval,
-                            aggregation,
-                            opts.start,
-                            opts.end,
-                        )?
-                    } else if aggregation != Aggregation::None {
-                        aggregate_series(&points, aggregation)?
-                            .into_iter()
-                            .collect::<Vec<DataPoint>>()
-                    } else {
-                        points
-                    }
-                };
-
-                if used_rollup {
-                    processed.sort_by_key(|point| point.timestamp);
-                    dedupe_last_value_per_timestamp(&mut processed);
+                    points
                 }
-                processed
             };
 
             apply_offset_limit_in_place(

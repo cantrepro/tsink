@@ -21,11 +21,10 @@ pub use storage::{
     FlushObservabilitySnapshot, MemoryObservabilitySnapshot, MetadataShardScope, MetricSeries,
     QueryObservabilitySnapshot, QueryOptions, QueryRowsPage, QueryRowsScanOptions,
     RemoteSegmentCachePolicy, RemoteStorageObservabilitySnapshot, RetentionObservabilitySnapshot,
-    RollupObservabilitySnapshot, RollupPolicy, RollupPolicyStatus, SeriesMatcher, SeriesMatcherOp,
-    SeriesPoints, SeriesSelection, ShardWindowDigest, ShardWindowRowsPage, ShardWindowScanOptions,
-    Storage, StorageBuilder, StorageObservabilitySnapshot, StorageRuntimeMode, TimestampPrecision,
-    WalObservabilitySnapshot, WriteAcknowledgement, WriteResult,
-    DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+    SeriesMatcher, SeriesMatcherOp, SeriesPoints, SeriesSelection, ShardWindowDigest,
+    ShardWindowRowsPage, ShardWindowScanOptions, Storage, StorageBuilder,
+    StorageObservabilitySnapshot, StorageRuntimeMode, TimestampPrecision, WalObservabilitySnapshot,
+    WriteAcknowledgement, WriteResult, DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
 };
 pub use value::{
     Aggregator, BytesAggregation, Codec, CodecAggregator, HistogramBucketSpan, HistogramCount,

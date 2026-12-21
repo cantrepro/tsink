@@ -58,8 +58,6 @@ mod query_exec;
 mod query_read;
 #[path = "registry_catalog.rs"]
 mod registry_catalog;
-#[path = "rollups.rs"]
-mod rollups;
 #[path = "runtime.rs"]
 mod runtime;
 #[path = "shard_routing.rs"]
@@ -110,7 +108,6 @@ const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_PARTITION_DURATION: Duration = Duration::from_secs(3600);
 const DEFAULT_COMPACTION_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
-const DEFAULT_ROLLUP_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_ADMISSION_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MIN_REMOTE_CATALOG_FAILURE_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_REMOTE_CATALOG_FAILURE_BACKOFF: Duration = Duration::from_secs(30);
@@ -237,14 +234,7 @@ struct BackgroundWorkerSupervisorState {
     flush_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     flush_thread_wakeup_requested: AtomicBool,
     persisted_refresh_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
-    rollup_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     fail_fast_enabled: bool,
-}
-
-/// Rollup runtime plus serialization around rollup policy execution.
-struct RollupState {
-    runtime: rollups::RollupRuntimeState,
-    run_lock: Mutex<()>,
 }
 
 /// The storage engine runtime composed from subsystem-scoped state buckets.
@@ -257,7 +247,6 @@ pub struct ChunkStorage {
     memory: MemoryAccountingState,
     coordination: CoordinationState,
     background: BackgroundWorkerSupervisorState,
-    rollups: RollupState,
     observability: Arc<StorageObservabilityCounters>,
     #[cfg(test)]
     current_time_override: AtomicI64,
@@ -472,22 +461,8 @@ impl Storage for ChunkStorage {
         self.observability_snapshot_impl()
     }
 
-    fn apply_rollup_policies(
-        &self,
-        policies: Vec<crate::storage::RollupPolicy>,
-    ) -> Result<crate::storage::RollupObservabilitySnapshot> {
-        self.apply_rollup_policies_impl(policies)
-    }
-
-    fn trigger_rollup_run(&self) -> Result<crate::storage::RollupObservabilitySnapshot> {
-        self.run_rollup_pipeline_once()?;
-        Ok(self.rollup_observability_snapshot())
-    }
-
     fn snapshot(&self, destination: &Path) -> Result<()> {
         self.ensure_open()?;
-        // Quiesce background maintenance before draining writer permits so a rollup worker
-        // cannot hold the maintenance gate while waiting on the same permit pool.
         let _background_maintenance_guard = self.background_maintenance_gate();
         let write_permits = self
             .runtime
@@ -556,12 +531,6 @@ impl Storage for ChunkStorage {
             self.invoke_snapshot_pre_wal_copy_hook();
             if let Some(path) = wal_dir.as_deref() {
                 crate::engine::fs_utils::copy_dir_if_exists(path, &staging.join(WAL_DIR_NAME))?;
-            }
-            if let Some(path) = self.rollups.runtime.dir_path() {
-                crate::engine::fs_utils::copy_dir_if_exists(
-                    path,
-                    &staging.join(rollups::ROLLUP_DIR_NAME),
-                )?;
             }
             // Persist the current in-memory registry into the snapshot staging directory.
             // Copying the on-disk index can race with background refresh and capture a stale

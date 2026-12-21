@@ -8,7 +8,6 @@ pub(super) struct StorageObservabilityCounters {
     pub(super) flush: FlushObservabilityCounters,
     pub(super) compaction: CompactionObservabilityCounters,
     pub(super) query: QueryObservabilityCounters,
-    pub(super) rollup: RollupObservabilityCounters,
     pub(super) remote: RemoteStorageObservabilityState,
     pub(super) health: HealthObservabilityState,
 }
@@ -267,20 +266,6 @@ pub(super) struct QueryObservabilityCounters {
     pub(super) cold_tier_persisted_chunks_read_total: AtomicU64,
     pub(super) warm_tier_fetch_duration_nanos_total: AtomicU64,
     pub(super) cold_tier_fetch_duration_nanos_total: AtomicU64,
-    pub(super) rollup_query_plans_total: AtomicU64,
-    pub(super) partial_rollup_query_plans_total: AtomicU64,
-    pub(super) rollup_points_read_total: AtomicU64,
-}
-
-#[derive(Default)]
-pub(super) struct RollupObservabilityCounters {
-    pub(super) worker_runs_total: AtomicU64,
-    pub(super) worker_success_total: AtomicU64,
-    pub(super) worker_errors_total: AtomicU64,
-    pub(super) policy_runs_total: AtomicU64,
-    pub(super) buckets_materialized_total: AtomicU64,
-    pub(super) points_materialized_total: AtomicU64,
-    pub(super) last_run_duration_nanos: AtomicU64,
 }
 
 pub(super) struct RemoteStorageObservabilityState {

@@ -3,7 +3,7 @@
 //! Prefer the smallest fixture that can expose the invariant under test:
 //! - pure ingest or in-memory behavior should avoid a data path entirely
 //! - persistence and recovery tests should reuse the persistent storage helpers
-//! - rollup and dual-lane tests should opt into both lanes explicitly instead of
+//! - dual-lane tests should opt into both lanes explicitly instead of
 //!   open-coding a larger `ChunkStorageOptions` block
 //!
 //! CI mirrors these boundaries with focused `cargo test --lib engine::tests::...`
@@ -54,8 +54,7 @@ pub(in crate::engine::storage_engine::tests) use self::fixtures::{
     open_raw_numeric_storage_from_data_path,
     open_raw_numeric_storage_from_data_path_with_background_fail_fast,
     open_raw_numeric_storage_with_registry_snapshot_from_data_path, persistent_numeric_storage,
-    persistent_numeric_storage_with_metadata_shards, persistent_rollup_storage,
-    reopen_persistent_numeric_storage, reopen_persistent_rollup_storage,
+    persistent_numeric_storage_with_metadata_shards, reopen_persistent_numeric_storage,
 };
 
 mod admission_control;
@@ -70,7 +69,6 @@ mod persistence_recovery;
 mod persistence_segments;
 mod reliability;
 mod retention_policy;
-mod rollups;
 mod series_selection;
 
 pub(crate) fn assert_engine_memory_usage_reconciled(storage: &ChunkStorage) {

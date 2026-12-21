@@ -161,7 +161,6 @@ impl ChunkStorage {
             memory,
             coordination,
             background,
-            rollups,
             observability,
         } = storage_state;
 
@@ -174,7 +173,6 @@ impl ChunkStorage {
             memory,
             coordination,
             background,
-            rollups,
             observability,
             #[cfg(test)]
             current_time_override: AtomicI64::new(

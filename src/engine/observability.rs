@@ -1,12 +1,12 @@
 use super::metrics::{
     CompactionObservabilityCounters, FlushObservabilityCounters, QueryObservabilityCounters,
-    RollupObservabilityCounters, WalObservabilityCounters,
+    WalObservabilityCounters,
 };
 use super::*;
 use crate::storage::StorageHealthSnapshot;
 use crate::{
     CompactionObservabilitySnapshot, FlushObservabilitySnapshot, QueryObservabilitySnapshot,
-    RetentionObservabilitySnapshot, RollupObservabilitySnapshot, WalObservabilitySnapshot,
+    RetentionObservabilitySnapshot, WalObservabilitySnapshot,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -290,26 +290,6 @@ impl From<&QueryObservabilityCounters> for QueryObservabilitySnapshot {
             cold_tier_fetch_duration_nanos_total: counters
                 .cold_tier_fetch_duration_nanos_total
                 .load(Ordering::Relaxed),
-            rollup_query_plans_total: counters.rollup_query_plans_total.load(Ordering::Relaxed),
-            partial_rollup_query_plans_total: counters
-                .partial_rollup_query_plans_total
-                .load(Ordering::Relaxed),
-            rollup_points_read_total: counters.rollup_points_read_total.load(Ordering::Relaxed),
-        }
-    }
-}
-
-impl From<&RollupObservabilityCounters> for RollupObservabilitySnapshot {
-    fn from(counters: &RollupObservabilityCounters) -> Self {
-        Self {
-            worker_runs_total: counters.worker_runs_total.load(Ordering::Relaxed),
-            worker_success_total: counters.worker_success_total.load(Ordering::Relaxed),
-            worker_errors_total: counters.worker_errors_total.load(Ordering::Relaxed),
-            policy_runs_total: counters.policy_runs_total.load(Ordering::Relaxed),
-            buckets_materialized_total: counters.buckets_materialized_total.load(Ordering::Relaxed),
-            points_materialized_total: counters.points_materialized_total.load(Ordering::Relaxed),
-            last_run_duration_nanos: counters.last_run_duration_nanos.load(Ordering::Relaxed),
-            policies: Vec::new(),
         }
     }
 }
@@ -356,7 +336,6 @@ impl ChunkStorage {
             flush: FlushObservabilitySnapshot::from(&self.observability.flush),
             compaction: CompactionObservabilitySnapshot::from(&self.observability.compaction),
             query: QueryObservabilitySnapshot::from(&self.observability.query),
-            rollups: self.rollup_observability_snapshot(),
             remote: RemoteStorageObservabilitySnapshot {
                 enabled: self.persisted.tiered_storage.is_some(),
                 runtime_mode: self.runtime.runtime_mode,
