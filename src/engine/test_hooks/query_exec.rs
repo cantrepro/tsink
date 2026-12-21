@@ -6,16 +6,6 @@ impl ChunkStorage {
         super::invoke_commit_hook(&self.persist_test_hooks.query_persisted_chunk_decode_hook);
     }
 
-    pub(in super::super) fn set_shard_metadata_fallback_scan_hook<F>(&self, hook: F)
-    where
-        F: Fn() + Send + Sync + 'static,
-    {
-        super::set_commit_hook(
-            &self.persist_test_hooks.shard_metadata_fallback_scan_hook,
-            hook,
-        );
-    }
-
     pub(in super::super) fn set_metadata_live_series_snapshot_hook<F>(&self, hook: F)
     where
         F: Fn() + Send + Sync + 'static,
@@ -117,10 +107,6 @@ impl ChunkStorage {
                 .metadata_time_range_persisted_exact_scan_hook,
             hook,
         );
-    }
-
-    pub(in super::super) fn clear_shard_metadata_fallback_scan_hook(&self) {
-        super::clear_commit_hook(&self.persist_test_hooks.shard_metadata_fallback_scan_hook);
     }
 
     pub(in super::super) fn clear_metadata_live_series_snapshot_hook(&self) {

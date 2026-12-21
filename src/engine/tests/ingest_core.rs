@@ -482,7 +482,6 @@ fn too_late_write_overflow_rejects_entire_batch_before_materializing_series() {
         ChunkStorageOptions {
             partition_window: 10,
             max_active_partition_heads_per_series: 2,
-            metadata_shard_count: Some(8),
             ..ChunkStorageOptions::default()
         },
     );
@@ -524,16 +523,6 @@ fn too_late_write_overflow_rejects_entire_batch_before_materializing_series() {
     assert!(pending_series_ids(&storage).is_empty());
     assert!(storage.materialized_series_snapshot().is_empty());
     assert!(runtime_metadata_delta_series_ids(&storage).is_empty());
-    let metadata_shard_buckets = storage
-        .catalog
-        .metadata_shard_index
-        .as_ref()
-        .unwrap()
-        .series_ids_by_shard
-        .read();
-    assert!(metadata_shard_buckets
-        .iter()
-        .all(|bucket| bucket.is_empty()));
 }
 
 #[test]
@@ -555,7 +544,6 @@ fn wal_stage_failure_rolls_back_new_series_visibility_and_metadata_publication()
         ChunkStorageOptions {
             retention_enforced: false,
             background_threads_enabled: false,
-            metadata_shard_count: Some(8),
             ..ChunkStorageOptions::default()
         },
     )
@@ -613,17 +601,6 @@ fn wal_stage_failure_rolls_back_new_series_visibility_and_metadata_publication()
     assert!(runtime_metadata_delta_series_ids(&storage).is_empty());
     assert!(storage.list_metrics().unwrap().is_empty());
 
-    let metadata_shard_buckets = storage
-        .catalog
-        .metadata_shard_index
-        .as_ref()
-        .unwrap()
-        .series_ids_by_shard
-        .read();
-    assert!(metadata_shard_buckets
-        .iter()
-        .all(|bucket| bucket.is_empty()));
-
     storage
         .persisted
         .wal
@@ -634,11 +611,9 @@ fn wal_stage_failure_rolls_back_new_series_visibility_and_metadata_publication()
 
 #[test]
 fn first_write_populates_pending_series_and_live_metadata_indexes() {
-    let shard_count = 8;
     let storage = new_ingest_test_storage_with_options(
         8,
         ChunkStorageOptions {
-            metadata_shard_count: Some(shard_count),
             ..ChunkStorageOptions::default()
         },
     );
@@ -665,11 +640,8 @@ fn first_write_populates_pending_series_and_live_metadata_indexes() {
     assert_eq!(storage.materialized_series_snapshot(), vec![series_id]);
     assert_eq!(runtime_metadata_delta_series_ids(&storage), vec![series_id]);
 
-    let metadata_index = storage.catalog.metadata_shard_index.as_ref().unwrap();
-    let target_shard = metadata_index.shard_for_series(metric, &labels);
-    let shard_scope = crate::storage::MetadataShardScope::new(shard_count, vec![target_shard]);
     assert_eq!(
-        storage.list_metrics_in_shards(&shard_scope).unwrap(),
+        storage.list_metrics().unwrap(),
         vec![MetricSeries {
             name: metric.to_string(),
             labels: labels.clone(),
@@ -677,21 +649,12 @@ fn first_write_populates_pending_series_and_live_metadata_indexes() {
     );
     assert_eq!(
         storage
-            .select_series_in_shards(&SeriesSelection::new().with_metric(metric), &shard_scope)
+            .select_series(&SeriesSelection::new().with_metric(metric))
             .unwrap(),
         vec![MetricSeries {
             name: metric.to_string(),
             labels: labels.clone(),
         }]
-    );
-
-    let metadata_shard_buckets = metadata_index.series_ids_by_shard.read();
-    assert_eq!(
-        metadata_shard_buckets[target_shard as usize]
-            .iter()
-            .copied()
-            .collect::<Vec<_>>(),
-        vec![series_id]
     );
 }
 

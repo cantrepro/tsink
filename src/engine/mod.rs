@@ -7,7 +7,7 @@
 //!   `segment`, `series`, `wal`, and the smaller format/utilities they build
 //!   on.
 //! - Shared shell/state: `storage_engine` / `engine.rs`, `construction`,
-//!   `core_impl`, `state`, `visibility`, `runtime`, `metadata_lookup`,
+//!   `core_impl`, `state`, `visibility`, `runtime`,
 //!   `shard_routing`, `metrics`, `observability`, and `process_lock`.
 //! - Owner modules: `bootstrap`, `ingest` + `ingest_pipeline`, `write_buffer`,
 //!   `lifecycle`, `maintenance` + `tiering` + `registry_catalog`,

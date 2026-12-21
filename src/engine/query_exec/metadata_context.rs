@@ -1,6 +1,6 @@
 use super::{
-    ChunkStorage, CompiledSeriesMatcher, MetadataShardScope, MetricSeries, Result,
-    RetentionTierPolicy, RoaringTreemap, SeriesId, SeriesSelection, TieredQueryPlan,
+    ChunkStorage, CompiledSeriesMatcher, MetricSeries, Result, RetentionTierPolicy, RoaringTreemap,
+    SeriesId, SeriesSelection, TieredQueryPlan,
 };
 
 #[derive(Clone, Copy)]
@@ -33,7 +33,6 @@ trait MetadataCandidatePlanningOps {
         &self,
         selection: &SeriesSelection,
         compiled_matchers: &[CompiledSeriesMatcher],
-        scope_filter: Option<&RoaringTreemap>,
     ) -> RuntimeMetadataCandidatePlan;
 
     #[cfg(test)]
@@ -93,20 +92,6 @@ trait MetadataListingReadOps {
     fn wal_metric_series(&self) -> Result<Vec<MetricSeries>>;
 }
 
-trait MetadataShardScopeReadOps {
-    fn live_series_ids_for_scope(
-        &self,
-        scope: &MetadataShardScope,
-        operation: &'static str,
-    ) -> Result<Vec<SeriesId>>;
-
-    fn live_metric_series_for_scope(
-        &self,
-        scope: &MetadataShardScope,
-        operation: &'static str,
-    ) -> Result<Vec<MetricSeries>>;
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct MetadataSelectionContext<'a> {
     planning: QueryPlanningContext<'a>,
@@ -127,34 +112,12 @@ impl MetadataSelectionContext<'_> {
     ) -> Result<RoaringTreemap> {
         let plan = self
             .candidate_planning
-            .build_runtime_metadata_candidate_plan(selection, compiled_matchers, None);
+            .build_runtime_metadata_candidate_plan(selection, compiled_matchers);
         #[cfg(test)]
         self.candidate_planning
             .record_metadata_candidate_plan_hooks(&plan, compiled_matchers);
         self.postings
             .live_series_postings(plan.candidate_series_ids, true)
-    }
-
-    pub(super) fn shard_scoped_candidate_series_ids(
-        self,
-        selection: &SeriesSelection,
-        compiled_matchers: &[CompiledSeriesMatcher],
-        scope_series_ids: &[SeriesId],
-    ) -> Result<RoaringTreemap> {
-        let live_scope_series_ids = self
-            .postings
-            .live_series_postings(scope_series_ids.iter().copied().collect(), true)?;
-        let plan = self
-            .candidate_planning
-            .build_runtime_metadata_candidate_plan(
-                selection,
-                compiled_matchers,
-                Some(&live_scope_series_ids),
-            );
-        #[cfg(test)]
-        self.candidate_planning
-            .record_metadata_candidate_plan_hooks(&plan, compiled_matchers);
-        Ok(plan.candidate_series_ids)
     }
 
     pub(super) fn retain_postings_in_time_range(
@@ -229,29 +192,6 @@ impl MetadataListingContext<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct MetadataShardScopeContext<'a> {
-    ops: &'a dyn MetadataShardScopeReadOps,
-}
-
-impl MetadataShardScopeContext<'_> {
-    pub(super) fn live_series_ids_for_scope(
-        self,
-        scope: &MetadataShardScope,
-        operation: &'static str,
-    ) -> Result<Vec<SeriesId>> {
-        self.ops.live_series_ids_for_scope(scope, operation)
-    }
-
-    pub(super) fn live_metric_series_for_scope(
-        self,
-        scope: &MetadataShardScope,
-        operation: &'static str,
-    ) -> Result<Vec<MetricSeries>> {
-        self.ops.live_metric_series_for_scope(scope, operation)
-    }
-}
-
 impl ChunkStorage {
     pub(super) fn query_planning_context(&self) -> QueryPlanningContext<'_> {
         QueryPlanningContext {
@@ -271,10 +211,6 @@ impl ChunkStorage {
 
     pub(super) fn metadata_listing_context(&self) -> MetadataListingContext<'_> {
         MetadataListingContext { ops: self }
-    }
-
-    pub(super) fn metadata_shard_scope_context(&self) -> MetadataShardScopeContext<'_> {
-        MetadataShardScopeContext { ops: self }
     }
 
     #[cfg(test)]
@@ -327,14 +263,8 @@ impl MetadataCandidatePlanningOps for ChunkStorage {
         &self,
         selection: &SeriesSelection,
         compiled_matchers: &[CompiledSeriesMatcher],
-        scope_filter: Option<&RoaringTreemap>,
     ) -> RuntimeMetadataCandidatePlan {
-        ChunkStorage::runtime_metadata_candidate_plan(
-            self,
-            selection,
-            compiled_matchers,
-            scope_filter,
-        )
+        ChunkStorage::runtime_metadata_candidate_plan(self, selection, compiled_matchers)
     }
 
     #[cfg(test)]
@@ -414,26 +344,5 @@ impl MetadataListingReadOps for ChunkStorage {
 
     fn wal_metric_series(&self) -> Result<Vec<MetricSeries>> {
         self.wal_metric_series_impl()
-    }
-}
-
-impl MetadataShardScopeReadOps for ChunkStorage {
-    fn live_series_ids_for_scope(
-        &self,
-        scope: &MetadataShardScope,
-        operation: &'static str,
-    ) -> Result<Vec<SeriesId>> {
-        self.bounded_metadata_series_ids_for_scope(scope, operation)
-            .and_then(|series_ids| self.live_series_ids(series_ids, true))
-    }
-
-    fn live_metric_series_for_scope(
-        &self,
-        scope: &MetadataShardScope,
-        operation: &'static str,
-    ) -> Result<Vec<MetricSeries>> {
-        self.bounded_metadata_series_ids_for_scope(scope, operation)
-            .and_then(|series_ids| self.live_series_ids(series_ids, true))
-            .map(|series_ids| self.metric_series_for_ids(series_ids))
     }
 }

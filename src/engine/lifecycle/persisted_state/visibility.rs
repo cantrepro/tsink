@@ -24,9 +24,6 @@ impl ChunkStorage {
                 publication
                     .runtime_metadata_delta
                     .reconcile_series_ids(inserted_series_ids.iter().copied());
-                publication
-                    .metadata_shards
-                    .publish_materialized_series_ids(inserted_series_ids.iter().copied());
             }
         }
         if let Some(loaded_max_timestamp) = loaded_max_timestamp {

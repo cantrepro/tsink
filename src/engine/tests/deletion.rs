@@ -5,18 +5,6 @@ use crate::engine::tombstone::{
     referenced_tombstone_shard_files, tombstone_store_sidecar_path, TombstoneRange,
     TOMBSTONES_FILE_NAME,
 };
-use crate::label::stable_series_identity_hash;
-use crate::storage::MetadataShardScope;
-
-fn labels_for_shard(metric: &str, shard_count: u32, target_shard: u32, prefix: &str) -> Vec<Label> {
-    (0..4096u32)
-        .map(|idx| vec![Label::new("host", format!("{prefix}-{idx}"))])
-        .find(|labels| {
-            (stable_series_identity_hash(metric, labels) % u64::from(shard_count)) as u32
-                == target_shard
-        })
-        .unwrap()
-}
 
 fn clear_persisted_segments_but_keep_tombstones(data_path: &Path) {
     for lane_root in [NUMERIC_LANE_ROOT, BLOB_LANE_ROOT] {
@@ -1122,105 +1110,14 @@ fn delete_series_blocks_point_queries_until_visibility_refresh_commits() {
 }
 
 #[test]
-fn shard_scoped_metadata_keeps_last_visibility_snapshot_until_delete_commits() {
-    use std::sync::mpsc;
-    use std::sync::{Arc, Mutex};
-    use std::thread;
-
-    let shard_count = 8;
-    let target_shard = 3;
-    let labels = labels_for_shard("cpu_usage", shard_count, target_shard, "blocked");
-    let expected_series = MetricSeries {
-        name: "cpu_usage".to_string(),
-        labels: labels.clone(),
-    };
-    let scope = MetadataShardScope::new(shard_count, vec![target_shard]);
-    let storage = Arc::new(
-        ChunkStorage::new_with_data_path_and_options(
-            2,
-            None,
-            None,
-            None,
-            1,
-            ChunkStorageOptions {
-                timestamp_precision: TimestampPrecision::Milliseconds,
-                retention_enforced: false,
-                background_threads_enabled: false,
-                metadata_shard_count: Some(shard_count),
-                ..ChunkStorageOptions::default()
-            },
-        )
-        .unwrap(),
-    );
-
-    storage
-        .insert_rows(&[Row::with_labels(
-            "cpu_usage",
-            labels.clone(),
-            DataPoint::new(1_000, 1.0),
-        )])
-        .unwrap();
-
-    let (delete_entered_tx, delete_entered_rx) = mpsc::channel();
-    let (delete_release_tx, delete_release_rx) = mpsc::channel();
-    let delete_release_rx = Arc::new(Mutex::new(delete_release_rx));
-    storage.set_tombstone_post_swap_pre_visibility_hook(move || {
-        delete_entered_tx.send(()).unwrap();
-        delete_release_rx.lock().unwrap().recv().unwrap();
-    });
-
-    let delete_storage = Arc::clone(&storage);
-    let delete_thread = thread::spawn(move || {
-        delete_storage.delete_series(
-            &SeriesSelection::new()
-                .with_metric("cpu_usage")
-                .with_matcher(SeriesMatcher::equal("host", labels[0].value.clone())),
-        )
-    });
-
-    delete_entered_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("delete did not reach the tombstone publication hook");
-
-    assert_eq!(
-        storage.list_metrics_in_shards(&scope).unwrap(),
-        vec![expected_series.clone()],
-        "shard-scoped metadata should keep serving the last published snapshot until delete commits",
-    );
-    assert_eq!(
-        storage
-            .select_series_in_shards(&SeriesSelection::new().with_metric("cpu_usage"), &scope)
-            .unwrap(),
-        vec![expected_series],
-        "shard-scoped series selection should stay on the last published snapshot until delete commits",
-    );
-
-    delete_release_tx.send(()).unwrap();
-
-    let delete_result = delete_thread.join().unwrap().unwrap();
-    assert_eq!(delete_result.matched_series, 1);
-    assert_eq!(delete_result.tombstones_applied, 1);
-    assert!(storage.list_metrics_in_shards(&scope).unwrap().is_empty());
-    assert!(storage
-        .select_series_in_shards(&SeriesSelection::new().with_metric("cpu_usage"), &scope)
-        .unwrap()
-        .is_empty());
-    storage.clear_tombstone_post_swap_pre_visibility_hook();
-}
-
-#[test]
 fn delete_series_reconciles_metadata_before_and_after_restart() {
     let temp_dir = TempDir::new().unwrap();
-    let shard_count = 8;
-    let target_shard = 3;
-    let deleted_labels = labels_for_shard("cpu_usage", shard_count, target_shard, "deleted");
-    let retained_labels = labels_for_shard("memory_usage", shard_count, target_shard, "retained");
-    let scope = MetadataShardScope::new(shard_count, vec![target_shard]);
+    let deleted_labels = vec![Label::new("host", "deleted")];
+    let retained_labels = vec![Label::new("host", "retained")];
 
     {
         let storage = builder_at_time(1_000)
             .with_data_path(temp_dir.path())
-            .with_metadata_shard_count(shard_count)
             .with_timestamp_precision(TimestampPrecision::Milliseconds)
             .build()
             .unwrap();
@@ -1263,24 +1160,12 @@ fn delete_series_reconciles_metadata_before_and_after_restart() {
             .select_series(&SeriesSelection::new().with_metric("cpu_usage"))
             .unwrap()
             .is_empty());
-        assert_eq!(
-            storage.list_metrics_in_shards(&scope).unwrap(),
-            vec![MetricSeries {
-                name: "memory_usage".to_string(),
-                labels: retained_labels.clone(),
-            }]
-        );
-        assert!(storage
-            .select_series_in_shards(&SeriesSelection::new().with_metric("cpu_usage"), &scope)
-            .unwrap()
-            .is_empty());
 
         storage.close().unwrap();
     }
 
     let reopened = builder_at_time(1_000)
         .with_data_path(temp_dir.path())
-        .with_metadata_shard_count(shard_count)
         .with_timestamp_precision(TimestampPrecision::Milliseconds)
         .build()
         .unwrap();
@@ -1294,17 +1179,6 @@ fn delete_series_reconciles_metadata_before_and_after_restart() {
     );
     assert!(reopened
         .select_series(&SeriesSelection::new().with_metric("cpu_usage"))
-        .unwrap()
-        .is_empty());
-    assert_eq!(
-        reopened.list_metrics_in_shards(&scope).unwrap(),
-        vec![MetricSeries {
-            name: "memory_usage".to_string(),
-            labels: retained_labels,
-        }]
-    );
-    assert!(reopened
-        .select_series_in_shards(&SeriesSelection::new().with_metric("cpu_usage"), &scope)
         .unwrap()
         .is_empty());
 

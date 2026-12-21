@@ -120,7 +120,6 @@ pub(in crate::engine::storage_engine) struct WritePrepareConfigContext {
 pub(in crate::engine::storage_engine) struct WritePrepareVisibilityContext<'a> {
     pub(in crate::engine::storage_engine) clock: ClockContext<'a>,
     pub(in crate::engine::storage_engine) pending_series_ids: &'a RwLock<BTreeSet<SeriesId>>,
-    pub(in crate::engine::storage_engine) has_metadata_shards: bool,
     pub(in crate::engine::storage_engine) materialized_series: MaterializedSeriesReadContext<'a>,
     pub(in crate::engine::storage_engine) visibility_cache: VisibilityCacheReadContext<'a>,
     pub(in crate::engine::storage_engine) max_bounded_observed_timestamp: &'a AtomicI64,
@@ -188,7 +187,6 @@ pub(in crate::engine::storage_engine) struct WriteApplyPublicationContext<'a> {
     pub(in crate::engine::storage_engine) materialized_series: MaterializedSeriesWriteContext<'a>,
     pub(in crate::engine::storage_engine) runtime_metadata_delta:
         RuntimeMetadataDeltaWriteContext<'a>,
-    pub(in crate::engine::storage_engine) metadata_shards: MetadataShardPublicationContext<'a>,
     pub(in crate::engine::storage_engine) sealed_chunks: SealedChunkPublishContext<'a>,
 }
 
@@ -224,5 +222,4 @@ pub(in crate::engine::storage_engine) struct LifecyclePublicationContext<'a> {
     pub(in crate::engine::storage_engine) materialized_series: MaterializedSeriesWriteContext<'a>,
     pub(in crate::engine::storage_engine) runtime_metadata_delta:
         RuntimeMetadataDeltaWriteContext<'a>,
-    pub(in crate::engine::storage_engine) metadata_shards: MetadataShardPublicationContext<'a>,
 }

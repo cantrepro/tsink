@@ -332,16 +332,6 @@ impl ChunkStorage {
         bytes
     }
 
-    fn metadata_shard_index_memory_usage_bytes(index: &MetadataShardIndex) -> usize {
-        index
-            .series_ids_by_shard
-            .read()
-            .iter()
-            .fold(0usize, |acc, bucket| {
-                acc.saturating_add(Self::btree_set_series_id_memory_usage_bytes(bucket))
-            })
-    }
-
     fn persisted_segment_state_memory_usage_bytes(
         root: &std::path::Path,
         state: &super::super::state::PersistedSegmentState,

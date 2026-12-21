@@ -27,15 +27,6 @@ trait SeriesQueryReadOps {
         pagination: RawSeriesPagination,
     ) -> Result<RawSeriesScanPage>;
 
-    fn collect_points_for_series_into_with_plan(
-        &self,
-        series_id: SeriesId,
-        start: i64,
-        end: i64,
-        plan: TieredQueryPlan,
-        out: &mut Vec<DataPoint>,
-    ) -> Result<PersistedTierFetchStats>;
-
     fn collect_points_for_series_with_plan(
         &self,
         series_id: SeriesId,
@@ -80,16 +71,6 @@ impl<'a> SeriesQueryContext<'a> {
             resolved.push((item.clone(), series_id));
         }
         resolved
-    }
-
-    pub(super) fn metric_series(self, series_id: SeriesId) -> Option<MetricSeries> {
-        self.registry
-            .read()
-            .decode_series_key(series_id)
-            .map(|series_key| MetricSeries {
-                name: series_key.metric,
-                labels: series_key.labels,
-            })
     }
 
     pub(super) fn resolved_series_for_metric(self, metric: &str) -> Vec<(SeriesId, MetricSeries)> {
@@ -137,18 +118,6 @@ impl<'a> SeriesQueryContext<'a> {
     ) -> Result<RawSeriesScanPage> {
         self.ops
             .select_raw_series_page_with_plan(metric, labels, start, end, plan, pagination)
-    }
-
-    pub(super) fn collect_points_for_series_into(
-        self,
-        series_id: SeriesId,
-        start: i64,
-        end: i64,
-        plan: TieredQueryPlan,
-        out: &mut Vec<DataPoint>,
-    ) -> Result<PersistedTierFetchStats> {
-        self.ops
-            .collect_points_for_series_into_with_plan(series_id, start, end, plan, out)
     }
 
     pub(super) fn collect_points_for_series(
@@ -268,19 +237,6 @@ impl SeriesQueryReadOps for ChunkStorage {
     ) -> Result<RawSeriesScanPage> {
         ChunkStorage::select_raw_series_page_with_plan(
             self, metric, labels, start, end, plan, pagination,
-        )
-    }
-
-    fn collect_points_for_series_into_with_plan(
-        &self,
-        series_id: SeriesId,
-        start: i64,
-        end: i64,
-        plan: TieredQueryPlan,
-        out: &mut Vec<DataPoint>,
-    ) -> Result<PersistedTierFetchStats> {
-        ChunkStorage::collect_points_for_series_into_with_plan(
-            self, series_id, start, end, plan, out,
         )
     }
 

@@ -464,7 +464,6 @@ fn background_flush_seals_rotated_partition_before_reaching_chunk_cap() {
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: true,
             background_fail_fast: false,
-            metadata_shard_count: None,
             remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
             remote_segment_refresh_interval: Duration::from_secs(5),
             tiered_storage: None,

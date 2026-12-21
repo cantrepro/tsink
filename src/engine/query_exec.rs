@@ -6,10 +6,7 @@ use roaring::RoaringTreemap;
 use crate::engine::query::TieredQueryPlan;
 use crate::engine::series::SeriesId;
 use crate::query_matcher::CompiledSeriesMatcher;
-use crate::storage::{
-    MetadataShardScope, QueryRowsPage, QueryRowsScanOptions, ShardWindowDigest,
-    ShardWindowRowsPage, ShardWindowScanOptions,
-};
+use crate::storage::{QueryRowsPage, QueryRowsScanOptions};
 use crate::{DataPoint, Label, MetricSeries, Result, SeriesSelection};
 
 use super::core_impl::VisibilityCacheReadContext;
@@ -109,37 +106,6 @@ impl ChunkStorage {
     }
 }
 
-const SHARD_WINDOW_FNV_OFFSET_BASIS: u64 = crate::storage::SHARD_WINDOW_FNV_OFFSET_BASIS;
-
-fn validate_shard_window_request(
-    shard: u32,
-    shard_count: u32,
-    window_start: i64,
-    window_end: i64,
-) -> Result<()> {
-    crate::storage::validate_shard_window_request(shard, shard_count, window_start, window_end)
-}
-
-fn validate_shard_window_scan_options(options: ShardWindowScanOptions) -> Result<()> {
-    crate::storage::validate_shard_window_scan_options(options)
-}
-
 fn validate_query_rows_scan_options(options: QueryRowsScanOptions) -> Result<()> {
     crate::storage::validate_query_rows_scan_options(options)
-}
-
-fn shard_window_series_identity_key(metric: &str, labels: &[Label]) -> String {
-    crate::storage::shard_window_series_identity_key(metric, labels)
-}
-
-fn shard_window_hash_data_point(point: &DataPoint) -> u64 {
-    crate::storage::shard_window_hash_data_point(point)
-}
-
-fn shard_window_fnv1a_update(hash: &mut u64, bytes: &[u8]) {
-    crate::storage::shard_window_fnv1a_update(hash, bytes)
-}
-
-fn sort_data_points_for_shard_window(points: &mut [DataPoint]) {
-    crate::storage::sort_data_points_for_shard_window(points)
 }

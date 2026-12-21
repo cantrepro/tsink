@@ -41,7 +41,6 @@ pub(super) struct ChunkStorageOptions {
     pub(super) compaction_interval: Duration,
     pub(super) background_threads_enabled: bool,
     pub(super) background_fail_fast: bool,
-    pub(super) metadata_shard_count: Option<u32>,
     pub(super) remote_segment_cache_policy: RemoteSegmentCachePolicy,
     pub(super) remote_segment_refresh_interval: Duration,
     pub(super) tiered_storage: Option<TieredStorageConfig>,
@@ -82,7 +81,6 @@ impl Default for ChunkStorageOptions {
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: true,
             background_fail_fast: true,
-            metadata_shard_count: None,
             remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
             remote_segment_refresh_interval:
                 crate::storage::DEFAULT_REMOTE_SEGMENT_REFRESH_INTERVAL,
@@ -178,7 +176,6 @@ impl From<&StorageBuilder> for ChunkStorageOptions {
                 }
             },
             background_fail_fast: builder.background_fail_fast(),
-            metadata_shard_count: builder.metadata_shard_count().filter(|count| *count > 0),
             remote_segment_cache_policy: builder.remote_segment_cache_policy(),
             remote_segment_refresh_interval: builder.remote_segment_refresh_interval(),
             tiered_storage: builder.object_store_path().map(|path| TieredStorageConfig {

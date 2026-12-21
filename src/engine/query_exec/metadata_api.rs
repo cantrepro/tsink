@@ -53,36 +53,9 @@ impl ChunkStorage {
         Ok(series.into_iter().collect())
     }
 
-    pub(in crate::engine::storage_engine) fn list_metrics_in_shards_api(
-        &self,
-        scope: &crate::storage::MetadataShardScope,
-    ) -> Result<Vec<MetricSeries>> {
-        let context = self.metadata_shard_scope_context();
-        self.ensure_open()?;
-        self.request_background_persisted_refresh_if_needed();
-        let scope = scope.normalized()?;
-        context.live_metric_series_for_scope(&scope, "list_metrics_in_shards")
-    }
     pub(in crate::engine::storage_engine) fn select_series_api(
         &self,
         selection: &SeriesSelection,
-    ) -> Result<Vec<MetricSeries>> {
-        self.select_series_with_optional_scope_api(selection, None)
-    }
-
-    pub(in crate::engine::storage_engine) fn select_series_in_shards_api(
-        &self,
-        selection: &SeriesSelection,
-        scope: &crate::storage::MetadataShardScope,
-    ) -> Result<Vec<MetricSeries>> {
-        let scope = scope.normalized()?;
-        self.select_series_with_optional_scope_api(selection, Some(scope))
-    }
-
-    fn select_series_with_optional_scope_api(
-        &self,
-        selection: &SeriesSelection,
-        scope: Option<crate::storage::MetadataShardScope>,
     ) -> Result<Vec<MetricSeries>> {
         self.observability
             .query
@@ -98,10 +71,7 @@ impl ChunkStorage {
                 #[cfg(test)]
                 self.invoke_metadata_query_time_range_summary_hook();
             }
-            match scope.as_ref() {
-                Some(scope) => self.select_series_in_shards_impl(selection, scope),
-                None => self.select_series_impl(selection),
-            }
+            self.select_series_impl(selection)
         })();
 
         self.observability

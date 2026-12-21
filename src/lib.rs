@@ -18,11 +18,10 @@ pub use error::{Result, TsinkError};
 pub use label::Label;
 pub use storage::{
     Aggregation, CompactionObservabilitySnapshot, DeleteSeriesResult, DownsampleOptions,
-    FlushObservabilitySnapshot, MemoryObservabilitySnapshot, MetadataShardScope, MetricSeries,
+    FlushObservabilitySnapshot, MemoryObservabilitySnapshot, MetricSeries,
     QueryObservabilitySnapshot, QueryOptions, QueryRowsPage, QueryRowsScanOptions,
     RemoteSegmentCachePolicy, RemoteStorageObservabilitySnapshot, RetentionObservabilitySnapshot,
-    SeriesMatcher, SeriesMatcherOp, SeriesPoints, SeriesSelection, ShardWindowDigest,
-    ShardWindowRowsPage, ShardWindowScanOptions, Storage, StorageBuilder,
+    SeriesMatcher, SeriesMatcherOp, SeriesPoints, SeriesSelection, Storage, StorageBuilder,
     StorageObservabilitySnapshot, StorageRuntimeMode, TimestampPrecision, WalObservabilitySnapshot,
     WriteAcknowledgement, WriteResult, DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
 };

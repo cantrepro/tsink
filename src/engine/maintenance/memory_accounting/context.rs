@@ -1,7 +1,7 @@
 use super::super::super::core_impl::{
     ChunkContext, LifecyclePublicationContext, MaterializedSeriesReadContext,
-    MetadataShardPublicationContext, PersistedSealedBudgetContext, RegistryBookkeepingContext,
-    RegistryMemoryContext, VisibilityCacheReadContext,
+    PersistedSealedBudgetContext, RegistryBookkeepingContext, RegistryMemoryContext,
+    VisibilityCacheReadContext,
 };
 use super::super::super::*;
 
@@ -76,14 +76,6 @@ impl<'a> RegistryBookkeepingContext<'a> {
     }
 }
 
-impl<'a> MetadataShardPublicationContext<'a> {
-    pub(super) fn metadata_shard_index_memory_usage_bytes(self) -> usize {
-        self.metadata_shard_index
-            .map(ChunkStorage::metadata_shard_index_memory_usage_bytes)
-            .unwrap_or(0)
-    }
-}
-
 impl<'a> PersistedSealedBudgetContext<'a> {
     pub(super) fn persisted_chunk_watermarks_memory_usage_bytes(self) -> usize {
         let persisted = self.persisted_chunk_watermarks.read();
@@ -118,7 +110,6 @@ pub(super) struct MemoryAccountingContext<'a> {
     registry_memory: RegistryMemoryContext<'a>,
     registry_bookkeeping: RegistryBookkeepingContext<'a>,
     visibility: VisibilityMemoryMeasurementContext<'a>,
-    metadata_shards: MetadataShardPublicationContext<'a>,
     persisted_sealed: PersistedSealedBudgetContext<'a>,
     lifecycle: LifecyclePublicationContext<'a>,
     tombstones: TombstoneMemoryMeasurementContext<'a>,
@@ -164,10 +155,6 @@ impl<'a> MemoryAccountingContext<'a> {
             .saturating_add(
                 self.persisted_sealed
                     .persisted_chunk_watermarks_memory_usage_bytes(),
-            )
-            .saturating_add(
-                self.metadata_shards
-                    .metadata_shard_index_memory_usage_bytes(),
             )
     }
 
@@ -221,7 +208,6 @@ impl ChunkStorage {
                 materialized_series: self.materialized_series_read_context(),
                 visibility_cache: self.visibility_cache_read_context(),
             },
-            metadata_shards: self.metadata_shard_publication_context(),
             persisted_sealed: self.persisted_sealed_budget_context(),
             lifecycle: self.lifecycle_publication_context(),
             tombstones: TombstoneMemoryMeasurementContext {

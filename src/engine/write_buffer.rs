@@ -77,8 +77,6 @@ impl ChunkStorage {
         if !inserted_series_ids.is_empty() {
             self.runtime_metadata_delta_write_context()
                 .reconcile_series_ids(inserted_series_ids.iter().copied());
-            self.metadata_shard_publication_context()
-                .publish_materialized_series_ids(inserted_series_ids.iter().copied());
         }
     }
 

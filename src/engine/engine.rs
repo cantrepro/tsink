@@ -44,8 +44,6 @@ mod ingest;
 mod lifecycle;
 #[path = "maintenance/mod.rs"]
 mod maintenance;
-#[path = "metadata_lookup.rs"]
-mod metadata_lookup;
 #[path = "metrics.rs"]
 mod metrics;
 #[path = "observability.rs"]
@@ -139,7 +137,6 @@ struct CatalogState {
     pending_series_ids: RwLock<BTreeSet<SeriesId>>,
     delta_series_count: AtomicU64,
     persistence_lock: Mutex<()>,
-    metadata_shard_index: Option<MetadataShardIndex>,
     write_txn_shards: [Mutex<()>; REGISTRY_TXN_SHARD_COUNT],
 }
 
@@ -254,68 +251,6 @@ pub struct ChunkStorage {
     persist_test_hooks: PersistTestHooks,
 }
 
-struct MetadataShardIndex {
-    shard_count: u32,
-    series_ids_by_shard: RwLock<Vec<BTreeSet<SeriesId>>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum MetadataScopeSeriesLookup {
-    Indexed(Vec<SeriesId>),
-    Unavailable(MetadataScopeSeriesLookupUnavailable),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum MetadataScopeSeriesLookupUnavailable {
-    Disabled,
-    ShardGeometryMismatch {
-        indexed_shard_count: u32,
-        requested_shard_count: u32,
-    },
-    Stale,
-}
-
-impl MetadataScopeSeriesLookupUnavailable {
-    fn unsupported_operation(self, operation: &'static str) -> TsinkError {
-        let reason = match self {
-            Self::Disabled => {
-                "bounded shard-scoped metadata requires metadata shard indexing to be enabled"
-                    .to_string()
-            }
-            Self::ShardGeometryMismatch {
-                indexed_shard_count,
-                requested_shard_count,
-            } => format!(
-                "bounded shard-scoped metadata requires requested shard_count {requested_shard_count} to match indexed shard_count {indexed_shard_count}"
-            ),
-            Self::Stale => {
-                "bounded shard-scoped metadata is temporarily unavailable because the shard index is stale or inconsistent"
-                    .to_string()
-            }
-        };
-
-        TsinkError::UnsupportedOperation { operation, reason }
-    }
-}
-
-impl MetadataShardIndex {
-    fn new(shard_count: u32) -> Self {
-        Self {
-            shard_count,
-            series_ids_by_shard: RwLock::new(
-                (0..shard_count)
-                    .map(|_| BTreeSet::new())
-                    .collect::<Vec<_>>(),
-            ),
-        }
-    }
-
-    fn shard_for_series(&self, metric: &str, labels: &[Label]) -> u32 {
-        (crate::label::stable_series_identity_hash(metric, labels) % u64::from(self.shard_count))
-            as u32
-    }
-}
-
 impl Storage for ChunkStorage {
     fn insert_rows(&self, rows: &[Row]) -> Result<()> {
         self.insert_rows_impl(rows).map(|_| ())
@@ -376,13 +311,6 @@ impl Storage for ChunkStorage {
         self.list_metrics_with_wal_api()
     }
 
-    fn list_metrics_in_shards(
-        &self,
-        scope: &crate::storage::MetadataShardScope,
-    ) -> Result<Vec<MetricSeries>> {
-        self.list_metrics_in_shards_api(scope)
-    }
-
     fn select_series(&self, selection: &SeriesSelection) -> Result<Vec<MetricSeries>> {
         self.select_series_api(selection)
     }
@@ -390,35 +318,6 @@ impl Storage for ChunkStorage {
     #[cfg(test)]
     fn sync_persisted_segments_from_disk_if_dirty_for_tests(&self) -> Result<()> {
         self.sync_persisted_segments_from_disk_if_dirty()
-    }
-
-    fn select_series_in_shards(
-        &self,
-        selection: &SeriesSelection,
-        scope: &crate::storage::MetadataShardScope,
-    ) -> Result<Vec<MetricSeries>> {
-        self.select_series_in_shards_api(selection, scope)
-    }
-
-    fn compute_shard_window_digest(
-        &self,
-        shard: u32,
-        shard_count: u32,
-        window_start: i64,
-        window_end: i64,
-    ) -> Result<crate::storage::ShardWindowDigest> {
-        self.compute_shard_window_digest_api(shard, shard_count, window_start, window_end)
-    }
-
-    fn scan_shard_window_rows(
-        &self,
-        shard: u32,
-        shard_count: u32,
-        window_start: i64,
-        window_end: i64,
-        options: crate::storage::ShardWindowScanOptions,
-    ) -> Result<crate::storage::ShardWindowRowsPage> {
-        self.scan_shard_window_rows_api(shard, shard_count, window_start, window_end, options)
     }
 
     fn scan_series_rows(

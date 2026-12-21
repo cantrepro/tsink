@@ -153,84 +153,6 @@ impl SeriesSelection {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct MetadataShardScope {
-    pub shard_count: u32,
-    pub shards: Vec<u32>,
-}
-
-impl MetadataShardScope {
-    #[must_use]
-    pub fn new(shard_count: u32, shards: Vec<u32>) -> Self {
-        Self {
-            shard_count,
-            shards,
-        }
-    }
-
-    pub fn normalized(&self) -> Result<Self> {
-        if self.shard_count == 0 {
-            return Err(TsinkError::InvalidConfiguration(
-                "metadata shard scope requires shard_count > 0".to_string(),
-            ));
-        }
-
-        let mut shards = self.shards.clone();
-        shards.sort_unstable();
-        shards.dedup();
-        if let Some(shard) = shards
-            .iter()
-            .copied()
-            .find(|shard| *shard >= self.shard_count)
-        {
-            return Err(TsinkError::InvalidConfiguration(format!(
-                "metadata shard scope shard {shard} is out of range for shard_count {}",
-                self.shard_count
-            )));
-        }
-
-        Ok(Self {
-            shard_count: self.shard_count,
-            shards,
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ShardWindowDigest {
-    pub shard: u32,
-    pub shard_count: u32,
-    pub window_start: i64,
-    pub window_end: i64,
-    pub series_count: u64,
-    pub point_count: u64,
-    pub fingerprint: u64,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ShardWindowScanOptions {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_series: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_rows: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub row_offset: Option<u64>,
-}
-
-#[derive(Debug, Clone)]
-pub struct ShardWindowRowsPage {
-    pub shard: u32,
-    pub shard_count: u32,
-    pub window_start: i64,
-    pub window_end: i64,
-    pub series_scanned: u64,
-    pub rows_scanned: u64,
-    pub truncated: bool,
-    pub next_row_offset: Option<u64>,
-    pub rows: Vec<Row>,
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueryRowsScanOptions {
@@ -613,21 +535,6 @@ pub trait Storage: Send + Sync {
         self.list_metrics()
     }
 
-    /// Lists known metric series within a shard scope.
-    ///
-    /// Backends must override this to provide a bounded shard-scoped implementation.
-    fn list_metrics_in_shards(&self, scope: &MetadataShardScope) -> Result<Vec<MetricSeries>> {
-        let scope = scope.normalized()?;
-        if scope.shards.is_empty() {
-            return Ok(Vec::new());
-        }
-        Err(TsinkError::UnsupportedOperation {
-            operation: "list_metrics_in_shards",
-            reason: "bounded shard-scoped metadata is not implemented by this storage backend"
-                .to_string(),
-        })
-    }
-
     fn select_series(&self, selection: &SeriesSelection) -> Result<Vec<MetricSeries>> {
         crate::query_selection::select_series_by_scan(self, selection)
     }
@@ -635,181 +542,6 @@ pub trait Storage: Send + Sync {
     #[cfg(test)]
     fn sync_persisted_segments_from_disk_if_dirty_for_tests(&self) -> Result<()> {
         Ok(())
-    }
-
-    /// Selects metric series by structured label matchers within a shard scope.
-    ///
-    /// Backends must override this to provide a bounded shard-scoped implementation.
-    fn select_series_in_shards(
-        &self,
-        selection: &SeriesSelection,
-        scope: &MetadataShardScope,
-    ) -> Result<Vec<MetricSeries>> {
-        let _ = crate::query_selection::prepare_series_selection(selection)?;
-        let scope = scope.normalized()?;
-        if scope.shards.is_empty() {
-            return Ok(Vec::new());
-        }
-        Err(TsinkError::UnsupportedOperation {
-            operation: "select_series_in_shards",
-            reason: "bounded shard-scoped metadata is not implemented by this storage backend"
-                .to_string(),
-        })
-    }
-
-    fn compute_shard_window_digest(
-        &self,
-        shard: u32,
-        shard_count: u32,
-        window_start: i64,
-        window_end: i64,
-    ) -> Result<ShardWindowDigest> {
-        validate_shard_window_request(shard, shard_count, window_start, window_end)?;
-
-        let scope = MetadataShardScope::new(shard_count, vec![shard]).normalized()?;
-        let mut series = self.list_metrics_in_shards(&scope)?;
-        series.sort_by_cached_key(|entry| {
-            shard_window_series_identity_key(entry.name.as_str(), &entry.labels)
-        });
-
-        let mut points = Vec::new();
-        let mut point_hashes = Vec::new();
-        let mut fingerprint = SHARD_WINDOW_FNV_OFFSET_BASIS;
-        let mut series_count = 0u64;
-        let mut point_count = 0u64;
-        for metric_series in series {
-            self.select_into(
-                metric_series.name.as_str(),
-                &metric_series.labels,
-                window_start,
-                window_end,
-                &mut points,
-            )?;
-            if points.is_empty() {
-                continue;
-            }
-
-            let identity_key = shard_window_series_identity_key(
-                metric_series.name.as_str(),
-                &metric_series.labels,
-            );
-            point_hashes.clear();
-            point_hashes.extend(points.iter().map(shard_window_hash_data_point));
-            point_hashes.sort_unstable();
-
-            shard_window_fnv1a_update(&mut fingerprint, identity_key.as_bytes());
-            shard_window_fnv1a_update(
-                &mut fingerprint,
-                &u64::try_from(point_hashes.len())
-                    .unwrap_or(u64::MAX)
-                    .to_le_bytes(),
-            );
-            for point_hash in &point_hashes {
-                shard_window_fnv1a_update(&mut fingerprint, &point_hash.to_le_bytes());
-            }
-
-            series_count = series_count.saturating_add(1);
-            point_count =
-                point_count.saturating_add(u64::try_from(point_hashes.len()).unwrap_or(u64::MAX));
-        }
-
-        Ok(ShardWindowDigest {
-            shard,
-            shard_count,
-            window_start,
-            window_end,
-            series_count,
-            point_count,
-            fingerprint,
-        })
-    }
-
-    fn scan_shard_window_rows(
-        &self,
-        shard: u32,
-        shard_count: u32,
-        window_start: i64,
-        window_end: i64,
-        options: ShardWindowScanOptions,
-    ) -> Result<ShardWindowRowsPage> {
-        validate_shard_window_request(shard, shard_count, window_start, window_end)?;
-        validate_shard_window_scan_options(options)?;
-
-        let scope = MetadataShardScope::new(shard_count, vec![shard]).normalized()?;
-        let mut series = self.list_metrics_in_shards(&scope)?;
-        series.sort_by_cached_key(|entry| {
-            shard_window_series_identity_key(entry.name.as_str(), &entry.labels)
-        });
-
-        let max_series =
-            u64::try_from(options.max_series.unwrap_or(usize::MAX)).unwrap_or(u64::MAX);
-        let max_rows = options.max_rows.unwrap_or(usize::MAX);
-        let row_offset = options.row_offset.unwrap_or(0);
-
-        let mut response = ShardWindowRowsPage {
-            shard,
-            shard_count,
-            window_start,
-            window_end,
-            series_scanned: 0,
-            rows_scanned: 0,
-            truncated: false,
-            next_row_offset: None,
-            rows: Vec::new(),
-        };
-
-        let mut points = Vec::new();
-        let mut stream_row_offset = 0u64;
-        let mut remaining_series_budget = max_series;
-        'series_scan: for metric_series in series {
-            self.select_into(
-                metric_series.name.as_str(),
-                &metric_series.labels,
-                window_start,
-                window_end,
-                &mut points,
-            )?;
-            if points.is_empty() {
-                continue;
-            }
-
-            sort_data_points_for_shard_window(&mut points);
-
-            let mut counted_series_for_budget = false;
-            for point in points.iter() {
-                if stream_row_offset < row_offset {
-                    stream_row_offset = stream_row_offset.saturating_add(1);
-                    continue;
-                }
-
-                if !counted_series_for_budget {
-                    if remaining_series_budget == 0 {
-                        response.truncated = true;
-                        response.next_row_offset = Some(stream_row_offset);
-                        break 'series_scan;
-                    }
-                    remaining_series_budget = remaining_series_budget.saturating_sub(1);
-                    response.series_scanned = response.series_scanned.saturating_add(1);
-                    counted_series_for_budget = true;
-                }
-
-                if response.rows.len() >= max_rows {
-                    response.truncated = true;
-                    response.next_row_offset = Some(stream_row_offset);
-                    break 'series_scan;
-                }
-
-                response.rows_scanned = response.rows_scanned.saturating_add(1);
-                response.rows.push(Row::with_labels(
-                    metric_series.name.clone(),
-                    metric_series.labels.clone(),
-                    point.clone(),
-                ));
-                stream_row_offset = stream_row_offset.saturating_add(1);
-            }
-        }
-
-        Ok(response)
     }
 
     fn scan_series_rows(
@@ -957,7 +689,6 @@ pub struct StorageBuilder {
     wal_sync_mode: WalSyncMode,
     wal_replay_mode: WalReplayMode,
     background_fail_fast: bool,
-    metadata_shard_count: Option<u32>,
     #[cfg(test)]
     background_threads_enabled_override: Option<bool>,
     #[cfg(test)]
@@ -991,7 +722,6 @@ impl Default for StorageBuilder {
             wal_sync_mode: WalSyncMode::default(),
             wal_replay_mode: WalReplayMode::Strict,
             background_fail_fast: true,
-            metadata_shard_count: None,
             #[cfg(test)]
             background_threads_enabled_override: None,
             #[cfg(test)]
@@ -1198,12 +928,6 @@ impl StorageBuilder {
         self
     }
 
-    #[must_use]
-    pub fn with_metadata_shard_count(mut self, shard_count: u32) -> Self {
-        self.metadata_shard_count = Some(shard_count);
-        self
-    }
-
     #[cfg(test)]
     #[must_use]
     pub(crate) fn with_current_time_override_for_tests(mut self, timestamp: i64) -> Self {
@@ -1325,10 +1049,6 @@ impl StorageBuilder {
         self.background_fail_fast
     }
 
-    pub(crate) fn metadata_shard_count(&self) -> Option<u32> {
-        self.metadata_shard_count
-    }
-
     #[cfg(test)]
     pub(crate) fn background_threads_enabled_override_for_tests(&self) -> Option<bool> {
         self.background_threads_enabled_override
@@ -1340,59 +1060,6 @@ impl StorageBuilder {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn metric_series_matches_shard_scope(
-    series: &MetricSeries,
-    scope: &MetadataShardScope,
-) -> bool {
-    if scope.shard_count == 0 {
-        return false;
-    }
-
-    let shard = (crate::label::stable_series_identity_hash(series.name.as_str(), &series.labels)
-        % u64::from(scope.shard_count)) as u32;
-    scope.shards.contains(&shard)
-}
-
-pub(crate) fn validate_shard_window_request(
-    shard: u32,
-    shard_count: u32,
-    window_start: i64,
-    window_end: i64,
-) -> Result<()> {
-    if shard_count == 0 {
-        return Err(TsinkError::InvalidConfiguration(
-            "shard_count must be greater than zero".to_string(),
-        ));
-    }
-    if shard >= shard_count {
-        return Err(TsinkError::InvalidConfiguration(format!(
-            "shard {shard} is out of range for shard_count {shard_count}"
-        )));
-    }
-    if window_start >= window_end {
-        return Err(TsinkError::InvalidTimeRange {
-            start: window_start,
-            end: window_end,
-        });
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_shard_window_scan_options(options: ShardWindowScanOptions) -> Result<()> {
-    if options.max_series.is_some_and(|value| value == 0) {
-        return Err(TsinkError::InvalidConfiguration(
-            "max_series must be greater than zero when set".to_string(),
-        ));
-    }
-    if options.max_rows.is_some_and(|value| value == 0) {
-        return Err(TsinkError::InvalidConfiguration(
-            "max_rows must be greater than zero when set".to_string(),
-        ));
-    }
-    Ok(())
-}
-
 pub(crate) fn validate_query_rows_scan_options(options: QueryRowsScanOptions) -> Result<()> {
     if options.max_rows.is_some_and(|value| value == 0) {
         return Err(TsinkError::InvalidConfiguration(
@@ -1400,39 +1067,6 @@ pub(crate) fn validate_query_rows_scan_options(options: QueryRowsScanOptions) ->
         ));
     }
     Ok(())
-}
-
-pub(crate) fn shard_window_series_identity_key(metric: &str, labels: &[Label]) -> String {
-    crate::label::canonical_series_identity_key(metric, labels)
-}
-
-pub(crate) const SHARD_WINDOW_FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
-const SHARD_WINDOW_FNV_PRIME: u64 = 0x100000001b3;
-
-pub(crate) fn shard_window_hash_data_point(point: &DataPoint) -> u64 {
-    let mut hash = SHARD_WINDOW_FNV_OFFSET_BASIS;
-    shard_window_fnv1a_update(&mut hash, &point.timestamp.to_le_bytes());
-    match serde_json::to_vec(&point.value) {
-        Ok(encoded) => shard_window_fnv1a_update(&mut hash, &encoded),
-        Err(_) => shard_window_fnv1a_update(&mut hash, format!("{:?}", point.value).as_bytes()),
-    }
-    hash
-}
-
-pub(crate) fn shard_window_fnv1a_update(hash: &mut u64, bytes: &[u8]) {
-    for byte in bytes {
-        *hash ^= u64::from(*byte);
-        *hash = hash.wrapping_mul(SHARD_WINDOW_FNV_PRIME);
-    }
-}
-
-pub(crate) fn sort_data_points_for_shard_window(points: &mut [DataPoint]) {
-    points.sort_by_cached_key(|point| {
-        (
-            point.timestamp,
-            serde_json::to_vec(&point.value).unwrap_or_default(),
-        )
-    });
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

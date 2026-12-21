@@ -36,7 +36,7 @@ impl StorageStateAssembly {
         } = resources;
 
         Self {
-            catalog: Self::build_catalog_state(options.metadata_shard_count),
+            catalog: Self::build_catalog_state(),
             chunks: Self::build_chunk_buffer_state(chunk_point_cap),
             visibility: ChunkStorage::build_visibility_state(),
             persisted: Self::build_persisted_storage_state(
@@ -64,13 +64,12 @@ impl StorageStateAssembly {
         }
     }
 
-    fn build_catalog_state(metadata_shard_count: Option<u32>) -> CatalogState {
+    fn build_catalog_state() -> CatalogState {
         CatalogState {
             registry: RwLock::new(SeriesRegistry::new()),
             pending_series_ids: RwLock::new(BTreeSet::new()),
             delta_series_count: AtomicU64::new(0),
             persistence_lock: Mutex::new(()),
-            metadata_shard_index: metadata_shard_count.map(MetadataShardIndex::new),
             write_txn_shards: std::array::from_fn(|_| Mutex::new(())),
         }
     }

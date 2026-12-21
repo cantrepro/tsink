@@ -21,11 +21,10 @@ use tsink::engine::engine::ChunkStorage;
 use tsink::engine::segment::{SegmentWriter, WalHighWatermark};
 use tsink::engine::series::{SeriesRegistry, SeriesValueFamily};
 use tsink::engine::wal::FramedWal;
-use tsink::label::stable_series_identity_hash;
 use tsink::wal::WalSyncMode;
 use tsink::{
-    DataPoint, Label, MetadataShardScope, Row, SeriesMatcher, SeriesSelection, Storage,
-    StorageBuilder, TimestampPrecision, Value,
+    DataPoint, Label, Row, SeriesMatcher, SeriesSelection, Storage, StorageBuilder,
+    TimestampPrecision, Value,
 };
 
 const LARGE_SELECT_SIZE: usize = 1_000_000;
@@ -43,7 +42,6 @@ const LARGE_FLUSH_CHUNK_POINTS: usize = 2;
 const METADATA_SELECT_HISTORY_SERIES: usize = 2048;
 const METADATA_SELECT_METRIC: &str = "metadata_select_metric";
 const METADATA_SELECT_STEP_NANOS: i64 = 1_000_000;
-const METADATA_MATCHER_SHARD_COUNT: u32 = 8;
 const PERSISTED_STARTUP_BENCH_METRIC: &str = "startup_persisted_metric";
 const WAL_REPLAY_BENCH_METRIC: &str = "wal_replay_metric";
 const WAL_REPLAY_CHUNK_POINTS: usize = 256;
@@ -99,7 +97,6 @@ struct MetadataMatcherHarness {
     regex_selection: SeriesSelection,
     empty_regex_selection: SeriesSelection,
     negative_selection: SeriesSelection,
-    shard_scope: MetadataShardScope,
 }
 
 struct PersistedMetadataMatcherHarness {
@@ -914,7 +911,6 @@ fn prepare_metadata_matcher_harness_with_series(series_count: usize) -> Metadata
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_partition_duration(Duration::from_secs(10 * 365 * 24 * 60 * 60))
         .with_wal_enabled(false)
-        .with_metadata_shard_count(METADATA_MATCHER_SHARD_COUNT)
         .build()
         .unwrap();
 
@@ -922,7 +918,6 @@ fn prepare_metadata_matcher_harness_with_series(series_count: usize) -> Metadata
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
-    let mut shard_counts = vec![0usize; METADATA_MATCHER_SHARD_COUNT as usize];
     let rows = (0..series_count)
         .map(|idx| {
             let mut labels = vec![
@@ -932,9 +927,6 @@ fn prepare_metadata_matcher_harness_with_series(series_count: usize) -> Metadata
             if idx % 3 != 0 {
                 labels.push(Label::new("job", format!("job-{:02}", idx % 32)));
             }
-            let shard = (stable_series_identity_hash(METADATA_SELECT_METRIC, &labels)
-                % u64::from(METADATA_MATCHER_SHARD_COUNT)) as usize;
-            shard_counts[shard] += 1;
             Row::with_labels(
                 METADATA_SELECT_METRIC,
                 labels,
@@ -943,14 +935,6 @@ fn prepare_metadata_matcher_harness_with_series(series_count: usize) -> Metadata
         })
         .collect::<Vec<_>>();
     storage.insert_rows(&rows).unwrap();
-
-    let target_shard = shard_counts
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, count)| *count)
-        .map(|(idx, _)| idx as u32)
-        .unwrap();
-    let shard_scope = MetadataShardScope::new(METADATA_MATCHER_SHARD_COUNT, vec![target_shard]);
 
     let exact_selection = SeriesSelection::new()
         .with_metric(METADATA_SELECT_METRIC)
@@ -982,10 +966,6 @@ fn prepare_metadata_matcher_harness_with_series(series_count: usize) -> Metadata
         .select_series(&negative_selection)
         .unwrap()
         .is_empty());
-    assert!(!storage
-        .select_series_in_shards(&exact_selection, &shard_scope)
-        .unwrap()
-        .is_empty());
 
     MetadataMatcherHarness {
         _temp_dir: temp_dir,
@@ -995,7 +975,6 @@ fn prepare_metadata_matcher_harness_with_series(series_count: usize) -> Metadata
         regex_selection,
         empty_regex_selection,
         negative_selection,
-        shard_scope,
     }
 }
 
@@ -1551,19 +1530,6 @@ fn bench_metadata_select_matchers(c: &mut Criterion) {
             let selected = harness
                 .storage
                 .select_series(black_box(&harness.negative_selection))
-                .unwrap();
-            black_box(selected.len());
-        });
-    });
-
-    group.bench_function("shard_scoped", |b| {
-        b.iter(|| {
-            let selected = harness
-                .storage
-                .select_series_in_shards(
-                    black_box(&harness.exact_selection),
-                    black_box(&harness.shard_scope),
-                )
                 .unwrap();
             black_box(selected.len());
         });

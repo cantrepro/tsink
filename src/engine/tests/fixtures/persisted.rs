@@ -51,37 +51,16 @@ pub(in crate::engine::storage_engine::tests) fn reopen_persistent_numeric_storag
     storage
 }
 
-pub(in crate::engine::storage_engine::tests) fn persistent_numeric_storage_with_metadata_shards(
-    root: &Path,
-    timestamp_precision: TimestampPrecision,
-    chunk_point_cap: usize,
-    metadata_shard_count: u32,
-) -> ChunkStorage {
-    let mut options = base_storage_test_options(timestamp_precision, None);
-    options.metadata_shard_count = Some(metadata_shard_count);
-    ChunkStorage::new_with_data_path_and_options(
-        chunk_point_cap,
-        None,
-        Some(root.join(NUMERIC_LANE_ROOT)),
-        None,
-        1,
-        options,
-    )
-    .unwrap()
-}
-
 pub(in crate::engine::storage_engine::tests) fn live_numeric_storage_with_config(
     root: &Path,
     timestamp_precision: TimestampPrecision,
     chunk_point_cap: usize,
     current_time_override: i64,
     retention: Duration,
-    metadata_shard_count: Option<u32>,
 ) -> ChunkStorage {
     let mut options = base_storage_test_options(timestamp_precision, Some(current_time_override));
     options.retention_window =
         super::super::super::duration_to_timestamp_units(retention, timestamp_precision);
-    options.metadata_shard_count = metadata_shard_count;
     ChunkStorage::new_with_data_path_and_options(
         chunk_point_cap,
         None,

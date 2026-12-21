@@ -214,8 +214,6 @@ impl<'a> WriteApplyPublicationContext<'a> {
 
         self.runtime_metadata_delta
             .reconcile_series_ids(inserted_series_ids.iter().copied());
-        self.metadata_shards
-            .publish_materialized_series_ids(inserted_series_ids.iter().copied());
     }
 
     fn publish_finalized_chunks(self, shard_idx: usize, finalized: Vec<(SeriesId, Chunk)>) {

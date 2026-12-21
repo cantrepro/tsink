@@ -154,10 +154,6 @@ impl<'a> WritePrepareVisibilityContext<'a> {
                                 if !materialized_series.contains(series_id) {
                                     metadata_bytes = metadata_bytes
                                         .saturating_add(std::mem::size_of::<SeriesId>());
-                                    if self.has_metadata_shards {
-                                        metadata_bytes = metadata_bytes
-                                            .saturating_add(std::mem::size_of::<SeriesId>());
-                                    }
                                 }
                                 if !visible_cache.contains_key(series_id) {
                                     metadata_bytes = metadata_bytes.saturating_add(

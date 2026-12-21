@@ -242,12 +242,10 @@ impl<'a, P: super::MetadataPostingsProvider + ?Sized> MetadataCandidatePlanner<'
         &self,
         selection: &SeriesSelection,
         compiled_matchers: &[CompiledSeriesMatcher],
-        scope_filter: Option<&RoaringTreemap>,
     ) -> (RoaringTreemap, CandidateSeed) {
         let mut seeded_matcher = None::<SeedChoice>;
         let mut use_metric_seed = false;
-        let mut use_scope_seed = scope_filter.is_some();
-        let mut best_count = scope_filter.map(bitmap_cardinality).unwrap_or(usize::MAX);
+        let mut best_count = usize::MAX;
 
         if let Some(metric) = selection.metric.as_ref() {
             let count = self
@@ -255,19 +253,15 @@ impl<'a, P: super::MetadataPostingsProvider + ?Sized> MetadataCandidatePlanner<'
                 .series_id_postings_for_metric(metric)
                 .map(|bitmap| bitmap_cardinality(&bitmap))
                 .unwrap_or(0);
-            if count < best_count || scope_filter.is_none() {
-                best_count = count;
-                use_metric_seed = true;
-                use_scope_seed = false;
-                seeded_matcher = None;
-            }
+            best_count = count;
+            use_metric_seed = true;
         }
 
         for (idx, matcher) in compiled_matchers.iter().enumerate() {
             let Some(exact_estimate) = self.cheap_seed_estimate_for_matcher(matcher) else {
                 continue;
             };
-            let have_seed = use_scope_seed || use_metric_seed || seeded_matcher.is_some();
+            let have_seed = use_metric_seed || seeded_matcher.is_some();
             if exact_estimate < best_count || !have_seed {
                 let exact = SeedChoice::new(
                     CandidateSeed::Matcher {
@@ -278,7 +272,6 @@ impl<'a, P: super::MetadataPostingsProvider + ?Sized> MetadataCandidatePlanner<'
                 );
                 best_count = exact.cardinality();
                 use_metric_seed = false;
-                use_scope_seed = false;
                 seeded_matcher = Some(exact);
                 if best_count == 0 {
                     break;
@@ -295,7 +288,7 @@ impl<'a, P: super::MetadataPostingsProvider + ?Sized> MetadataCandidatePlanner<'
                 continue;
             };
 
-            let have_seed = use_scope_seed || use_metric_seed || seeded_matcher.is_some();
+            let have_seed = use_metric_seed || seeded_matcher.is_some();
             if have_seed && coarse_estimate >= best_count {
                 continue;
             }
@@ -310,19 +303,12 @@ impl<'a, P: super::MetadataPostingsProvider + ?Sized> MetadataCandidatePlanner<'
             );
             best_count = coarse.cardinality();
             use_metric_seed = false;
-            use_scope_seed = false;
             seeded_matcher = Some(coarse);
             if best_count == 0 {
                 break;
             }
         }
 
-        if use_scope_seed {
-            return (
-                scope_filter.cloned().unwrap_or_default(),
-                CandidateSeed::Scope,
-            );
-        }
         if use_metric_seed {
             return (
                 selection

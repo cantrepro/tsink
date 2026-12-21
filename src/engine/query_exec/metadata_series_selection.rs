@@ -9,7 +9,6 @@ use super::candidate_planner::{CandidatePlanningResult, MetadataCandidatePlanner
 use super::metadata_postings::RuntimeMetadataPostingsProvider;
 use super::{
     ChunkStorage, MetadataSelectionContext, MetricSeries, Result, RuntimeMetadataCandidatePlan,
-    SeriesId,
 };
 
 struct PostingsSeriesSelectionBackend<'a> {
@@ -44,48 +43,11 @@ impl SeriesSelectionBackend for PostingsSeriesSelectionBackend<'_> {
     }
 }
 
-struct ShardScopedPostingsSeriesSelectionBackend<'a> {
-    context: MetadataSelectionContext<'a>,
-    candidate_series_ids: Vec<SeriesId>,
-    time_range_plan: Option<TieredQueryPlan>,
-}
-
-impl SeriesSelectionBackend for ShardScopedPostingsSeriesSelectionBackend<'_> {
-    type Candidates = RoaringTreemap;
-
-    fn candidate_items(
-        &self,
-        selection: &SeriesSelection,
-        prepared: &PreparedSeriesSelection,
-    ) -> Result<Self::Candidates> {
-        self.context.shard_scoped_candidate_series_ids(
-            selection,
-            &prepared.compiled_matchers,
-            &self.candidate_series_ids,
-        )
-    }
-
-    fn retain_items_in_time_range(
-        &self,
-        items: &mut Self::Candidates,
-        start: i64,
-        end: i64,
-    ) -> Result<()> {
-        self.context
-            .retain_postings_in_time_range(items, start, end, self.time_range_plan)
-    }
-
-    fn materialize_items(&self, items: Self::Candidates) -> Result<Vec<MetricSeries>> {
-        Ok(self.context.metric_series_for_postings(items))
-    }
-}
-
 impl ChunkStorage {
     pub(super) fn runtime_metadata_candidate_plan(
         &self,
         selection: &SeriesSelection,
         compiled_matchers: &[CompiledSeriesMatcher],
-        scope_filter: Option<&RoaringTreemap>,
     ) -> RuntimeMetadataCandidatePlan {
         {
             let registry = self.catalog.registry.read();
@@ -118,7 +80,7 @@ impl ChunkStorage {
                 let CandidatePlanningResult {
                     candidate_series_ids,
                     used_all_series_seed,
-                } = planner.plan_series_candidates(selection, compiled_matchers, scope_filter);
+                } = planner.plan_series_candidates(selection, compiled_matchers);
                 let used_persisted_postings = postings.uses_persisted_postings();
                 RuntimeMetadataCandidatePlan {
                     candidate_series_ids,
@@ -131,7 +93,7 @@ impl ChunkStorage {
                 let CandidatePlanningResult {
                     candidate_series_ids,
                     ..
-                } = planner.plan_series_candidates(selection, compiled_matchers, scope_filter);
+                } = planner.plan_series_candidates(selection, compiled_matchers);
                 RuntimeMetadataCandidatePlan {
                     candidate_series_ids,
                 }
@@ -161,26 +123,6 @@ impl ChunkStorage {
         crate::query_selection::execute_series_selection(
             &PostingsSeriesSelectionBackend {
                 context,
-                time_range_plan: selection
-                    .normalized_time_range()?
-                    .map(|(start, end)| context.query_tier_plan(start, end)),
-            },
-            selection,
-        )
-    }
-
-    pub(in crate::engine) fn select_series_in_shards_impl(
-        &self,
-        selection: &SeriesSelection,
-        scope: &crate::storage::MetadataShardScope,
-    ) -> Result<Vec<MetricSeries>> {
-        let context = self.metadata_selection_context();
-        let candidate_series_ids =
-            self.bounded_metadata_series_ids_for_scope(scope, "select_series_in_shards")?;
-        crate::query_selection::execute_series_selection(
-            &ShardScopedPostingsSeriesSelectionBackend {
-                context,
-                candidate_series_ids,
                 time_range_plan: selection
                     .normalized_time_range()?
                     .map(|(start, end)| context.query_tier_plan(start, end)),

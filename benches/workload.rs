@@ -17,10 +17,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 use tsink::engine::chunk::{ChunkPoint, ValueLane};
 use tsink::engine::wal::{FramedWal, SamplesBatchFrame, SeriesDefinitionFrame};
-use tsink::label::stable_series_identity_hash;
 use tsink::{
-    DataPoint, Label, MetadataShardScope, Row, SeriesMatcher, SeriesSelection, Storage,
-    StorageBuilder, TimestampPrecision, TsinkError, Value, WalSyncMode,
+    DataPoint, Label, Row, SeriesMatcher, SeriesSelection, Storage, StorageBuilder,
+    TimestampPrecision, TsinkError, Value, WalSyncMode,
     DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
 };
 
@@ -233,10 +232,6 @@ struct MetadataSelectorRunResult {
     broad_empty_regex_elapsed: Duration,
     broad_negative_regex_count: usize,
     broad_negative_regex_elapsed: Duration,
-    shard_scoped_regex_count: usize,
-    shard_scoped_regex_elapsed: Duration,
-    shard_scoped_negative_count: usize,
-    shard_scoped_negative_elapsed: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -1044,14 +1039,11 @@ fn run_metadata_selector_once(
         .with_retention(Duration::from_secs(cfg.retention_seconds))
         .with_partition_duration(Duration::from_secs(cfg.partition_seconds))
         .with_max_active_partition_heads_per_series(cfg.max_active_partition_heads_per_series)
-        .with_metadata_shard_count(8)
         .with_max_writers(2)
         .build()
         .map_err(|e| format!("storage build failed: {e}"))?;
 
     let write_ts = current_unix_seconds();
-    let metadata_shard_count = 8u32;
-    let mut shard_counts = vec![0usize; metadata_shard_count as usize];
     let mut rows = Vec::with_capacity(cfg.metadata_selector_series);
     for series_idx in 0..cfg.metadata_selector_series {
         let mut labels = vec![
@@ -1062,9 +1054,6 @@ fn run_metadata_selector_once(
         if series_idx % 3 != 0 {
             labels.push(Label::new("job", format!("job-{:03}", series_idx % 96)));
         }
-        let shard = (stable_series_identity_hash("cpu", &labels) % u64::from(metadata_shard_count))
-            as usize;
-        shard_counts[shard] = shard_counts[shard].saturating_add(1);
         rows.push(Row::with_labels(
             "cpu",
             labels,
@@ -1087,13 +1076,6 @@ fn run_metadata_selector_once(
         SeriesSelection::new().with_matcher(SeriesMatcher::regex_match("job", ".*"));
     let broad_negative_regex =
         SeriesSelection::new().with_matcher(SeriesMatcher::regex_no_match("job", "job-(003|004)"));
-    let target_shard = shard_counts
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, count)| *count)
-        .map(|(idx, _)| idx as u32)
-        .unwrap_or(0);
-    let shard_scope = MetadataShardScope::new(metadata_shard_count, vec![target_shard]);
 
     storage
         .select_series(&broad_regex)
@@ -1113,12 +1095,6 @@ fn run_metadata_selector_once(
     storage
         .select_series(&broad_negative_regex)
         .map_err(|e| format!("metadata selector negative regex warmup failed: {e}"))?;
-    storage
-        .select_series_in_shards(&broad_regex, &shard_scope)
-        .map_err(|e| format!("metadata selector shard regex warmup failed: {e}"))?;
-    storage
-        .select_series_in_shards(&broad_negative_regex, &shard_scope)
-        .map_err(|e| format!("metadata selector shard negative warmup failed: {e}"))?;
 
     let started = Instant::now();
     let exact_count = storage
@@ -1162,20 +1138,6 @@ fn run_metadata_selector_once(
         .len();
     let broad_negative_regex_elapsed = started.elapsed();
 
-    let started = Instant::now();
-    let shard_scoped_regex_count = storage
-        .select_series_in_shards(&broad_regex, &shard_scope)
-        .map_err(|e| format!("metadata selector shard regex failed: {e}"))?
-        .len();
-    let shard_scoped_regex_elapsed = started.elapsed();
-
-    let started = Instant::now();
-    let shard_scoped_negative_count = storage
-        .select_series_in_shards(&broad_negative_regex, &shard_scope)
-        .map_err(|e| format!("metadata selector shard negative failed: {e}"))?
-        .len();
-    let shard_scoped_negative_elapsed = started.elapsed();
-
     storage
         .close()
         .map_err(|e| format!("storage close failed: {e}"))?;
@@ -1195,10 +1157,6 @@ fn run_metadata_selector_once(
         broad_empty_regex_elapsed,
         broad_negative_regex_count,
         broad_negative_regex_elapsed,
-        shard_scoped_regex_count,
-        shard_scoped_regex_elapsed,
-        shard_scoped_negative_count,
-        shard_scoped_negative_elapsed,
     })
 }
 
@@ -1424,7 +1382,7 @@ fn main() {
             match run_metadata_selector_once(&cfg, run_id) {
                 Ok(result) => {
                     println!(
-                        "METADATA_SELECTOR_RESULT run={} series={} exact_count={} exact_ms={} missing_count={} missing_ms={} broad_present_label_count={} broad_present_label_ms={} broad_regex_count={} broad_regex_ms={} broad_empty_regex_count={} broad_empty_regex_ms={} broad_negative_regex_count={} broad_negative_regex_ms={} shard_scoped_regex_count={} shard_scoped_regex_ms={} shard_scoped_negative_count={} shard_scoped_negative_ms={}",
+                        "METADATA_SELECTOR_RESULT run={} series={} exact_count={} exact_ms={} missing_count={} missing_ms={} broad_present_label_count={} broad_present_label_ms={} broad_regex_count={} broad_regex_ms={} broad_empty_regex_count={} broad_empty_regex_ms={} broad_negative_regex_count={} broad_negative_regex_ms={}",
                         run_id + 1,
                         result.series,
                         result.exact_count,
@@ -1439,10 +1397,6 @@ fn main() {
                         result.broad_empty_regex_elapsed.as_millis(),
                         result.broad_negative_regex_count,
                         result.broad_negative_regex_elapsed.as_millis(),
-                        result.shard_scoped_regex_count,
-                        result.shard_scoped_regex_elapsed.as_millis(),
-                        result.shard_scoped_negative_count,
-                        result.shard_scoped_negative_elapsed.as_millis(),
                     );
                 }
                 Err(err) => {

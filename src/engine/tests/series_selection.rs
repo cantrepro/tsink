@@ -2,80 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use super::*;
-use crate::label::stable_series_identity_hash;
-use crate::storage::{
-    metric_series_matches_shard_scope, MetadataShardScope, QueryOptions, QueryRowsScanOptions,
-    ShardWindowScanOptions,
-};
-
-fn labels_for_shard(metric: &str, shard_count: u32, target_shard: u32, prefix: &str) -> Vec<Label> {
-    (0..4096u32)
-        .map(|idx| vec![Label::new("host", format!("{prefix}-{idx}"))])
-        .find(|labels| {
-            (stable_series_identity_hash(metric, labels) % u64::from(shard_count)) as u32
-                == target_shard
-        })
-        .unwrap()
-}
-
-fn labels_not_in_shard(
-    metric: &str,
-    shard_count: u32,
-    excluded_shard: u32,
-    prefix: &str,
-) -> Vec<Label> {
-    (0..4096u32)
-        .map(|idx| vec![Label::new("host", format!("{prefix}-{idx}"))])
-        .find(|labels| {
-            (stable_series_identity_hash(metric, labels) % u64::from(shard_count)) as u32
-                != excluded_shard
-        })
-        .unwrap()
-}
-
-fn labels_for_shard_with_job(
-    metric: &str,
-    shard_count: u32,
-    target_shard: u32,
-    prefix: &str,
-    job: Option<&str>,
-) -> Vec<Label> {
-    (0..4096u32)
-        .map(|idx| {
-            let mut labels = vec![Label::new("host", format!("{prefix}-{idx}"))];
-            if let Some(job) = job {
-                labels.push(Label::new("job", job));
-            }
-            labels
-        })
-        .find(|labels| {
-            (stable_series_identity_hash(metric, labels) % u64::from(shard_count)) as u32
-                == target_shard
-        })
-        .unwrap()
-}
-
-fn labels_not_in_shard_with_job(
-    metric: &str,
-    shard_count: u32,
-    excluded_shard: u32,
-    prefix: &str,
-    job: Option<&str>,
-) -> Vec<Label> {
-    (0..4096u32)
-        .map(|idx| {
-            let mut labels = vec![Label::new("host", format!("{prefix}-{idx}"))];
-            if let Some(job) = job {
-                labels.push(Label::new("job", job));
-            }
-            labels
-        })
-        .find(|labels| {
-            (stable_series_identity_hash(metric, labels) % u64::from(shard_count)) as u32
-                != excluded_shard
-        })
-        .unwrap()
-}
+use crate::storage::{QueryOptions, QueryRowsScanOptions};
 
 fn runtime_metadata_delta_series_ids(storage: &ChunkStorage) -> Vec<u64> {
     storage
@@ -87,27 +14,12 @@ fn runtime_metadata_delta_series_ids(storage: &ChunkStorage) -> Vec<u64> {
         .collect()
 }
 
-fn persistent_numeric_storage_with_metadata_shards(
-    root: &Path,
-    timestamp_precision: TimestampPrecision,
-    chunk_point_cap: usize,
-    metadata_shard_count: u32,
-) -> ChunkStorage {
-    super::persistent_numeric_storage_with_metadata_shards(
-        root,
-        timestamp_precision,
-        chunk_point_cap,
-        metadata_shard_count,
-    )
-}
-
 fn live_numeric_storage(
     root: &Path,
     timestamp_precision: TimestampPrecision,
     chunk_point_cap: usize,
     current_time_override: i64,
     retention: Duration,
-    metadata_shard_count: Option<u32>,
 ) -> ChunkStorage {
     super::live_numeric_storage_with_config(
         root,
@@ -115,7 +27,6 @@ fn live_numeric_storage(
         chunk_point_cap,
         current_time_override,
         retention,
-        metadata_shard_count,
     )
 }
 
@@ -312,7 +223,6 @@ fn select_series_racing_revival_write_does_not_prune_materialized_series() {
         8,
         20,
         Duration::from_secs(5),
-        None,
     ));
     let metric = "select_series_revival_race";
     let labels = vec![Label::new("host", "a")];
@@ -2070,7 +1980,6 @@ fn runtime_segment_adoption_uses_merged_persisted_postings_for_metadata_selectio
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: false,
             background_fail_fast: false,
-            metadata_shard_count: None,
             remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
             remote_segment_refresh_interval: Duration::from_secs(5),
             tiered_storage: None,
@@ -2319,7 +2228,6 @@ fn persisted_merged_postings_update_across_segment_removal_and_re_adoption() {
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: false,
             background_fail_fast: false,
-            metadata_shard_count: None,
             remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
             remote_segment_refresh_interval: Duration::from_secs(5),
             tiered_storage: None,
@@ -2654,7 +2562,6 @@ fn select_series_time_range_sees_encoded_only_sealed_chunks_before_persistence()
         4,
         100,
         Duration::from_secs(14 * 24 * 3600),
-        None,
     );
 
     storage
@@ -2697,19 +2604,16 @@ fn select_series_time_range_sees_encoded_only_sealed_chunks_before_persistence()
 }
 
 #[test]
-fn select_series_in_shards_time_range_sees_encoded_only_sealed_chunks_before_persistence() {
+fn select_series_time_range_filters_multiple_encoded_series() {
     let temp_dir = TempDir::new().unwrap();
-    let shard_count = 8;
-    let target_shard = 3;
-    let target_labels = labels_for_shard("cpu", shard_count, target_shard, "sealed-target");
-    let other_labels = labels_not_in_shard("cpu", shard_count, target_shard, "sealed-other");
+    let target_labels = vec![Label::new("host", "sealed-target")];
+    let other_labels = vec![Label::new("host", "sealed-other")];
     let storage = live_numeric_storage(
         temp_dir.path(),
         TimestampPrecision::Seconds,
         4,
         100,
         Duration::from_secs(14 * 24 * 3600),
-        Some(shard_count),
     );
 
     storage
@@ -2738,9 +2642,8 @@ fn select_series_in_shards_time_range_sees_encoded_only_sealed_chunks_before_per
     let selection = SeriesSelection::new()
         .with_metric("cpu")
         .with_time_range(15, 25);
-    let scope = MetadataShardScope::new(shard_count, vec![target_shard]);
     assert_eq!(
-        storage.select_series_in_shards(&selection, &scope).unwrap(),
+        storage.select_series(&selection).unwrap(),
         vec![MetricSeries {
             name: "cpu".to_string(),
             labels: target_labels,
@@ -2761,7 +2664,6 @@ fn select_series_time_range_keeps_mixed_active_and_sealed_series_visible_across_
         2,
         36,
         Duration::from_secs(5),
-        None,
     );
 
     storage
@@ -3106,7 +3008,6 @@ fn reconcile_live_metadata_indexes_uses_timestamp_search_index_for_bounded_overl
                 compaction_interval: DEFAULT_COMPACTION_INTERVAL,
                 background_threads_enabled: false,
                 background_fail_fast: false,
-                metadata_shard_count: None,
                 remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
                 remote_segment_refresh_interval: Duration::from_secs(5),
                 tiered_storage: None,
@@ -3679,7 +3580,6 @@ fn select_series_time_range_segment_prune_respects_retention_cutoff() {
             1,
             query_now,
             retention,
-            None,
         );
 
         let retained_rows = (0..matching_series)
@@ -3720,7 +3620,6 @@ fn select_series_time_range_segment_prune_respects_retention_cutoff() {
         1,
         query_now,
         retention,
-        None,
     );
     reopened.load_tombstones_index().unwrap();
     reopened
@@ -3927,513 +3826,10 @@ fn select_series_rejects_invalid_regex() {
 }
 
 #[test]
-fn shard_scoped_metadata_apis_match_full_metadata_filtering() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
+fn retention_sweep_reconciles_live_metadata_indexes() {
     let temp_dir = TempDir::new().unwrap();
-    let shard_count = 8;
-    let target_shard = 3;
-
-    let target_labels = labels_for_shard("cpu", shard_count, target_shard, "target");
-    let late_target_labels = labels_for_shard("cpu", shard_count, target_shard, "late");
-    let other_labels = labels_not_in_shard("cpu", shard_count, target_shard, "other");
-
-    let storage = persistent_numeric_storage_with_metadata_shards(
-        temp_dir.path(),
-        TimestampPrecision::Seconds,
-        2,
-        shard_count,
-    );
-
-    storage
-        .insert_rows(&[
-            Row::with_labels("cpu", target_labels.clone(), DataPoint::new(10, 1.0)),
-            Row::with_labels("cpu", late_target_labels.clone(), DataPoint::new(200, 4.0)),
-            Row::with_labels("cpu", other_labels.clone(), DataPoint::new(20, 2.0)),
-            Row::with_labels("memory", target_labels.clone(), DataPoint::new(30, 3.0)),
-        ])
-        .unwrap();
-
-    let fallback_scans = Arc::new(AtomicUsize::new(0));
-    storage.set_shard_metadata_fallback_scan_hook({
-        let fallback_scans = Arc::clone(&fallback_scans);
-        move || {
-            fallback_scans.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-
-    let scope = MetadataShardScope::new(shard_count, vec![target_shard]);
-
-    let expected_metrics = storage
-        .list_metrics()
-        .unwrap()
-        .into_iter()
-        .filter(|series| metric_series_matches_shard_scope(series, &scope))
-        .collect::<Vec<_>>();
-    let scoped_metrics = storage.list_metrics_in_shards(&scope).unwrap();
-    assert_eq!(scoped_metrics, expected_metrics);
-
-    let selection = SeriesSelection::new().with_metric("cpu");
-    let expected_series = storage
-        .select_series(&selection)
-        .unwrap()
-        .into_iter()
-        .filter(|series| metric_series_matches_shard_scope(series, &scope))
-        .collect::<Vec<_>>();
-    let scoped_series = storage.select_series_in_shards(&selection, &scope).unwrap();
-    assert_eq!(scoped_series, expected_series);
-
-    let time_filtered_selection = SeriesSelection::new()
-        .with_metric("cpu")
-        .with_time_range(0, 100);
-    let expected_time_filtered_series = storage
-        .select_series(&time_filtered_selection)
-        .unwrap()
-        .into_iter()
-        .filter(|series| metric_series_matches_shard_scope(series, &scope))
-        .collect::<Vec<_>>();
-    let scoped_time_filtered_series = storage
-        .select_series_in_shards(&time_filtered_selection, &scope)
-        .unwrap();
-    assert_eq!(scoped_time_filtered_series, expected_time_filtered_series);
-
-    assert_eq!(
-        fallback_scans.load(Ordering::SeqCst),
-        0,
-        "exact indexed shard scopes should not fall back to a full metadata scan",
-    );
-
-    storage.clear_shard_metadata_fallback_scan_hook();
-}
-
-#[test]
-fn shard_scoped_broad_matchers_match_full_metadata_filtering_without_fallback_scan() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    let temp_dir = TempDir::new().unwrap();
-    let shard_count = 8;
-    let target_shard = 3;
-
-    let target_job_08 = labels_for_shard_with_job(
-        "cpu",
-        shard_count,
-        target_shard,
-        "target-job-08",
-        Some("job-08"),
-    );
-    let target_job_09 = labels_for_shard_with_job(
-        "cpu",
-        shard_count,
-        target_shard,
-        "target-job-09",
-        Some("job-09"),
-    );
-    let target_job_03 = labels_for_shard_with_job(
-        "cpu",
-        shard_count,
-        target_shard,
-        "target-job-03",
-        Some("job-03"),
-    );
-    let target_missing =
-        labels_for_shard_with_job("cpu", shard_count, target_shard, "target-missing", None);
-    let other_job_08 = labels_not_in_shard_with_job(
-        "cpu",
-        shard_count,
-        target_shard,
-        "other-job-08",
-        Some("job-08"),
-    );
-    let other_missing =
-        labels_not_in_shard_with_job("cpu", shard_count, target_shard, "other-missing", None);
-
-    let storage = persistent_numeric_storage_with_metadata_shards(
-        temp_dir.path(),
-        TimestampPrecision::Seconds,
-        2,
-        shard_count,
-    );
-
-    storage
-        .insert_rows(&[
-            Row::with_labels("cpu", target_job_08, DataPoint::new(10, 1.0)),
-            Row::with_labels("cpu", target_job_09, DataPoint::new(11, 2.0)),
-            Row::with_labels("cpu", target_job_03, DataPoint::new(12, 3.0)),
-            Row::with_labels("cpu", target_missing, DataPoint::new(13, 4.0)),
-            Row::with_labels("cpu", other_job_08, DataPoint::new(14, 5.0)),
-            Row::with_labels("cpu", other_missing, DataPoint::new(15, 6.0)),
-        ])
-        .unwrap();
-
-    let fallback_scans = Arc::new(AtomicUsize::new(0));
-    storage.set_shard_metadata_fallback_scan_hook({
-        let fallback_scans = Arc::clone(&fallback_scans);
-        move || {
-            fallback_scans.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-
-    let scope = MetadataShardScope::new(shard_count, vec![target_shard]);
-    let regex_selection = SeriesSelection::new()
-        .with_metric("cpu")
-        .with_matcher(SeriesMatcher::regex_match("job", "job-(08|09)"));
-    let empty_regex_selection = SeriesSelection::new()
-        .with_metric("cpu")
-        .with_matcher(SeriesMatcher::regex_match("job", ".*"));
-    let negative_selection = SeriesSelection::new()
-        .with_metric("cpu")
-        .with_matcher(SeriesMatcher::regex_no_match("job", "job-(03|04)"));
-
-    let expected_regex = storage
-        .select_series(&regex_selection)
-        .unwrap()
-        .into_iter()
-        .filter(|series| metric_series_matches_shard_scope(series, &scope))
-        .collect::<Vec<_>>();
-    let expected_empty_regex = storage
-        .select_series(&empty_regex_selection)
-        .unwrap()
-        .into_iter()
-        .filter(|series| metric_series_matches_shard_scope(series, &scope))
-        .collect::<Vec<_>>();
-    let expected_negative = storage
-        .select_series(&negative_selection)
-        .unwrap()
-        .into_iter()
-        .filter(|series| metric_series_matches_shard_scope(series, &scope))
-        .collect::<Vec<_>>();
-
-    assert_eq!(
-        storage
-            .select_series_in_shards(&regex_selection, &scope)
-            .unwrap(),
-        expected_regex,
-    );
-    assert_eq!(
-        storage
-            .select_series_in_shards(&empty_regex_selection, &scope)
-            .unwrap(),
-        expected_empty_regex,
-    );
-    assert_eq!(
-        storage
-            .select_series_in_shards(&negative_selection, &scope)
-            .unwrap(),
-        expected_negative,
-    );
-    assert_eq!(
-        fallback_scans.load(Ordering::SeqCst),
-        0,
-        "broad shard-scoped selectors should remain on indexed metadata paths",
-    );
-
-    storage.clear_shard_metadata_fallback_scan_hook();
-}
-
-#[test]
-fn shard_scoped_candidate_planning_prunes_deleted_scope_series_before_bounded_regex_scan() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    let shard_count = 8;
-    let target_shard = 3;
-    let storage = ChunkStorage::new_with_data_path_and_options(
-        2,
-        None,
-        None,
-        None,
-        1,
-        ChunkStorageOptions {
-            retention_enforced: false,
-            background_threads_enabled: false,
-            metadata_shard_count: Some(shard_count),
-            ..ChunkStorageOptions::default()
-        },
-    )
-    .unwrap();
-    let retained_labels =
-        labels_for_shard_with_job("cpu", shard_count, target_shard, "kept", Some("job-live"));
-    let excluded_labels = labels_for_shard_with_job(
-        "cpu",
-        shard_count,
-        target_shard,
-        "excluded",
-        Some("job-1000"),
-    );
-    let deleted_labels = labels_for_shard_with_job(
-        "cpu",
-        shard_count,
-        target_shard,
-        "deleted",
-        Some("job-live"),
-    );
-    let off_scope_labels =
-        labels_not_in_shard_with_job("cpu", shard_count, target_shard, "other", Some("job-live"));
-    let scope = MetadataShardScope::new(shard_count, vec![target_shard]);
-
-    storage
-        .insert_rows(&[
-            Row::with_labels("cpu", retained_labels.clone(), DataPoint::new(1_000, 1.0)),
-            Row::with_labels("cpu", excluded_labels.clone(), DataPoint::new(1_001, 2.0)),
-            Row::with_labels("cpu", deleted_labels.clone(), DataPoint::new(1_002, 3.0)),
-            Row::with_labels("cpu", off_scope_labels, DataPoint::new(1_003, 4.0)),
-        ])
-        .unwrap();
-    storage
-        .delete_series(&SeriesSelection::new().with_metric("cpu").with_matcher(
-            SeriesMatcher::equal("host", deleted_labels[0].value.clone()),
-        ))
-        .unwrap();
-
-    let direct_candidate_scans = Arc::new(AtomicUsize::new(0));
-    let all_series_seeds = Arc::new(AtomicUsize::new(0));
-    let live_series_snapshots = Arc::new(AtomicUsize::new(0));
-    storage.set_metadata_direct_candidate_scan_hook({
-        let direct_candidate_scans = Arc::clone(&direct_candidate_scans);
-        move || {
-            direct_candidate_scans.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    storage.set_metadata_all_series_seed_hook({
-        let all_series_seeds = Arc::clone(&all_series_seeds);
-        move || {
-            all_series_seeds.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    storage.set_metadata_live_series_snapshot_hook({
-        let live_series_snapshots = Arc::clone(&live_series_snapshots);
-        move || {
-            live_series_snapshots.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-
-    let selected = storage
-        .select_series_in_shards(
-            &SeriesSelection::new()
-                .with_metric("cpu")
-                .with_matcher(SeriesMatcher::regex_no_match("job", "job-1[0-9][0-9][0-9]")),
-            &scope,
-        )
-        .unwrap();
-
-    assert_eq!(
-        selected,
-        vec![MetricSeries {
-            name: "cpu".to_string(),
-            labels: retained_labels,
-        }]
-    );
-    assert!(
-        direct_candidate_scans.load(Ordering::SeqCst) > 0,
-        "shard-scoped broad selectors should still use bounded candidate scans",
-    );
-    assert_eq!(
-        all_series_seeds.load(Ordering::SeqCst),
-        0,
-        "deleted shard-scoped series should be pruned from the scope instead of forcing a global metadata seed",
-    );
-    assert_eq!(
-        live_series_snapshots.load(Ordering::SeqCst),
-        0,
-        "deleted shard-scoped series should not force a full live-series snapshot",
-    );
-
-    storage.clear_metadata_direct_candidate_scan_hook();
-    storage.clear_metadata_all_series_seed_hook();
-    storage.clear_metadata_live_series_snapshot_hook();
-}
-
-#[test]
-fn empty_indexed_shard_scope_returns_empty_without_fallback_scan() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    let temp_dir = TempDir::new().unwrap();
-    let shard_count = 8;
-    let target_shard = 3;
-    let other_labels = labels_not_in_shard("cpu", shard_count, target_shard, "other");
-
-    let storage = persistent_numeric_storage_with_metadata_shards(
-        temp_dir.path(),
-        TimestampPrecision::Seconds,
-        2,
-        shard_count,
-    );
-
-    storage
-        .insert_rows(&[
-            Row::with_labels("cpu", other_labels.clone(), DataPoint::new(10, 1.0)),
-            Row::with_labels("memory", other_labels, DataPoint::new(20, 2.0)),
-        ])
-        .unwrap();
-
-    let fallback_scans = Arc::new(AtomicUsize::new(0));
-    storage.set_shard_metadata_fallback_scan_hook({
-        let fallback_scans = Arc::clone(&fallback_scans);
-        move || {
-            fallback_scans.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-
-    let scope = MetadataShardScope::new(shard_count, vec![target_shard]);
-    assert!(storage.list_metrics_in_shards(&scope).unwrap().is_empty());
-    assert!(storage
-        .select_series_in_shards(&SeriesSelection::new().with_metric("cpu"), &scope)
-        .unwrap()
-        .is_empty());
-    assert_eq!(
-        fallback_scans.load(Ordering::SeqCst),
-        0,
-        "empty indexed shard scopes should short-circuit instead of scanning all metadata",
-    );
-
-    storage.clear_shard_metadata_fallback_scan_hook();
-}
-
-#[test]
-fn mismatched_shard_count_scopes_return_unsupported_without_fallback_scan() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    let temp_dir = TempDir::new().unwrap();
-    let indexed_shard_count = 8;
-    let requested_shard_count = 16;
-    let target_shard = 5;
-    let target_labels = labels_for_shard("cpu", requested_shard_count, target_shard, "target");
-
-    let storage = persistent_numeric_storage_with_metadata_shards(
-        temp_dir.path(),
-        TimestampPrecision::Seconds,
-        2,
-        indexed_shard_count,
-    );
-
-    storage
-        .insert_rows(&[Row::with_labels(
-            "cpu",
-            target_labels.clone(),
-            DataPoint::new(10, 1.0),
-        )])
-        .unwrap();
-
-    let fallback_scans = Arc::new(AtomicUsize::new(0));
-    storage.set_shard_metadata_fallback_scan_hook({
-        let fallback_scans = Arc::clone(&fallback_scans);
-        move || {
-            fallback_scans.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-
-    let scope = MetadataShardScope::new(requested_shard_count, vec![target_shard]);
-    let list_err = storage.list_metrics_in_shards(&scope).unwrap_err();
-    assert!(matches!(
-        list_err,
-        TsinkError::UnsupportedOperation {
-            operation: "list_metrics_in_shards",
-            ..
-        }
-    ));
-    assert!(list_err
-        .to_string()
-        .contains("requested shard_count 16 to match indexed shard_count 8"));
-
-    let select_err = storage
-        .select_series_in_shards(&SeriesSelection::new().with_metric("cpu"), &scope)
-        .unwrap_err();
-    assert!(matches!(
-        select_err,
-        TsinkError::UnsupportedOperation {
-            operation: "select_series_in_shards",
-            ..
-        }
-    ));
-    assert!(select_err
-        .to_string()
-        .contains("requested shard_count 16 to match indexed shard_count 8"));
-
-    assert_eq!(
-        fallback_scans.load(Ordering::SeqCst),
-        0,
-        "mismatched shard geometry should return an explicit bounded error instead of scanning all metadata",
-    );
-
-    storage.clear_shard_metadata_fallback_scan_hook();
-}
-
-#[test]
-fn disabled_shard_index_returns_unsupported_without_fallback_scan() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    let temp_dir = TempDir::new().unwrap();
-    let shard_count = 8;
-    let target_shard = 3;
-    let target_labels = labels_for_shard("cpu", shard_count, target_shard, "target");
-
-    let storage = persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Seconds, 2);
-    storage
-        .insert_rows(&[Row::with_labels(
-            "cpu",
-            target_labels,
-            DataPoint::new(10, 1.0),
-        )])
-        .unwrap();
-
-    let fallback_scans = Arc::new(AtomicUsize::new(0));
-    storage.set_shard_metadata_fallback_scan_hook({
-        let fallback_scans = Arc::clone(&fallback_scans);
-        move || {
-            fallback_scans.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-
-    let scope = MetadataShardScope::new(shard_count, vec![target_shard]);
-
-    let list_err = storage.list_metrics_in_shards(&scope).unwrap_err();
-    assert!(matches!(
-        list_err,
-        TsinkError::UnsupportedOperation {
-            operation: "list_metrics_in_shards",
-            ..
-        }
-    ));
-    assert!(list_err
-        .to_string()
-        .contains("metadata shard indexing to be enabled"));
-
-    let select_err = storage
-        .select_series_in_shards(&SeriesSelection::new().with_metric("cpu"), &scope)
-        .unwrap_err();
-    assert!(matches!(
-        select_err,
-        TsinkError::UnsupportedOperation {
-            operation: "select_series_in_shards",
-            ..
-        }
-    ));
-    assert!(select_err
-        .to_string()
-        .contains("metadata shard indexing to be enabled"));
-
-    assert_eq!(
-        fallback_scans.load(Ordering::SeqCst),
-        0,
-        "disabled shard indexing should return an explicit bounded error instead of scanning all metadata",
-    );
-
-    storage.clear_shard_metadata_fallback_scan_hook();
-}
-
-#[test]
-fn retention_sweep_reconciles_live_metadata_indexes_and_shard_scoped_reads() {
-    let temp_dir = TempDir::new().unwrap();
-    let shard_count = 8;
-    let target_shard = 3;
-    let expired_labels = labels_for_shard("cpu", shard_count, target_shard, "expired");
-    let live_labels = labels_not_in_shard("cpu", shard_count, target_shard, "live");
-    let scope = MetadataShardScope::new(shard_count, vec![target_shard]);
+    let expired_labels = vec![Label::new("host", "expired")];
+    let live_labels = vec![Label::new("host", "live")];
 
     let storage = ChunkStorage::new_with_data_path_and_options(
         1,
@@ -4459,7 +3855,6 @@ fn retention_sweep_reconciles_live_metadata_indexes_and_shard_scoped_reads() {
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: false,
             background_fail_fast: false,
-            metadata_shard_count: Some(shard_count),
             remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
             remote_segment_refresh_interval: Duration::from_secs(5),
             tiered_storage: None,
@@ -4513,287 +3908,6 @@ fn retention_sweep_reconciles_live_metadata_indexes_and_shard_scoped_reads() {
             labels: live_labels,
         }]
     );
-    assert!(storage.list_metrics_in_shards(&scope).unwrap().is_empty());
-    assert!(storage
-        .select_series_in_shards(&SeriesSelection::new().with_metric("cpu"), &scope)
-        .unwrap()
-        .is_empty());
-}
-
-#[test]
-fn compute_shard_window_digest_scopes_to_target_shard_and_time_window() {
-    let temp_dir = TempDir::new().unwrap();
-    let shard_count = 8;
-    let target_shard = 3;
-    let target_labels = labels_for_shard("cpu", shard_count, target_shard, "target-a");
-    let target_labels_outside_window =
-        labels_for_shard("cpu", shard_count, target_shard, "target-b");
-    let other_labels = labels_not_in_shard("cpu", shard_count, target_shard, "other");
-
-    let storage = StorageBuilder::new()
-        .with_data_path(temp_dir.path())
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_metadata_shard_count(shard_count)
-        .with_current_time_override_for_tests(300)
-        .build()
-        .unwrap();
-
-    storage
-        .insert_rows(&[
-            Row::with_labels("cpu", target_labels.clone(), DataPoint::new(10, 1.0)),
-            Row::with_labels("cpu", target_labels.clone(), DataPoint::new(20, 2.0)),
-            Row::with_labels(
-                "cpu",
-                target_labels_outside_window.clone(),
-                DataPoint::new(200, 3.0),
-            ),
-            Row::with_labels("cpu", other_labels.clone(), DataPoint::new(15, 4.0)),
-        ])
-        .unwrap();
-
-    let digest_a = storage
-        .compute_shard_window_digest(target_shard, shard_count, 0, 100)
-        .unwrap();
-    let digest_b = storage
-        .compute_shard_window_digest(target_shard, shard_count, 0, 100)
-        .unwrap();
-
-    assert_eq!(digest_a, digest_b);
-    assert_eq!(digest_a.series_count, 1);
-    assert_eq!(digest_a.point_count, 2);
-}
-
-#[test]
-fn shard_window_public_reads_record_query_observability_for_persisted_reads() {
-    let temp_dir = TempDir::new().unwrap();
-    let shard_count = 8;
-    let target_shard = 3;
-    let target_a = labels_for_shard("cpu", shard_count, target_shard, "target-a");
-    let target_b = labels_for_shard("cpu", shard_count, target_shard, "target-b");
-    let other = labels_not_in_shard("cpu", shard_count, target_shard, "other");
-    let storage = persistent_numeric_storage_with_metadata_shards(
-        temp_dir.path(),
-        TimestampPrecision::Seconds,
-        1,
-        shard_count,
-    );
-
-    for (labels, timestamp, value) in [
-        (target_a.clone(), 10, 1.0),
-        (target_b.clone(), 20, 2.0),
-        (other, 15, 3.0),
-    ] {
-        storage
-            .insert_rows(&[Row::with_labels(
-                "cpu",
-                labels,
-                DataPoint::new(timestamp, value),
-            )])
-            .unwrap();
-        storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
-    }
-
-    let before_digest = storage.observability_snapshot();
-    let digest = storage
-        .compute_shard_window_digest(target_shard, shard_count, 0, 100)
-        .unwrap();
-    let after_digest = storage.observability_snapshot();
-
-    assert_eq!(digest.series_count, 2);
-    assert_eq!(digest.point_count, 2);
-    assert_eq!(
-        after_digest.query.hot_only_query_plans_total,
-        before_digest.query.hot_only_query_plans_total + 1,
-    );
-    assert_eq!(
-        after_digest.query.hot_tier_persisted_chunks_read_total,
-        before_digest.query.hot_tier_persisted_chunks_read_total + 2,
-    );
-    assert_eq!(
-        after_digest.query.warm_tier_persisted_chunks_read_total,
-        before_digest.query.warm_tier_persisted_chunks_read_total,
-    );
-    assert_eq!(
-        after_digest.query.cold_tier_persisted_chunks_read_total,
-        before_digest.query.cold_tier_persisted_chunks_read_total,
-    );
-
-    let before_scan = after_digest;
-    let page = storage
-        .scan_shard_window_rows(
-            target_shard,
-            shard_count,
-            0,
-            100,
-            ShardWindowScanOptions::default(),
-        )
-        .unwrap();
-    let after_scan = storage.observability_snapshot();
-
-    assert_eq!(page.series_scanned, 2);
-    assert_eq!(page.rows_scanned, 2);
-    assert!(!page.truncated);
-    assert_eq!(page.rows.len(), 2);
-    assert!(page
-        .rows
-        .iter()
-        .any(|row| row.labels() == target_a.as_slice()));
-    assert!(page
-        .rows
-        .iter()
-        .any(|row| row.labels() == target_b.as_slice()));
-    assert_eq!(
-        after_scan.query.hot_only_query_plans_total,
-        before_scan.query.hot_only_query_plans_total + 1,
-    );
-    assert_eq!(
-        after_scan.query.hot_tier_persisted_chunks_read_total,
-        before_scan.query.hot_tier_persisted_chunks_read_total + 2,
-    );
-    assert_eq!(
-        after_scan.query.warm_tier_persisted_chunks_read_total,
-        before_scan.query.warm_tier_persisted_chunks_read_total,
-    );
-    assert_eq!(
-        after_scan.query.cold_tier_persisted_chunks_read_total,
-        before_scan.query.cold_tier_persisted_chunks_read_total,
-    );
-
-    let _ = storage.close();
-}
-
-#[test]
-fn scan_shard_window_rows_paginates_deterministically_with_row_offset() {
-    let temp_dir = TempDir::new().unwrap();
-    let shard_count = 8;
-    let target_shard = 3;
-    let series_a = labels_for_shard("cpu", shard_count, target_shard, "a");
-    let series_b = labels_for_shard("cpu", shard_count, target_shard, "b");
-
-    let storage = StorageBuilder::new()
-        .with_data_path(temp_dir.path())
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_metadata_shard_count(shard_count)
-        .with_current_time_override_for_tests(300)
-        .build()
-        .unwrap();
-
-    storage
-        .insert_rows(&[
-            Row::with_labels("cpu", series_a.clone(), DataPoint::new(20, 1.0)),
-            Row::with_labels("cpu", series_b.clone(), DataPoint::new(10, 2.0)),
-            Row::with_labels("cpu", series_b.clone(), DataPoint::new(30, 3.0)),
-        ])
-        .unwrap();
-
-    let first_page = storage
-        .scan_shard_window_rows(
-            target_shard,
-            shard_count,
-            0,
-            100,
-            ShardWindowScanOptions {
-                max_rows: Some(2),
-                ..ShardWindowScanOptions::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(first_page.series_scanned, 2);
-    assert_eq!(first_page.rows_scanned, 2);
-    assert!(first_page.truncated);
-    let next_offset = first_page.next_row_offset.unwrap();
-    assert_eq!(first_page.rows.len(), 2);
-    assert_eq!(first_page.rows[0].metric(), "cpu");
-    assert_eq!(first_page.rows[0].labels(), series_a.as_slice());
-    assert_eq!(first_page.rows[0].data_point(), &DataPoint::new(20, 1.0));
-    assert_eq!(first_page.rows[1].labels(), series_b.as_slice());
-    assert_eq!(first_page.rows[1].data_point(), &DataPoint::new(10, 2.0));
-
-    let second_page = storage
-        .scan_shard_window_rows(
-            target_shard,
-            shard_count,
-            0,
-            100,
-            ShardWindowScanOptions {
-                row_offset: Some(next_offset),
-                ..ShardWindowScanOptions::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(second_page.series_scanned, 1);
-    assert_eq!(second_page.rows_scanned, 1);
-    assert!(!second_page.truncated);
-    assert_eq!(second_page.next_row_offset, None);
-    assert_eq!(second_page.rows.len(), 1);
-    assert_eq!(second_page.rows[0].labels(), series_b.as_slice());
-    assert_eq!(second_page.rows[0].data_point(), &DataPoint::new(30, 3.0));
-}
-
-#[test]
-fn shard_window_reads_are_stable_for_delimiter_collision_series_across_insert_orders() {
-    let left_labels = vec![Label::new("job", "api,zone=west|prod\u{1f}blue")];
-    let right_labels = vec![
-        Label::new("job", "api"),
-        Label::new("zone", "west|prod\u{1f}blue"),
-    ];
-
-    let build_storage = |path| {
-        StorageBuilder::new()
-            .with_data_path(path)
-            .with_timestamp_precision(TimestampPrecision::Seconds)
-            .with_metadata_shard_count(1)
-            .with_current_time_override_for_tests(300)
-            .build()
-            .unwrap()
-    };
-
-    let temp_dir_a = TempDir::new().unwrap();
-    let temp_dir_b = TempDir::new().unwrap();
-    let storage_a = build_storage(temp_dir_a.path());
-    let storage_b = build_storage(temp_dir_b.path());
-
-    storage_a
-        .insert_rows(&[
-            Row::with_labels("cpu", left_labels.clone(), DataPoint::new(10, 1.0)),
-            Row::with_labels("cpu", right_labels.clone(), DataPoint::new(20, 2.0)),
-        ])
-        .unwrap();
-    storage_b
-        .insert_rows(&[
-            Row::with_labels("cpu", right_labels.clone(), DataPoint::new(20, 2.0)),
-            Row::with_labels("cpu", left_labels.clone(), DataPoint::new(10, 1.0)),
-        ])
-        .unwrap();
-
-    let digest_a = storage_a.compute_shard_window_digest(0, 1, 0, 100).unwrap();
-    let digest_b = storage_b.compute_shard_window_digest(0, 1, 0, 100).unwrap();
-    assert_eq!(digest_a, digest_b);
-
-    let page_a = storage_a
-        .scan_shard_window_rows(0, 1, 0, 100, ShardWindowScanOptions::default())
-        .unwrap();
-    let page_b = storage_b
-        .scan_shard_window_rows(0, 1, 0, 100, ShardWindowScanOptions::default())
-        .unwrap();
-
-    let snapshot = |page: &crate::ShardWindowRowsPage| {
-        page.rows
-            .iter()
-            .map(|row| {
-                (
-                    row.metric().to_string(),
-                    row.labels().to_vec(),
-                    row.data_point().clone(),
-                )
-            })
-            .collect::<Vec<_>>()
-    };
-
-    assert_eq!(page_a.series_scanned, 2);
-    assert_eq!(page_b.series_scanned, 2);
-    assert_eq!(snapshot(&page_a), snapshot(&page_b));
 }
 
 #[test]

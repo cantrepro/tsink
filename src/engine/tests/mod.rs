@@ -54,7 +54,7 @@ pub(in crate::engine::storage_engine::tests) use self::fixtures::{
     open_raw_numeric_storage_from_data_path,
     open_raw_numeric_storage_from_data_path_with_background_fail_fast,
     open_raw_numeric_storage_with_registry_snapshot_from_data_path, persistent_numeric_storage,
-    persistent_numeric_storage_with_metadata_shards, reopen_persistent_numeric_storage,
+    reopen_persistent_numeric_storage,
 };
 
 mod admission_control;

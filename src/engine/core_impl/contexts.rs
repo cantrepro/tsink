@@ -1,7 +1,6 @@
 use super::*;
 #[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct CatalogContext<'a> {
-    pub(in crate::engine::storage_engine) metadata_shard_index: Option<&'a MetadataShardIndex>,
     pub(in crate::engine::storage_engine) write_txn_shards:
         &'a [Mutex<()>; REGISTRY_TXN_SHARD_COUNT],
     pub(in crate::engine::storage_engine) registry: &'a RwLock<SeriesRegistry>,
@@ -71,7 +70,6 @@ pub(in crate::engine::storage_engine) struct WriteCommitContext<'a> {
 impl ChunkStorage {
     pub(in crate::engine::storage_engine) fn catalog_context(&self) -> CatalogContext<'_> {
         CatalogContext {
-            metadata_shard_index: self.catalog.metadata_shard_index.as_ref(),
             write_txn_shards: &self.catalog.write_txn_shards,
             registry: &self.catalog.registry,
         }
@@ -294,7 +292,6 @@ impl ChunkStorage {
             visibility: WritePrepareVisibilityContext {
                 clock: self.clock_context(),
                 pending_series_ids: &self.catalog.pending_series_ids,
-                has_metadata_shards: self.catalog.metadata_shard_index.is_some(),
                 materialized_series: self.materialized_series_read_context(),
                 visibility_cache: self.visibility_cache_read_context(),
                 max_bounded_observed_timestamp: &self.visibility.max_bounded_observed_timestamp,
@@ -356,7 +353,6 @@ impl ChunkStorage {
                 registry_bookkeeping: self.registry_bookkeeping_context(),
                 materialized_series: self.materialized_series_write_context(),
                 runtime_metadata_delta: self.runtime_metadata_delta_write_context(),
-                metadata_shards: self.metadata_shard_publication_context(),
                 sealed_chunks: self.sealed_chunk_publish_context(),
             },
         }
@@ -398,7 +394,6 @@ impl ChunkStorage {
             registry_bookkeeping: self.registry_bookkeeping_context(),
             materialized_series: self.materialized_series_write_context(),
             runtime_metadata_delta: self.runtime_metadata_delta_write_context(),
-            metadata_shards: self.metadata_shard_publication_context(),
         }
     }
 }
