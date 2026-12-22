@@ -262,10 +262,15 @@ pub(super) fn build_chunk_index_file(index: &mut ChunkIndex) -> Result<Vec<u8>> 
     encode_optional_zstd_framed_file(&bytes)
 }
 
+pub(super) fn expanded_series_overflow() -> TsinkError {
+    TsinkError::InvalidConfiguration("expanded segment series exceed 512 MiB".into())
+}
+
+// None means a smaller set of series is needed. No files have been written.
 pub(super) fn build_segment_series_data<T>(
     registry: &SeriesRegistry,
     chunks_by_series: &HashMap<SeriesId, Vec<T>>,
-) -> Result<SegmentSeriesData>
+) -> Result<Option<SegmentSeriesData>>
 where
     T: AsRef<Chunk>,
 {
@@ -288,7 +293,7 @@ where
 pub(super) fn build_series_from_keys(
     registry: &SeriesRegistry,
     series: impl IntoIterator<Item = Result<(SeriesId, ValueLane, SeriesValueFamily)>>,
-) -> Result<SegmentSeriesData> {
+) -> Result<Option<SegmentSeriesData>> {
     fn intern_dict(
         map: &mut HashMap<String, u32>,
         values: &mut Vec<String>,
@@ -326,16 +331,12 @@ pub(super) fn build_series_from_keys(
             )));
         };
 
-        expanded = expanded.saturating_add(series_key.metric.len());
-        for label in &series_key.labels {
-            expanded = expanded
-                .saturating_add(label.name.len())
-                .saturating_add(label.value.len());
-        }
-        if expanded > crate::engine::binio::MAX_METADATA_FILE_BYTES {
-            return Err(TsinkError::InvalidConfiguration(
-                "expanded segment series exceed 512 MiB".into(),
-            ));
+        expanded = expanded.saturating_add(super::expanded_series_bytes(
+            &series_key.metric,
+            &series_key.labels,
+        ));
+        if expanded > super::expanded_series_limit() {
+            return Ok(None);
         }
         let metric_id = intern_dict(&mut metric_ids, &mut metric_values, &series_key.metric)?;
         let mut label_pairs = Vec::with_capacity(series_key.labels.len());
@@ -358,12 +359,12 @@ pub(super) fn build_series_from_keys(
         });
     }
 
-    Ok(SegmentSeriesData {
+    Ok(Some(SegmentSeriesData {
         metrics: metric_values,
         label_names: label_name_values,
         label_values: label_value_values,
         entries: series_entries,
-    })
+    }))
 }
 
 pub(super) fn build_series_file(series_data: &SegmentSeriesData) -> Result<BuildSeriesFileOutput> {

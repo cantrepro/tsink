@@ -149,6 +149,7 @@ impl ChunkStorage {
         persisted_index: &PersistedIndexState,
         tombstone_ranges: Option<&[tombstone::TombstoneRange]>,
         bounded_cutoff: i64,
+        next_skew: &mut i64,
     ) -> Result<SeriesVisibilitySummary> {
         let latest_visible = self.latest_visible_timestamp_for_series_locked(
             series_id,
@@ -166,11 +167,16 @@ impl ChunkStorage {
             None => None,
         };
 
+        let skewed = self.runtime.retention_enforced
+            && latest_visible.is_some_and(|latest| latest > bounded_cutoff);
         let mut ranges = Vec::new();
         {
             let active = self.active_shard(series_id).read();
             if let Some(state) = active.get(&series_id) {
                 ranges.extend(state.points_in_partition_order().filter_map(|point| {
+                    if skewed && point.ts > bounded_cutoff {
+                        *next_skew = (*next_skew).min(point.ts);
+                    }
                     Self::single_timestamp_visibility_range(point.ts, tombstone_ranges)
                 }));
             }
@@ -178,25 +184,65 @@ impl ChunkStorage {
         {
             let sealed = self.sealed_shard(series_id).read();
             if let Some(chunks) = sealed.get(&series_id) {
-                ranges.extend(chunks.values().filter_map(|chunk| {
-                    Self::chunk_bounds_visibility_range(
+                for chunk in chunks.values() {
+                    let range = Self::chunk_bounds_visibility_range(
                         chunk.header.min_ts,
                         chunk.header.max_ts,
                         chunk.header.point_count,
                         tombstone_ranges,
-                    )
-                }));
+                    );
+                    let Some(range) = range else { continue };
+                    if skewed {
+                        range.note_next_skew(bounded_cutoff, next_skew, || {
+                            if !chunk.points.is_empty() {
+                                return Ok(chunk
+                                    .points
+                                    .iter()
+                                    .map(|p| p.ts)
+                                    .find(|ts| *ts > bounded_cutoff));
+                            }
+                            let count = usize::from(chunk.header.point_count);
+                            let payload = &chunk.encoded_payload;
+                            let index = Encoder::build_timestamp_search_index_from_payload(
+                                chunk.header.ts_codec,
+                                count,
+                                payload,
+                            )?;
+                            index.first_after(
+                                count,
+                                Encoder::timestamp_payload_from_chunk_payload(payload)?,
+                                bounded_cutoff,
+                            )
+                        })?;
+                    }
+                    ranges.push(range);
+                }
             }
         }
         if let Some(chunks) = persisted_index.chunk_refs.get(&series_id) {
-            ranges.extend(chunks.iter().filter_map(|chunk_ref| {
-                Self::chunk_bounds_visibility_range(
+            for chunk_ref in chunks {
+                let range = Self::chunk_bounds_visibility_range(
                     chunk_ref.min_ts,
                     chunk_ref.max_ts,
                     chunk_ref.point_count,
                     tombstone_ranges,
-                )
-            }));
+                );
+                let Some(range) = range else { continue };
+                if skewed {
+                    range.note_next_skew(bounded_cutoff, next_skew, || {
+                        let index = self
+                            .persisted_chunk_timestamp_search_index(persisted_index, chunk_ref)?;
+                        let payload =
+                            persisted_chunk_payload(&persisted_index.segment_maps, chunk_ref)?;
+                        index.first_after(
+                            usize::from(chunk_ref.point_count),
+                            Encoder::timestamp_payload_from_chunk_payload(&payload)?,
+                            bounded_cutoff,
+                        )
+                    })?;
+                }
+                ranges.push(range);
+            }
         }
 
         Self::normalize_series_visibility_ranges(&mut ranges);
@@ -343,9 +389,47 @@ impl ChunkStorage {
         series_ids.sort_unstable();
         series_ids.dedup();
 
+        let next =
+            self.rebuild_visibility_at_locked(series_ids, self.current_future_skew_cutoff())?;
+        if next != i64::MAX {
+            self.visibility
+                .next_skew_timestamp
+                .fetch_min(next, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    // The caller holds the exclusive visibility fence. Refresh only series
+    // with a previously excluded timestamp or one beyond a rolled-back clock.
+    pub(in crate::engine::storage_engine) fn refresh_skewed_series_locked(
+        &self,
+        ceiling: i64,
+    ) -> Result<()> {
+        let ids = self.with_series_visibility_summaries(|summaries| {
+            summaries
+                .iter()
+                .filter_map(|(&id, summary)| {
+                    let latest = summary.latest_visible_timestamp?;
+                    (latest > ceiling || Some(latest) != summary.latest_bounded_visible_timestamp)
+                        .then_some(id)
+                })
+                .collect()
+        });
+        let next = self.rebuild_visibility_at_locked(ids, ceiling)?;
+        self.visibility
+            .next_skew_timestamp
+            .store(next, Ordering::Release);
+        Ok(())
+    }
+
+    fn rebuild_visibility_at_locked(
+        &self,
+        series_ids: Vec<SeriesId>,
+        bounded_cutoff: i64,
+    ) -> Result<i64> {
         let tombstones = self.visibility.tombstones.read();
         let persisted_index = self.persisted.persisted_index.read();
-        let bounded_cutoff = self.current_future_skew_cutoff();
+        let mut next_skew = i64::MAX;
         let mut updates = Vec::with_capacity(series_ids.len());
 
         for series_id in series_ids {
@@ -354,6 +438,7 @@ impl ChunkStorage {
                 &persisted_index,
                 tombstones.get(&series_id).map(Vec::as_slice),
                 bounded_cutoff,
+                &mut next_skew,
             )?;
             updates.push((series_id, summary));
         }
@@ -362,7 +447,7 @@ impl ChunkStorage {
         drop(tombstones);
 
         self.replace_series_visible_timestamp_cache_entries(updates);
-        Ok(())
+        Ok(next_skew)
     }
 
     pub(in crate::engine::storage_engine) fn live_series_postings(
@@ -380,7 +465,7 @@ impl ChunkStorage {
         }
 
         let generation_before = prune_dead.then(|| self.live_series_pruning_generation());
-        let retention_cutoff = self.active_retention_cutoff().unwrap_or(i64::MIN);
+        let retention_cutoff = self.active_retention_cutoff()?.unwrap_or(i64::MIN);
         let (live_series_ids, dead_series_ids) =
             self.partition_series_by_retention(series_ids, retention_cutoff);
         let live_series_ids = live_series_ids.into_iter().collect();
@@ -402,5 +487,29 @@ impl ChunkStorage {
             .live_series_postings(series_ids.into_iter().collect(), prune_dead)?
             .iter()
             .collect())
+    }
+}
+
+impl SeriesVisibilityRangeSummary {
+    // A masked timestamp may cause an early refresh. It cannot advance the
+    // reference, which is recomputed using the current deletion ranges.
+    fn note_next_skew(
+        &self,
+        ceiling: i64,
+        next: &mut i64,
+        first_after: impl FnOnce() -> Result<Option<i64>>,
+    ) -> Result<()> {
+        if self.max_ts <= ceiling || self.min_ts >= *next {
+            return Ok(());
+        }
+        let candidate = if self.min_ts > ceiling {
+            self.min_ts
+        } else {
+            first_after()?.ok_or_else(|| {
+                TsinkError::DataCorruption("chunk timestamps disagree with upper bound".into())
+            })?
+        };
+        *next = (*next).min(candidate);
+        Ok(())
     }
 }

@@ -234,7 +234,7 @@ impl ChunkStorage {
             return Ok(series_ids);
         }
 
-        let effective_start = start.max(self.active_retention_cutoff().unwrap_or(i64::MIN));
+        let effective_start = start.max(self.active_retention_cutoff()?.unwrap_or(i64::MIN));
         if effective_start >= end {
             return Ok(RoaringTreemap::new());
         }

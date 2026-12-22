@@ -107,6 +107,7 @@ pub(in crate::engine::storage_engine) struct SeriesTimestampWriteContext<'a> {
     pub(in crate::engine::storage_engine) recency_state_lock: &'a Mutex<()>,
     pub(in crate::engine::storage_engine) max_observed_timestamp: &'a AtomicI64,
     pub(in crate::engine::storage_engine) max_bounded_observed_timestamp: &'a AtomicI64,
+    pub(in crate::engine::storage_engine) next_skew_timestamp: &'a AtomicI64,
     pub(in crate::engine::storage_engine) live_series_pruning_generation: &'a AtomicU64,
     pub(in crate::engine::storage_engine) accounting_enabled: bool,
     pub(in crate::engine::storage_engine) metadata_used_bytes: &'a AtomicU64,
@@ -269,6 +270,7 @@ impl<'a> SeriesTimestampWriteContext<'a> {
         let mut bounded_timestamps = HashMap::<SeriesId, i64>::new();
         let mut summary_ranges = HashMap::<SeriesId, Vec<SeriesVisibilityRangeSummary>>::new();
         let bounded_cutoff = self.clock.current_future_skew_cutoff();
+        let mut next_skew = i64::MAX;
 
         for (series_id, timestamp) in series_timestamps {
             if !ChunkStorage::timestamp_survives_tombstones(
@@ -291,10 +293,16 @@ impl<'a> SeriesTimestampWriteContext<'a> {
             if timestamp <= bounded_cutoff {
                 let entry = bounded_timestamps.entry(series_id).or_insert(timestamp);
                 *entry = (*entry).max(timestamp);
+            } else {
+                next_skew = next_skew.min(timestamp);
             }
         }
 
         drop(tombstones);
+        if next_skew != i64::MAX {
+            self.next_skew_timestamp
+                .fetch_min(next_skew, Ordering::Release);
+        }
         self.merge_series_visible_timestamp_cache_updates(
             visible_timestamps,
             bounded_timestamps,

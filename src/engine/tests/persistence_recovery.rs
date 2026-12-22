@@ -1974,3 +1974,48 @@ fn failed_wal_directory_sync_reports_uncertain_commit_without_truncation() {
         );
     }
 }
+
+#[test]
+fn prior_periodic_sync_failure_does_not_commit_the_waiting_operation() -> crate::Result<()> {
+    use crate::engine::fs_utils::fail_directory_sync_once;
+    let dir = TempDir::new()?;
+    let log = dir.path().join(WAL_DIR_NAME);
+    let mode = WalSyncMode::Periodic(Duration::from_secs(3600));
+    let mut storage = new_wal_only_storage(&log, mode);
+    storage.persisted.wal.as_mut().unwrap().rotate_each_batch();
+    let first = DataPoint::new(10, 1_i64);
+    storage.insert_rows(&[Row::new("first", first.clone())])?;
+    let second = Row::new("second", DataPoint::new(11, 2_i64));
+    let selection = SeriesSelection::new()
+        .with_metric("first")
+        .with_range(10..11);
+    for delete in [false, true] {
+        let _fault = fail_directory_sync_once(log.clone(), "sync previous periodic batch");
+        let error = if delete {
+            storage.delete_series(&selection).unwrap_err()
+        } else {
+            storage
+                .insert_rows(std::slice::from_ref(&second))
+                .unwrap_err()
+        };
+        assert!(matches!(error, TsinkError::Wal { .. }), "{error}");
+        assert_eq!(storage.select("first", &[], 0, 20)?, vec![first.clone()]);
+        assert!(storage.select("second", &[], 0, 20)?.is_empty());
+    }
+
+    storage.sync()?;
+    drop(storage);
+    let recovered = new_wal_only_storage(&log, mode);
+    recovered.replay_from_wal(WalHighWatermark::default())?;
+    assert_eq!(recovered.select("first", &[], 0, 20)?, vec![first]);
+    assert!(recovered.select("second", &[], 0, 20)?.is_empty());
+    // Both unpublished operations still need to be issued after sync.
+    recovered.insert_rows(&[second])?;
+    assert_eq!(recovered.delete_series(&selection)?.tombstones_applied, 1);
+    assert!(recovered.select("first", &[], 0, 20)?.is_empty());
+    assert_eq!(
+        recovered.select("second", &[], 0, 20)?,
+        vec![DataPoint::new(11, 2_i64)]
+    );
+    Ok(())
+}

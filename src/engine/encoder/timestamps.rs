@@ -267,6 +267,28 @@ impl TimestampSearchIndex {
             .partition_point(|p| p.ts <= ceiling)
             .checked_sub(1)
     }
+
+    // The next timestamp is in the block containing the ceiling or at
+    // the start of the following block, including across duplicate runs.
+    pub(crate) fn first_after(
+        &self,
+        count: usize,
+        bytes: &[u8],
+        ceiling: i64,
+    ) -> Result<Option<i64>> {
+        let block = self
+            .candidate_block_for_ceiling(count, ceiling)
+            .unwrap_or(0);
+        let values = self.decode_block(count, bytes, block)?;
+        if let Some(&next) = values.get(values.partition_point(|ts| *ts <= ceiling)) {
+            return Ok(Some(next));
+        }
+        if (block + 1) * BLOCK_POINTS < count {
+            return Ok(self.decode_block(count, bytes, block + 1)?.first().copied());
+        }
+        Ok(None)
+    }
+
     pub(crate) fn decode_block(
         &self,
         count: usize,

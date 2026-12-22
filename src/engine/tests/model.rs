@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 const KEEP: i64 = 16;
+const SKEW: i64 = 15 * 60;
 const SERIES: u8 = 6;
 
 fn series(key: u8) -> MetricSeries {
@@ -68,7 +69,7 @@ enum Op {
 fn operation() -> impl Strategy<Value = Op> {
     let sample = (
         0..SERIES,
-        prop_oneof![3 => 0..=19i16, 1 => -18i16..0],
+        prop_oneof![9 => 0..=19i16, 3 => -18i16..0, 1 => -910i16..=-898],
         -5..=5i8,
         any::<bool>(),
     )
@@ -83,7 +84,7 @@ fn operation() -> impl Strategy<Value = Op> {
         3=>sample.prop_map(|s|Op::Write(vec![s.clone(),s.clone(),Sample{value:s.value+1,..s}])),
         2=>Just(Op::Retry),
         5=>(0..SERIES,-18i16..=22,1..=24u8,0..=4u8).prop_map(|(key,age,width,offset)|Op::Read{key,age,width,offset}),
-        3=>(any::<bool>(),-18i16..=21,1..=18u8).prop_map(|(east,age,width)|Op::Delete{east,age,width}),
+        3=>(any::<bool>(),prop_oneof![4 => -18i16..=21, 1 => -910i16..=-880],1..=18u8).prop_map(|(east,age,width)|Op::Delete{east,age,width}),
         2=>(1..=9u8).prop_map(Op::Advance),
         4=>Just(Op::Flush),
         2=>Just(Op::Compact),
@@ -93,8 +94,8 @@ fn operation() -> impl Strategy<Value = Op> {
 
 // A set models exact retries. At equal timestamps both the signed integers
 // and our fixed-width text values are ordered by their generated number.
-// Negative ages generate future samples within the allowed skew. The clock
-// advances monotonically, but deleting the newest sample can lower the cutoff.
+// Negative ages include points just outside the skew window. They can become
+// eligible as the clock advances. Deleting an anchor can lower the cutoff.
 #[derive(Default)]
 struct Reference {
     now: i64,
@@ -121,9 +122,9 @@ impl Reference {
         self.samples
             .iter()
             .flat_map(|(&key, samples)| {
-                samples
-                    .iter()
-                    .filter_map(move |&(ts, _)| self.unmasked(key, ts).then_some(ts))
+                samples.iter().filter_map(move |&(ts, _)| {
+                    (ts <= self.now + SKEW && self.unmasked(key, ts)).then_some(ts)
+                })
             })
             .fold(self.now, i64::max)
     }
@@ -166,7 +167,7 @@ impl Reference {
             .iter()
             .filter_map(|s| {
                 let ts = self.now - i64::from(s.age);
-                self.unmasked(s.key, ts).then_some(ts)
+                (ts <= self.now + SKEW && self.unmasked(s.key, ts)).then_some(ts)
             })
             .fold(self.reference(), i64::max)
             - KEEP;

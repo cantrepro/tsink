@@ -16,14 +16,6 @@ struct Rewrite {
 }
 
 impl ChunkStorage {
-    pub(in super::super) fn active_retention_cutoff(&self) -> Option<i64> {
-        if !self.runtime.retention_enforced {
-            return None;
-        }
-        self.retention_recency_reference_timestamp()
-            .map(|r| r.saturating_sub(self.runtime.retention_window))
-    }
-
     #[cfg(test)]
     pub(in super::super) fn set_post_flush_maintenance_stage_hook<F>(&self, hook: F)
     where

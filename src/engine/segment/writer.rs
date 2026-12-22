@@ -76,11 +76,27 @@ impl SegmentWriter {
     where
         T: AsRef<Chunk>,
     {
-        ensure_publish_target_clear(&self.layout)?;
+        self.try_write_segment(registry, chunks_by_series, wal_highwater)?
+            .ok_or_else(super::format::expanded_series_overflow)
+    }
 
+    // A flush may split the input and retry on None. All other failures
+    // propagate through the existing rollback path.
+    pub(in crate::engine) fn try_write_segment<T: AsRef<Chunk>>(
+        &self,
+        registry: &SeriesRegistry,
+        chunks_by_series: &HashMap<SeriesId, Vec<T>>,
+        wal_highwater: WalHighWatermark,
+    ) -> Result<Option<SegmentManifest>> {
+        ensure_publish_target_clear(&self.layout)?;
+        let Some(series_data) = build_segment_series_data(registry, chunks_by_series)? else {
+            if chunks_by_series.len() <= 1 {
+                return Err(super::format::expanded_series_overflow());
+            }
+            return Ok(None);
+        };
         let (chunks_bytes, mut chunk_index, chunk_count, point_count, min_ts, max_ts) =
             build_chunks_and_index(self.level, chunks_by_series)?;
-        let series_data = build_segment_series_data(registry, chunks_by_series)?;
         let (series_bytes, series_count) = build_series_file(&series_data)?;
         let postings_bytes = build_postings_file(&series_data)?;
         let chunk_index_bytes = build_chunk_index_file(&mut chunk_index)?;
@@ -174,7 +190,7 @@ impl SegmentWriter {
         }
         #[cfg(test)]
         crate::engine::interruption::hit("flush.published");
-        Ok(manifest)
+        Ok(Some(manifest))
     }
 }
 

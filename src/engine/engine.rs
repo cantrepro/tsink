@@ -95,6 +95,7 @@ use state::{
 };
 #[cfg(test)]
 use test_hooks::{IngestCommitHook, PersistTestHooks};
+use visibility::Retention;
 
 const STORAGE_OPEN: u8 = 0;
 const STORAGE_CLOSING: u8 = 1;
@@ -161,6 +162,8 @@ struct VisibilityState {
     live_series_pruning_generation: AtomicU64,
     max_observed_timestamp: AtomicI64,
     max_bounded_observed_timestamp: AtomicI64,
+    // Earliest possible change as the clock advances, or MAX if none.
+    next_skew_timestamp: AtomicI64,
     recency_state_lock: Mutex<()>,
     flush_visibility_lock: RwLock<()>,
 }

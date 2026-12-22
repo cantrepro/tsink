@@ -13,5 +13,9 @@ use crate::engine::tombstone::{self, TombstoneMap, TombstoneRange};
 mod cache;
 #[path = "visibility/fence.rs"]
 mod fence;
+#[path = "visibility/retention.rs"]
+mod retention;
 #[path = "visibility/tombstones.rs"]
 mod tombstones;
+
+pub(super) use retention::Retention;

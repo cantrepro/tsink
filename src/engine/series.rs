@@ -136,6 +136,14 @@ struct LabelPostingsShard {
     estimated_postings_bytes: usize,
 }
 
+// Recovery passes registries through several Result and Option values.
+// Keep the shard storage off the caller's stack even in unoptimized builds.
+fn registry_shards<T: Default>() -> Box<[RwLock<T>]> {
+    std::iter::repeat_with(RwLock::default)
+        .take(SERIES_REGISTRY_SHARD_COUNT)
+        .collect()
+}
+
 #[derive(Debug)]
 pub struct SeriesRegistry {
     next_series_id: AtomicU64,
@@ -145,11 +153,11 @@ pub struct SeriesRegistry {
     metric_dict: RwLock<StringDictionary>,
     label_name_dict: RwLock<StringDictionary>,
     label_value_dict: RwLock<StringDictionary>,
-    series_shards: [RwLock<SeriesRegistryShard>; SERIES_REGISTRY_SHARD_COUNT],
-    series_id_shards: [RwLock<SeriesIdShardIndex>; SERIES_REGISTRY_SHARD_COUNT],
-    all_series_shards: [RwLock<AllSeriesPostingsShard>; SERIES_REGISTRY_SHARD_COUNT],
-    metric_postings_shards: [RwLock<MetricPostingsShard>; SERIES_REGISTRY_SHARD_COUNT],
-    label_postings_shards: [RwLock<LabelPostingsShard>; SERIES_REGISTRY_SHARD_COUNT],
+    series_shards: Box<[RwLock<SeriesRegistryShard>]>,
+    series_id_shards: Box<[RwLock<SeriesIdShardIndex>]>,
+    all_series_shards: Box<[RwLock<AllSeriesPostingsShard>]>,
+    metric_postings_shards: Box<[RwLock<MetricPostingsShard>]>,
+    label_postings_shards: Box<[RwLock<LabelPostingsShard>]>,
     series_count: AtomicUsize,
 }
 
@@ -169,17 +177,11 @@ impl SeriesRegistry {
             metric_dict: RwLock::new(StringDictionary::default()),
             label_name_dict: RwLock::new(StringDictionary::default()),
             label_value_dict: RwLock::new(StringDictionary::default()),
-            series_shards: std::array::from_fn(|_| RwLock::new(SeriesRegistryShard::default())),
-            series_id_shards: std::array::from_fn(|_| RwLock::new(SeriesIdShardIndex::default())),
-            all_series_shards: std::array::from_fn(|_| {
-                RwLock::new(AllSeriesPostingsShard::default())
-            }),
-            metric_postings_shards: std::array::from_fn(|_| {
-                RwLock::new(MetricPostingsShard::default())
-            }),
-            label_postings_shards: std::array::from_fn(|_| {
-                RwLock::new(LabelPostingsShard::default())
-            }),
+            series_shards: registry_shards(),
+            series_id_shards: registry_shards(),
+            all_series_shards: registry_shards(),
+            metric_postings_shards: registry_shards(),
+            label_postings_shards: registry_shards(),
             series_count: AtomicUsize::new(0),
         }
     }

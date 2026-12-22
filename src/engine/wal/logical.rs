@@ -25,6 +25,20 @@ fn invalid(reason: &str) -> TsinkError {
     }
 }
 
+// A previous marker may have been renamed, but the operation waiting
+// for that marker has not started. Do not report it as installed.
+fn prior_sync_failure(error: TsinkError) -> TsinkError {
+    match error {
+        TsinkError::CommitUncertain { path, source } => TsinkError::Wal {
+            operation: "sync prior writes".into(),
+            details: format!(
+                "Current operation was not published. Retry sync for earlier writes at {path:?}. {source}"
+            ),
+        },
+        other => other,
+    }
+}
+
 impl LogicalWalWrite<'_> {
     pub(in crate::engine) fn append_series_definition_payload(
         &mut self,
@@ -293,7 +307,8 @@ impl FramedWal {
         if len > 0 && len.saturating_add(estimated_bytes) > self.segment_max_bytes {
             // A logical write never straddles files. The previous segment
             // must be durable before a later marker may depend on it.
-            self.sync_if_pending_locked(&mut writer)?;
+            self.sync_if_pending_locked(&mut writer)
+                .map_err(prior_sync_failure)?;
             #[cfg(test)]
             crate::engine::interruption::hit("wal.rotate_start");
             segment = next_segment_id(segment)?;
@@ -354,7 +369,7 @@ impl FramedWal {
         let p = self.progress.lock();
         if p.durable != p.published.last {
             drop(p);
-            self.sync()?;
+            self.sync().map_err(prior_sync_failure)?;
         }
         Ok(())
     }

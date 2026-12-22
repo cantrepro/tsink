@@ -4,10 +4,10 @@ use std::time::Instant;
 
 use super::super::super::{
     partition_id_for_timestamp, state, value_heap_bytes, ActiveSeriesState, ChunkPoint,
-    ChunkStorage, FlushRequest, FramedWal, MemoryAccountingState, Result, SeriesDefinitionFrame,
-    SeriesId, SeriesRegistry, SeriesResolution, SeriesValueFamily, SeriesVisibilitySummary,
-    TsinkError, ValueLane, WriteAdmissionControlContext, WritePrepareContext,
-    WritePrepareVisibilityContext, WritePrepareWalContext, STORAGE_OPEN,
+    FlushRequest, FramedWal, MemoryAccountingState, Result, SeriesDefinitionFrame, SeriesId,
+    SeriesRegistry, SeriesResolution, SeriesValueFamily, SeriesVisibilitySummary, TsinkError,
+    ValueLane, WriteAdmissionControlContext, WritePrepareContext, WritePrepareVisibilityContext,
+    WritePrepareWalContext, STORAGE_OPEN,
 };
 use super::apply::WriteApplier;
 use super::phases::{
@@ -17,34 +17,10 @@ use super::resolve::WriteResolver;
 
 impl<'a> WritePrepareVisibilityContext<'a> {
     fn validate_points_against_retention(self, points: &[PendingPoint]) -> Result<()> {
-        if !self.retention_enforced || points.is_empty() {
+        let Some(retention) = self.retention else {
             return Ok(());
-        }
-
-        let wall_clock = self.clock.current_timestamp_units();
-        let skew_cutoff = wall_clock.saturating_add(self.future_skew_window);
-        let mut effective_reference = wall_clock;
-        let current_bounded = self.max_bounded_observed_timestamp.load(Ordering::Acquire);
-        if current_bounded != i64::MIN {
-            effective_reference = effective_reference.max(current_bounded);
-        }
-        // Use the same visible timestamps as publication and replay. A write
-        // hidden by a prior deletion cannot advance the cutoff for its peers.
-        let tombstones = self.tombstones.read();
-        for point in points {
-            if point.ts > effective_reference
-                && point.ts <= skew_cutoff
-                && ChunkStorage::timestamp_survives_tombstones(
-                    point.ts,
-                    tombstones.get(&point.series_id).map(Vec::as_slice),
-                )
-            {
-                effective_reference = point.ts;
-            }
-        }
-        drop(tombstones);
-
-        let cutoff = effective_reference.saturating_sub(self.retention_window);
+        };
+        let cutoff = retention.admission_cutoff(points.iter().map(|p| (p.series_id, p.ts)))?;
         for point in points {
             if point.ts < cutoff {
                 return Err(TsinkError::OutOfRetention {

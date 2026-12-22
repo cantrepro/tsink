@@ -45,15 +45,10 @@ pub(in crate::engine::storage_engine) struct WritePrepareConfigContext {
 #[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct WritePrepareVisibilityContext<'a> {
     pub(in crate::engine::storage_engine) clock: ClockContext<'a>,
-    pub(in crate::engine::storage_engine) tombstones:
-        &'a RwLock<crate::engine::tombstone::TombstoneMap>,
     pub(in crate::engine::storage_engine) pending_series_ids: &'a RwLock<BTreeSet<SeriesId>>,
     pub(in crate::engine::storage_engine) materialized_series: MaterializedSeriesReadContext<'a>,
     pub(in crate::engine::storage_engine) visibility_cache: VisibilityCacheReadContext<'a>,
-    pub(in crate::engine::storage_engine) max_bounded_observed_timestamp: &'a AtomicI64,
-    pub(in crate::engine::storage_engine) retention_window: i64,
-    pub(in crate::engine::storage_engine) future_skew_window: i64,
-    pub(in crate::engine::storage_engine) retention_enforced: bool,
+    pub(in crate::engine::storage_engine) retention: Option<Retention<'a>>,
 }
 
 #[derive(Clone, Copy)]

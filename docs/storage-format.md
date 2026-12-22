@@ -98,6 +98,11 @@ flag set and stores the original body length before the compressed bytes.
 Decoding checks sizes and exact output lengths. The chunk payload cap is
 80 MiB and the metadata file cap is 512 MiB.
 
+Each segment also has a 512 MiB limit on expanded series keys. Count
+the metric, label names and label values once per distinct series in
+the segment, even when multiple series share dictionary entries. Flush
+and compaction split their output across segments to respect this limit.
+
 ## Deletions and derived files
 
 `TSINKTM3` identifies a checksummed manifest with 256 u64 generation

@@ -583,3 +583,97 @@ fn partial_flush_keeps_wal_until_older_active_rows_in_other_lane_are_persisted()
     );
     reopened.close().unwrap();
 }
+
+#[test]
+fn split_outputs_preserve_series_and_advance_the_wal_only_on_the_final_part() -> crate::Result<()> {
+    use crate::engine::segment::{list_segment_dirs, read_segment_manifest, with_series_limit};
+    let dir = TempDir::new()?;
+    let config = Config::new()
+        .with_data_path(dir.path())
+        .with_chunk_points(2);
+    let storage = super::super::bootstrap::open(config.clone(), false)?;
+    let metric = "shared";
+    let labels = |id: u8| vec![Label::new("id", id.to_string())];
+    let mut rows = Vec::new();
+    for id in 0..8 {
+        for ts in 1..=5 {
+            rows.push(Row::with_labels(metric, labels(id), DataPoint::new(ts, ts)));
+        }
+    }
+    storage.insert_rows(&rows)?;
+    let checkpoint = storage
+        .persisted
+        .wal
+        .as_ref()
+        .unwrap()
+        .current_durable_highwater();
+    assert_ne!(checkpoint, WalHighWatermark::default());
+    storage.set_persist_post_publish_hook(move |roots| {
+        assert_eq!(roots.len(), 4);
+        for (index, root) in roots.iter().enumerate() {
+            let manifest = read_segment_manifest(root).unwrap();
+            assert_eq!(manifest.series_count, 2);
+            assert_eq!(
+                manifest.wal_highwater,
+                if index == 3 {
+                    checkpoint
+                } else {
+                    WalHighWatermark::default()
+                }
+            );
+        }
+    });
+
+    // Two expanded keys fit exactly, even when each has multiple chunks.
+    with_series_limit(
+        2 * (metric.len() + "id".len() + 1),
+        || -> crate::Result<()> {
+            storage.flush()?;
+            storage.clear_persist_post_publish_hook();
+            storage.close()
+        },
+    )?;
+
+    let roots = list_segment_dirs(dir.path().join(NUMERIC_LANE_ROOT))?;
+    assert_eq!(roots.len(), 4);
+    for root in roots {
+        let manifest = read_segment_manifest(root)?;
+        assert!(manifest.level > 0, "compaction did not run");
+        assert_eq!(manifest.series_count, 2);
+    }
+    let reopened = super::super::bootstrap::open(config, false)?;
+    for id in 0..8 {
+        let expected: Vec<_> = (1..=5).map(|ts| DataPoint::new(ts, ts)).collect();
+        assert_eq!(reopened.select(metric, &labels(id), 0, 6)?, expected);
+    }
+    reopened.close()
+}
+
+#[test]
+fn failed_split_flush_rolls_back_earlier_parts_and_can_be_retried() -> crate::Result<()> {
+    use crate::engine::segment::{list_segment_dirs, with_series_limit};
+    let dir = TempDir::new()?;
+    let config = Config::new()
+        .with_data_path(dir.path())
+        .with_durability(crate::Durability::NoWal);
+    let storage = super::super::bootstrap::open(config.clone(), false)?;
+    let metrics = ["a", "b", "large"];
+    for metric in metrics {
+        storage.insert_rows(&[Row::new(metric, DataPoint::new(1, 42_i64))])?;
+    }
+    // The first two parts fit. The last key cannot be split any further.
+    let failed = with_series_limit(1, || storage.flush());
+    assert!(matches!(failed, Err(TsinkError::InvalidConfiguration(_))));
+    assert!(list_segment_dirs(dir.path().join(NUMERIC_LANE_ROOT))?.is_empty());
+
+    storage.flush()?;
+    storage.close()?;
+    let reopened = super::super::bootstrap::open(config, false)?;
+    for metric in metrics {
+        assert_eq!(
+            reopened.select(metric, &[], 0, 2)?,
+            [DataPoint::new(1, 42_i64)]
+        );
+    }
+    reopened.close()
+}

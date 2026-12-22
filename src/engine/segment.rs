@@ -27,6 +27,43 @@ pub use self::types::{
 pub use self::writer::SegmentWriter;
 pub(super) use self::writer::{check_segment_files, retire_segment};
 
+// Each distinct series contributes its full key even when strings are interned.
+pub(super) fn expanded_series_bytes(metric: &str, labels: &[crate::Label]) -> usize {
+    labels.iter().fold(metric.len(), |bytes, label| {
+        bytes
+            .saturating_add(label.name.len())
+            .saturating_add(label.value.len())
+    })
+}
+
+pub(super) fn expanded_series_limit() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = TEST_SERIES_LIMIT.get() {
+        return limit;
+    }
+    super::binio::MAX_METADATA_FILE_BYTES
+}
+
+// Exercise multiple outputs in normal CI without allocating 512 MiB.
+// The override is isolated to the test thread and never affects the reader.
+#[cfg(test)]
+thread_local! {
+    static TEST_SERIES_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_series_limit<T>(limit: usize, run: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SERIES_LIMIT.set(None);
+        }
+    }
+    assert!(TEST_SERIES_LIMIT.replace(Some(limit)).is_none());
+    let _reset = Reset;
+    run()
+}
+
 pub(crate) fn segment_location(root: &std::path::Path) -> crate::Result<(u8, u64)> {
     let invalid =
         || crate::TsinkError::DataCorruption(format!("invalid segment path {}", root.display()));

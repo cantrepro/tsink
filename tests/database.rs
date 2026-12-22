@@ -6,6 +6,27 @@ use tsink::{
 };
 
 #[test]
+fn open_and_recover_on_a_one_mib_stack() -> Result<()> {
+    // Also exercise the main-thread stack budget of Windows doctests on Unix.
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(|| -> Result<()> {
+            let root = tempdir()?;
+            let db = Database::open(root.path())?;
+            db.insert("sample", 1, 42_u64)?;
+            db.close()?;
+            let db = Database::open(root.path())?;
+            assert_eq!(
+                db.query("sample").latest()?,
+                Some(DataPoint::new(1, 42_u64))
+            );
+            db.close()
+        })?
+        .join()
+        .unwrap()
+}
+
+#[test]
 fn shared_handles_distinguish_exact_series_and_selection() -> Result<()> {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Database>();

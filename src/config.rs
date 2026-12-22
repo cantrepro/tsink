@@ -119,9 +119,9 @@ impl Config {
 
     /// Hide points older than this duration and reject writes before the cutoff.
     /// The cutoff includes its lower endpoint. It tracks the later of wall time
-    /// and the bounded data timestamp. Samples hidden by deletion ranges
-    /// and samples more than 15 minutes ahead of the clock when observed
-    /// do not advance that reference.
+    /// and the newest unmasked sample at most 15 minutes ahead of the clock.
+    /// A sample farther ahead becomes eligible when the clock catches up,
+    /// even if the database stays open.
     ///
     /// Physical cleanup uses wall time alone so deleting a future sample
     /// can reveal earlier data. An in-memory database runs cleanup during

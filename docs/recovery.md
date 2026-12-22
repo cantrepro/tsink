@@ -6,6 +6,11 @@ Version 1.0 is an embedded Rust library. It refuses a 0.10.2 database
 with `UnsupportedFormat`. There is no in-place upgrade. Snapshot and
 restore copy a compatible database and cannot convert the old format.
 
+Rebuild any serialized `SeriesSelection` values with the v1 API. The
+`serde` feature rejects unversioned selections so a missing time range
+cannot turn a saved delete into an all-time delete. Verify the metric,
+labels and range before applying a deletion.
+
 For the v1 API, select a metric with `SeriesSelection::with_metric`.
 Every matcher name, including `__name__`, refers to a stored label.
 For [batched reads](queries.md#order-and-visibility), keep one

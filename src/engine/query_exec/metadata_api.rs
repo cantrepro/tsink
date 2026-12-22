@@ -57,7 +57,7 @@ impl ChunkStorage {
             self.refresh_series_visible_timestamp_cache(missing_series_ids)?;
         }
 
-        let retention_cutoff = self.active_retention_cutoff().unwrap_or(i64::MIN);
+        let retention_cutoff = self.active_retention_cutoff()?.unwrap_or(i64::MIN);
         let (live_series_ids, dead_series_page) =
             self.partition_series_by_retention(series_ids.iter().copied(), retention_cutoff);
         dead_series_ids.extend(dead_series_page);

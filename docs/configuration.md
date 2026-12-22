@@ -58,8 +58,10 @@ no points. Negative timestamps are legal.
 
 For retention, write Unix timestamps. The cutoff is the later of wall
 time and the bounded observed data timestamp, minus the retention
-duration. Observations more than 15 minutes ahead of the clock and
-samples hidden by deletion ranges cannot advance the data reference.
+duration. A sample more than 15 minutes ahead of the clock becomes
+eligible as soon as it is within 15 minutes, including exactly at the
+boundary. Reads, writes and deletes use the same rule across restarts.
+Samples hidden by deletion ranges cannot advance the data reference.
 This also applies within a batch. A visible recent point can move the
 cutoff for other rows in that batch. A point at the cutoff survives.
 Check `stats().retention_cutoff` when diagnosing `OutOfRetention`.

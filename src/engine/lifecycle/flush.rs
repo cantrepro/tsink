@@ -142,14 +142,35 @@ impl ChunkStorage {
         snapshot_ctx: FlushSnapshotContext<'_>,
         registry: &SeriesRegistry,
         lane_path: &Path,
-        chunks: &HashMap<SeriesId, Vec<Arc<Chunk>>>,
+        chunks: HashMap<SeriesId, Vec<Arc<Chunk>>>,
         wal_highwater: WalHighWatermark,
         published_segment_roots: &mut Vec<PathBuf>,
     ) -> Result<()> {
-        let segment_id = crate::engine::segment::allocate_id(snapshot_ctx.next_segment_id)?;
-        let writer = SegmentWriter::new(lane_path, 0, segment_id)?;
-        writer.write_segment_with_wal_highwater(registry, chunks, wal_highwater)?;
-        published_segment_roots.push(writer.layout().root.clone());
+        let mut pending = vec![chunks];
+        while let Some(part) = pending.pop() {
+            let segment_id = crate::engine::segment::allocate_id(snapshot_ctx.next_segment_id)?;
+            let writer = SegmentWriter::new(lane_path, 0, segment_id)?;
+            // Recovery uses the largest checkpoint in a lane. Only the
+            // final part may advance it past the complete logical batch.
+            let checkpoint = if pending.is_empty() {
+                wal_highwater
+            } else {
+                WalHighWatermark::default()
+            };
+            if writer
+                .try_write_segment(registry, &part, checkpoint)?
+                .is_some()
+            {
+                published_segment_roots.push(writer.layout().root.clone());
+            } else {
+                // Keep all chunks of one series in the same part. Split
+                // only oversized outputs, leaving the usual path unchanged.
+                let mut series = part.into_iter().collect::<Vec<_>>();
+                series.sort_unstable_by_key(|(id, _)| *id);
+                pending.push(series.drain(series.len() / 2..).collect());
+                pending.push(series.into_iter().collect());
+            }
+        }
         Ok(())
     }
 
@@ -208,7 +229,7 @@ impl ChunkStorage {
                         snapshot_ctx,
                         &registry,
                         path,
-                        &numeric_chunks,
+                        numeric_chunks,
                         wal_highwater,
                         &mut published_segment_roots,
                     )?;
@@ -219,7 +240,7 @@ impl ChunkStorage {
                         snapshot_ctx,
                         &registry,
                         path,
-                        &blob_chunks,
+                        blob_chunks,
                         wal_highwater,
                         &mut published_segment_roots,
                     )?;

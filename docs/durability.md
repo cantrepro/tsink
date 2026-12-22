@@ -53,6 +53,11 @@ reopen and compare the saved samples. An unacknowledged operation can have
 committed. Retrying the same timestamp and **identical stored value** is
 safe for query deduplication. Changing the value stores a second sample.
 
+Rotation and deletion can require a sync of earlier periodic writes.
+If this fails before the current operation starts, the error concerns
+those earlier writes. After repairing the problem, call `sync()` and
+issue the attempted insert or delete again.
+
 A deletion publishes a separate synchronized manifest for the selected
 series, including when sample logging is disabled. Its ranges also hide
 later writes for those series. A post-rename directory error can likewise

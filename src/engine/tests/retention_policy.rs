@@ -1010,12 +1010,12 @@ fn hidden_points_do_not_move_the_cutoff_for_other_rows_in_the_batch() {
     ));
     db.insert_rows(&[boundary, Row::new("hidden", DataPoint::new(105, true))])
         .unwrap();
-    assert_eq!(db.active_retention_cutoff(), Some(90));
+    assert_eq!(db.active_retention_cutoff().unwrap(), Some(90));
     db.stop_workers_and_release().unwrap();
     drop(db);
 
     let db = open_without_workers(temp.path(), 100);
-    assert_eq!(db.active_retention_cutoff(), Some(90));
+    assert_eq!(db.active_retention_cutoff().unwrap(), Some(90));
     assert_eq!(
         db.select("sample", &[], 0, 200).unwrap(),
         [DataPoint::new(90, 42_i64)]
@@ -1081,7 +1081,7 @@ fn clock_rollback_while_staging_cancels_a_stale_retention_plan() {
     db.flush_pipeline_once().unwrap();
     db.insert_rows(&[Row::new("anchor", DataPoint::new(105, true))])
         .unwrap();
-    assert_eq!(db.active_retention_cutoff(), Some(95));
+    assert_eq!(db.active_retention_cutoff().unwrap(), Some(95));
     // The future sample alone must not cause a physical rewrite.
     assert_eq!(db.sweep_expired_persisted_segments().unwrap(), 0);
     db.set_current_time_override(105);
@@ -1101,7 +1101,7 @@ fn clock_rollback_while_staging_cancels_a_stale_retention_plan() {
     db.set_current_time_override(100);
     db.delete_series(&SeriesSelection::new().with_metric("anchor"))
         .unwrap();
-    assert_eq!(db.active_retention_cutoff(), Some(90));
+    assert_eq!(db.active_retention_cutoff().unwrap(), Some(90));
     resume.send(()).unwrap();
     assert_eq!(handle.join().unwrap().unwrap(), 0);
     db.clear_post_flush_maintenance_stage_hook();
@@ -1252,4 +1252,105 @@ fn concurrent_write_survives_retention_rewrite_and_log_recovery() {
     let reopened = open_without_workers(temp.path(), 106);
     assert_eq!(reopened.select("sample", &[], 0, 200).unwrap(), expected);
     reopened.close().unwrap();
+}
+
+#[test]
+fn crossing_the_skew_limit_has_the_same_effect_before_and_after_reopen() -> crate::Result<()> {
+    use crate::Database;
+    let temp = TempDir::new()?;
+    let open = |now| {
+        let config = builder_at_time(now)
+            .with_timestamp_precision(TimestampPrecision::Seconds)
+            .with_retention(Duration::from_secs(60))
+            .with_data_path(temp.path());
+        super::super::bootstrap::open(config, false)
+    };
+    let store = open(1000)?;
+    let db = Database::from_storage(store.clone());
+    db.insert("sample", 1000, 1_i64)?;
+    db.insert("future", 1901, 2_i64)?;
+    db.flush()?;
+    assert_eq!(db.stats().retention_cutoff, Some(940));
+    let mut pinned = db.query("sample").iter()?;
+    store.set_current_time_override(1001);
+    let check = |db: &Database| -> crate::Result<()> {
+        // Admission must refresh the reference even before the first read.
+        assert!(matches!(
+            db.insert("backfill", 1000, 3_i64),
+            Err(TsinkError::OutOfRetention { timestamp: 1000 })
+        ));
+        assert_eq!(db.stats().retention_cutoff, Some(1841));
+        assert!(db.query("sample").collect()?.is_empty());
+        let old = SeriesSelection::new()
+            .with_metric("sample")
+            .with_range(1000..1001);
+        assert!(db.series(&old)?.is_empty());
+        assert_eq!(db.delete(&old)?.matched_series, 0);
+        Ok(())
+    };
+    check(&db)?;
+    assert_eq!(
+        pinned.next().transpose()?,
+        Some(DataPoint::new(1000, 1_i64))
+    );
+    db.close()?;
+    let db = Database::from_storage(open(1001)?);
+    check(&db)?;
+    db.delete(&SeriesSelection::new().with_metric("future"))?;
+    assert_eq!(
+        db.query("sample").latest()?,
+        Some(DataPoint::new(1000, 1_i64))
+    );
+    db.close()
+}
+
+#[test]
+fn skew_transitions_respect_clock_rollback_tombstones_and_gaps() -> crate::Result<()> {
+    use crate::Database;
+    // Keep all three timestamps in one partition. Exercise a mutable head,
+    // a sealed chunk and a persisted chunk crossing the skew boundary.
+    for (chunk_points, disk) in [(10, false), (3, false), (3, true)] {
+        let temp = TempDir::new()?;
+        let mut config = builder_at_time(1000)
+            .with_timestamp_precision(TimestampPrecision::Seconds)
+            .with_retention(Duration::from_secs(60))
+            .with_chunk_points(chunk_points);
+        if disk {
+            config = config.with_data_path(temp.path());
+        }
+        let store = super::super::bootstrap::open(config.clone(), false)?;
+        let db = Database::from_storage(store.clone());
+        db.insert("old", 1000, 1_i64)?;
+        db.insert_batch(&[1000, 1901, 1905].map(|ts| Row::new("anchor", DataPoint::new(ts, ts))))?;
+        let (store, db) = if disk {
+            db.close()?;
+            let reopened = super::super::bootstrap::open(config, false)?;
+            (reopened.clone(), Database::from_storage(reopened))
+        } else {
+            (store, db)
+        };
+        store.set_current_time_override(1001);
+        assert!(db.query("old").latest()?.is_none());
+        assert_eq!(db.stats().retention_cutoff, Some(1841));
+        store.set_current_time_override(1000);
+        assert_eq!(db.stats().retention_cutoff, Some(940));
+        assert!(db.query("old").latest()?.is_some());
+        let anchor = SeriesSelection::new().with_metric("anchor");
+        db.delete(&anchor.clone().with_range(1901..1902))?;
+        db.insert("anchor", 1901, 42_i64)?;
+        store.set_current_time_override(1004);
+        assert_eq!(db.stats().retention_cutoff, Some(944));
+        store.set_current_time_override(1005);
+        assert_eq!(
+            db.delete(&SeriesSelection::new().with_metric("old"))?
+                .matched_series,
+            0
+        );
+        assert_eq!(db.stats().retention_cutoff, Some(1845));
+        db.delete(&anchor.with_range(1905..1906))?;
+        assert_eq!(db.stats().retention_cutoff, Some(945));
+        assert!(db.query("old").latest()?.is_some());
+        db.close()?;
+    }
+    Ok(())
 }

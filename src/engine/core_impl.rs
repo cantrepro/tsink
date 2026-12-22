@@ -73,7 +73,11 @@ impl ChunkStorage {
         let memory = self.memory_observability_snapshot();
         let series = self.catalog.registry.read().series_count();
         let segments = self.persisted.persisted_index.read().segments_by_root.len();
-        let retention_cutoff = self.active_retention_cutoff();
+        let retention_cutoff = self.active_retention_cutoff().unwrap_or_else(|err| {
+            self.observability
+                .record_maintenance_error("refresh retention cutoff", &err);
+            None
+        });
         crate::Stats {
             series,
             segments,
@@ -278,7 +282,7 @@ impl ChunkStorage {
         )
     }
 
-    fn persisted_chunk_timestamp_search_index<'a>(
+    pub(super) fn persisted_chunk_timestamp_search_index<'a>(
         &self,
         persisted_index: &'a PersistedIndexState,
         chunk_ref: &PersistedChunkRef,

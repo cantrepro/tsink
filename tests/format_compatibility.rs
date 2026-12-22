@@ -7,6 +7,47 @@ use tsink::{
     Value,
 };
 
+#[cfg(feature = "serde")]
+#[test]
+fn saved_selections_cannot_silently_widen_a_delete() {
+    // Both fixtures were written by 0.10.2 for the same range. Without a
+    // version check these decode as all time (JSON) or 10..5121 (bincode).
+    let old_json = r#"{"metric":"pump","matchers":[],"start":10,"end":20}"#;
+    let old_binary = [
+        1, 4, 0, 0, 0, 0, 0, 0, 0, 112, 117, 109, 112, 0, 0, 0, 0, 0, 0, 0, 0, 1, 10, 0, 0, 0, 0,
+        0, 0, 0, 1, 20, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    assert!(serde_json::from_str::<SeriesSelection>(old_json).is_err());
+    assert!(bincode::deserialize::<SeriesSelection>(&old_binary).is_err());
+    let unversioned = r#"{"metric":"pump","matchers":[],"range":{"start":10,"end":20}}"#;
+    assert!(serde_json::from_str::<SeriesSelection>(unversioned).is_err());
+    let mixed = r#"{"format":2,"metric":"pump","matchers":[],"start":10,"end":20}"#;
+    assert!(serde_json::from_str::<SeriesSelection>(mixed).is_err());
+
+    for selection in [
+        SeriesSelection::new(),
+        SeriesSelection::new()
+            .with_metric("pump")
+            .with_range(10..20),
+        SeriesSelection::new().with_matcher(SeriesMatcher::equal("zone", "east")),
+    ] {
+        let mut json = serde_json::to_value(&selection).unwrap();
+        let mut bytes = bincode::serialize(&selection).unwrap();
+        assert_eq!(
+            serde_json::from_value::<SeriesSelection>(json.clone()).unwrap(),
+            selection
+        );
+        assert_eq!(
+            bincode::deserialize::<SeriesSelection>(&bytes).unwrap(),
+            selection
+        );
+        json["format"] = 255.into();
+        assert!(serde_json::from_value::<SeriesSelection>(json).is_err());
+        bytes[0] = 255;
+        assert!(bincode::deserialize::<SeriesSelection>(&bytes).is_err());
+    }
+}
+
 fn check_snapshot(db: &Database) -> Result<()> {
     let tagged = SeriesSelection::new().with_matcher(SeriesMatcher::equal("__name__", "sensor"));
     let keys = db.series(&tagged)?;

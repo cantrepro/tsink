@@ -92,7 +92,8 @@ impl ChunkStorage {
             memory: self.memory_observability_snapshot(),
             retention: RetentionSnapshot {
                 max_observed_timestamp: self.max_observed_timestamp(),
-                recency_reference_timestamp: self.retention_recency_reference_timestamp(),
+                recency_reference_timestamp: self
+                    .retention_reference_at(self.current_timestamp_units()),
                 future_skew_points_total: read(&retention.future_skew_points_total),
                 future_skew_max_timestamp: (future != i64::MIN).then_some(future),
             },

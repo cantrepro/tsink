@@ -105,7 +105,7 @@ impl ChunkStorage {
         start: i64,
         end: i64,
     ) -> Result<SeriesReadSnapshot> {
-        let visibility_guard = self.visibility_read_fence();
+        let (visibility_guard, cutoff) = self.visibility_with_retention()?;
         let persisted = self.snapshot_persisted_series_sources(series_id, start, end)?;
         let in_memory = self.snapshot_in_memory_series_sources(series_id, start, end);
         let tombstones = self
@@ -115,7 +115,6 @@ impl ChunkStorage {
             .get(&series_id)
             .cloned()
             .unwrap_or_default();
-        let cutoff = self.active_retention_cutoff();
         drop(visibility_guard);
         let InMemorySeriesSourceSnapshot {
             sealed_chunks,

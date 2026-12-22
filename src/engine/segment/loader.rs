@@ -411,7 +411,8 @@ pub(crate) fn restore_missing_indexes(
                 })?;
             Ok((entry.series_id, entry.lane, family))
         });
-    let data = build_series_from_keys(registry, entries)?;
+    let data = build_series_from_keys(registry, entries)?
+        .ok_or_else(super::format::expanded_series_overflow)?;
     let series = build_series_file(&data)?.0;
     let postings = build_postings_file(&data)?;
     verify_file_manifest_entry(&manifest.files[2], FILE_KIND_SERIES, &series)?;

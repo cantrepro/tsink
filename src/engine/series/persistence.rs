@@ -269,17 +269,11 @@ impl SeriesRegistry {
             metric_dict: RwLock::new(metric_dict),
             label_name_dict: RwLock::new(label_name_dict),
             label_value_dict: RwLock::new(label_value_dict),
-            series_shards: std::array::from_fn(|_| RwLock::new(SeriesRegistryShard::default())),
-            series_id_shards: std::array::from_fn(|_| RwLock::new(SeriesIdShardIndex::default())),
-            all_series_shards: std::array::from_fn(|_| {
-                RwLock::new(AllSeriesPostingsShard::default())
-            }),
-            metric_postings_shards: std::array::from_fn(|_| {
-                RwLock::new(MetricPostingsShard::default())
-            }),
-            label_postings_shards: std::array::from_fn(|_| {
-                RwLock::new(LabelPostingsShard::default())
-            }),
+            series_shards: registry_shards(),
+            series_id_shards: registry_shards(),
+            all_series_shards: registry_shards(),
+            metric_postings_shards: registry_shards(),
+            label_postings_shards: registry_shards(),
             series_count: AtomicUsize::new(definitions.len()),
         };
         for (definition, value_family) in definitions {

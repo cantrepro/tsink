@@ -114,7 +114,9 @@ preserve the original typed values and float bit patterns.
 
 A flush writes staged segment files and their manifest, synchronizes
 them and publishes the directory. Each lane's inventory identifies
-required and retired segment generations. Log reset can advance only
+required and retired segment generations. If a flush must split a lane
+across segments to fit the expanded series keys, only its final segment
+carries the new log checkpoint. Log reset can advance only
 after the data it covers has been published. A new empty log boundary
 is published before older files are removed. Concurrent writes beyond
 the flush boundary prevent a reset from discarding the newer records.
@@ -154,12 +156,15 @@ key alongside the deletion prevents reuse of an identity from reviving
 old samples.
 
 Retention filters reads and admission using the later of wall time and
-the latest unmasked timestamp within the allowed skew. Deleting a future
-sample can lower this reference. Both storage modes use wall time alone
-to decide which samples they can discard permanently. Disk maintenance
-retires expired segments and rewrites mixed segments, checking for a clock
-rollback before publication. In memory, writers periodically trim active
-heads and sealed chunks under the same locks used to install a batch.
+the latest unmasked timestamp within the allowed skew. The engine tracks
+the next timestamp that could enter the window. It refreshes the affected
+series at that boundary or when the clock rolls back far enough to exclude
+the current reference. Deleting a future sample can lower this reference.
+Both storage modes use wall time alone to decide which samples they can
+discard permanently. Disk maintenance retires expired segments and
+rewrites mixed segments, checking for a clock rollback before publication.
+In memory, writers periodically trim active heads and sealed chunks under
+the same locks used to install a batch.
 Readers that already captured a view retain the original blocks.
 
 Opening checks the [file versions and inventories](storage-format.md)

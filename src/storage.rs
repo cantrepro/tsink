@@ -100,8 +100,36 @@ impl SeriesMatcher {
     }
 }
 
+// Unversioned selections started with Option<String> (0 or 1 in
+// bincode). Check a distinct leading tag before decoding any fields.
+#[cfg(feature = "serde")]
+mod selection_format {
+    const FORMAT: u8 = 2;
+
+    pub(super) fn serialize<S: serde::Serializer>(
+        _: &(),
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(FORMAT)
+    }
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<(), D::Error> {
+        match <u8 as serde::Deserialize>::deserialize(deserializer)? {
+            FORMAT => Ok(()),
+            _ => Err(serde::de::Error::custom(
+                "unsupported series selection format",
+            )),
+        }
+    }
+}
+
 /// Intersect metric, label and time restrictions for discovery or deletion.
 /// An empty selection matches all visible series.
+///
+/// With `serde`, selections carry a format version. Rebuild selections saved
+/// by 0.10.2 using this API before applying them to a v1 database.
 ///
 /// ```
 /// # fn main() -> tsink::Result<()> {
@@ -119,7 +147,11 @@ impl SeriesMatcher {
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct SeriesSelection {
+    #[cfg(feature = "serde")]
+    #[serde(with = "selection_format")]
+    format: (),
     pub(crate) metric: Option<String>,
     pub(crate) matchers: Vec<SeriesMatcher>,
     pub(crate) range: Option<std::ops::Range<i64>>,

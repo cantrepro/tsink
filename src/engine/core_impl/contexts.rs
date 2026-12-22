@@ -152,6 +152,7 @@ impl ChunkStorage {
             recency_state_lock: &self.visibility.recency_state_lock,
             max_observed_timestamp: &self.visibility.max_observed_timestamp,
             max_bounded_observed_timestamp: &self.visibility.max_bounded_observed_timestamp,
+            next_skew_timestamp: &self.visibility.next_skew_timestamp,
             live_series_pruning_generation: &self.visibility.live_series_pruning_generation,
             accounting_enabled: self.memory.accounting_enabled,
             metadata_used_bytes: &self.memory.metadata_used_bytes,
@@ -219,14 +220,10 @@ impl ChunkStorage {
             },
             visibility: WritePrepareVisibilityContext {
                 clock: self.clock_context(),
-                tombstones: &self.visibility.tombstones,
                 pending_series_ids: &self.catalog.pending_series_ids,
                 materialized_series: self.materialized_series_read_context(),
                 visibility_cache: self.visibility_cache_read_context(),
-                max_bounded_observed_timestamp: &self.visibility.max_bounded_observed_timestamp,
-                retention_window: self.runtime.retention_window,
-                future_skew_window: self.runtime.future_skew_window,
-                retention_enforced: self.runtime.retention_enforced,
+                retention: self.retention(),
             },
             wal: WritePrepareWalContext {
                 wal: self.persisted.wal.as_ref(),

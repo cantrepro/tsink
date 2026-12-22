@@ -73,11 +73,16 @@ impl Compactor {
         let mut pending_chunks = HashMap::<SeriesId, Vec<Chunk>>::new();
         let mut pending_points = 0usize;
         let mut pending_bytes = 0usize;
+        let mut pending_key_bytes = 0usize;
         let mut output_roots = Vec::<PathBuf>::new();
         let write_outputs_result = (|| -> Result<()> {
             for (series_id, inputs) in grouped {
                 let tombstone_ranges = tombstones.get(&series_id).map(|ranges| ranges.as_slice());
 
+                let key_bytes = crate::engine::segment::expanded_series_bytes(
+                    &inputs.series.metric,
+                    &inputs.series.labels,
+                );
                 stream_merge_series_chunks(
                     series_id,
                     inputs,
@@ -85,15 +90,15 @@ impl Compactor {
                     tombstone_ranges,
                     retention_cutoff,
                     |chunk| {
-                        pending_points =
-                            pending_points.saturating_add(chunk.header.point_count as usize);
-                        pending_bytes = pending_bytes.saturating_add(chunk.encoded_payload.len());
-                        pending_chunks
-                            .entry(series_id)
-                            .or_default()
-                            .push(chunk.into_sealed_storage());
-                        if pending_points >= output_segment_point_budget
-                            || pending_bytes >= crate::engine::encoder::MAX_CHUNK_BYTES
+                        // A series contributes one key per output, even if it spans
+                        // multiple chunks. Split before the key would exceed the limit.
+                        let exceeds_keys = pending_key_bytes.saturating_add(key_bytes)
+                            > crate::engine::segment::expanded_series_limit()
+                            && !pending_chunks.contains_key(&series_id);
+                        if !pending_chunks.is_empty()
+                            && (pending_points >= output_segment_point_budget
+                                || pending_bytes >= crate::engine::encoder::MAX_CHUNK_BYTES
+                                || exceeds_keys)
                         {
                             let output_root = self.flush_compacted_segment(
                                 target_level,
@@ -105,7 +110,18 @@ impl Compactor {
                             pending_chunks.clear();
                             pending_points = 0;
                             pending_bytes = 0;
+                            pending_key_bytes = 0;
                         }
+                        pending_points =
+                            pending_points.saturating_add(chunk.header.point_count as usize);
+                        pending_bytes = pending_bytes.saturating_add(chunk.encoded_payload.len());
+                        pending_chunks
+                            .entry(series_id)
+                            .or_insert_with(|| {
+                                pending_key_bytes = pending_key_bytes.saturating_add(key_bytes);
+                                Vec::new()
+                            })
+                            .push(chunk.into_sealed_storage());
                         Ok(())
                     },
                 )?;
