@@ -114,8 +114,9 @@ windows. Offset and limit apply to the reduced results.
 - For finite samples, `Mean` accumulates the exact sum and rounds once
   after division. Large values of opposite signs can cancel without
   erasing a smaller reading in the same window.
-- Variance and standard deviation use the population divisor. Exact median
-  buffers the window.
+- Variance and standard deviation use the population divisor. Both scale
+  the samples during accumulation, so standard deviation can remain finite
+  even when the variance overflows. Exact median buffers the window.
 
 See [labeled monitoring](../examples/monitoring.rs) and [integer
 prices](../examples/market_data.rs) for complete queries.

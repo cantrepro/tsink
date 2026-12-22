@@ -1,8 +1,9 @@
 # Testing tsink
 
 Run these commands from the repository root with stable Rust and a C
-compiler. CI also checks the minimum supported Rust version, 1.89, on
-Linux.
+compiler. CI also checks the minimum supported Rust version, 1.90, on
+Linux. That job runs the basic example in a fresh edition 2021 application
+so Cargo resolves dependencies independently of the repository lockfile.
 
 ```sh
 cargo fmt --all --check
@@ -51,7 +52,8 @@ both storage lanes, a deleted range, and one unflushed WAL batch. Keep
 this fixture unchanged when updating the writer. Add a separate fixture
 for each new format that future releases must read.
 With `serde` enabled, the same suite checks that v1 rejects 0.10.2 JSON
-and bincode selections and preserves the bounds of v1 selections.
+and bincode selections, rejects incomplete v1 records and preserves the
+bounds of complete v1 selections.
 
 Tests lower the key and metadata limits on the test thread to force
 multiple segments and registry pages. They check the final WAL checkpoint,

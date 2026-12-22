@@ -18,7 +18,8 @@ jobs:
         rust: [stable]
         include:
           - os: ubuntu-latest
-            rust: 1.89.0
+            rust: 1.90.0
+            msrv: true
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -34,6 +35,15 @@ jobs:
           for file in examples/*.rs; do
             cargo run --locked --quiet --example "$(basename "$file" .rs)"
           done
+      - name: Run a fresh consumer on the minimum Rust version
+        if: matrix.msrv
+        shell: bash
+        run: |
+          app="$RUNNER_TEMP/tsink_consumer"
+          cargo new --quiet --edition 2021 --vcs none "$app"
+          printf 'tsink = { path = "%s" }\n' "$GITHUB_WORKSPACE" >> "$app/Cargo.toml"
+          cp examples/basic.rs "$app/src/main.rs"
+          cargo run --manifest-path "$app/Cargo.toml"
 
   quality:
     runs-on: ubuntu-latest

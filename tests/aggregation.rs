@@ -102,14 +102,15 @@ fn empty_nan_infinite_and_finite_extremes_are_distinct() -> Result<()> {
     for value in [f64::NEG_INFINITY, f64::INFINITY] {
         db.insert("infinite", 1, value)?;
     }
-    assert!(db
-        .query("infinite")
-        .aggregate(Mean)?
-        .unwrap()
-        .value
-        .as_f64()
-        .unwrap()
-        .is_nan());
+    for op in [Mean, Variance, StdDev] {
+        assert!(db
+            .query("infinite")
+            .aggregate(op)?
+            .unwrap()
+            .value_as_f64()
+            .unwrap()
+            .is_nan());
+    }
     for (i, x) in [f64::MAX, f64::MAX, -f64::MAX].into_iter().enumerate() {
         db.insert("finite", i as i64, x)?;
     }
@@ -248,6 +249,77 @@ fn mean_stays_finite_when_the_sum_does_not_fit() -> Result<()> {
     assert_eq!(
         db.query("tiny").aggregate(Mean)?.unwrap().value,
         Value::F64(f64::from_bits(1))
+    );
+    db.close()
+}
+
+#[test]
+fn moments_preserve_representable_results_at_extreme_scales() -> Result<()> {
+    let db = Database::in_memory()?;
+    let tiny = f64::from_bits(1);
+    for (i, magnitude) in [1e154, 1e-200, f64::MAX, tiny.sqrt(), tiny, 0.0]
+        .into_iter()
+        .enumerate()
+    {
+        let start = 2 * i as i64;
+        db.insert("swing", start, magnitude)?;
+        db.insert("swing", start + 1, -magnitude)?;
+        let range = db.query("swing").range(start..start + 2);
+        for (op, value) in [(StdDev, magnitude), (Variance, magnitude * magnitude)] {
+            assert_eq!(
+                range.clone().aggregate(op)?,
+                Some(DataPoint::new(start + 1, value)),
+                "{op:?} with magnitude {magnitude:e}"
+            );
+            assert_eq!(
+                range.clone().downsample(2, op)?,
+                [DataPoint::new(start, value)]
+            );
+        }
+    }
+    // Force a change of scale after a nonzero running mean and variance.
+    for (i, x) in [-1.0, 3.0, 5.0, 9.0].into_iter().enumerate() {
+        db.insert("growing", i as i64, x)?;
+    }
+    assert_eq!(
+        db.query("growing").aggregate(Variance)?,
+        Some(DataPoint::new(3, 13.0))
+    );
+    db.close()
+}
+
+#[test]
+fn repeated_samples_preserve_the_variance_overflow_boundary() -> Result<()> {
+    let db = Database::in_memory()?;
+    // Equal-sized groups have a standard deviation of half their separation,
+    // including when shifted away from zero.
+    let limit = f64::MAX.sqrt();
+    for (metric, a, b, op) in [
+        ("deviation", f64::MAX, -f64::MAX, StdDev),
+        ("variance", limit, -limit, Variance),
+        ("shifted", 0.0, 2.0 * limit, Variance),
+    ] {
+        for t in 0..20 {
+            db.insert(metric, t, if t < 10 { a } else { b })?;
+        }
+        let actual = db
+            .query(metric)
+            .aggregate(op)?
+            .unwrap()
+            .value_as_f64()
+            .unwrap();
+        assert!(
+            (actual / f64::MAX - 1.0).abs() < 1e-14,
+            "{metric}: {actual}"
+        );
+    }
+    let above = limit.next_up();
+    for t in 0..12 {
+        db.insert("overflow", t, if t < 6 { above } else { -above })?;
+    }
+    assert_eq!(
+        db.query("overflow").aggregate(Variance)?,
+        Some(DataPoint::new(11, f64::INFINITY))
     );
     db.close()
 }

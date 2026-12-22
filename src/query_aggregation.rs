@@ -119,13 +119,87 @@ fn spread(lo: Value, hi: Value) -> Result<Value> {
     }
 }
 
+/// Carry the rounding error of each addition into the next update.
+#[derive(Default)]
+struct CompensatedSum {
+    sum: f64,
+    residual: f64,
+}
+
+impl CompensatedSum {
+    fn add(&mut self, x: f64) {
+        let increment = x + self.residual;
+        let next = self.sum + increment;
+        self.residual = if self.sum.abs() >= increment.abs() {
+            (self.sum - next) + increment
+        } else {
+            (increment - next) + self.sum
+        };
+        self.sum = next;
+    }
+
+    fn rescale(&mut self, factor: f64) {
+        self.sum *= factor;
+        self.residual *= factor;
+    }
+}
+
+/// Welford's running mean and sum of squared deviations in scaled units.
+/// A power of two keeps small differences between adjacent counters intact.
+struct Moments {
+    scale: f64,
+    mean: CompensatedSum,
+    m2: CompensatedSum,
+}
+
+impl Moments {
+    fn add(&mut self, x: f64, count: u64) {
+        if !x.is_finite() {
+            self.m2.sum = f64::NAN;
+            return;
+        }
+
+        // Keep only the exponent. The scale starts at the smallest normal
+        // power of two so even subnormal samples can be squared safely.
+        let unit = f64::from_bits(x.to_bits() & f64::INFINITY.to_bits());
+        if unit > self.scale {
+            let ratio = self.scale / unit;
+            self.mean.rescale(ratio);
+            self.m2.rescale(ratio * ratio);
+            self.scale = unit;
+        }
+
+        let delta = (x / self.scale - self.mean.sum) - self.mean.residual;
+        let step = delta / count as f64;
+        // Form x - new_mean before rounding the mean, which can lose the
+        // entire step for adjacent large counters.
+        self.m2.add(delta * (delta - step));
+        self.mean.add(step);
+    }
+
+    fn finish(self, op: Aggregation, count: u64) -> f64 {
+        // Every scaled magnitude is below 2. Bound the population variance
+        // by its largest possible squared sample so roundoff at f64::MAX
+        // cannot turn a finite standard deviation into infinity.
+        let bound = 2.0_f64.next_down();
+        let m2 = self.m2.sum + self.m2.residual;
+        let variance = (m2 / count as f64).clamp(0.0, bound * bound);
+        // Restore units last. Neither the unscaled variance nor the square
+        // of the scale has to fit when the requested result fits.
+        match op {
+            Aggregation::StdDev => variance.sqrt() * self.scale,
+            _ => variance * self.scale * self.scale,
+        }
+    }
+}
+
 enum State {
     Count,
     Sum(Option<Total>),
     Mean(MeanSum),
     Pick(Option<DataPoint>),
     Range(Option<(Value, Value)>),
-    Moments { mean: f64, residual: f64, m2: f64 },
+    Moments(Moments),
     Median(Vec<f64>),
 }
 
@@ -147,11 +221,11 @@ impl Reducer {
             Sum => State::Sum(None),
             Range => State::Range(None),
             Mean => State::Mean(MeanSum::default()),
-            Variance | StdDev => State::Moments {
-                mean: 0.0,
-                residual: 0.0,
-                m2: 0.0,
-            },
+            Variance | StdDev => State::Moments(Moments {
+                scale: f64::MIN_POSITIVE,
+                mean: CompensatedSum::default(),
+                m2: CompensatedSum::default(),
+            }),
             Median => State::Median(Vec::new()),
         };
         Self {
@@ -201,36 +275,7 @@ impl Reducer {
                 }
             }
             State::Median(values) => values.push(number(&point.value)?),
-            State::Moments { mean, residual, m2 } => {
-                let x = number(&point.value)?;
-                if !x.is_finite() || !mean.is_finite() {
-                    *mean += x;
-                    *m2 = f64::NAN;
-                } else {
-                    let n = self.count as f64;
-                    let delta = (x - *mean) - *residual;
-                    let step = if delta.is_finite() {
-                        delta / n
-                    } else {
-                        // Scale opposite finite extremes before subtracting.
-                        x / n - *mean / n
-                    };
-                    // In Welford's update, x - new_mean is delta - step.
-                    // Form it before rounding the mean, which can lose the
-                    // entire step for adjacent large counters.
-                    *m2 += delta * (delta - step);
-
-                    // Carry the rounding error of the addition to the next point.
-                    let increment = step + *residual;
-                    let next = *mean + increment;
-                    *residual = if mean.abs() >= increment.abs() {
-                        (*mean - next) + increment
-                    } else {
-                        (increment - next) + *mean
-                    };
-                    *mean = next;
-                }
-            }
+            State::Moments(moments) => moments.add(number(&point.value)?, self.count),
         }
         Ok(())
     }
@@ -254,10 +299,7 @@ impl Reducer {
             State::Range(Some((lo, hi))) => spread(lo, hi)?,
             State::Sum(None) | State::Range(None) => return Ok(None),
             State::Mean(sum) => Value::F64(sum.finish(self.count)),
-            State::Moments { m2, .. } => Value::F64(match self.op {
-                Aggregation::StdDev => (m2 / self.count as f64).sqrt(),
-                _ => m2 / self.count as f64,
-            }),
+            State::Moments(moments) => Value::F64(moments.finish(self.op, self.count)),
             State::Median(mut values) => {
                 let middle = values.len() / 2;
                 let even = values.len() % 2 == 0;

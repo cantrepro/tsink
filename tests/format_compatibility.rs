@@ -26,6 +26,8 @@ fn saved_selections_cannot_silently_widen_a_delete() {
 
     for selection in [
         SeriesSelection::new(),
+        SeriesSelection::new().with_metric("pump"),
+        SeriesSelection::new().with_range(10..20),
         SeriesSelection::new()
             .with_metric("pump")
             .with_range(10..20),
@@ -41,6 +43,16 @@ fn saved_selections_cannot_silently_widen_a_delete() {
             bincode::deserialize::<SeriesSelection>(&bytes).unwrap(),
             selection
         );
+        // Explicit nulls allow an open selection. A lost field must never
+        // turn a bounded deletion into an unrestricted one.
+        for field in ["metric", "range", "matchers", "format"] {
+            let mut incomplete = json.clone();
+            incomplete.as_object_mut().unwrap().remove(field).unwrap();
+            assert!(
+                serde_json::from_value::<SeriesSelection>(incomplete).is_err(),
+                "accepted a selection missing {field}"
+            );
+        }
         json["format"] = 255.into();
         assert!(serde_json::from_value::<SeriesSelection>(json).is_err());
         bytes[0] = 255;

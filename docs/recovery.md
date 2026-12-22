@@ -7,9 +7,10 @@ with `UnsupportedFormat`. There is no in-place upgrade. Snapshot and
 restore copy a compatible database and cannot convert the old format.
 
 Rebuild any serialized `SeriesSelection` values with the v1 API. The
-`serde` feature rejects unversioned selections so a missing time range
-cannot turn a saved delete into an all-time delete. Verify the metric,
-labels and range before applying a deletion.
+`serde` feature rejects unversioned or incomplete selections. In JSON,
+an explicit `null` for `metric` matches every metric and a `null` for
+`range` covers all time. Verify the metric, labels and range before
+applying a deletion.
 
 For the v1 API, select a metric with `SeriesSelection::with_metric`.
 Every matcher name, including `__name__`, refers to a stored label.

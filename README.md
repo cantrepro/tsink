@@ -12,7 +12,7 @@ before switching the application over.
 
 ## Get started
 
-Add tsink to your application's `Cargo.toml`. Building requires Rust 1.89
+Add tsink to your application's `Cargo.toml`. Building requires Rust 1.90
 or newer and a C compiler for Zstandard.
 
 ```toml

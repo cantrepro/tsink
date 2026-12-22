@@ -128,8 +128,10 @@ mod selection_format {
 /// Intersect metric, label and time restrictions for discovery or deletion.
 /// An empty selection matches all visible series.
 ///
-/// With `serde`, selections carry a format version. Rebuild selections saved
-/// by 0.10.2 using this API before applying them to a v1 database.
+/// With `serde`, selections carry a format version. Every field must be
+/// present. In JSON, use `null` for an unrestricted metric or range.
+/// Rebuild selections saved by 0.10.2 using this API before applying them
+/// to a v1 database.
 ///
 /// ```
 /// # fn main() -> tsink::Result<()> {
@@ -152,8 +154,18 @@ pub struct SeriesSelection {
     #[cfg(feature = "serde")]
     #[serde(with = "selection_format")]
     format: (),
+    // Going through deserialize_with makes Serde require the field even
+    // for Option. Missing restrictions must not silently widen a delete.
+    #[cfg_attr(
+        feature = "serde",
+        serde(deserialize_with = "serde::Deserialize::deserialize")
+    )]
     pub(crate) metric: Option<String>,
     pub(crate) matchers: Vec<SeriesMatcher>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(deserialize_with = "serde::Deserialize::deserialize")
+    )]
     pub(crate) range: Option<std::ops::Range<i64>>,
 }
 
