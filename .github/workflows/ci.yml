@@ -46,6 +46,7 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --features serde --test database --test format_compatibility
       - run: cargo doc --locked --no-deps --all-features
       - run: cargo package --locked
       - run: cargo fmt --manifest-path benchmarks/sqlite/Cargo.toml --check
@@ -74,7 +75,9 @@ jobs:
           cargo miri test --locked --lib -- engine::encoder::
           mmap::tests::owned_segments unique_label_ids_promote sparse_tail_grows
           rollback_reclaims_unused_strings rollback_preserves_shared_strings
-          rollback_invalidates_missing_label
+          rollback_invalidates_missing_label deleting_the_retention_anchor
+          expiration_trims_sealed_and_active_points
+          cleanup_preserves_temporarily_hidden_points
 
   soak:
     if: github.event_name == 'workflow_dispatch'

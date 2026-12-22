@@ -22,7 +22,7 @@ mod execution;
 #[path = "compactor/planning.rs"]
 mod planning;
 
-const DEFAULT_L0_TRIGGER: usize = 4;
+pub(super) const DEFAULT_L0_TRIGGER: usize = 4;
 const DEFAULT_L1_TRIGGER: usize = 4;
 const DEFAULT_SOURCE_WINDOW_SEGMENTS: usize = 8;
 const DEFAULT_OUTPUT_SEGMENT_CHUNK_MULTIPLIER: usize = 512;

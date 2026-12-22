@@ -43,7 +43,7 @@ pub(super) fn choose_best_value_codec<P: EncodablePoint>(
             ValueCodecId::BoolBitpack,
             encode_values_bool_bitpack(points)?,
         ),
-        SeriesValueFamily::Blob | SeriesValueFamily::Histogram => {
+        SeriesValueFamily::Blob => {
             let mut out = Vec::new();
             for point in points {
                 encode_single_value(point.value(), &mut out);
@@ -246,7 +246,7 @@ pub(super) fn decode_values_in_index_range(
             "invalid chunk count, value range or payload length".into(),
         ));
     }
-    let family = SeriesValueFamily::from_value_payload(lane, codec, payload)?;
+    SeriesValueFamily::from_value_payload(lane, codec, payload)?;
     match codec {
         ValueCodecId::ConstantRle => {
             if payload.len().saturating_mul(point_count) > MAX_CHUNK_BYTES {
@@ -284,9 +284,7 @@ pub(super) fn decode_values_in_index_range(
         ValueCodecId::BoolBitpack => {
             decode_values_bool_bitpack_range(payload, point_count, start_idx, end_idx)
         }
-        ValueCodecId::LengthPrefixed => {
-            decode_values_blob_delta_block_range(payload, point_count, family, start_idx, end_idx)
-        }
+        ValueCodecId::LengthPrefixed => decode_blob_range(payload, point_count, start_idx, end_idx),
     }
 }
 
@@ -488,10 +486,9 @@ fn decode_values_bool_bitpack_range(
     Ok(out)
 }
 
-fn decode_values_blob_delta_block_range(
+fn decode_blob_range(
     payload: &[u8],
     point_count: usize,
-    family: SeriesValueFamily,
     start_idx: usize,
     end_idx: usize,
 ) -> Result<Vec<Value>> {
@@ -499,13 +496,10 @@ fn decode_values_blob_delta_block_range(
     let mut pos = 0;
     for idx in 0..end_idx {
         let tag = crate::engine::binio::read_u8(payload, &mut pos)?;
-        if !matches!(
-            (tag, family),
-            (5 | 6, SeriesValueFamily::Blob) | (7, SeriesValueFamily::Histogram)
-        ) {
-            return Err(TsinkError::DataCorruption(
-                "incorrect or mixed value tags in blob block".into(),
-            ));
+        if !matches!(tag, 5 | 6) {
+            return Err(TsinkError::DataCorruption(format!(
+                "unknown blob tag {tag}"
+            )));
         }
         let bytes = read_blob(payload, &mut pos)?;
         if idx >= start_idx {
@@ -550,11 +544,6 @@ fn encode_single_value(value: &Value, out: &mut Vec<u8>) {
             encode_uvarint(bytes.len() as u64, out);
             out.extend_from_slice(bytes);
         }
-        Value::Histogram(histogram) => {
-            out.push(7);
-            encode_uvarint(histogram::encoded_len(histogram) as u64, out);
-            histogram::encode(histogram, out);
-        }
     }
 }
 
@@ -568,7 +557,6 @@ fn decode_blob(tag: u8, bytes: &[u8]) -> Result<Value> {
     match tag {
         5 => Ok(Value::Bytes(bytes.to_vec())),
         6 => Ok(Value::String(String::from_utf8(bytes.to_vec())?)),
-        7 => Ok(Value::from(histogram::decode(bytes)?)),
         _ => Err(TsinkError::DataCorruption(format!(
             "unknown blob tag {tag}"
         ))),
@@ -610,7 +598,7 @@ fn decode_single_value(bytes: &[u8]) -> Result<(Value, usize)> {
             }
             Value::Bool(raw == 1)
         }
-        5..=7 => decode_blob(tag, read_blob(bytes, &mut pos)?)?,
+        5 | 6 => decode_blob(tag, read_blob(bytes, &mut pos)?)?,
         _ => {
             return Err(TsinkError::DataCorruption(format!(
                 "unknown constant value tag {tag}"

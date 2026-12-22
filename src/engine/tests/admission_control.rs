@@ -747,3 +747,28 @@ fn close_blocks_until_in_flight_writer_releases_permit() {
     writer.join().unwrap();
     closer.join().unwrap();
 }
+
+#[test]
+fn wal_pressure_can_flush_the_current_head_without_waiting_for_the_timer() -> crate::Result<()> {
+    let dir = TempDir::new()?;
+    let storage = super::super::bootstrap::open(
+        Config::new()
+            .with_data_path(dir.path())
+            .with_wal_size_limit(6000)
+            .with_write_timeout(Duration::from_secs(2)),
+        false,
+    )?;
+    storage.start_background_flush_thread(Duration::from_secs(60))?;
+    let db = crate::Database::from_storage(Arc::clone(&storage));
+    let row = |t: u8| DataPoint::new(i64::from(t), vec![t; 4096]);
+    db.insert_batch(&[Row::new("payload", row(1))])?;
+    assert_eq!(db.stats().segments, 0);
+    // The two batches cannot coexist in the WAL. Persisting older
+    // partitions alone would leave the first batch blocking the second.
+    db.insert_batch(&[Row::new("payload", row(2))])?;
+    assert_eq!(db.stats().segments, 1);
+    db.close()?;
+    let reopened = crate::Database::open(dir.path())?;
+    assert_eq!(reopened.query("payload").collect()?, [row(1), row(2)]);
+    reopened.close()
+}

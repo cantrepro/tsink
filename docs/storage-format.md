@@ -89,6 +89,9 @@ accidental damage. They provide no authentication.
 Timestamp codec IDs 1–4 mean fixed step, delta of delta, delta and raw
 i64. Value codec IDs 1–7 mean floating-point XOR, signed delta, unsigned
 delta, constant, packed booleans, length-prefixed data and raw i64.
+Within constant and length-prefixed values the type tags are 1 for
+`f64`, 2 for `i64`, 3 for `u64`, 4 for `bool`, 5 for bytes and 6 for
+UTF-8 text. The length-prefixed codec accepts only the last two tags.
 Chunk payloads can carry a Zstandard flag with a u32 original length.
 Compressed metadata preserves its first eight bytes with the compression
 flag set and stores the original body length before the compressed bytes.

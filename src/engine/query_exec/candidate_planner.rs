@@ -188,16 +188,6 @@ mod tests {
             usize::try_from(self.all_series.len()).unwrap_or(usize::MAX)
         }
 
-        fn metric_postings_count(&self) -> usize {
-            self.metric_postings.len()
-        }
-
-        fn for_each_metric_postings(&self, mut visit: impl FnMut(&str, &RoaringTreemap)) {
-            for (metric, series_ids) in &self.metric_postings {
-                visit(metric, series_ids);
-            }
-        }
-
         fn series_id_postings_for_metric(&self, metric: &str) -> Option<RoaringTreemap> {
             self.metric_postings.get(metric).cloned()
         }

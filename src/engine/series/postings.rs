@@ -152,25 +152,6 @@ impl SeriesRegistry {
         self.postings_for_ids(LabelPairId { name_id, value_id })
     }
 
-    pub fn metric_postings_count(&self) -> usize {
-        self.metric_postings_shards
-            .iter()
-            .map(|shard| shard.read().metric_postings.len())
-            .sum()
-    }
-
-    pub fn for_each_metric_postings(&self, mut visit: impl FnMut(&str, &RoaringTreemap)) {
-        let metric_dict = self.metric_dict.read();
-        for shard in &self.metric_postings_shards {
-            for (metric_id, series_ids) in &shard.read().metric_postings {
-                let Some(metric) = metric_dict.get_value(*metric_id) else {
-                    continue;
-                };
-                visit(metric, series_ids);
-            }
-        }
-    }
-
     pub(in crate::engine) fn for_each_postings_for_label_name_id(
         &self,
         name_id: DictionaryId,

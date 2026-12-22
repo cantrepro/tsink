@@ -85,6 +85,7 @@ pub(in crate::engine::storage_engine) use core_impl::{
     WriteCommitWalCompletionContext, WritePrepareContext, WritePrepareVisibilityContext,
     WritePrepareWalContext, WriteResolveContext, WriteSeriesValidationContext,
 };
+use maintenance::MemoryRetention;
 use metrics::EngineMetrics;
 use process_lock::DataPathProcessLock;
 use state::{
@@ -143,6 +144,7 @@ struct ChunkBufferState {
     sealed_chunks: [SealedChunkShard; IN_MEMORY_SHARD_COUNT],
     persisted_chunk_watermarks: RwLock<HashMap<SeriesId, u64>>,
     next_chunk_sequence: AtomicU64,
+    last_memory_sweep: AtomicI64,
     chunk_point_cap: usize,
 }
 
@@ -175,6 +177,12 @@ struct PersistedStorageState {
     blob_compactor: Option<Compactor>,
     wal: Option<FramedWal>,
     pending_persisted_segment_diff: Arc<Mutex<PendingPersistedSegmentDiff>>,
+}
+
+impl PersistedStorageState {
+    fn has_lanes(&self) -> bool {
+        self.numeric_lane_path.is_some() || self.blob_lane_path.is_some()
+    }
 }
 
 /// Runtime configuration that is fixed for the life of one storage instance.
@@ -216,11 +224,19 @@ struct CoordinationState {
     data_path_process_lock: Mutex<Option<DataPathProcessLock>>,
 }
 
+// Log space can only be reclaimed when a flush includes every active head.
+// Ordinary wakeups must not downgrade a pending request for log space.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum FlushRequest {
+    Eligible,
+    IncludeCurrent,
+}
+
 /// Background worker ownership, explicit wakeup policy, and shutdown joins.
 struct BackgroundWorkerSupervisorState {
     compaction_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     flush_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
-    flush_thread_wakeup_requested: AtomicBool,
+    flush_request: Mutex<Option<FlushRequest>>,
     persisted_refresh_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     fail_fast_enabled: bool,
 }

@@ -1,15 +1,6 @@
-use std::collections::HashMap;
-
 use roaring::RoaringTreemap;
 
 use super::state::{PersistedChunkRef, PersistedSegmentState};
-use super::SeriesId;
-
-#[derive(Default)]
-pub(super) struct PersistedTimeRangePruneResult {
-    pub(super) overlapping_series_ids: RoaringTreemap,
-    pub(super) exact_scan_chunk_refs: HashMap<SeriesId, Vec<PersistedChunkRef>>,
-}
 
 fn persisted_segment_overlaps_time_range(
     segment: &PersistedSegmentState,
@@ -40,29 +31,18 @@ fn persisted_segment_candidate_series_ids_for_time_range(
         })
 }
 
-fn append_overlapping_persisted_chunk_refs(
-    exact_scan_chunk_refs: &mut HashMap<SeriesId, Vec<PersistedChunkRef>>,
-    segment: &PersistedSegmentState,
-    series_id: SeriesId,
+// Per-segment and merged references are sorted by minimum timestamp.
+// Earlier chunks can still contain a match when newer chunks have gaps.
+pub(super) fn overlapping_chunks(
+    chunks: &[PersistedChunkRef],
     start: i64,
     end: i64,
-) -> bool {
-    let Some(chunk_refs) = segment.chunk_refs_by_series.get(&series_id) else {
-        return false;
-    };
-
-    let mut appended = false;
-    for chunk_ref in chunk_refs {
-        if chunk_ref.max_ts < start || chunk_ref.min_ts >= end {
-            continue;
-        }
-        exact_scan_chunk_refs
-            .entry(series_id)
-            .or_default()
-            .push(*chunk_ref);
-        appended = true;
-    }
-    appended
+) -> impl Iterator<Item = &PersistedChunkRef> {
+    let hi = chunks.partition_point(|chunk| chunk.min_ts < end);
+    chunks[..hi]
+        .iter()
+        .rev()
+        .filter(move |chunk| chunk.max_ts >= start)
 }
 
 pub(super) fn prune_persisted_exact_scan_candidates<'a>(
@@ -70,12 +50,12 @@ pub(super) fn prune_persisted_exact_scan_candidates<'a>(
     series_ids: &RoaringTreemap,
     start: i64,
     end: i64,
-) -> PersistedTimeRangePruneResult {
+) -> RoaringTreemap {
     if series_ids.is_empty() {
-        return PersistedTimeRangePruneResult::default();
+        return RoaringTreemap::new();
     }
 
-    let mut result = PersistedTimeRangePruneResult::default();
+    let mut result = RoaringTreemap::new();
     for segment in segments {
         if !persisted_segment_overlaps_time_range(segment, start, end) {
             continue;
@@ -84,28 +64,19 @@ pub(super) fn prune_persisted_exact_scan_candidates<'a>(
         let mut overlapping_candidates =
             persisted_segment_candidate_series_ids_for_time_range(segment, start, end);
         overlapping_candidates &= series_ids;
-        if overlapping_candidates.is_empty() {
-            continue;
-        }
-
-        let mut overlapping_series_in_segment = RoaringTreemap::new();
+        overlapping_candidates -= &result;
         for series_id in overlapping_candidates {
-            if append_overlapping_persisted_chunk_refs(
-                &mut result.exact_scan_chunk_refs,
-                segment,
-                series_id,
-                start,
-                end,
-            ) {
-                overlapping_series_in_segment.insert(series_id);
+            if segment
+                .chunk_refs_by_series
+                .get(&series_id)
+                .is_some_and(|refs| overlapping_chunks(refs, start, end).next().is_some())
+            {
+                result.insert(series_id);
             }
         }
-        if overlapping_series_in_segment.is_empty() {
-            continue;
+        if result.len() == series_ids.len() {
+            break;
         }
-
-        result.overlapping_series_ids |= overlapping_series_in_segment;
-        // Bounds can straddle gaps. Other segments can still hold the only match.
     }
 
     result
@@ -119,6 +90,7 @@ mod tests {
 
     use super::super::super::inventory::SegmentLaneFamily;
     use super::super::state::PersistedSegmentTimeBucketIndex;
+    use super::super::SeriesId;
     use super::*;
     use crate::engine::chunk::{TimestampCodecId, ValueCodecId, ValueLane};
     use crate::engine::segment::{SegmentManifest, WalHighWatermark};
@@ -173,7 +145,6 @@ mod tests {
                 wal_highwater: WalHighWatermark::default(),
             },
             time_bucket_postings,
-            series_time_summaries: HashMap::new(),
             chunk_refs_by_series,
         }
     }
@@ -196,18 +167,7 @@ mod tests {
 
         let result = prune_persisted_exact_scan_candidates([&segment], &candidates, 45, 46);
 
-        assert_eq!(
-            result.overlapping_series_ids.iter().collect::<Vec<_>>(),
-            vec![series_id],
-        );
-        assert_eq!(
-            result
-                .exact_scan_chunk_refs
-                .keys()
-                .copied()
-                .collect::<Vec<_>>(),
-            vec![series_id],
-        );
+        assert_eq!(result, candidates);
     }
 
     #[test]
@@ -230,7 +190,17 @@ mod tests {
         );
         for order in [[&wide, &hit], [&hit, &wide]] {
             let result = prune_persisted_exact_scan_candidates(order, &bitmap(&[7]), 45, 46);
-            assert_eq!(result.exact_scan_chunk_refs[&7].len(), 2);
+            assert_eq!(result, bitmap(&[7]));
         }
+        let merged = [
+            chunk_ref(3, 10, 44),
+            chunk_ref(1, 40, 100),
+            chunk_ref(2, 45, 45),
+            chunk_ref(4, 46, 80),
+        ];
+        assert_eq!(
+            overlapping_chunks(&merged, 45, 46).collect::<Vec<_>>(),
+            [&merged[2], &merged[1]],
+        );
     }
 }

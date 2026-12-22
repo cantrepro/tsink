@@ -33,8 +33,9 @@ with `NoWal` refuses an outstanding log.
   closed. Dropping the last handle attempts shutdown without returning
   its errors.
 
-These calls do not add persistence to an in-memory store. Snapshots
-require a persistent database.
+In an in-memory store, `flush()` and `sync()` reclaim expired samples
+when retention is enabled. These calls do not add persistence.
+Snapshots require a persistent database.
 
 ## Interpreting failures
 

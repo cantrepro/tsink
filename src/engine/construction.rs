@@ -147,6 +147,7 @@ impl ChunkStorage {
             sealed_chunks: std::array::from_fn(|_| RwLock::new(HashMap::new())),
             persisted_chunk_watermarks: RwLock::new(HashMap::new()),
             next_chunk_sequence: AtomicU64::new(1),
+            last_memory_sweep: AtomicI64::new(i64::MIN),
             chunk_point_cap: chunk_point_cap.clamp(1, u16::MAX as usize),
         }
     }
@@ -193,7 +194,7 @@ impl ChunkStorage {
         BackgroundWorkerSupervisorState {
             compaction_thread: Mutex::new(None),
             flush_thread: Mutex::new(None),
-            flush_thread_wakeup_requested: AtomicBool::new(false),
+            flush_request: Mutex::new(None),
             persisted_refresh_thread: Mutex::new(None),
             fail_fast_enabled: background_fail_fast,
         }

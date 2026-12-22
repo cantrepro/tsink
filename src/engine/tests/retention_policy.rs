@@ -1072,7 +1072,7 @@ fn retention_retries_inventory_and_catalog_sync_without_losing_outputs() {
 }
 
 #[test]
-fn deleting_a_future_anchor_while_staging_cancels_a_stale_retention_plan() {
+fn clock_rollback_while_staging_cancels_a_stale_retention_plan() {
     use std::sync::{mpsc, Mutex};
     let temp = TempDir::new().unwrap();
     let db = open_without_workers(temp.path(), 100);
@@ -1082,6 +1082,9 @@ fn deleting_a_future_anchor_while_staging_cancels_a_stale_retention_plan() {
     db.insert_rows(&[Row::new("anchor", DataPoint::new(105, true))])
         .unwrap();
     assert_eq!(db.active_retention_cutoff(), Some(95));
+    // The future sample alone must not cause a physical rewrite.
+    assert_eq!(db.sweep_expired_persisted_segments().unwrap(), 0);
+    db.set_current_time_override(105);
     let (tx, ready) = mpsc::sync_channel(1);
     let (resume, rx) = mpsc::sync_channel(1);
     let rx = Mutex::new(rx);
@@ -1095,6 +1098,7 @@ fn deleting_a_future_anchor_while_staging_cancels_a_stale_retention_plan() {
     let worker = Arc::clone(&db);
     let handle = std::thread::spawn(move || worker.sweep_expired_persisted_segments());
     ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    db.set_current_time_override(100);
     db.delete_series(&SeriesSelection::new().with_metric("anchor"))
         .unwrap();
     assert_eq!(db.active_retention_cutoff(), Some(90));

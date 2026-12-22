@@ -14,10 +14,7 @@ use super::{
 use crate::engine::binio::{write_u32_at, write_u64_at};
 use crate::engine::chunk::{ChunkPoint, ValueLane};
 use crate::engine::segment::WalHighWatermark;
-use crate::{
-    HistogramBucketSpan, HistogramCount, HistogramResetHint, Label, NativeHistogram, TsinkError,
-    Value,
-};
+use crate::{Label, TsinkError, Value};
 
 fn series_def_frame_header(seq: u64, payload_len: usize, crc32: u32) -> [u8; FRAME_HEADER_LEN] {
     let mut header = [0u8; FRAME_HEADER_LEN];
@@ -32,27 +29,6 @@ fn series_def_frame_header(seq: u64, payload_len: usize, crc32: u32) -> [u8; FRA
 fn next_u64(state: &mut u64) -> u64 {
     *state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
     *state
-}
-
-fn sample_histogram() -> NativeHistogram {
-    NativeHistogram {
-        count: Some(HistogramCount::Float(14.5)),
-        sum: 6.75,
-        schema: 2,
-        zero_threshold: 0.0,
-        zero_count: Some(HistogramCount::Float(2.5)),
-        negative_spans: vec![],
-        negative_deltas: vec![],
-        negative_counts: vec![],
-        positive_spans: vec![HistogramBucketSpan {
-            offset: 1,
-            length: 3,
-        }],
-        positive_deltas: vec![],
-        positive_counts: vec![1.0, 4.5, 6.5],
-        reset_hint: HistogramResetHint::Gauge,
-        custom_values: vec![0.25, 0.5],
-    }
 }
 
 fn actual_wal_size_bytes(dir: &Path) -> u64 {
@@ -105,16 +81,15 @@ fn samples_batch_roundtrip_preserves_points() {
 }
 
 #[test]
-fn samples_batch_roundtrip_preserves_histogram_points() {
-    let histogram = sample_histogram();
+fn samples_batch_roundtrip_preserves_text_and_binary_points() {
     let points = vec![
         ChunkPoint {
             ts: 10,
-            value: Value::from(histogram.clone()),
+            value: Value::Bytes(vec![0xff, 0]),
         },
         ChunkPoint {
             ts: 20,
-            value: Value::from(histogram.clone()),
+            value: Value::from("µs"),
         },
     ];
 

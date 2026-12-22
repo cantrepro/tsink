@@ -48,6 +48,9 @@ impl<'a> IngestPipeline<'a> {
         // Check the complete batch before hashing identities, taking registry
         // locks, or assigning an ID. This also bounds work for invalid input.
         crate::validation::validate_batch(rows)?;
+        if let Some(retention) = self.storage.memory_retention() {
+            retention.reclaim_if_due()?;
+        }
         let acknowledgement = {
             // This outer transaction lock is only about series-definition visibility. Once a
             // writer creates a series id, same-shard followers must stay behind it until the
@@ -78,7 +81,12 @@ impl<'a> IngestPipeline<'a> {
             }
         }
 
-        self.storage.notify_flush_thread();
+        // Logged writes are checked together on the next worker tick.
+        // Admission can still request an immediate pass. Without a WAL,
+        // keep the prompt handoff of completed chunks to the disk worker.
+        if self.storage.persisted.wal.is_none() && self.storage.persisted.has_lanes() {
+            self.storage.notify_flush_thread();
+        }
         Ok(acknowledgement)
     }
 

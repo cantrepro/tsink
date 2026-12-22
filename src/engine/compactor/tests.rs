@@ -13,34 +13,7 @@ use crate::engine::series::{SeriesRegistry, SeriesValueFamily};
 use crate::engine::tombstone::{
     identities, persist_tombstone_updates, TombstoneRange, TOMBSTONES_FILE_NAME,
 };
-use crate::{
-    HistogramBucketSpan, HistogramCount, HistogramResetHint, Label, NativeHistogram, TsinkError,
-    Value,
-};
-
-fn sample_histogram() -> NativeHistogram {
-    NativeHistogram {
-        count: Some(HistogramCount::Int(42)),
-        sum: 17.5,
-        schema: 1,
-        zero_threshold: 0.001,
-        zero_count: Some(HistogramCount::Int(7)),
-        negative_spans: vec![HistogramBucketSpan {
-            offset: -1,
-            length: 1,
-        }],
-        negative_deltas: vec![2],
-        negative_counts: vec![],
-        positive_spans: vec![HistogramBucketSpan {
-            offset: 0,
-            length: 2,
-        }],
-        positive_deltas: vec![3, 1],
-        positive_counts: vec![],
-        reset_hint: HistogramResetHint::No,
-        custom_values: vec![0.25, 0.5],
-    }
-}
+use crate::{Label, TsinkError, Value};
 
 #[test]
 fn compacts_overlapping_l0_segments_into_l1() {
@@ -90,7 +63,7 @@ fn compacts_overlapping_l0_segments_into_l1() {
 }
 
 #[test]
-fn compaction_preserves_histogram_payloads() {
+fn compaction_preserves_binary_payloads() {
     let temp_dir = TempDir::new().unwrap();
     let registry = SeriesRegistry::new();
 
@@ -99,8 +72,8 @@ fn compaction_preserves_histogram_payloads() {
         .unwrap()
         .series_id;
 
-    let first_chunk = make_histogram_chunk(series_id, &[10, 20]);
-    let second_chunk = make_histogram_chunk(series_id, &[30, 40]);
+    let first_chunk = make_binary_chunk(series_id, &[10, 20]);
+    let second_chunk = make_binary_chunk(series_id, &[30, 40]);
 
     let mut seg1_chunks = HashMap::new();
     seg1_chunks.insert(series_id, vec![first_chunk]);
@@ -130,7 +103,7 @@ fn compaction_preserves_histogram_payloads() {
     assert_eq!(decoded.len(), 4);
     for (point, ts) in decoded.iter().zip([10, 20, 30, 40]) {
         assert_eq!(point.ts, ts);
-        assert_eq!(point.value, Value::from(sample_histogram()));
+        assert_eq!(point.value, Value::Bytes(ts.to_le_bytes().to_vec()));
     }
 }
 
@@ -456,13 +429,12 @@ fn make_numeric_chunk(series_id: u64, points: &[(i64, f64)]) -> Chunk {
     }
 }
 
-fn make_histogram_chunk(series_id: u64, timestamps: &[i64]) -> Chunk {
-    let histogram = sample_histogram();
+fn make_binary_chunk(series_id: u64, timestamps: &[i64]) -> Chunk {
     let points = timestamps
         .iter()
         .map(|ts| ChunkPoint {
             ts: *ts,
-            value: Value::from(histogram.clone()),
+            value: Value::Bytes(ts.to_le_bytes().to_vec()),
         })
         .collect::<Vec<_>>();
 
@@ -472,7 +444,7 @@ fn make_histogram_chunk(series_id: u64, timestamps: &[i64]) -> Chunk {
         header: ChunkHeader {
             series_id,
             lane: ValueLane::Blob,
-            value_family: Some(SeriesValueFamily::Histogram),
+            value_family: Some(SeriesValueFamily::Blob),
             point_count: points.len() as u16,
             min_ts: points.first().unwrap().ts,
             max_ts: points.last().unwrap().ts,

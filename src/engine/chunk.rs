@@ -475,6 +475,32 @@ impl ChunkBuilder {
         snapshot
     }
 
+    /// Rebuild only heads that lost samples. Captured snapshots may still
+    /// share frozen blocks, so never mutate their contents in place.
+    pub(in crate::engine) fn expire_before(&mut self, cutoff: i64) -> bool {
+        if self
+            .frozen_point_blocks
+            .iter()
+            .all(|block| block.min_ts >= cutoff)
+            && self.tail_points.iter().all(|point| point.ts >= cutoff)
+        {
+            return false;
+        }
+        let mut kept = Self::new(self.series_id, self.lane, self.max_points);
+        let frozen = self
+            .frozen_point_blocks
+            .drain(..)
+            .filter(|block| block.max_ts >= cutoff)
+            .flat_map(FrozenPointBlock::into_points);
+        for point in frozen.chain(self.tail_points.drain(..)) {
+            if point.ts >= cutoff {
+                kept.append(point.ts, point.value);
+            }
+        }
+        *self = kept;
+        true
+    }
+
     pub fn finalize(self, ts_codec: TimestampCodecId, value_codec: ValueCodecId) -> Option<Chunk> {
         if self.point_count == 0 {
             return None;

@@ -7,9 +7,10 @@ Linux.
 ```sh
 cargo fmt --all --check
 cargo check --locked --all-targets
-cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked
-RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
+cargo test --locked --features serde --test database --test format_compatibility
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
 ```
 
 The normal suite includes model histories, corruption and I/O regressions,
@@ -21,9 +22,13 @@ and API reference. Run them separately with `cargo test --locked --doc`.
 ## Reproduce a history
 
 The reference model stores distinct samples in ordered sets and applies
-deletion ranges and an explicit clock. It compares public reads with the
+deletion ranges and an explicit clock. Generated samples can be up to 18
+seconds ahead of that clock. Deleting them can bring older samples back
+into the visible window. The test compares public reads with the
 model after writes, retries, expiry, deletes, flushes, compactions and
-reopens. The default run uses 24 cases with a fixed seed. To extend a run
+reopens. Each history also runs in memory with cleanup in place of disk
+maintenance and a check of the memory counters after each operation.
+The default run uses 24 cases with a fixed seed. To extend a run
 or reproduce a failure, keep both the seed and case count.
 
 ```sh
@@ -36,6 +41,12 @@ turn it into a regression case in `src/engine/tests/model.rs`. The runner
 does not write local regression files.
 
 ## Persistence failures
+
+The `format_compatibility` integration test restores the frozen 1.0.0
+snapshot in `tests/fixtures/v1` to a temporary directory. It includes
+both storage lanes, a deleted range, and one unflushed WAL batch. Keep
+this fixture unchanged when updating the writer. Add a separate fixture
+for each new format that future releases must read.
 
 ```sh
 cargo test --locked --lib process_crashes_recover_complete_batches -- --nocapture

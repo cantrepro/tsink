@@ -204,7 +204,7 @@ fn invalid_options_do_not_initialize_the_directory() -> Result<()> {
 }
 
 #[test]
-fn bounded_scan_crosses_series_and_can_reuse_the_output_buffer() -> Result<()> {
+fn streaming_series_preserves_input_order_and_can_reuse_the_output_buffer() -> Result<()> {
     let db = Database::in_memory()?;
     for id in ["one", "two", "three"] {
         for t in [3, 1, 2] {
@@ -224,20 +224,15 @@ fn bounded_scan_crosses_series_and_can_reuse_the_output_buffer() -> Result<()> {
     assert_eq!(expected.len(), 9);
     assert_eq!(db.read_metric("level", 1..4)?.len(), 3);
     let mut rows = Vec::new();
-    let mut offset = 0;
-    loop {
-        let page = db.scan(&series, 1..4, offset, 4)?;
-        assert!(page.rows.len() <= 4);
-        rows.extend(
-            page.rows
-                .into_iter()
-                .map(|row| (row.labels().to_vec(), row.data_point().clone())),
-        );
-        let Some(next) = page.next_row_offset else {
-            break;
-        };
-        assert!(next > offset && next <= 9);
-        offset = next;
+    for item in &series {
+        for point in db
+            .query(&item.name)
+            .labels(&item.labels)
+            .range(1..4)
+            .iter()?
+        {
+            rows.push((item.labels.clone(), point?));
+        }
     }
     assert_eq!(rows, expected);
     let mut points = vec![DataPoint::new(-1, 3)];
@@ -412,15 +407,11 @@ fn indexed_matchers_agree_with_full_value_matching() -> Result<()> {
                                 if restrict && series.name != "metric" {
                                     return false;
                                 }
-                                let value = if name == "__name__" {
-                                    &series.name
-                                } else {
-                                    series
-                                        .labels
-                                        .iter()
-                                        .find(|l| l.name == name)
-                                        .map_or("", |l| l.value.as_str())
-                                };
+                                let value = series
+                                    .labels
+                                    .iter()
+                                    .find(|l| l.name == name)
+                                    .map_or("", |l| l.value.as_str());
                                 let matches = if op < 2 {
                                     value == pattern
                                 } else {
@@ -444,10 +435,12 @@ fn indexed_matchers_agree_with_full_value_matching() -> Result<()> {
     for metric in ["metric", "a\nb", "a"] {
         db.insert(metric, 1, 1)?;
         for zone in ["", "a", "a\nb", "b"] {
-            db.insert_labeled(metric, &[Label::new("zone", zone)], 1, 1)?;
+            for name in ["zone", "__name__"] {
+                db.insert_labeled(metric, &[Label::new(name, zone)], 1, 1)?;
+            }
         }
     }
-    assert_eq!(db.series(&SeriesSelection::new())?.len(), 15);
+    assert_eq!(db.series(&SeriesSelection::new())?.len(), 27);
     check(&db)?;
     db.flush()?;
     check(&db)?;
@@ -465,7 +458,7 @@ fn indexed_matchers_agree_with_full_value_matching() -> Result<()> {
 #[test]
 fn regex_alternatives_cannot_escape_the_full_value_anchors() -> Result<()> {
     let db = Database::in_memory()?;
-    db.insert("alphabet", 0, 1)?;
+    db.insert_labeled("word", &[Label::new("__name__", "alphabet")], 0, 1)?;
     let select = |pattern| {
         db.series(
             &SeriesSelection::new().with_matcher(SeriesMatcher::regex_match("__name__", pattern)),
@@ -477,4 +470,44 @@ fn regex_alternatives_cannot_escape_the_full_value_anchors() -> Result<()> {
     assert_eq!(select("alphabe[tv]")?.len(), 1);
     assert!(select("(a{8}){8}")?.is_empty());
     Ok(())
+}
+
+#[test]
+fn a_literal_name_label_and_the_metric_have_distinct_deletion_targets() -> Result<()> {
+    let dir = tempdir()?;
+    let db = Database::open(dir.path())?;
+    let labels = [Label::new("__name__", "other")];
+    db.insert_labeled("sensor", &labels, 1, 10)?;
+    db.insert("other", 2, 20)?;
+    db.flush()?;
+    let literal = SeriesSelection::new().with_matcher(SeriesMatcher::equal("__name__", "other"));
+    let metric = SeriesSelection::new().with_metric("other");
+    let matching = db.series(&literal)?;
+    assert_eq!(matching.len(), 1);
+    assert_eq!(matching[0].name, "sensor");
+    assert_eq!(db.series(&metric)?.len(), 1);
+    assert!(db.series(&literal.clone().with_metric("other"))?.is_empty());
+    assert_eq!(db.delete(&literal)?.matched_series, 1);
+    db.close()?;
+
+    let db = Database::open(dir.path())?;
+    assert!(db.query("sensor").labels(&labels).collect()?.is_empty());
+    assert_eq!(db.query("other").latest()?, Some(DataPoint::new(2, 20)));
+    assert_eq!(db.series(&SeriesSelection::new())?, db.series(&metric)?);
+    db.close()
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn serde_supports_samples_and_series_selection() {
+    fn assert_serde<T: serde::Serialize + serde::de::DeserializeOwned>() {}
+    assert_serde::<Value>();
+    assert_serde::<DataPoint>();
+    assert_serde::<Label>();
+    assert_serde::<tsink::TimestampPrecision>();
+    assert_serde::<tsink::MetricSeries>();
+    assert_serde::<tsink::SeriesPoints>();
+    assert_serde::<SeriesMatcher>();
+    assert_serde::<SeriesSelection>();
+    assert_serde::<tsink::DeleteSeriesResult>();
 }

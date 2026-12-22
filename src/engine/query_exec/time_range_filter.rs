@@ -2,9 +2,7 @@ use roaring::RoaringTreemap;
 
 use crate::engine::tombstone;
 
-use super::time_range_planner::{
-    prune_persisted_exact_scan_candidates, PersistedTimeRangePruneResult,
-};
+use super::time_range_planner::{overlapping_chunks, prune_persisted_exact_scan_candidates};
 use super::{
     Chunk, ChunkStorage, PersistedChunkRef, PersistedIndexState, Result, SealedChunkKey, SeriesId,
     SeriesVisibilitySummary,
@@ -165,9 +163,9 @@ impl ChunkStorage {
         series_ids: RoaringTreemap,
         start: i64,
         end: i64,
-    ) -> PersistedTimeRangePruneResult {
+    ) -> RoaringTreemap {
         if series_ids.is_empty() {
-            return PersistedTimeRangePruneResult::default();
+            return RoaringTreemap::new();
         }
 
         let persisted_index = self.persisted.persisted_index.read();
@@ -198,19 +196,20 @@ impl ChunkStorage {
     fn series_has_visible_persisted_chunk_refs_in_time_range(
         &self,
         series_id: SeriesId,
-        chunk_refs: &[PersistedChunkRef],
         start: i64,
         end: i64,
     ) -> Result<bool> {
-        let persisted_index = self.persisted.persisted_index.read();
-        #[cfg(test)]
-        if !chunk_refs.is_empty() {
-            self.invoke_metadata_time_range_persisted_exact_scan_hook();
-        }
-
+        // Compaction can replace mappings and timestamp indexes after pruning.
+        // Resolve this series and check all its chunks in one index generation.
         let tombstones = self.visibility.tombstones.read();
+        let persisted_index = self.persisted.persisted_index.read();
+        let Some(chunk_refs) = persisted_index.chunk_refs.get(&series_id) else {
+            return Ok(false);
+        };
+        #[cfg(test)]
+        self.invoke_metadata_time_range_persisted_exact_scan_hook();
         let tombstone_ranges = tombstones.get(&series_id).map(Vec::as_slice);
-        for chunk_ref in chunk_refs {
+        for chunk_ref in overlapping_chunks(chunk_refs, start, end) {
             if self.persisted_chunk_has_visible_timestamp_in_time_range(
                 &persisted_index,
                 chunk_ref,
@@ -286,17 +285,13 @@ impl ChunkStorage {
             }
         }
 
-        for (series_id, chunk_refs) in self
-            .prune_series_postings_without_persisted_segment_overlap_in_time_range(
-                persisted_exact_scan_series_ids,
-                effective_start,
-                end,
-            )
-            .exact_scan_chunk_refs
-        {
+        for series_id in self.prune_series_postings_without_persisted_segment_overlap_in_time_range(
+            persisted_exact_scan_series_ids,
+            effective_start,
+            end,
+        ) {
             if self.series_has_visible_persisted_chunk_refs_in_time_range(
                 series_id,
-                &chunk_refs,
                 effective_start,
                 end,
             )? {

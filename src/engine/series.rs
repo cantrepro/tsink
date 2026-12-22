@@ -46,7 +46,6 @@ pub enum SeriesValueFamily {
     U64,
     Bool,
     Blob,
-    Histogram,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

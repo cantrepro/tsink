@@ -84,12 +84,20 @@ impl BackgroundWorkerSupervisorState {
         self.thread_slot(worker).lock().is_some()
     }
 
-    pub(super) fn notify_worker(&self, worker: BackgroundThreadKind) {
-        if matches!(worker, BackgroundThreadKind::Flush) {
-            self.flush_thread_wakeup_requested
-                .store(true, Ordering::SeqCst);
+    fn request_flush(&self, request: FlushRequest) {
+        {
+            let mut pending = self.flush_request.lock();
+            *pending = (*pending).max(Some(request));
         }
+        self.notify_worker(BackgroundThreadKind::Flush);
+    }
 
+    pub(in super::super) fn notify_pressure(&self, request: FlushRequest) {
+        self.request_flush(request);
+        self.notify_worker(BackgroundThreadKind::PersistedRefresh);
+    }
+
+    fn notify_worker(&self, worker: BackgroundThreadKind) {
         let thread_slot = self.thread_slot(worker).lock();
         if let Some(thread) = thread_slot.as_ref() {
             thread.thread().unpark();
@@ -97,14 +105,13 @@ impl BackgroundWorkerSupervisorState {
     }
 
     fn notify_all_workers(&self) {
-        for worker in BackgroundThreadKind::SHUTDOWN_ORDER {
-            self.notify_worker(worker);
-        }
+        self.notify_worker(BackgroundThreadKind::Compaction);
+        self.request_flush(FlushRequest::Eligible);
+        self.notify_worker(BackgroundThreadKind::PersistedRefresh);
     }
 
-    pub(super) fn take_flush_wakeup_request(&self) -> bool {
-        self.flush_thread_wakeup_requested
-            .swap(false, Ordering::SeqCst)
+    pub(super) fn take_flush_wakeup_request(&self) -> Option<FlushRequest> {
+        self.flush_request.lock().take()
     }
 
     fn take_thread(&self, worker: BackgroundThreadKind) -> Option<std::thread::JoinHandle<()>> {
@@ -140,7 +147,7 @@ impl ChunkStorage {
     }
 
     pub(in super::super) fn notify_flush_thread(&self) {
-        self.background.notify_worker(BackgroundThreadKind::Flush);
+        self.background.request_flush(FlushRequest::Eligible);
     }
 
     pub(in super::super) fn notify_persisted_refresh_thread(&self) {
@@ -217,13 +224,13 @@ impl ChunkStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn test_background_supervisor() -> BackgroundWorkerSupervisorState {
         BackgroundWorkerSupervisorState {
             compaction_thread: Mutex::new(None),
             flush_thread: Mutex::new(None),
-            flush_thread_wakeup_requested: AtomicBool::new(false),
+            flush_request: Mutex::new(None),
             persisted_refresh_thread: Mutex::new(None),
             fail_fast_enabled: false,
         }
@@ -233,10 +240,19 @@ mod tests {
     fn flush_notifications_record_explicit_wakeup_requests() {
         let supervisor = test_background_supervisor();
 
-        assert!(!supervisor.take_flush_wakeup_request());
-        supervisor.notify_worker(BackgroundThreadKind::Flush);
-        assert!(supervisor.take_flush_wakeup_request());
-        assert!(!supervisor.take_flush_wakeup_request());
+        assert_eq!(supervisor.take_flush_wakeup_request(), None);
+        supervisor.request_flush(FlushRequest::Eligible);
+        assert_eq!(
+            supervisor.take_flush_wakeup_request(),
+            Some(FlushRequest::Eligible)
+        );
+        supervisor.notify_pressure(FlushRequest::IncludeCurrent);
+        supervisor.request_flush(FlushRequest::Eligible);
+        assert_eq!(
+            supervisor.take_flush_wakeup_request(),
+            Some(FlushRequest::IncludeCurrent)
+        );
+        assert_eq!(supervisor.take_flush_wakeup_request(), None);
     }
 
     #[test]

@@ -143,7 +143,7 @@ fn compression_preserves_signed_zeros_and_nan_payloads_bit_for_bit() -> Result<(
 }
 
 #[test]
-fn scan_progresses_over_absent_series() -> Result<()> {
+fn streaming_skips_absent_series() -> Result<()> {
     let db = Database::in_memory()?;
     db.insert("here", 1, true)?;
     db.insert("here", 2, false)?;
@@ -151,25 +151,11 @@ fn scan_progresses_over_absent_series() -> Result<()> {
         name: name.into(),
         labels: Vec::new(),
     });
-    assert!(matches!(
-        db.scan(&requested, 0..3, 0, 0),
-        Err(tsink::TsinkError::InvalidConfiguration(_))
-    ));
-    let page = db.scan(&requested, 0..3, 0, 1)?;
-    assert_eq!(page.rows.len(), 1);
-    assert_eq!(page.next_row_offset, Some(1));
-    let rest = db.scan(&requested, 0..3, page.next_row_offset.unwrap(), 10)?;
-    assert_eq!(rest.rows.len(), 1);
-    assert_eq!(rest.rows[0].data_point(), &DataPoint::new(2, false));
-    assert!(!rest.truncated);
-    assert_eq!(rest.next_row_offset, None);
-    let full = db.scan(&requested, 0..3, 0, 2)?;
-    assert_eq!(full.next_row_offset, Some(2));
-    let empty = db.scan(&requested, 0..3, 2, 2)?;
-    assert!(empty.rows.is_empty());
-    assert_eq!(empty.next_row_offset, None);
-    let past_end = db.scan(&requested, 0..3, u64::MAX, usize::MAX)?;
-    assert_eq!(past_end.rows_scanned, 0);
-    assert!(!past_end.truncated);
+    let mut points = Vec::new();
+    for series in requested {
+        let read = db.query(&series.name).labels(&series.labels).range(0..3);
+        points.extend(read.iter()?.collect::<Result<Vec<_>>>()?);
+    }
+    assert_eq!(points, [DataPoint::new(1, true), DataPoint::new(2, false)]);
     db.close()
 }

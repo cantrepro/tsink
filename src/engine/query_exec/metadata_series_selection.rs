@@ -112,9 +112,7 @@ impl ChunkStorage {
                 .metric
                 .as_ref()
                 .is_none_or(|name| item.name == *name)
-                && matchers
-                    .iter()
-                    .all(|matcher| matcher.matches(&item.name, &item.labels))
+                && matchers.iter().all(|matcher| matcher.matches(&item.labels))
         });
         series.sort();
         Ok(series)

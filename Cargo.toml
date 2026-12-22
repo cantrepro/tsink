@@ -12,12 +12,15 @@ keywords = ["time-series", "database", "embedded", "tsdb", "metrics"]
 categories = ["database", "embedded", "data-structures"]
 readme = "README.md"
 
+[features]
+serde = ["dep:serde"]
+
 [dependencies]
 thiserror = "2.0"
 parking_lot = "0.12"
 crc32fast = "1.5"
 xxhash-rust = { version = "0.8", features = ["xxh64"] }
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"], optional = true }
 memmap2 = "0.9"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 regex = "1.12"

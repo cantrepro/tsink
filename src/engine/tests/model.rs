@@ -37,7 +37,7 @@ fn value(key: u8, v: i8) -> Value {
 #[derive(Clone, Debug)]
 struct Sample {
     key: u8,
-    age: u8,
+    age: i16,
     value: i8,
     reversed: bool,
 }
@@ -48,13 +48,13 @@ enum Op {
     Retry,
     Read {
         key: u8,
-        age: u8,
+        age: i16,
         width: u8,
         offset: u8,
     },
     Delete {
         east: bool,
-        age: u8,
+        age: i16,
         width: u8,
     },
     Advance(u8),
@@ -66,21 +66,24 @@ enum Op {
 }
 
 fn operation() -> impl Strategy<Value = Op> {
-    let sample =
-        (0..SERIES, 0..=19u8, -5..=5i8, any::<bool>()).prop_map(|(key, age, value, reversed)| {
-            Sample {
-                key,
-                age,
-                value,
-                reversed,
-            }
+    let sample = (
+        0..SERIES,
+        prop_oneof![3 => 0..=19i16, 1 => -18i16..0],
+        -5..=5i8,
+        any::<bool>(),
+    )
+        .prop_map(|(key, age, value, reversed)| Sample {
+            key,
+            age,
+            value,
+            reversed,
         });
     prop_oneof![
         10=>proptest::collection::vec(sample.clone(),1..=5).prop_map(Op::Write),
         3=>sample.prop_map(|s|Op::Write(vec![s.clone(),s.clone(),Sample{value:s.value+1,..s}])),
         2=>Just(Op::Retry),
-        5=>(0..SERIES,0..=22u8,1..=24u8,0..=4u8).prop_map(|(key,age,width,offset)|Op::Read{key,age,width,offset}),
-        3=>(any::<bool>(),0..=21u8,1..=18u8).prop_map(|(east,age,width)|Op::Delete{east,age,width}),
+        5=>(0..SERIES,-18i16..=22,1..=24u8,0..=4u8).prop_map(|(key,age,width,offset)|Op::Read{key,age,width,offset}),
+        3=>(any::<bool>(),-18i16..=21,1..=18u8).prop_map(|(east,age,width)|Op::Delete{east,age,width}),
         2=>(1..=9u8).prop_map(Op::Advance),
         4=>Just(Op::Flush),
         2=>Just(Op::Compact),
@@ -90,7 +93,8 @@ fn operation() -> impl Strategy<Value = Op> {
 
 // A set models exact retries. At equal timestamps both the signed integers
 // and our fixed-width text values are ordered by their generated number.
-// The clock only moves forward and generated samples never lie in the future.
+// Negative ages generate future samples within the allowed skew. The clock
+// advances monotonically, but deleting the newest sample can lower the cutoff.
 #[derive(Default)]
 struct Reference {
     now: i64,
@@ -99,26 +103,38 @@ struct Reference {
 }
 
 impl Reference {
-    fn range(&self, age: u8, width: u8) -> Range<i64> {
+    fn range(&self, age: i16, width: u8) -> Range<i64> {
         let start = self.now - i64::from(age);
         start..start + i64::from(width)
     }
 
+    fn unmasked(&self, key: u8, ts: i64) -> bool {
+        !self
+            .deleted
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .any(|r| r.contains(&ts))
+    }
+
+    fn reference(&self) -> i64 {
+        self.samples
+            .iter()
+            .flat_map(|(&key, samples)| {
+                samples
+                    .iter()
+                    .filter_map(move |&(ts, _)| self.unmasked(key, ts).then_some(ts))
+            })
+            .fold(self.now, i64::max)
+    }
+
     fn points(&self, key: u8, range: Range<i64>) -> Vec<DataPoint> {
+        let cutoff = self.reference() - KEEP;
         self.samples
             .get(&key)
             .into_iter()
             .flatten()
-            .filter(|(ts, _)| {
-                *ts >= self.now - KEEP
-                    && range.contains(ts)
-                    && !self
-                        .deleted
-                        .get(&key)
-                        .into_iter()
-                        .flatten()
-                        .any(|r| r.contains(ts))
-            })
+            .filter(|(ts, _)| *ts >= cutoff && range.contains(ts) && self.unmasked(key, *ts))
             .map(|&(ts, v)| DataPoint::new(ts, value(key, v)))
             .collect()
     }
@@ -146,7 +162,15 @@ impl Reference {
         } else {
             db.insert_batch(&rows)
         };
-        if samples.iter().any(|s| i64::from(s.age) > KEEP) {
+        let cutoff = samples
+            .iter()
+            .filter_map(|s| {
+                let ts = self.now - i64::from(s.age);
+                self.unmasked(s.key, ts).then_some(ts)
+            })
+            .fold(self.reference(), i64::max)
+            - KEEP;
+        if samples.iter().any(|s| self.now - i64::from(s.age) < cutoff) {
             assert!(
                 matches!(result, Err(TsinkError::OutOfRetention { .. })),
                 "{result:?}"
@@ -168,12 +192,15 @@ impl Reference {
         if east {
             selector = selector.with_matcher(SeriesMatcher::equal("zone", "east"));
         }
-        let mut n = 0;
-        for key in 0..SERIES {
-            if (!east || matches!(key, 2 | 5)) && !self.points(key, range.clone()).is_empty() {
-                self.deleted.entry(key).or_default().push(range.clone());
-                n += 1;
-            }
+        // A single selection is made before any of its ranges take effect.
+        let matching: Vec<_> = (0..SERIES)
+            .filter(|&key| {
+                (!east || matches!(key, 2 | 5)) && !self.points(key, range.clone()).is_empty()
+            })
+            .collect();
+        let n = matching.len() as u64;
+        for key in matching {
+            self.deleted.entry(key).or_default().push(range.clone());
         }
         let result = db.delete(&selector)?;
         assert_eq!((result.matched_series, result.tombstones_applied), (n, n));
@@ -249,24 +276,31 @@ impl Reference {
     }
 }
 
-fn open(root: &Path, now: i64) -> Result<(Arc<ChunkStorage>, Database)> {
-    let config = builder_at_time(now)
-        .with_data_path(root)
+fn open(root: Option<&Path>, now: i64) -> Result<(Arc<ChunkStorage>, Database)> {
+    let mut config = builder_at_time(now)
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_retention(Duration::from_secs(KEEP as u64))
         .with_chunk_points(3)
         .with_partition_duration(Duration::from_secs(5));
+    if let Some(path) = root {
+        config = config.with_data_path(path);
+    }
     let storage = super::super::bootstrap::open(config, false)?;
     let db = Database::from_storage(Arc::clone(&storage));
     Ok((storage, db))
 }
 
 fn history(ops: &[Op]) -> Result<u64> {
+    run_history(ops, None)?;
     let dir = TempDir::new()?;
+    run_history(ops, Some(dir.path()))
+}
+
+fn run_history(ops: &[Op], root: Option<&Path>) -> Result<u64> {
     let mut model = Reference::default();
     let mut last = Vec::new();
     let mut compactions = 0;
-    let (mut storage, mut db) = open(dir.path(), model.now)?;
+    let (mut storage, mut db) = open(root, model.now)?;
     for (step, op) in ops.iter().enumerate() {
         match op {
             Op::Write(rows) => {
@@ -285,12 +319,15 @@ fn history(ops: &[Op]) -> Result<u64> {
             &Op::Advance(seconds) => {
                 model.now += i64::from(seconds);
                 for row in &mut last {
-                    row.age = row.age.saturating_add(seconds);
+                    row.age = row.age.saturating_add(i16::from(seconds));
                 }
                 storage.set_current_time_override(model.now);
                 storage.sweep_expired_persisted_segments()?;
             }
             Op::Flush => db.flush()?,
+            // An in-memory database has no segments or restart boundary.
+            // Exercise the explicit cleanup path at these steps instead.
+            Op::Compact | Op::Reopen { .. } if root.is_none() => db.sync()?,
             Op::Compact => {
                 db.flush()?;
                 let before = db.stats().compactions;
@@ -304,15 +341,20 @@ fn history(ops: &[Op]) -> Result<u64> {
                 } else {
                     storage.stop_workers_and_release()?;
                 }
-                (storage, db) = open(dir.path(), model.now)?;
+                (storage, db) = open(root, model.now)?;
             }
         }
         model.check_all(&db, step)?;
+        if root.is_none() {
+            assert_engine_memory_usage_reconciled(&storage);
+        }
     }
     db.close()?;
-    let (_engine, reopened) = open(dir.path(), model.now)?;
-    model.check_all(&reopened, ops.len())?;
-    reopened.close()?;
+    if root.is_some() {
+        let (_engine, reopened) = open(root, model.now)?;
+        model.check_all(&reopened, ops.len())?;
+        reopened.close()?;
+    }
     Ok(compactions)
 }
 
@@ -334,6 +376,38 @@ proptest! {
     fn generated_histories_match_the_reference(ops in proptest::collection::vec(operation(),1..46)) {
         history(&ops).unwrap();
     }
+}
+
+#[test]
+fn deleting_a_future_sample_after_maintenance_restores_the_prior_window() {
+    let write = |key, age| {
+        Op::Write(vec![Sample {
+            key,
+            age,
+            value: 1,
+            reversed: false,
+        }])
+    };
+    history(&[
+        write(1, 0),
+        Op::Flush,
+        write(2, -18),
+        Op::Flush,
+        Op::Reopen { checkpoint: true },
+        Op::Delete {
+            east: true,
+            age: -18,
+            width: 1,
+        },
+        Op::Read {
+            key: 1,
+            age: 0,
+            width: 1,
+            offset: 0,
+        },
+        Op::Reopen { checkpoint: false },
+    ])
+    .unwrap();
 }
 
 #[test]

@@ -1,7 +1,7 @@
 use super::{
-    Arc, AtomicU8, BackgroundWorkerSupervisorState, ChunkStorage, Duration, EngineMetrics, Instant,
-    Mutex, Ordering, Result, TsinkError, DEFAULT_FLUSH_INTERVAL, STORAGE_CLOSED, STORAGE_CLOSING,
-    STORAGE_OPEN,
+    Arc, AtomicU8, BackgroundWorkerSupervisorState, ChunkStorage, Duration, EngineMetrics,
+    FlushRequest, Instant, Mutex, Ordering, Result, TsinkError, DEFAULT_FLUSH_INTERVAL,
+    STORAGE_CLOSED, STORAGE_CLOSING, STORAGE_OPEN,
 };
 
 #[path = "runtime/supervision.rs"]
@@ -105,35 +105,69 @@ impl<'a> BackgroundWorkerControl<'a> {
     }
 }
 
+// Keep small logged writes in the current head across worker ticks.
+// Sealed chunks and old partitions are still eligible on every tick.
+const WAL_HEAD_TICKS: u32 = 20;
+const WAL_HEAD_BYTES: u64 = 4 * 1024 * 1024;
+const COMPACTION_BURST_PASSES: usize = 8;
+
 struct FlushWorkerSchedule {
     interval: Duration,
+    next_tick: Instant,
     next_bounded_flush_at: Instant,
 }
 
 impl FlushWorkerSchedule {
     fn new(interval: Duration) -> Self {
+        let now = Instant::now();
         Self {
             interval,
-            next_bounded_flush_at: Instant::now() + interval,
+            next_tick: now + interval,
+            next_bounded_flush_at: now + interval * WAL_HEAD_TICKS,
         }
     }
 
     fn park_until_due(&self) {
         let now = Instant::now();
-        if now < self.next_bounded_flush_at {
-            std::thread::park_timeout(self.next_bounded_flush_at.saturating_duration_since(now));
+        if now < self.next_tick {
+            std::thread::park_timeout(self.next_tick.saturating_duration_since(now));
         }
     }
 
-    fn next_policy(&mut self, now: Instant, explicit_wakeup: bool) -> Option<FlushPipelinePolicy> {
-        if now >= self.next_bounded_flush_at {
-            self.next_bounded_flush_at = now + self.interval;
-            Some(FlushPipelinePolicy::BackgroundBounded)
-        } else if explicit_wakeup {
-            Some(FlushPipelinePolicy::BackgroundEligibleOnly)
+    fn policy_for_storage(
+        &mut self,
+        now: Instant,
+        storage: &ChunkStorage,
+    ) -> Option<FlushPipelinePolicy> {
+        let request = storage.background.take_flush_wakeup_request();
+        let small_log = storage
+            .persisted
+            .wal
+            .as_ref()
+            .is_some_and(|wal| wal.total_size_bytes() < WAL_HEAD_BYTES);
+        self.next_policy(now, request, small_log)
+    }
+
+    fn next_policy(
+        &mut self,
+        now: Instant,
+        request: Option<FlushRequest>,
+        small_log: bool,
+    ) -> Option<FlushPipelinePolicy> {
+        if now >= self.next_tick || request == Some(FlushRequest::IncludeCurrent) {
+            self.next_tick = now + self.interval;
+            if !small_log || request.is_some() || now >= self.next_bounded_flush_at {
+                self.next_bounded_flush_at = now + self.interval * WAL_HEAD_TICKS;
+                return Some(FlushPipelinePolicy::BackgroundBounded);
+            }
+        } else if request.is_some() {
+            // First relieve pressure with sealed and non-current data.
+            // Include the live head by the next tick if that was insufficient.
+            self.next_bounded_flush_at = self.next_bounded_flush_at.min(self.next_tick);
         } else {
-            None
+            return None;
         }
+        Some(FlushPipelinePolicy::BackgroundEligibleOnly)
     }
 }
 
@@ -180,10 +214,6 @@ impl ChunkStorage {
         }
     }
 
-    fn needs_background_persisted_refresh_thread(&self) -> bool {
-        self.persisted.numeric_lane_path.is_some() || self.persisted.blob_lane_path.is_some()
-    }
-
     pub(super) fn start_background_compaction_thread(
         &self,
         compaction_interval: Duration,
@@ -205,49 +235,56 @@ impl ChunkStorage {
 
                 let handle = BackgroundThreadKind::Compaction.spawn(
                     Arc::clone(&observability),
-                    move || loop {
-                        std::thread::park_timeout(compaction_interval);
+                    move || {
+                        let mut delay = compaction_interval;
+                        let mut passes = 0;
+                        loop {
+                            if !delay.is_zero() {
+                                std::thread::park_timeout(delay);
+                            }
 
-                        let Some(lifecycle) = lifecycle.upgrade() else {
-                            break;
-                        };
+                            let Some(lifecycle) = lifecycle.upgrade() else {
+                                break;
+                            };
 
-                        let control = BackgroundWorkerControl::new(
-                            lifecycle.as_ref(),
-                            observability.as_ref(),
-                            background_fail_fast,
-                        );
-                        match Self::run_background_worker_pass(
-                            &control,
-                            "compaction",
-                            compaction_interval,
-                            || Self::lock_compaction_gate(compaction_lock.as_ref()),
-                            || {
-                                match Self::compact_compactors_with_changes(
-                                    numeric_compactor.as_ref(),
-                                    blob_compactor.as_ref(),
-                                    &observability,
-                                ) {
-                                    Ok(changes) if !changes.is_empty() => {
-                                        pending_persisted_segment_diff
-                                            .lock()
-                                            .record_compaction(&persisted_index_dirty, changes);
-                                    }
-                                    Ok(_) => {}
-                                    Err(err) => {
-                                        // Either lane might already have published roots.
-                                        // A partial diff cannot describe this pass.
-                                        *pending_persisted_segment_diff.lock() =
-                                            super::PendingPersistedSegmentDiff::default();
-                                        persisted_index_dirty.store(true, Ordering::SeqCst);
-                                        return Err(err);
-                                    }
+                            let control = BackgroundWorkerControl::new(
+                                lifecycle.as_ref(),
+                                observability.as_ref(),
+                                background_fail_fast,
+                            );
+                            let mut progressed = false;
+                            match Self::run_background_worker_pass(
+                                &control,
+                                "compaction",
+                                compaction_interval,
+                                || Self::lock_compaction_gate(compaction_lock.as_ref()),
+                                || {
+                                    progressed = Self::compact_and_record(
+                                        numeric_compactor.as_ref(),
+                                        blob_compactor.as_ref(),
+                                        &observability,
+                                        &pending_persisted_segment_diff,
+                                        &persisted_index_dirty,
+                                    )?;
+                                    Ok(())
+                                },
+                            ) {
+                                BackgroundWorkerFlow::Continue | BackgroundWorkerFlow::Pause(_) => {
                                 }
-                                Ok(())
-                            },
-                        ) {
-                            BackgroundWorkerFlow::Continue | BackgroundWorkerFlow::Pause(_) => {}
-                            BackgroundWorkerFlow::Exit => break,
+                                BackgroundWorkerFlow::Exit => break,
+                            }
+                            // Release the gate and recheck the lifecycle between passes.
+                            // Give flush and refresh workers a turn even under backlog.
+                            if !progressed {
+                                passes = 0;
+                                delay = compaction_interval;
+                            } else if passes + 1 >= COMPACTION_BURST_PASSES {
+                                passes = 0;
+                                delay = compaction_interval.min(DEFAULT_FLUSH_INTERVAL);
+                            } else {
+                                passes += 1;
+                                delay = Duration::ZERO;
+                            }
                         }
                     },
                 )?;
@@ -270,8 +307,7 @@ impl ChunkStorage {
                     break;
                 };
 
-                let explicit_wakeup = storage.background.take_flush_wakeup_request();
-                let Some(policy) = schedule.next_policy(Instant::now(), explicit_wakeup) else {
+                let Some(policy) = schedule.policy_for_storage(Instant::now(), &storage) else {
                     continue;
                 };
 
@@ -297,7 +333,7 @@ impl ChunkStorage {
         self: &Arc<Self>,
         flush_interval: Duration,
     ) -> Result<()> {
-        if self.persisted.numeric_lane_path.is_none() && self.persisted.blob_lane_path.is_none() {
+        if !self.persisted.has_lanes() {
             return Ok(());
         }
 
@@ -371,7 +407,7 @@ impl ChunkStorage {
     }
 
     pub(super) fn start_background_persisted_refresh_thread(self: &Arc<Self>) -> Result<()> {
-        if !self.needs_background_persisted_refresh_thread() {
+        if !self.persisted.has_lanes() {
             return Ok(());
         }
 
@@ -409,15 +445,22 @@ impl ChunkStorage {
     }
 
     fn flush_pipeline_once_with_policy(&self, policy: FlushPipelinePolicy) -> Result<()> {
-        if self.persisted.numeric_lane_path.is_none() && self.persisted.blob_lane_path.is_none() {
-            return Ok(());
+        if !self.persisted.has_lanes() {
+            return self
+                .memory_retention()
+                .map_or(Ok(()), |retention| retention.reclaim_now());
         }
         match policy {
             FlushPipelinePolicy::Foreground => self.flush_all_active(),
             FlushPipelinePolicy::BackgroundEligibleOnly => self.flush_background_eligible_active(),
             FlushPipelinePolicy::BackgroundBounded => self.flush_background_bounded_active(),
         }?;
-        self.persist_segment()?;
+        if self.persist_segment()?
+            && self.persisted.persisted_index.read().segments_by_root.len()
+                >= crate::engine::compactor::DEFAULT_L0_TRIGGER
+        {
+            self.notify_compaction_thread();
+        }
         self.schedule_post_flush_maintenance()?;
         if self.persisted.persisted_index_dirty.load(Ordering::Acquire) {
             self.notify_persisted_refresh_thread();
@@ -467,26 +510,71 @@ mod tests {
     }
 
     #[test]
+    fn small_logged_writes_share_segments_while_unlogged_heads_flush_each_tick() -> Result<()> {
+        use crate::{Config, DataPoint, Durability, Row};
+        for policy in [
+            Durability::Sync,
+            Durability::Periodic(Duration::from_secs(60)),
+            Durability::NoWal,
+        ] {
+            let dir = tempfile::tempdir()?;
+            let storage = super::super::bootstrap::open(
+                Config::new()
+                    .with_data_path(dir.path())
+                    .with_durability(policy),
+                false,
+            )?;
+            // Advance only the schedule. The actual write, flush and reopen
+            // paths are used without depending on scheduler timing in CI.
+            let mut schedule = FlushWorkerSchedule::new(DEFAULT_FLUSH_INTERVAL);
+            for tick in 1..=41 {
+                storage.insert_rows(&[Row::new("sensor", DataPoint::new(tick, tick))])?;
+                let mode = schedule
+                    .policy_for_storage(schedule.next_tick, &storage)
+                    .unwrap();
+                storage.flush_pipeline_once_with_policy(mode)?;
+                let expected = if policy == Durability::NoWal {
+                    tick
+                } else {
+                    tick / 20
+                };
+                assert_eq!(
+                    storage.stats().segments,
+                    expected as usize,
+                    "{policy:?}, tick {tick}"
+                );
+            }
+            storage.flush()?;
+            assert_eq!(storage.stats().wal_bytes, 0);
+            storage.close()?;
+            let reopened = crate::Database::open(dir.path())?;
+            assert_eq!(reopened.query("sensor").collect()?.len(), 41);
+            reopened.close()?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn flush_worker_schedule_distinguishes_explicit_and_bounded_runs() {
         let interval = Duration::from_millis(10);
         let mut schedule = FlushWorkerSchedule::new(interval);
         let now = Instant::now();
 
-        schedule.next_bounded_flush_at = now + interval;
+        schedule.next_tick = now + interval;
         assert_eq!(
-            schedule.next_policy(now, true),
+            schedule.next_policy(now, Some(FlushRequest::Eligible), true),
             Some(FlushPipelinePolicy::BackgroundEligibleOnly)
         );
         assert_eq!(schedule.next_bounded_flush_at, now + interval);
 
         let bounded_at = now + interval;
         assert_eq!(
-            schedule.next_policy(bounded_at, false),
+            schedule.next_policy(bounded_at, None, true),
             Some(FlushPipelinePolicy::BackgroundBounded)
         );
-        assert_eq!(schedule.next_bounded_flush_at, bounded_at + interval);
+        assert_eq!(schedule.next_tick, bounded_at + interval);
 
         let before_deadline = bounded_at + Duration::from_millis(1);
-        assert_eq!(schedule.next_policy(before_deadline, false), None);
+        assert_eq!(schedule.next_policy(before_deadline, None, true), None);
     }
 }

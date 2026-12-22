@@ -14,12 +14,10 @@ pub(crate) fn variable_bytes(value: &Value) -> usize {
     match value {
         Value::String(s) => s.len(),
         Value::Bytes(b) => b.len(),
-        Value::Histogram(h) => histogram::encoded_len(h),
         _ => 0,
     }
 }
 
-mod histogram;
 mod timestamps;
 mod values;
 
@@ -107,12 +105,10 @@ pub struct Encoder;
 impl Encoder {
     #[cfg(test)]
     pub fn choose_lane(points: &[DataPoint]) -> ValueLane {
-        if points.iter().any(|point| {
-            matches!(
-                point.value,
-                Value::Bytes(_) | Value::String(_) | Value::Histogram(_)
-            )
-        }) {
+        if points
+            .iter()
+            .any(|point| matches!(point.value, Value::Bytes(_) | Value::String(_)))
+        {
             ValueLane::Blob
         } else {
             ValueLane::Numeric

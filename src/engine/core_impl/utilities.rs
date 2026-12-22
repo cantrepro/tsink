@@ -115,25 +115,13 @@ pub(in crate::engine::storage_engine) fn value_heap_bytes(value: &Value) -> usiz
     match value {
         Value::Bytes(bytes) => bytes.capacity(),
         Value::String(text) => text.capacity(),
-        Value::Histogram(histogram) => {
-            std::mem::size_of::<crate::NativeHistogram>()
-                + histogram.negative_spans.capacity()
-                    * std::mem::size_of::<crate::HistogramBucketSpan>()
-                + histogram.negative_deltas.capacity() * std::mem::size_of::<i64>()
-                + histogram.negative_counts.capacity() * std::mem::size_of::<f64>()
-                + histogram.positive_spans.capacity()
-                    * std::mem::size_of::<crate::HistogramBucketSpan>()
-                + histogram.positive_deltas.capacity() * std::mem::size_of::<i64>()
-                + histogram.positive_counts.capacity() * std::mem::size_of::<f64>()
-                + histogram.custom_values.capacity() * std::mem::size_of::<f64>()
-        }
         _ => 0,
     }
 }
 
 pub(in crate::engine::storage_engine) fn lane_for_value(value: &Value) -> ValueLane {
     match value {
-        Value::Bytes(_) | Value::String(_) | Value::Histogram(_) => ValueLane::Blob,
+        Value::Bytes(_) | Value::String(_) => ValueLane::Blob,
         _ => ValueLane::Numeric,
     }
 }

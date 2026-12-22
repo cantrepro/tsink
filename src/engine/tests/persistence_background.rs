@@ -53,6 +53,43 @@ fn incremental_segment_paths(snapshot_path: &std::path::Path) -> Vec<std::path::
 }
 
 #[test]
+fn a_single_flush_wakeup_drains_multiple_compaction_bursts_before_close() -> crate::Result<()> {
+    use std::time::Instant;
+    let dir = TempDir::new()?;
+    let storage = super::super::bootstrap::open(Config::new().with_data_path(dir.path()), false)?;
+    let db = crate::Database::from_storage(Arc::clone(&storage));
+    for t in 0..47 {
+        db.insert("sensor", t, t)?;
+        db.flush()?;
+    }
+    assert_eq!(db.stats().segments, 47);
+    // A long timer makes this depend on publication waking the worker.
+    // Forty-eight disjoint L0 inputs require twelve L0 and three L1 passes.
+    storage.start_background_compaction_thread(Duration::from_secs(60))?;
+    storage.start_background_persisted_refresh_thread()?;
+    db.insert("sensor", 47, 47_i64)?;
+    db.flush()?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let stats = db.stats();
+        if stats.segments == 3 {
+            assert_eq!(stats.compactions, 15);
+            break;
+        }
+        assert!(
+            stats.background_error.is_none() && Instant::now() < deadline,
+            "{stats:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(db.query("sensor").collect()?.len(), 48);
+    db.close()?;
+    let reopened = crate::Database::open(dir.path())?;
+    assert_eq!(reopened.query("sensor").collect()?.len(), 48);
+    reopened.close()
+}
+
+#[test]
 fn background_compaction_reduces_l0_segments_while_storage_is_open() {
     use std::thread;
     use std::time::Instant;

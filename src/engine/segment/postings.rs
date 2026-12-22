@@ -76,12 +76,6 @@ impl SegmentPostingsIndex {
             .map(|list| list.bitmap().into_owned())
     }
 
-    pub(crate) fn for_each_metric_postings(&self, mut visitor: impl FnMut(&str, &RoaringTreemap)) {
-        for (metric, series_ids) in &self.metric_postings {
-            visitor(metric, series_ids);
-        }
-    }
-
     pub(in crate::engine) fn for_each_postings_for_label_name(
         &self,
         label_name: &str,

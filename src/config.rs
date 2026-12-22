@@ -122,6 +122,10 @@ impl Config {
     /// and the bounded data timestamp. Samples hidden by deletion ranges
     /// and samples more than 15 minutes ahead of the clock when observed
     /// do not advance that reference.
+    ///
+    /// Physical cleanup uses wall time alone so deleting a future sample
+    /// can reveal earlier data. An in-memory database runs cleanup during
+    /// writes and on [flush](crate::Database::flush) or [sync](crate::Database::sync).
     /// The duration must contain at least one whole timestamp unit.
     #[must_use]
     pub fn with_retention(mut self, retention: Duration) -> Self {

@@ -1,32 +1,5 @@
-use crate::{
-    Aggregation, Config, DataPoint, HistogramBucketSpan, HistogramCount, HistogramResetHint,
-    NativeHistogram, QueryOptions, Row, TsinkError, Value,
-};
+use crate::{Aggregation, Config, DataPoint, QueryOptions, Row, TsinkError, Value};
 use tempfile::TempDir;
-
-fn sample_histogram() -> NativeHistogram {
-    NativeHistogram {
-        count: Some(HistogramCount::Int(42)),
-        sum: 17.5,
-        schema: 1,
-        zero_threshold: 0.001,
-        zero_count: Some(HistogramCount::Int(7)),
-        negative_spans: vec![HistogramBucketSpan {
-            offset: -2,
-            length: 1,
-        }],
-        negative_deltas: vec![2],
-        negative_counts: vec![],
-        positive_spans: vec![HistogramBucketSpan {
-            offset: 0,
-            length: 2,
-        }],
-        positive_deltas: vec![3, 1],
-        positive_counts: vec![],
-        reset_hint: HistogramResetHint::No,
-        custom_values: vec![0.25, 0.5],
-    }
-}
 
 #[test]
 fn rejects_mixed_numeric_types_within_series() {
@@ -61,10 +34,6 @@ fn typed_values_roundtrip_after_persistence() {
                 Row::new("bool", DataPoint::new(1, true)),
                 Row::new("bytes", DataPoint::new(1, Value::Bytes(vec![7, 8]))),
                 Row::new("string", DataPoint::new(1, "hello")),
-                Row::new(
-                    "histogram",
-                    DataPoint::new(1, Value::from(sample_histogram())),
-                ),
             ])
             .unwrap();
         storage.close().unwrap();
@@ -99,14 +68,10 @@ fn typed_values_roundtrip_after_persistence() {
         storage.select("string", &[], 0, 10).unwrap()[0].value,
         Value::String("hello".to_string())
     );
-    assert_eq!(
-        storage.select("histogram", &[], 0, 10).unwrap()[0].value,
-        Value::from(sample_histogram())
-    );
 }
 
 #[test]
-fn blob_family_survives_restart_but_rejects_histograms() {
+fn blob_family_survives_restart_but_rejects_numbers() {
     let temp_dir = TempDir::new().unwrap();
     {
         let storage = Config::new()
@@ -131,15 +96,12 @@ fn blob_family_survives_restart_but_rejects_histograms() {
         .unwrap();
 
     let err = storage
-        .insert_rows(&[Row::new(
-            "blob_family_restart",
-            DataPoint::new(3, Value::from(sample_histogram())),
-        )])
+        .insert_rows(&[Row::new("blob_family_restart", DataPoint::new(3, 3_i64))])
         .unwrap_err();
     assert!(matches!(
         err,
         TsinkError::ValueTypeMismatch { expected, actual }
-            if expected == "bytes/string" && actual == "histogram"
+            if expected == "blob" && actual == "numeric"
     ));
 
     let points = storage.select("blob_family_restart", &[], 0, 10).unwrap();
@@ -257,22 +219,4 @@ fn unsupported_and_mixed_type_aggregations_return_errors() {
         .insert_rows(&[Row::new("mixed_metric", DataPoint::new(2, "x"))])
         .unwrap_err();
     assert!(matches!(mismatch, TsinkError::ValueTypeMismatch { .. }));
-
-    storage
-        .insert_rows(&[Row::new(
-            "hist_metric",
-            DataPoint::new(1, Value::from(sample_histogram())),
-        )])
-        .unwrap();
-
-    let histogram_sum = storage
-        .select_with_options(
-            "hist_metric",
-            QueryOptions::new(0, 10).with_aggregation(Aggregation::Sum),
-        )
-        .unwrap_err();
-    assert!(matches!(
-        histogram_sum,
-        TsinkError::UnsupportedAggregation { .. }
-    ));
 }

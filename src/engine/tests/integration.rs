@@ -2,9 +2,8 @@
 
 use crate::engine::wal::{FramedWal, SeriesDefinitionFrame};
 use crate::{
-    Config, DataPoint, HistogramBucketSpan, HistogramCount, HistogramResetHint, Label,
-    MetricSeries, NativeHistogram, QueryOptions, Row, SeriesMatcher, SeriesSelection,
-    TimestampPrecision, TsinkError, Value, WalSyncMode, WriteAcknowledgement,
+    Config, DataPoint, Label, MetricSeries, QueryOptions, Row, SeriesMatcher, SeriesSelection,
+    TimestampPrecision, TsinkError, WalSyncMode, WriteAcknowledgement,
 };
 use std::fs;
 #[cfg(unix)]
@@ -13,27 +12,6 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use tempfile::TempDir;
-
-fn sample_histogram() -> NativeHistogram {
-    NativeHistogram {
-        count: Some(HistogramCount::Int(9)),
-        sum: 12.5,
-        schema: 2,
-        zero_threshold: 0.0,
-        zero_count: Some(HistogramCount::Int(1)),
-        negative_spans: vec![],
-        negative_deltas: vec![],
-        negative_counts: vec![],
-        positive_spans: vec![HistogramBucketSpan {
-            offset: 1,
-            length: 2,
-        }],
-        positive_deltas: vec![4, 2],
-        positive_counts: vec![],
-        reset_hint: HistogramResetHint::Gauge,
-        custom_values: vec![0.25, 0.5],
-    }
-}
 
 #[test]
 fn test_basic_insert_and_select() {
@@ -257,7 +235,7 @@ fn test_restore_from_snapshot_preserves_existing_target_contents() {
 }
 
 #[test]
-fn test_snapshot_and_restore_preserve_histogram_values() {
+fn test_snapshot_and_restore_preserve_blob_types() {
     let temp_dir = TempDir::new().unwrap();
     let source_path = temp_dir.path().join("source");
     let snapshot_path = temp_dir.path().join("snapshot");
@@ -272,14 +250,8 @@ fn test_snapshot_and_restore_preserve_histogram_values() {
 
         storage
             .insert_rows(&[
-                Row::new(
-                    "snapshot_histogram",
-                    DataPoint::new(1, Value::from(sample_histogram())),
-                ),
-                Row::new(
-                    "snapshot_histogram",
-                    DataPoint::new(2, Value::from(sample_histogram())),
-                ),
+                Row::new("mixed_blobs", DataPoint::new(1, vec![0, 0xff, 1])),
+                Row::new("mixed_blobs", DataPoint::new(2, "ok")),
             ])
             .unwrap();
 
@@ -295,13 +267,10 @@ fn test_snapshot_and_restore_preserve_histogram_values() {
         .build()
         .unwrap();
 
-    let points = restored.select("snapshot_histogram", &[], 0, 10).unwrap();
+    let points = restored.select("mixed_blobs", &[], 0, 10).unwrap();
     assert_eq!(
         points,
-        vec![
-            DataPoint::new(1, Value::from(sample_histogram())),
-            DataPoint::new(2, Value::from(sample_histogram()))
-        ]
+        vec![DataPoint::new(1, vec![0, 0xff, 1]), DataPoint::new(2, "ok")]
     );
     restored.close().unwrap();
 }

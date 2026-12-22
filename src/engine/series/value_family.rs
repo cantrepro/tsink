@@ -12,7 +12,6 @@ impl SeriesValueFamily {
             (Value::U64(_), ValueLane::Numeric) => Ok(Self::U64),
             (Value::Bool(_), ValueLane::Numeric) => Ok(Self::Bool),
             (Value::Bytes(_) | Value::String(_), ValueLane::Blob) => Ok(Self::Blob),
-            (Value::Histogram(_), ValueLane::Blob) => Ok(Self::Histogram),
             (_, ValueLane::Numeric) => Err(TsinkError::ValueTypeMismatch {
                 expected: "numeric lane value".to_string(),
                 actual: value.kind().to_string(),
@@ -46,7 +45,6 @@ impl SeriesValueFamily {
                     Some(3) => Self::U64,
                     Some(4) => Self::Bool,
                     Some(5 | 6) => Self::Blob,
-                    Some(7) => Self::Histogram,
                     _ => {
                         return Err(TsinkError::DataCorruption(
                             "missing or invalid value tag".into(),
@@ -55,7 +53,7 @@ impl SeriesValueFamily {
                 }
             }
         };
-        if matches!(family, Self::Blob | Self::Histogram) != (lane == ValueLane::Blob) {
+        if (family == Self::Blob) != (lane == ValueLane::Blob) {
             return Err(TsinkError::DataCorruption(format!(
                 "{} stored in wrong value lane",
                 family.name()
@@ -71,7 +69,6 @@ impl SeriesValueFamily {
             Self::U64 => "u64",
             Self::Bool => "bool",
             Self::Blob => "bytes/string",
-            Self::Histogram => "histogram",
         }
     }
 }
@@ -192,7 +189,6 @@ pub(in crate::engine) fn encode_optional_series_value_family(
         Some(SeriesValueFamily::U64) => 3,
         Some(SeriesValueFamily::Bool) => 4,
         Some(SeriesValueFamily::Blob) => 5,
-        Some(SeriesValueFamily::Histogram) => 6,
     }
 }
 
@@ -206,7 +202,6 @@ pub(in crate::engine) fn decode_optional_series_value_family(
         3 => Ok(Some(SeriesValueFamily::U64)),
         4 => Ok(Some(SeriesValueFamily::Bool)),
         5 => Ok(Some(SeriesValueFamily::Blob)),
-        6 => Ok(Some(SeriesValueFamily::Histogram)),
         _ => Err(TsinkError::DataCorruption(format!(
             "unknown registry value family tag {raw}"
         ))),

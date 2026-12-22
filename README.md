@@ -4,6 +4,10 @@ tsink is an embedded time-series database for Rust. Store sensor readings,
 metrics or market data in memory or in a local directory, then query them
 by name, labels and time. The API is synchronous and runs in your process.
 
+**Upgrading from 0.10.2?** Version 1.0 requires a fresh database directory.
+[Export and import your samples](docs/recovery.md#upgrade-from-0102)
+before switching the application over.
+
 ## Get started
 
 Add tsink to your application's `Cargo.toml`. Building requires Rust 1.89
@@ -12,6 +16,14 @@ or newer and a C compiler for Zstandard.
 ```toml
 [dependencies]
 tsink = "1.0.0"
+```
+
+Enable the optional `serde` feature to serialize samples, labels, series
+and selections in your application. It has no effect on the database
+format.
+
+```toml
+tsink = { version = "1.0.0", features = ["serde"] }
 ```
 
 To build against a local checkout, use `tsink = { path = "../tsink" }`.

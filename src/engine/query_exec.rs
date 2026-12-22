@@ -3,12 +3,11 @@ use std::sync::atomic::Ordering;
 use crate::engine::series::{SeriesId, SeriesRegistry};
 use crate::{MetricSeries, Result};
 
-use super::query_read::RawSeriesPagination;
 #[cfg(test)]
 use super::IngestCommitHook;
 use super::{
-    saturating_u64_from_usize, state, Chunk, ChunkStorage, PersistedChunkRef, PersistedIndexState,
-    SealedChunkKey, SeriesVisibilitySummary,
+    state, Chunk, ChunkStorage, PersistedChunkRef, PersistedIndexState, SealedChunkKey,
+    SeriesVisibilitySummary,
 };
 
 #[path = "query_exec/candidate_planner.rs"]
@@ -19,8 +18,6 @@ mod metadata_api;
 mod metadata_postings;
 #[path = "query_exec/metadata_series_selection.rs"]
 mod metadata_series_selection;
-#[path = "query_exec/scan_api.rs"]
-mod scan_api;
 #[path = "query_exec/select_api.rs"]
 mod select_api;
 #[path = "query_exec/time_range_filter.rs"]

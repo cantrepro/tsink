@@ -264,7 +264,7 @@ fn snapshot_in_memory_series_sources_release_shard_locks_without_select_wrapper(
 }
 
 #[test]
-fn paged_and_full_reads_match_for_persisted_and_active_exact_duplicates() {
+fn iterated_and_full_reads_match_for_persisted_and_active_exact_duplicates() {
     let temp_dir = TempDir::new().unwrap();
     let storage = persistent_numeric_storage(temp_dir.path(), 4);
     let labels = vec![Label::new("host", "equivalent")];
@@ -294,11 +294,12 @@ fn paged_and_full_reads_match_for_persisted_and_active_exact_duplicates() {
         .series_id;
 
     let merge_points = storage.collect_points_for_series(series_id, 0, 10).unwrap();
-    let page = storage
-        .collect_raw_series_page(series_id, 0, 10, 0, None)
+    let iterated = storage
+        .query_iter("cpu", crate::QueryOptions::new(0, 10).with_labels(labels))
+        .unwrap()
+        .collect::<Result<Vec<_>>>()
         .unwrap();
-    assert_eq!(page.points, merge_points);
-    assert_eq!(page.final_rows_seen, 3);
+    assert_eq!(iterated, merge_points);
     assert_eq!(
         merge_points,
         vec![

@@ -10,7 +10,6 @@ mod snapshot;
 pub(super) use active::{partition_to_evict, ActivePartitionHead, ActiveSeriesState};
 pub(super) use persisted::{
     PersistedChunkRef, PersistedIndexState, PersistedSegmentState, PersistedSegmentTimeBucketIndex,
-    PersistedSeriesTimeRangeSummary,
 };
 pub(super) use sealed::SealedChunkKey;
 #[cfg(test)]

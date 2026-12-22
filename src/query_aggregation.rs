@@ -54,10 +54,6 @@ fn value_cmp(lhs: &Value, rhs: &Value) -> Result<std::cmp::Ordering> {
         (Value::Bool(a), Value::Bool(b)) => Ok(a.cmp(b)),
         (Value::Bytes(a), Value::Bytes(b)) => Ok(a.cmp(b)),
         (Value::String(a), Value::String(b)) => Ok(a.cmp(b)),
-        (Value::Histogram(_), _) | (_, Value::Histogram(_)) => Err(TsinkError::ValueTypeMismatch {
-            expected: "comparable scalar value".to_string(),
-            actual: "histogram".to_string(),
-        }),
         _ => Err(TsinkError::ValueTypeMismatch {
             expected: lhs.kind().to_string(),
             actual: rhs.kind().to_string(),
@@ -169,9 +165,6 @@ impl Reducer {
             State::Count => {}
             State::Sum(sum) => Total::add(sum, point.value)?,
             State::Pick(best) => {
-                if matches!(op, Min | Max) && matches!(point.value, Value::Histogram(_)) {
-                    return Err(unsupported(op, &point.value));
-                }
                 let replace = match (op, best.as_ref()) {
                     (_, None) | (Last, _) => true,
                     (Min, Some(previous)) => value_cmp(&point.value, &previous.value)?.is_lt(),

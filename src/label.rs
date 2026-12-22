@@ -2,7 +2,6 @@
 
 #[cfg(test)]
 use crate::TsinkError;
-use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
 pub const MAX_LABEL_NAME_LEN: usize = 256;
@@ -13,7 +12,8 @@ pub const MAX_LABEL_VALUE_LEN: usize = 16 * 1024;
 pub const MAX_METRIC_NAME_LEN: usize = u16::MAX as usize;
 
 /// A key and value that distinguish a series within a metric.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Label {
     /// A nonempty UTF-8 key of at most 256 bytes, unique in the series.
     pub name: String,

@@ -113,12 +113,6 @@ impl ChunkStorage {
         }
     }
 
-    pub(in crate::engine::storage_engine) fn worker_wake_context(&self) -> WorkerWakeContext<'_> {
-        WorkerWakeContext {
-            background: &self.background,
-        }
-    }
-
     pub(in crate::engine::storage_engine) fn registry_bookkeeping_context(
         &self,
     ) -> RegistryBookkeepingContext<'_> {
@@ -135,8 +129,7 @@ impl ChunkStorage {
         PersistedSealedBudgetContext {
             memory: &self.memory,
             backpressure_lock: &self.memory.backpressure_lock,
-            has_persisted_lanes: self.persisted.numeric_lane_path.is_some()
-                || self.persisted.blob_lane_path.is_some(),
+            has_persisted_lanes: self.persisted.has_lanes(),
             persisted_chunk_watermarks: &self.chunks.persisted_chunk_watermarks,
             persisted_index: &self.persisted.persisted_index,
             sealed_chunks: &self.chunks.sealed_chunks,
@@ -243,7 +236,8 @@ impl ChunkStorage {
             admission: WriteAdmissionControlContext {
                 lifecycle: self.coordination.lifecycle.as_ref(),
                 budget: self.persisted_sealed_budget_context(),
-                workers: self.worker_wake_context(),
+                memory_retention: self.memory_retention(),
+                workers: &self.background,
                 observability: self.observability.as_ref(),
                 write_timeout: self.runtime.write_timeout,
                 admission_poll_interval: self.runtime.admission_poll_interval,

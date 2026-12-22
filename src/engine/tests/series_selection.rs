@@ -738,7 +738,7 @@ fn select_series_broad_empty_matching_regex_avoids_all_series_seed() {
 }
 
 #[test]
-fn select_series_metric_negative_regex_stays_on_indexed_metadata_path() {
+fn select_series_literal_name_label_negative_regex_stays_on_indexed_metadata_path() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -747,22 +747,22 @@ fn select_series_metric_negative_regex_stays_on_indexed_metadata_path() {
         .insert_rows(&[
             Row::with_labels(
                 "cpu",
-                vec![Label::new("instance", "instance-0000")],
+                vec![Label::new("__name__", "instance-0000")],
                 DataPoint::new(1_000, 1.0),
             ),
             Row::with_labels(
                 "mem",
-                vec![Label::new("instance", "instance-0001")],
+                vec![Label::new("__name__", "instance-0001")],
                 DataPoint::new(1_001, 2.0),
             ),
             Row::with_labels(
                 "disk",
-                vec![Label::new("instance", "instance-0002")],
+                vec![Label::new("__name__", "instance-0002")],
                 DataPoint::new(1_002, 3.0),
             ),
             Row::with_labels(
                 "io",
-                vec![Label::new("instance", "instance-0003")],
+                vec![Label::new("__name__", "instance-0003")],
                 DataPoint::new(1_003, 4.0),
             ),
         ])
@@ -778,8 +778,10 @@ fn select_series_metric_negative_regex_stays_on_indexed_metadata_path() {
 
     let selected = storage
         .select_series(
-            &SeriesSelection::new()
-                .with_matcher(SeriesMatcher::regex_no_match("__name__", "cpu|mem")),
+            &SeriesSelection::new().with_matcher(SeriesMatcher::regex_no_match(
+                "__name__",
+                "instance-0000|instance-0001",
+            )),
         )
         .unwrap();
 
@@ -793,7 +795,7 @@ fn select_series_metric_negative_regex_stays_on_indexed_metadata_path() {
     assert_eq!(
         all_series_seeds.load(Ordering::SeqCst),
         0,
-        "metric negative-regex selectors should stay on indexed metadata paths",
+        "label negative-regex selectors should stay on indexed metadata paths",
     );
 
     storage.clear_metadata_all_series_seed_hook();
@@ -4046,101 +4048,93 @@ fn select_with_options_pagination_stops_before_decoding_full_persisted_history()
 }
 
 #[test]
-fn scan_discovered_series_stops_after_the_first_page() {
+fn taking_successive_batches_from_an_iterator_decodes_each_chunk_once() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    let temp_dir = TempDir::new().unwrap();
-    let total_series = 12usize;
-    let storage = persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Seconds, 1);
-    for series_idx in 0..total_series {
-        storage
-            .insert_rows(&[Row::with_labels(
-                "cpu",
-                vec![Label::new("host", format!("host-{series_idx:04}"))],
-                DataPoint::new(10, series_idx as f64),
-            )])
-            .unwrap();
-        storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment().unwrap());
-    }
+    let dir = TempDir::new().unwrap();
+    let storage = persistent_numeric_storage(dir.path(), TimestampPrecision::Seconds, 1);
+    let rows = (0..12)
+        .map(|n| Row::new("cpu", DataPoint::new(n, n)))
+        .collect::<Vec<_>>();
+    storage.insert_rows(&rows).unwrap();
+    storage.flush_all_active().unwrap();
+    assert!(storage.persist_segment().unwrap());
 
-    let persisted_decodes = Arc::new(AtomicUsize::new(0));
+    let decodes = Arc::new(AtomicUsize::new(0));
     storage.set_query_persisted_chunk_decode_hook({
-        let persisted_decodes = Arc::clone(&persisted_decodes);
+        let decodes = Arc::clone(&decodes);
         move || {
-            persisted_decodes.fetch_add(1, Ordering::SeqCst);
+            decodes.fetch_add(1, Ordering::SeqCst);
         }
     });
-
-    let series = storage
-        .select_series(&SeriesSelection::new().with_metric("cpu"))
-        .unwrap();
-    let page = storage.scan_series_rows(&series, 0..100, 0, 3).unwrap();
-    assert_eq!(page.rows_scanned, 3);
-    assert!(page.truncated);
-    assert_eq!(page.next_row_offset, Some(3));
-    assert_eq!(page.rows.len(), 3);
-    assert_eq!(page.rows[0].labels(), &[Label::new("host", "host-0000")]);
-    assert_eq!(page.rows[1].labels(), &[Label::new("host", "host-0001")]);
-    assert_eq!(page.rows[2].labels(), &[Label::new("host", "host-0002")]);
-    assert!(
-        persisted_decodes.load(Ordering::SeqCst) < total_series,
-        "paged metric scans should stop before decoding every persisted series",
-    );
-
+    let mut points = storage.query_iter("cpu", QueryOptions::new(0, 12)).unwrap();
+    for batch in rows.chunks(3) {
+        let got = points
+            .by_ref()
+            .take(3)
+            .collect::<crate::Result<Vec<_>>>()
+            .unwrap();
+        assert!(got.iter().eq(batch.iter().map(Row::data_point)));
+        assert_eq!(
+            decodes.load(Ordering::SeqCst),
+            got.last().unwrap().timestamp as usize + 1
+        );
+    }
+    assert!(points.next().is_none());
     storage.clear_query_persisted_chunk_decode_hook();
-    let _ = storage.close();
+    storage.close().unwrap();
 }
 
 #[test]
-fn scan_series_rows_paginates_in_request_order_without_full_selection_materialization() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+fn deleting_the_retention_anchor_restores_discovery() -> crate::Result<()> {
+    let db = builder_at_time(100)
+        .with_timestamp_precision(TimestampPrecision::Seconds)
+        .with_retention(Duration::from_secs(10))
+        .in_memory()?;
+    let all = SeriesSelection::new();
+    let anchor = SeriesSelection::new().with_metric("ahead");
+    db.insert("current", 100, 1)?;
+    let expected = db.series(&all)?;
+    assert_eq!(expected.len(), 1);
 
-    let temp_dir = TempDir::new().unwrap();
-    let total_series = 8usize;
-    let requested = [5usize, 2, 7, 1, 6];
-    let storage = persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Seconds, 1);
-    for series_idx in 0..total_series {
-        storage
-            .insert_rows(&[Row::with_labels(
-                "cpu",
-                vec![Label::new("host", format!("host-{series_idx:04}"))],
-                DataPoint::new(10, series_idx as f64),
-            )])
-            .unwrap();
-        storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment().unwrap());
+    db.insert("ahead", 120, 2)?;
+    assert_eq!(db.stats().retention_cutoff, Some(110));
+    assert_eq!(db.series(&all)?, db.series(&anchor)?);
+    assert_eq!(db.delete(&anchor)?.matched_series, 1);
+    assert_eq!(db.stats().retention_cutoff, Some(90));
+    assert_eq!(db.query("current").latest()?, Some(DataPoint::new(100, 1)));
+    let preview = db.series(&all)?;
+    assert_eq!(preview, expected);
+    assert_eq!(db.delete(&all)?.matched_series, preview.len() as u64);
+    db.close()
+}
+
+#[test]
+fn time_range_selection_survives_compaction_at_the_index_read_boundary() -> crate::Result<()> {
+    let dir = TempDir::new()?;
+    let storage = super::super::bootstrap::open(Config::new().with_data_path(dir.path()), false)?;
+    let db = crate::Database::from_storage(Arc::clone(&storage));
+    for timestamps in [[1, 4, 8], [2, 6, 10]] {
+        db.insert_batch(&timestamps.map(|t| Row::new("x", DataPoint::new(t, t))))?;
+        db.flush()?;
     }
-
-    let persisted_decodes = Arc::new(AtomicUsize::new(0));
-    storage.set_query_persisted_chunk_decode_hook({
-        let persisted_decodes = Arc::clone(&persisted_decodes);
-        move || {
-            persisted_decodes.fetch_add(1, Ordering::SeqCst);
-        }
+    // Both chunks span this range. Only the first has a matching timestamp.
+    let selection = SeriesSelection::new().with_range(4..5);
+    let expected = db.series(&selection)?;
+    assert_eq!(expected.len(), 1);
+    let weak = Arc::downgrade(&storage);
+    storage.set_metadata_time_range_segment_prune_hook(move || {
+        let storage = weak.upgrade().unwrap();
+        storage.compact_until_settled().unwrap();
+        storage
+            .sync_persisted_segments_from_disk_if_dirty()
+            .unwrap();
     });
-
-    let request = requested
-        .iter()
-        .map(|series_idx| MetricSeries {
-            name: "cpu".to_string(),
-            labels: vec![Label::new("host", format!("host-{series_idx:04}"))],
-        })
-        .collect::<Vec<_>>();
-    let page = storage.scan_series_rows(&request, 0..100, 0, 2).unwrap();
-    assert_eq!(page.rows_scanned, 2);
-    assert!(page.truncated);
-    assert_eq!(page.next_row_offset, Some(2));
-    assert_eq!(page.rows.len(), 2);
-    assert_eq!(page.rows[0].labels(), &[Label::new("host", "host-0005")]);
-    assert_eq!(page.rows[1].labels(), &[Label::new("host", "host-0002")]);
-    assert!(
-        persisted_decodes.load(Ordering::SeqCst) < request.len(),
-        "paged series scans should stop before decoding the full selection",
-    );
-
-    storage.clear_query_persisted_chunk_decode_hook();
-    let _ = storage.close();
+    let selected = db.series(&selection);
+    storage.clear_metadata_time_range_segment_prune_hook();
+    assert!(db.stats().compactions > 0);
+    assert_eq!(db.series(&selection)?, expected);
+    assert_eq!(selected?, expected);
+    db.close()
 }

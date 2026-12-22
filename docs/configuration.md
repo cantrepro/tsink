@@ -13,7 +13,7 @@ retention policy can permanently remove data.
 | --- | --- | --- |
 | `with_timestamp_precision` | Nanoseconds | Also accepts microseconds, milliseconds and seconds. All time arguments and downsampling intervals use this unit. |
 | `with_durability` | `Sync` | Selects when disk writes return. Read the [failure guarantees](durability.md) before changing it. |
-| `with_retention` | Disabled | Hides old samples, rejects expired writes and lets disk maintenance reclaim space. |
+| `with_retention` | Disabled | Hides old samples, rejects expired writes and lets the engine reclaim memory or disk space. |
 | `with_chunk_points` | 2,048 | Accepts 1 through 65,535. Smaller chunks trade more index entries for less decoding on narrow reads. |
 | `with_partition_duration` | One hour | Sets the width of time partitions, aligned to zero. |
 | `with_max_active_partition_heads_per_series` | 8 | Bounds open builders for out-of-order writes. Must be positive. |
@@ -62,9 +62,18 @@ duration. Observations more than 15 minutes ahead of the clock and
 samples hidden by deletion ranges cannot advance the data reference.
 This also applies within a batch. A visible recent point can move the
 cutoff for other rows in that batch. A point at the cutoff survives.
-Check `stats().retention_cutoff` when diagnosing
-`OutOfRetention`. Physical reclamation can lag visibility. Expiry is
-unsuitable for guaranteeing erasure by a deadline. The [persistence
+Check `stats().retention_cutoff` when diagnosing `OutOfRetention`.
+
+Deleting a future-dated sample can lower the cutoff and make older
+samples visible again. The engine reclaims samples only once they are
+older than **wall time minus the retention duration**. Disk maintenance
+runs in the background. In memory, writes periodically reclaim expired
+samples. Admission pressure, `flush()` and `sync()` can run cleanup sooner.
+An idle in-memory database has no timer. Series identities and deletion
+ranges can remain allocated, and existing iterators keep their captured
+data until dropped.
+
+Expiry cannot guarantee erasure by a deadline. The [persistence
 example](../examples/persistent.rs) uses the system clock in seconds.
 
 ## Write limits

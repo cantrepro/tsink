@@ -12,7 +12,7 @@ impl<'a, P: super::MetadataPostingsProvider + ?Sized> MetadataCandidatePlanner<'
         &self,
         matcher: &CompiledSeriesMatcher,
     ) -> Option<RoaringTreemap> {
-        if matcher.name == "__name__" || matcher.matches_empty {
+        if matcher.matches_empty {
             return None;
         }
 
@@ -24,10 +24,6 @@ impl<'a, P: super::MetadataPostingsProvider + ?Sized> MetadataCandidatePlanner<'
     }
 
     pub(super) fn matcher_global_scan_cost(&self, matcher: &CompiledSeriesMatcher) -> usize {
-        if matcher.name == "__name__" {
-            return self.postings.metric_postings_count();
-        }
-
         self.postings
             .series_id_postings_for_label_name(&matcher.name)
             .map(|bitmap| bitmap_cardinality(&bitmap))
@@ -44,17 +40,6 @@ impl<'a, P: super::MetadataPostingsProvider + ?Sized> MetadataCandidatePlanner<'
         &self,
         matcher: &CompiledSeriesMatcher,
     ) -> Option<usize> {
-        if matcher.name == "__name__" {
-            return match matcher.op {
-                SeriesMatcherOp::Equal => Some(1),
-                SeriesMatcherOp::RegexMatch => matcher
-                    .finite_literal_values
-                    .as_ref()
-                    .map(|values| values.iter().filter(|value| !value.is_empty()).count()),
-                SeriesMatcherOp::NotEqual | SeriesMatcherOp::RegexNoMatch => None,
-            };
-        }
-
         match matcher.op {
             SeriesMatcherOp::Equal | SeriesMatcherOp::NotEqual => Some(1),
             SeriesMatcherOp::RegexMatch | SeriesMatcherOp::RegexNoMatch => {

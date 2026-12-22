@@ -132,6 +132,8 @@ impl Database {
     /// Read one half-open time range for each supplied series in input order.
     /// Each series is read independently, so concurrent writes can be visible
     /// between series. A missing series has an empty points vector.
+    /// To stream results, call [`Query::iter`] once per series and consume each
+    /// iterator before starting the next series.
     pub fn read_many(
         &self,
         series: &[MetricSeries],
@@ -161,35 +163,6 @@ impl Database {
             })
     }
 
-    /// Read up to `limit` rows, by input series then timestamp. The limit
-    /// must be positive. Reuse the continuation offset with the same list and
-    /// range. Independent calls see new writes and deletions. Use a snapshot
-    /// for repeatable pagination.
-    ///
-    /// ```
-    /// # fn main() -> tsink::Result<()> {
-    /// use tsink::{Database, SeriesSelection};
-    /// let db = Database::in_memory()?;
-    /// db.insert("speed", 1, 15.0)?;
-    /// db.insert("speed", 2, 18.0)?;
-    /// let series = db.series(&SeriesSelection::new().with_metric("speed"))?;
-    /// let first = db.scan(&series, 1..3, 0, 1)?;
-    /// let next = db.scan(&series, 1..3, first.next_row_offset.unwrap(), 1)?;
-    /// assert_eq!(next.rows[0].data_point().timestamp, 2);
-    /// # db.close() }
-    /// ```
-    pub fn scan(
-        &self,
-        series: &[MetricSeries],
-        range: Range<i64>,
-        offset: u64,
-        limit: usize,
-    ) -> Result<crate::QueryRowsPage> {
-        self.handle
-            .storage
-            .scan_series_rows(series, range, offset, limit)
-    }
-
     /// Hide matching points with deletion ranges, persisted on disk for local
     /// databases. An unrestricted selection covers every visible series.
     /// Deletions also hide later writes into a deleted range of the same series.
@@ -209,7 +182,7 @@ impl Database {
     }
 
     /// Finish pending writes and publish their immutable segments.
-    /// An in-memory database has no files to flush.
+    /// In memory, reclaim expired samples when retention is enabled.
     pub fn flush(&self) -> Result<()> {
         self.handle.storage.flush()
     }
@@ -325,6 +298,8 @@ impl Query<'_> {
     }
 
     /// Skip this many output points or windows before applying the limit.
+    /// Skipped points are read on each call. For successive batches, keep a
+    /// single [`Self::iter`] and use [`Iterator::by_ref`] with [`Iterator::take`].
     pub fn offset(mut self, offset: usize) -> Self {
         self.options.offset = offset;
         self

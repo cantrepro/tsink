@@ -24,7 +24,7 @@ with a database identity. Initialization requires a new or empty directory.
    strings avoid repeating every label in every in-memory point.
 2. Check value families, expiry, partition fanout and capacity. Prepare
    updates privately. One series uses the numeric lane for numbers and
-   booleans, or the blob lane for bytes, strings and histograms. The lanes
+   booleans, or the blob lane for bytes and strings. The lanes
    share the registry and the batch commit boundary.
 3. When logging is enabled, serialize a definition for every affected
    series followed by its grouped samples. The extra definitions let
@@ -77,6 +77,11 @@ check live time bounds and deletion ranges. Regex selection can visit
 many distinct label values. Narrow predicates reduce both the candidate
 set and the cost of constructing result keys.
 
+Time-range pruning passes candidate series IDs to the exact check.
+For each candidate, the reader looks up chunk references and timestamp
+indexes under one read lock. Compaction can replace segments between
+candidates without invalidating the next lookup.
+
 A label pair that identifies one series holds the ID directly. When another
 series shares the pair, the index promotes it to a Roaring bitmap. Both
 forms use the same portable bitmap format on disk. A chunk covering only
@@ -94,9 +99,9 @@ tied there. When it is hidden the search must include earlier points.
 The cursor decodes matching chunks as needed. Peak memory depends on
 overlap, variable payloads and the requested operation. A collecting query
 also owns the result vector. Most reductions maintain running state,
-while exact median buffers a window. `read_many` and successive `scan`
-calls can observe intervening changes. Use a [snapshot](recovery.md) for
-a common view across series or multiple pages.
+while exact median buffers a window. Each series in `read_many` can see
+intervening changes. Use a [snapshot](recovery.md) for a common view
+across series.
 
 ## From chunks to immutable segments
 
@@ -114,7 +119,18 @@ after the data it covers has been published. A new empty log boundary
 is published before older files are removed. Concurrent writes beyond
 the flush boundary prevent a reset from discarding the newer records.
 
+The flush worker checks sealed chunks and older partitions every 250 ms.
+For a small WAL it leaves the current head open for up to 20 ticks,
+normally five seconds. A log of at least 4 MiB triggers a full pass on
+the next tick. A writer waiting for log space can request one immediately.
+Memory pressure first targets completed chunks and older partitions.
+Without a WAL the worker includes current heads on every tick. These
+scheduling choices leave explicit flushes and write acknowledgements
+unchanged.
+
 L0 and L1 compaction select bounded windows, preferring overlap.
+Publication can wake the compactor early. It releases its lock between
+passes and pauses after eight productive passes to let other work run.
 Outputs go to the next level, up to L2. The merge uses the query ordering
 and applies deletion ranges. Once the outputs are durable, the lane
 inventory records which inputs can be retired. After a crash, recovery
@@ -137,11 +153,14 @@ A deletion continues to mask later writes in its range. Retaining the
 key alongside the deletion prevents reuse of an identity from reviving
 old samples.
 
-Retention filters reads and admission before reclaiming disk space.
-Maintenance retires fully expired segments and rewrites partially expired
-ones. It rechecks the cutoff before publication because deleting a recent
-point can move the data-based clock backwards. Recapturing older data
-after reclamation requires an independent backup.
+Retention filters reads and admission using the later of wall time and
+the latest unmasked timestamp within the allowed skew. Deleting a future
+sample can lower this reference. Both storage modes use wall time alone
+to decide which samples they can discard permanently. Disk maintenance
+retires expired segments and rewrites mixed segments, checking for a clock
+rollback before publication. In memory, writers periodically trim active
+heads and sealed chunks under the same locks used to install a batch.
+Readers that already captured a view retain the original blocks.
 
 Opening checks the [file versions and inventories](storage-format.md)
 and excludes retired inputs from the recovery view. The engine validates

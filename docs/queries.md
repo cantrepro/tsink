@@ -5,8 +5,8 @@ A metric name and a set of labels identify one series. For example,
 `temperature` with just `room=lab`. The order of the labels is irrelevant.
 
 Each series stores a single family of values. Choose floating point,
-signed integers, unsigned integers, booleans, native histograms or binary
-and text values. Bytes and strings can coexist and retain their distinct
+signed integers, unsigned integers, booleans, or binary and text
+values. Bytes and strings can coexist and retain their distinct
 types. An incompatible write rejects the entire batch.
 
 ## Choose a read
@@ -17,12 +17,12 @@ types. An incompatible write rejects the entire batch.
 | The name and a time range | `db.read_metric(name, range)` | All nonempty series for the metric, sorted by label set. |
 | A subset of labels or a pattern | `db.series(&selection)` | Matching series identities, optionally restricted to a time range. |
 | A list of series | `db.read_many(&series, range)` | One result per input series, in order. A missing series has an empty vector. |
-| A list too large to read in one call | `db.scan(&series, range, offset, limit)` | Up to `limit` rows across the list, in series order. |
+| A large result | `db.query(&key.name).labels(&key.labels).iter()?` | A lazy iterator for one series at a time. |
 
 `SeriesSelection` combines the metric, label matchers and time range.
 All predicates must match. A missing label compares as an empty string.
-Regular expressions match the entire value. The special matcher name
-`__name__` refers to the metric.
+Regular expressions match the entire value. Label names are literal,
+including `__name__`. Use `with_metric` to restrict the metric name.
 
 ```rust
 use tsink::{Database, Label, Result, SeriesMatcher, SeriesSelection};
@@ -68,10 +68,31 @@ is a `Result<DataPoint>`. Writes and deletions after capture leave that
 iterator unchanged. Drop it when finished to release segment references.
 Use `collect_into` to reuse an output vector across repeated reads.
 
-Separate series and scan pages can see intervening changes. For a scan,
-start at offset zero and pass `next_row_offset` back with the same list
-and range until it is `None`. A full page can be followed by an empty
-page. Use a [snapshot](recovery.md) for a consistent view across reads.
+For a large selection, open one iterator per series. Keep it across batches
+to avoid reading earlier points again. Each iterator captures its own
+view. Use a [snapshot](recovery.md) for a consistent view across series.
+
+```rust
+# fn main() -> tsink::Result<()> {
+use tsink::{Database, SeriesSelection};
+
+let db = Database::in_memory()?;
+db.insert("speed", 1, 15.0)?;
+db.insert("speed", 2, 18.0)?;
+let mut total = 0;
+for key in db.series(&SeriesSelection::new())? {
+    let mut points = db.query(&key.name).labels(&key.labels).range(0..10).iter()?;
+    loop {
+        let batch = points.by_ref().take(1_000).collect::<tsink::Result<Vec<_>>>()?;
+        if batch.is_empty() {
+            break;
+        }
+        total += batch.len();
+    }
+}
+assert_eq!(total, 2);
+# db.close() }
+```
 
 ## Aggregation and windows
 

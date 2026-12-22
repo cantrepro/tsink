@@ -4,10 +4,10 @@ use std::time::Instant;
 
 use super::super::super::{
     partition_id_for_timestamp, state, value_heap_bytes, ActiveSeriesState, ChunkPoint,
-    ChunkStorage, FramedWal, MemoryAccountingState, Result, SeriesDefinitionFrame, SeriesId,
-    SeriesRegistry, SeriesResolution, SeriesValueFamily, SeriesVisibilitySummary, TsinkError,
-    ValueLane, WriteAdmissionControlContext, WritePrepareContext, WritePrepareVisibilityContext,
-    WritePrepareWalContext, STORAGE_OPEN,
+    ChunkStorage, FlushRequest, FramedWal, MemoryAccountingState, Result, SeriesDefinitionFrame,
+    SeriesId, SeriesRegistry, SeriesResolution, SeriesValueFamily, SeriesVisibilitySummary,
+    TsinkError, ValueLane, WriteAdmissionControlContext, WritePrepareContext,
+    WritePrepareVisibilityContext, WritePrepareWalContext, STORAGE_OPEN,
 };
 use super::apply::WriteApplier;
 use super::phases::{
@@ -196,7 +196,7 @@ impl<'a> WriteAdmissionControlContext<'a> {
         Ok(())
     }
 
-    fn request_admission_pressure_relief(self) -> bool {
+    fn request_admission_pressure_relief(self, request: FlushRequest) -> bool {
         let Some(_backpressure_guard) = self.admission_backpressure_lock.try_lock() else {
             return false;
         };
@@ -206,8 +206,7 @@ impl<'a> WriteAdmissionControlContext<'a> {
             .flush
             .admission_pressure_relief_requests_total
             .fetch_add(1, Ordering::Relaxed);
-        self.workers.notify_flush_thread();
-        self.workers.notify_persisted_refresh_thread();
+        self.workers.notify_pressure(request);
         true
     }
 
@@ -241,7 +240,7 @@ impl<'a> WriteAdmissionControlContext<'a> {
                     "write timeout exceeds the system clock range".into(),
                 )
             })?;
-        let mut relief_requested = false;
+        let mut relief_requested = None;
 
         loop {
             // A writer owns a limiter permit while it waits here. Shutdown pauses the workers
@@ -255,7 +254,11 @@ impl<'a> WriteAdmissionControlContext<'a> {
                 if estimated_memory_growth_bytes > budget {
                     return Err(TsinkError::MemoryBudgetExceeded { budget, required });
                 }
-                self.budget.evict_persisted_sealed_chunks_to_budget(budget);
+                if let Some(retention) = self.memory_retention {
+                    retention.reclaim_now()?;
+                } else {
+                    self.budget.evict_persisted_sealed_chunks_to_budget(budget);
+                }
 
                 if let Some((post_budget, post_required)) =
                     memory_budget.shortfall(estimated_memory_growth_bytes)
@@ -266,8 +269,10 @@ impl<'a> WriteAdmissionControlContext<'a> {
                             required: post_required,
                         });
                     }
-                    if !relief_requested {
-                        relief_requested = self.request_admission_pressure_relief();
+                    if relief_requested.is_none()
+                        && self.request_admission_pressure_relief(FlushRequest::Eligible)
+                    {
+                        relief_requested = Some(FlushRequest::Eligible);
                     }
                     self.delay_for_admission_backpressure(deadline);
                     continue;
@@ -278,15 +283,17 @@ impl<'a> WriteAdmissionControlContext<'a> {
                 if Instant::now() >= deadline {
                     return Err(TsinkError::WalSizeLimitExceeded { limit, required });
                 }
-                if !relief_requested {
-                    relief_requested = self.request_admission_pressure_relief();
+                if relief_requested != Some(FlushRequest::IncludeCurrent)
+                    && self.request_admission_pressure_relief(FlushRequest::IncludeCurrent)
+                {
+                    relief_requested = Some(FlushRequest::IncludeCurrent);
                 }
                 self.delay_for_admission_backpressure(deadline);
                 continue;
             }
 
             #[cfg(test)]
-            if relief_requested {
+            if relief_requested.is_some() {
                 self.observability
                     .flush
                     .admission_pressure_relief_observed_total

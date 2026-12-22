@@ -156,10 +156,6 @@ impl ChunkStorage {
         }
         bytes = bytes.saturating_add(Self::hash_map_memory_usage_bytes::<
             SeriesId,
-            super::super::state::PersistedSeriesTimeRangeSummary,
-        >(&state.series_time_summaries));
-        bytes = bytes.saturating_add(Self::hash_map_memory_usage_bytes::<
-            SeriesId,
             Vec<PersistedChunkRef>,
         >(&state.chunk_refs_by_series));
         for refs in state.chunk_refs_by_series.values() {

@@ -1,9 +1,6 @@
 use super::{decode_values_f64_xor, decode_values_f64_xor_range, encode_values_f64_xor, Encoder};
 use crate::engine::chunk::{ChunkPoint, TimestampCodecId, ValueCodecId, ValueLane};
-use crate::{
-    DataPoint, HistogramBucketSpan, HistogramCount, HistogramResetHint, NativeHistogram,
-    TsinkError, Value,
-};
+use crate::{DataPoint, TsinkError, Value};
 
 fn chunk_points(ts: &[i64], values: Vec<Value>) -> Vec<ChunkPoint> {
     ts.iter()
@@ -11,30 +8,6 @@ fn chunk_points(ts: &[i64], values: Vec<Value>) -> Vec<ChunkPoint> {
         .zip(values)
         .map(|(ts, value)| ChunkPoint { ts, value })
         .collect()
-}
-
-fn sample_histogram() -> NativeHistogram {
-    NativeHistogram {
-        count: Some(HistogramCount::Int(42)),
-        sum: 17.5,
-        schema: 1,
-        zero_threshold: 0.001,
-        zero_count: Some(HistogramCount::Int(7)),
-        negative_spans: vec![HistogramBucketSpan {
-            offset: -1,
-            length: 1,
-        }],
-        negative_deltas: vec![2],
-        negative_counts: vec![],
-        positive_spans: vec![HistogramBucketSpan {
-            offset: 0,
-            length: 2,
-        }],
-        positive_deltas: vec![3, 1],
-        positive_counts: vec![],
-        reset_hint: HistogramResetHint::No,
-        custom_values: vec![0.25, 0.5],
-    }
 }
 
 #[test]
@@ -198,21 +171,6 @@ fn roundtrip_blob_values() {
 }
 
 #[test]
-fn roundtrip_histogram_values() {
-    let histogram = sample_histogram();
-    let points = vec![
-        DataPoint::new(1, Value::from(histogram.clone())),
-        DataPoint::new(2, Value::from(histogram.clone())),
-    ];
-
-    let encoded = Encoder::encode(&points).unwrap();
-    assert_eq!(encoded.lane, ValueLane::Blob);
-
-    let decoded = Encoder::decode(&encoded).unwrap();
-    assert_eq!(decoded, points);
-}
-
-#[test]
 fn rejects_timestamp_delta_overflow() {
     let points = vec![
         DataPoint::new(i64::MIN, Value::I64(1)),
@@ -256,58 +214,22 @@ fn rejects_i64_delta_overflow() {
 }
 
 #[test]
-fn histogram_encoding_is_stable_and_rejects_damaged_lengths_and_tags() {
-    use super::histogram::{decode, encode};
-    // Pin the field order and tag widths independently of the decoder.
-    let expected: &[u8] = &[
-        1, 0, 0, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 49, 64, 1, 0, 0, 0, 252, 169,
-        241, 210, 77, 98, 80, 63, 1, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
-        255, 255, 255, 255, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3, 0,
-        0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 208, 63, 0, 0, 0, 0, 0, 0, 224, 63,
-    ];
-    let h = sample_histogram();
-    let mut out = Vec::new();
-    encode(&h, &mut out);
-    assert_eq!(out, expected);
-    assert_eq!(decode(expected).unwrap(), h);
-    for end in 0..expected.len() {
-        assert!(decode(&expected[..end]).is_err(), "truncated at {end}");
+fn blob_blocks_reject_invalid_tags_and_truncated_lengths() {
+    use super::decode_values_in_index_range;
+    for payload in [&[5, 0, 7, 0][..], &[5, 0, 6, 5, 1], &[6, 0, 5, 0x80]] {
+        assert!(decode_values_in_index_range(
+            ValueCodecId::LengthPrefixed,
+            ValueLane::Blob,
+            payload,
+            2,
+            0,
+            2,
+        )
+        .is_err());
     }
-    out.push(0);
-    assert!(decode(&out).is_err());
-    for (at, n) in [
-        (0, 1),
-        (1, 4),
-        (33, 1),
-        (34, 4),
-        (46, 8),
-        (134, 4),
-        (138, 8),
-    ] {
-        let mut bad = expected.to_vec();
-        bad[at..at + n].fill(0xff);
-        assert!(decode(&bad).is_err(), "invalid field at {at}");
+    for codec in [ValueCodecId::ConstantRle, ValueCodecId::LengthPrefixed] {
+        assert!(decode_values_in_index_range(codec, ValueLane::Blob, &[7, 0], 1, 0, 1,).is_err());
     }
-}
-
-#[test]
-fn histogram_round_trips_bit_patterns() {
-    use super::histogram::{decode, encode};
-    let mut h = sample_histogram();
-    h.count = None;
-    h.zero_count = Some(HistogramCount::Float(-0.0));
-    h.schema = i32::MIN;
-    h.negative_counts = vec![f64::from_bits(0xfff8_0000_0000_0011), f64::NEG_INFINITY];
-    h.positive_counts = vec![f64::from_bits(1)];
-    h.positive_deltas = vec![i64::MIN, i64::MAX];
-    h.reset_hint = HistogramResetHint::Gauge;
-    let mut out = Vec::new();
-    encode(&h, &mut out);
-    assert!(Value::from(h)
-        .storage_cmp(&Value::from(decode(&out).unwrap()))
-        .is_eq());
 }
 
 #[test]

@@ -58,16 +58,39 @@ impl ChunkStorage {
             self.invoke_metadata_live_series_pre_prune_hook();
         }
 
-        if generation_before.is_some_and(|generation_before| {
-            self.live_series_pruning_generation() == generation_before
-        }) && !dead_series_ids.is_empty()
-        {
-            let removed_series_ids = self.remove_materialized_series_ids(dead_series_ids);
-            if removed_series_ids.is_empty() {
-                return;
-            }
+        let Some(generation) = generation_before else {
+            return;
+        };
+        if dead_series_ids.is_empty() {
+            return;
+        }
+
+        // Keep a revival write from landing between the generation check
+        // and removal. An expired series can also become visible without
+        // a write if a deletion moves the retention cutoff backwards.
+        let _visibility = self.visibility_read_fence();
+        if self.live_series_pruning_generation() != generation {
+            return;
+        }
+        self.prune_unpopulated_series_locked(dead_series_ids);
+    }
+
+    // The caller holds the visibility fence through the removal.
+    pub(in crate::engine::storage_engine) fn prune_unpopulated_series_locked(
+        &self,
+        mut dead_series_ids: Vec<SeriesId>,
+    ) {
+        self.with_series_visibility_summaries(|summaries| {
+            dead_series_ids.retain(|id| {
+                summaries
+                    .get(id)
+                    .is_some_and(|summary| summary.latest_visible_timestamp.is_none())
+            });
+        });
+        let removed = self.remove_materialized_series_ids(dead_series_ids);
+        if !removed.is_empty() {
             self.runtime_metadata_delta_write_context()
-                .reconcile_series_ids(removed_series_ids.iter().copied());
+                .reconcile_series_ids(removed);
         }
     }
 

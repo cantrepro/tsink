@@ -1,5 +1,34 @@
 # Backup and recovery
 
+## Upgrade from 0.10.2
+
+Version 1.0 is an embedded Rust library. It refuses a 0.10.2 database
+with `UnsupportedFormat`. There is no in-place upgrade. Snapshot and
+restore copy a compatible database and cannot convert the old format.
+
+For the v1 API, select a metric with `SeriesSelection::with_metric`.
+Every matcher name, including `__name__`, refers to a stored label.
+For [batched reads](queries.md#order-and-visibility), keep one
+`Query::iter()` per series and take successive batches from it.
+
+1. Stop writes, close the old database and keep an untouched backup.
+   Use the old library on a separate copy to export the live samples.
+   Preserve metric names, complete label sets, timestamp units, value
+   types and distinct values at the same timestamp.
+2. Decide how to represent any native histograms. For example, encode
+   them as versioned bytes in your application and store them as
+   `Value::Bytes`. Version 1.0 treats those bytes as opaque.
+3. Open a fresh directory with the original timestamp precision and
+   retention disabled. Import with `insert_batch` in bounded batches.
+   Call `close()` and reopen before comparing series, sample counts,
+   time bounds and representative typed values against the export.
+4. Account for deletion ranges separately. An export of visible points
+   omits masks that also hide later writes. If you need those rules,
+   preserve them in the application or reapply them to matching series
+   where possible. Verify backfills before switching over.
+5. Reapply the intended retention, durability and resource limits on
+   each open. Keep the original directory until the migration is verified.
+
 ## Make a restorable copy
 
 1. Choose a new directory outside the live database. Reserve space for

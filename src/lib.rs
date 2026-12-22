@@ -22,6 +22,10 @@
 //! [`Config`] sets other units, retention, resource limits and [`Durability`].
 //! All operations are synchronous. Share the database by cloning the handle
 //! and call [`Database::close`] to report errors at shutdown.
+//!
+//! Enable the optional `serde` feature for serialization of [`DataPoint`],
+//! [`Value`], [`Label`], series keys, selections and results. The local
+//! storage format is independent of this feature.
 
 #![warn(missing_docs)]
 
@@ -51,20 +55,20 @@ mod value;
 pub use error::{Result, TsinkError};
 pub use label::Label;
 pub use storage::{
-    Aggregation, DeleteSeriesResult, MetricSeries, QueryRowsPage, SeriesMatcher, SeriesPoints,
-    SeriesSelection, TimestampPrecision,
+    Aggregation, DeleteSeriesResult, MetricSeries, SeriesMatcher, SeriesPoints, SeriesSelection,
+    TimestampPrecision,
 };
-pub use value::{HistogramBucketSpan, HistogramCount, HistogramResetHint, NativeHistogram, Value};
+pub use value::Value;
 
 #[cfg(test)]
 pub(crate) use engine::wal::WalSyncMode;
 pub(crate) use storage::{QueryOptions, WriteAcknowledgement};
 
-use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// One timestamped sample.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DataPoint {
     /// Typed payload. Each series retains a single value family.
     pub value: Value,
@@ -89,11 +93,6 @@ impl DataPoint {
     /// Borrow the payload of a [`Value::Bytes`] sample.
     pub fn value_as_bytes(&self) -> Option<&[u8]> {
         self.value.as_bytes()
-    }
-
-    /// Borrow the histogram when this sample contains one.
-    pub fn value_as_histogram(&self) -> Option<&NativeHistogram> {
-        self.value.as_histogram()
     }
 }
 

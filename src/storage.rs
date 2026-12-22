@@ -1,13 +1,14 @@
 //! Main storage API and query helpers for tsink.
 
-use crate::{DataPoint, Label, Result, Row, TsinkError};
+use crate::{DataPoint, Label, Result, TsinkError};
 
 pub(crate) const DEFAULT_CHUNK_POINTS: usize = 2048;
 pub const DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES: usize = 8;
 
 /// Unit of signed timestamps, query endpoints and downsampling intervals.
 /// Retention compares these values with Unix time in the same unit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TimestampPrecision {
     /// One billion ticks per second, the default.
     Nanoseconds,
@@ -21,9 +22,8 @@ pub enum TimestampPrecision {
 
 /// An exact series key returned by [`crate::Database::series`].
 /// Label order has no effect on lookup.
-#[derive(
-    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
-)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MetricSeries {
     /// Metric name shared by all label sets of this metric.
     pub name: String,
@@ -32,7 +32,8 @@ pub struct MetricSeries {
 }
 
 /// A series and its ordered samples for one multi-series read.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SeriesPoints {
     /// Identity to which all the samples belong.
     pub series: MetricSeries,
@@ -40,7 +41,8 @@ pub struct SeriesPoints {
     pub points: Vec<DataPoint>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SeriesMatcherOp {
     Equal,
     NotEqual,
@@ -49,9 +51,10 @@ pub enum SeriesMatcherOp {
 }
 
 /// A predicate on one label. Missing labels compare as empty strings.
-/// The name `__name__` matches the metric. Regular expressions are anchored
-/// to the complete value and validated when the selection is executed.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// Label names are literal. Use [`SeriesSelection::with_metric`] for the metric.
+/// Regular expressions match the complete value and are validated on execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SeriesMatcher {
     pub(crate) name: String,
     pub(crate) op: SeriesMatcherOp,
@@ -114,7 +117,8 @@ impl SeriesMatcher {
 /// assert_eq!(db.read_many(&series, 0..10)?[0].points.len(), 1);
 /// # db.close() }
 /// ```
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SeriesSelection {
     pub(crate) metric: Option<String>,
     pub(crate) matchers: Vec<SeriesMatcher>,
@@ -170,20 +174,6 @@ impl SeriesSelection {
     }
 }
 
-/// A page of rows from [`crate::Database::scan`], in input series order.
-#[derive(Debug, Clone)]
-pub struct QueryRowsPage {
-    /// Number of rows returned on this page, excluding the skipped offset.
-    pub rows_scanned: u64,
-    /// The page filled before the scan confirmed exhaustion. A subsequent
-    /// page can be empty when the last row filled the page exactly.
-    pub truncated: bool,
-    /// Pass this offset to the next scan over the same series and range, if present.
-    pub next_row_offset: Option<u64>,
-    /// Rows for this page, ordered by timestamp within each series.
-    pub rows: Vec<Row>,
-}
-
 /// The boundary reached by a successful batch at commit time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriteAcknowledgement {
@@ -196,7 +186,8 @@ pub(crate) enum WriteAcknowledgement {
 }
 
 /// Counts of series affected by [`crate::Database::delete`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DeleteSeriesResult {
     /// Series matched by the selection before applying deletion ranges.
     pub matched_series: u64,

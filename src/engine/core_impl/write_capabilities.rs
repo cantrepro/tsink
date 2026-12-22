@@ -1,37 +1,5 @@
 use super::*;
 
-#[derive(Clone, Copy)]
-pub(in crate::engine::storage_engine) struct WorkerWakeContext<'a> {
-    pub(in crate::engine::storage_engine) background: &'a BackgroundWorkerSupervisorState,
-}
-
-impl<'a> WorkerWakeContext<'a> {
-    fn wake_thread(
-        thread_slot: &Mutex<Option<std::thread::JoinHandle<()>>>,
-        wakeup_requested: Option<&AtomicBool>,
-    ) {
-        if let Some(wakeup_requested) = wakeup_requested {
-            wakeup_requested.store(true, Ordering::SeqCst);
-        }
-        let thread_slot = thread_slot.lock();
-        if let Some(thread) = thread_slot.as_ref() {
-            thread.thread().unpark();
-        }
-    }
-
-    pub(in crate::engine::storage_engine) fn notify_flush_thread(self) {
-        let background = self.background;
-        Self::wake_thread(
-            &background.flush_thread,
-            Some(&background.flush_thread_wakeup_requested),
-        );
-    }
-
-    pub(in crate::engine::storage_engine) fn notify_persisted_refresh_thread(self) {
-        Self::wake_thread(&self.background.persisted_refresh_thread, None);
-    }
-}
-
 #[cfg(test)]
 #[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct WriteApplyTestHooksContext<'a> {
@@ -98,7 +66,8 @@ pub(in crate::engine::storage_engine) struct WritePrepareWalContext<'a> {
 pub(in crate::engine::storage_engine) struct WriteAdmissionControlContext<'a> {
     pub(in crate::engine::storage_engine) lifecycle: &'a AtomicU8,
     pub(in crate::engine::storage_engine) budget: PersistedSealedBudgetContext<'a>,
-    pub(in crate::engine::storage_engine) workers: WorkerWakeContext<'a>,
+    pub(in crate::engine::storage_engine) memory_retention: Option<MemoryRetention<'a>>,
+    pub(in crate::engine::storage_engine) workers: &'a BackgroundWorkerSupervisorState,
     pub(in crate::engine::storage_engine) observability: &'a EngineMetrics,
     pub(in crate::engine::storage_engine) write_timeout: Duration,
     pub(in crate::engine::storage_engine) admission_poll_interval: Duration,

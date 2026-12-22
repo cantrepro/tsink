@@ -33,15 +33,11 @@ impl CompiledSeriesMatcher {
         }
     }
 
-    pub(crate) fn matches(&self, metric: &str, labels: &[Label]) -> bool {
-        let actual = if self.name == "__name__" {
-            Some(metric)
-        } else {
-            labels
-                .iter()
-                .find(|label| label.name == self.name)
-                .map(|label| label.value.as_str())
-        };
+    pub(crate) fn matches(&self, labels: &[Label]) -> bool {
+        let actual = labels
+            .iter()
+            .find(|label| label.name == self.name)
+            .map(|label| label.value.as_str());
 
         self.matches_value(actual.unwrap_or(""))
     }

@@ -24,12 +24,6 @@ pub(in crate::engine::storage_engine) struct PersistedChunkRef {
     pub(in crate::engine::storage_engine) segment_slot: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::engine::storage_engine) struct PersistedSeriesTimeRangeSummary {
-    pub(in crate::engine::storage_engine) min_ts: i64,
-    pub(in crate::engine::storage_engine) max_ts: i64,
-}
-
 #[derive(Debug, Clone)]
 pub(in crate::engine::storage_engine) struct PersistedSegmentTimeBucketIndex {
     pub(in crate::engine::storage_engine) min_ts: i64,
@@ -104,8 +98,6 @@ pub(in crate::engine::storage_engine) struct PersistedSegmentState {
     pub(in crate::engine::storage_engine) manifest: SegmentManifest,
     pub(in crate::engine::storage_engine) time_bucket_postings:
         Option<PersistedSegmentTimeBucketIndex>,
-    pub(in crate::engine::storage_engine) series_time_summaries:
-        HashMap<SeriesId, PersistedSeriesTimeRangeSummary>,
     pub(in crate::engine::storage_engine) chunk_refs_by_series:
         HashMap<SeriesId, Vec<PersistedChunkRef>>,
 }

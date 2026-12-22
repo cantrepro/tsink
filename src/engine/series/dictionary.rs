@@ -309,14 +309,6 @@ impl SeriesRegistry {
         Some(SeriesKey { metric, labels })
     }
 
-    pub fn series_metric(&self, series_id: SeriesId) -> Option<String> {
-        let definition = self.get_by_id(series_id)?;
-        self.metric_dict
-            .read()
-            .get_value(definition.metric_id)
-            .map(str::to_string)
-    }
-
     pub fn series_label_value_by_name_id(
         &self,
         series_id: SeriesId,

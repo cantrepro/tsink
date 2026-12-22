@@ -44,9 +44,7 @@ impl ChunkStorage {
     }
 
     fn retention_enabled(&self) -> bool {
-        self.runtime.retention_enforced
-            && (self.persisted.numeric_lane_path.is_some()
-                || self.persisted.blob_lane_path.is_some())
+        self.runtime.retention_enforced && self.persisted.has_lanes()
     }
 
     pub(in super::super) fn schedule_startup_maintenance(&self) {
@@ -112,9 +110,7 @@ impl ChunkStorage {
         }
         let _compaction = self.compaction_gate();
         self.apply_known_dirty_persisted_refresh_if_pending()?;
-        let Some(cutoff) = self.active_retention_cutoff() else {
-            return Ok(0);
-        };
+        let cutoff = self.reclamation_cutoff(self.current_timestamp_units());
         if !self.persisted.persisted_index_dirty.load(Ordering::Acquire)
             && self.retention_plan(cutoff).is_empty()
         {
@@ -146,13 +142,9 @@ impl ChunkStorage {
         let rewrite = self.prepare_rewrite(plan, cutoff)?;
         #[cfg(test)]
         crate::engine::interruption::hit("retention.staged");
-        // Deleting the sample that anchored the cutoff can move it backwards.
-        // A stale rewrite must leave those now-visible samples in the inputs.
+        // Discard a stale rewrite if the wall clock went backwards during I/O.
         let deletion = self.visibility.delete_pending_sync.lock();
-        if self
-            .active_retention_cutoff()
-            .is_none_or(|now| now < cutoff)
-        {
+        if self.reclamation_cutoff(self.current_timestamp_units()) < cutoff {
             drop(deletion);
             for root in rewrite.outputs {
                 retire_segment(&root)?

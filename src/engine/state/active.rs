@@ -148,6 +148,28 @@ impl ActiveSeriesState {
         self.finalize_full_partition_chunk(partition_id)
     }
 
+    pub(in crate::engine::storage_engine) fn expire_before(&mut self, cutoff: i64) -> bool {
+        let mut changed = false;
+        self.partition_heads.retain(|_, head| {
+            if head.builder.expire_before(cutoff) {
+                changed = true;
+                head.builder_value_heap_bytes = head
+                    .builder
+                    .iter_points()
+                    .map(|point| value_heap_bytes(&point.value))
+                    .sum();
+            }
+            !head.builder.is_empty()
+        });
+        if self
+            .current_partition_id
+            .is_some_and(|id| !self.partition_heads.contains_key(&id))
+        {
+            self.current_partition_id = self.partition_heads.keys().next_back().copied();
+        }
+        changed
+    }
+
     pub(in crate::engine::storage_engine) fn flush_partial(&mut self) -> Result<Option<Chunk>> {
         while let Some(partition_id) = self.partition_heads.keys().next().copied() {
             if let Some(chunk) = self.finalize_partition_head(partition_id)? {

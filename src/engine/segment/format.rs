@@ -840,11 +840,7 @@ pub(super) fn parse_series_file(bytes: &[u8]) -> Result<SegmentSeriesData> {
         let series_id = read_u64(&bytes, &mut pos)?;
         let lane = ValueLane::try_from(read_u8(&bytes, &mut pos)?)?;
         let value_family = decode_series_value_family(read_u8(&bytes, &mut pos)?)?;
-        if matches!(
-            value_family,
-            SeriesValueFamily::Blob | SeriesValueFamily::Histogram
-        ) != (lane == ValueLane::Blob)
-        {
+        if (value_family == SeriesValueFamily::Blob) != (lane == ValueLane::Blob) {
             return Err(invalid());
         }
         let count = read_u16(&bytes, &mut pos)? as usize;
@@ -1314,7 +1310,6 @@ fn encode_series_value_family(family: SeriesValueFamily) -> u8 {
         SeriesValueFamily::U64 => 3,
         SeriesValueFamily::Bool => 4,
         SeriesValueFamily::Blob => 5,
-        SeriesValueFamily::Histogram => 6,
     }
 }
 
@@ -1325,7 +1320,6 @@ fn decode_series_value_family(raw: u8) -> Result<SeriesValueFamily> {
         3 => Ok(SeriesValueFamily::U64),
         4 => Ok(SeriesValueFamily::Bool),
         5 => Ok(SeriesValueFamily::Blob),
-        6 => Ok(SeriesValueFamily::Histogram),
         _ => Err(TsinkError::DataCorruption(format!(
             "invalid series value family {raw}"
         ))),

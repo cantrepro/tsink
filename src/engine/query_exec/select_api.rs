@@ -1,4 +1,4 @@
-use super::{saturating_u64_from_usize, ChunkStorage, RawSeriesPagination};
+use super::ChunkStorage;
 use crate::query_aggregation::aggregate;
 use crate::validation::{validate_labels, validate_metric};
 use crate::{DataPoint, Label, MetricSeries, QueryOptions, Result, SeriesPoints, TsinkError};
@@ -12,7 +12,11 @@ impl ChunkStorage {
         self.ensure_open()?;
         Self::validate_select_request(metric, &opts.labels, opts.start, opts.end)?;
         self.request_background_persisted_refresh_if_needed();
-        let mut cursor = self.cursor_for_metric(metric, &opts.labels, opts.start, opts.end)?;
+        let mut cursor = if opts.limit == Some(0) {
+            None
+        } else {
+            self.cursor_for_metric(metric, &opts.labels, opts.start, opts.end)?
+        };
         let mut skip = opts.offset;
         let mut remaining = opts.limit.unwrap_or(usize::MAX);
         Ok(std::iter::from_fn(move || {
@@ -63,6 +67,9 @@ impl ChunkStorage {
     }
 
     pub fn select_with_options(&self, metric: &str, opts: QueryOptions) -> Result<Vec<DataPoint>> {
+        let Some(aggregation) = opts.aggregation else {
+            return self.query_iter(metric, opts)?.collect();
+        };
         self.ensure_open()?;
         Self::validate_select_request(metric, &opts.labels, opts.start, opts.end)?;
         self.request_background_persisted_refresh_if_needed();
@@ -79,16 +86,6 @@ impl ChunkStorage {
             return Ok(Vec::new());
         }
 
-        let Some(aggregation) = opts.aggregation else {
-            let page = self.select_raw_series_page(
-                metric,
-                &opts.labels,
-                opts.start,
-                opts.end,
-                RawSeriesPagination::new(saturating_u64_from_usize(opts.offset), opts.limit),
-            )?;
-            return Ok(page.points);
-        };
         if opts.downsample.is_none() && opts.offset != 0 {
             return Ok(Vec::new());
         }
