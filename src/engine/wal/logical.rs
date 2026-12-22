@@ -219,9 +219,11 @@ impl Writer {
         // pending bytes would otherwise append the rejected suffix again.
         let buffered = self.file.take().ok_or_else(|| invalid("writer disabled"))?;
         let capacity = buffered.capacity();
-        let (file, _) = buffered.into_parts();
+        let (mut file, _) = buffered.into_parts();
         file.set_len(start)?;
         file.sync_data()?;
+        // Truncation does not rewind the cursor past bytes already flushed.
+        file.seek(SeekFrom::Start(start))?;
         self.file = Some(BufWriter::with_capacity(capacity, file));
         Ok(())
     }

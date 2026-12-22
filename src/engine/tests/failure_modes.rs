@@ -107,15 +107,6 @@ fn failure_fixture(root: &Path) -> (Arc<ChunkStorage>, crate::Database) {
     (engine, db)
 }
 
-fn assert_io_error(error: TsinkError, expected: std::io::ErrorKind) {
-    match error {
-        TsinkError::Io(e) | TsinkError::IoWithPath { source: e, .. } => {
-            assert_eq!(e.kind(), expected)
-        }
-        other => panic!("expected {expected:?}, got {other}"),
-    }
-}
-
 #[test]
 fn interrupted_appends_restore_data_and_marker_before_retry() {
     use crate::engine::interruption::Fault;

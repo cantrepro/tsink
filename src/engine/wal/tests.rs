@@ -756,7 +756,10 @@ fn logical_wal_write_runtime_accounting_tracks_commit_rotation() {
     // Rotation precedes the next write and never splits an oversized batch.
     assert_eq!(wal.active_segment(), 0);
     assert_eq!(wal.active_segment_size_bytes(), estimated_bytes);
-    let next = wal.begin_logical_write(estimated_bytes).unwrap();
+    let mut next = wal.begin_logical_write(estimated_bytes).unwrap();
+    next.append_series_definition_payload(&definition_payload)
+        .unwrap();
+    next.flush_pending().unwrap();
     next.abort().unwrap();
     assert_eq!(wal.active_segment(), 1);
     assert_eq!(wal.active_segment_size_bytes(), 0);
@@ -1338,8 +1341,11 @@ fn rollback_partial_append_clears_buffered_bytes_and_preserves_next_frame() {
 
     {
         let mut writer = wal.writer.lock();
-        writer.file().unwrap().write_all(b"TSFRpartial").unwrap();
-        assert!(!writer.file().unwrap().buffer().is_empty());
+        let file = writer.file().unwrap();
+        file.write_all(b"TSFR").unwrap();
+        file.flush().unwrap();
+        file.write_all(b"partial").unwrap();
+        assert!(!file.buffer().is_empty());
         writer.rollback(len_before_failure).unwrap();
         assert!(writer.file().unwrap().buffer().is_empty());
     }
@@ -1475,6 +1481,23 @@ fn interrupted_periodic_append_preserves_last_synced_group() {
     let reopened = FramedWal::open(dir, WalSyncMode::PerAppend).unwrap();
     assert_eq!(reopened.current_highwater(), durable);
     assert_eq!(fs::read(path).unwrap(), bytes);
+
+    // Both a repaired log and a clean log must resume after the last retained frame.
+    reopened.append_series_definition(&definition(3)).unwrap();
+    drop(reopened);
+    let wal = FramedWal::open(dir, WalSyncMode::PerAppend).unwrap();
+    wal.append_series_definition(&definition(4)).unwrap();
+    assert_runtime_accounting_matches_disk(&wal, dir);
+    let ids: Vec<_> = wal
+        .replay_frames()
+        .unwrap()
+        .into_iter()
+        .map(|frame| match frame {
+            ReplayFrame::SeriesDefinition(def) => def.series_id,
+            _ => panic!("expected series definition frame"),
+        })
+        .collect();
+    assert_eq!(ids, [1, 3, 4]);
 }
 
 #[test]

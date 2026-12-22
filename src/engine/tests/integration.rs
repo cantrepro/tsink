@@ -1054,7 +1054,7 @@ fn test_close_failure_can_be_retried_on_same_handle() {
     fs::write(&numeric_lane_root, b"conflict").unwrap();
 
     let first_close_err = storage.close().unwrap_err();
-    assert!(matches!(first_close_err, TsinkError::Io(_)));
+    super::assert_io_error(first_close_err, std::io::ErrorKind::NotADirectory);
 
     fs::remove_file(&numeric_lane_root).unwrap();
     fs::rename(&parked, &numeric_lane_root).unwrap();

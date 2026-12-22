@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::Arc;
@@ -148,6 +148,8 @@ pub struct FramedWal {
 }
 
 struct Writer {
+    // Windows append-only handles cannot truncate a rejected tail. The writer
+    // mutex lets us keep a writable file positioned at the next frame instead.
     file: Option<BufWriter<File>>,
     last_sync: Instant,
 }

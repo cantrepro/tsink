@@ -180,7 +180,7 @@ pub(super) fn create_segment(dir: &Path, id: u64) -> Result<(WalSegmentFile, Fil
     let path = segment_path(dir, id);
     let file = OpenOptions::new()
         .create_new(true)
-        .append(true)
+        .write(true)
         .open(&path)
         .map_err(|source| TsinkError::IoWithPath {
             path: path.clone(),
@@ -312,11 +312,12 @@ impl FramedWal {
             .last()
             .ok_or_else(|| TsinkError::DataCorruption("missing active WAL segment".into()))?
             .clone();
-        let file = OpenOptions::new().append(true).open(&active.path)?;
+        let mut file = OpenOptions::new().write(true).open(&active.path)?;
         if file.metadata()?.len() != active_bytes {
             file.set_len(active_bytes)?;
             file.sync_all()?;
         }
+        file.seek(SeekFrom::Start(active_bytes))?;
         remove_file_if_exists(&dir.join(WAL_PUBLISHED_HIGHWATER_TMP_FILE_NAME))?;
         if marker.is_none() {
             file.sync_all()?;

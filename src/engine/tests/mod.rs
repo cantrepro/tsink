@@ -76,6 +76,15 @@ mod retention_policy;
 mod series_selection;
 mod typed_value_behaviors;
 
+fn assert_io_error(error: TsinkError, expected: std::io::ErrorKind) {
+    match error {
+        TsinkError::Io(e) | TsinkError::IoWithPath { source: e, .. } => {
+            assert_eq!(e.kind(), expected)
+        }
+        other => panic!("expected {expected:?}, got {other}"),
+    }
+}
+
 pub(crate) fn assert_engine_memory_usage_reconciled(storage: &ChunkStorage) {
     if !storage.memory.accounting_enabled {
         return;
