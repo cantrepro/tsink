@@ -52,9 +52,32 @@ fn incremental_segment_paths(snapshot_path: &std::path::Path) -> Vec<std::path::
     paths
 }
 
+// Each durable pass gets its own deadline so slow filesystems can drain a backlog.
+#[track_caller]
+fn wait_for_background_step(
+    storage: &ChunkStorage,
+    step: &str,
+    ready: impl Fn(&crate::Stats) -> bool,
+) -> crate::Stats {
+    use std::time::Instant;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let stats = storage.stats();
+        assert!(
+            stats.background_error.is_none() && stats.maintenance_error.is_none(),
+            "{step} failed: {stats:?}"
+        );
+        if ready(&stats) {
+            return stats;
+        }
+        assert!(Instant::now() < deadline, "{step} stalled: {stats:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn a_single_flush_wakeup_drains_multiple_compaction_bursts_before_close() -> crate::Result<()> {
-    use std::time::Instant;
     let dir = TempDir::new()?;
     let storage = super::super::bootstrap::open(Config::new().with_data_path(dir.path()), false)?;
     let db = crate::Database::from_storage(Arc::clone(&storage));
@@ -69,19 +92,11 @@ fn a_single_flush_wakeup_drains_multiple_compaction_bursts_before_close() -> cra
     storage.start_background_persisted_refresh_thread()?;
     db.insert("sensor", 47, 47_i64)?;
     db.flush()?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let stats = db.stats();
-        if stats.segments == 3 {
-            assert_eq!(stats.compactions, 15);
-            break;
-        }
-        assert!(
-            stats.background_error.is_none() && Instant::now() < deadline,
-            "{stats:?}"
-        );
-        std::thread::sleep(Duration::from_millis(10));
+    for pass in 1..=15 {
+        wait_for_background_step(&storage, "compaction", |stats| stats.compactions >= pass);
     }
+    let stats = wait_for_background_step(&storage, "index refresh", |stats| stats.segments == 3);
+    assert_eq!(stats.compactions, 15);
     assert_eq!(db.query("sensor").collect()?.len(), 48);
     db.close()?;
     let reopened = crate::Database::open(dir.path())?;
@@ -398,12 +413,50 @@ fn flush_pipeline_reconciles_known_dirty_compaction_changes_before_checkpointing
     storage.close().unwrap();
 }
 
+#[track_caller]
+fn wait_for_background_flush(
+    storage: &ChunkStorage,
+    series_id: crate::engine::series::SeriesId,
+    expected_chunks: usize,
+) {
+    // The insert can wake the worker for the sealed chunk before the next
+    // scheduled tick includes the partial head, or both can flush together.
+    for count in 1..=expected_chunks {
+        wait_for_background_step(storage, "background flush", |_| {
+            storage
+                .persisted
+                .persisted_index
+                .read()
+                .chunk_refs
+                .get(&series_id)
+                .is_some_and(|chunks| chunks.len() >= count)
+        });
+    }
+
+    // Index installation and eviction share the same visibility transition.
+    let _visibility = storage.visibility_read_fence();
+    assert_eq!(
+        storage
+            .active_shard(series_id)
+            .read()
+            .get(&series_id)
+            .map_or(0, |state| state.point_count()),
+        0,
+        "background flush should seal the current head",
+    );
+    assert_eq!(
+        storage
+            .sealed_shard(series_id)
+            .read()
+            .get(&series_id)
+            .map_or(0, |chunks| chunks.len()),
+        0,
+        "background flush should evict persisted chunks",
+    );
+}
+
 #[test]
 fn background_flush_pipeline_refreshes_persisted_index_and_evicts_sealed_chunks_while_open() {
-    use std::sync::Arc;
-    use std::thread;
-    use std::time::Instant;
-
     let temp_dir = TempDir::new().unwrap();
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
     let labels = vec![Label::new("host", "a")];
@@ -441,40 +494,11 @@ fn background_flush_pipeline_refreshes_persisted_index_and_evicts_sealed_chunks_
         .unwrap()
         .series_id;
 
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut flushed = false;
-    while Instant::now() < deadline {
-        let active_len = storage
-            .active_shard(series_id)
-            .read()
-            .get(&series_id)
-            .map_or(0, |state| state.point_count());
-        let sealed_len = storage
-            .sealed_shard(series_id)
-            .read()
-            .get(&series_id)
-            .map_or(0, |chunks| chunks.len());
-        let persisted_len = storage
-            .persisted
-            .persisted_index
-            .read()
-            .chunk_refs
-            .get(&series_id)
-            .map_or(0, |chunks| chunks.len());
-        let l0 = load_segments_for_level(&lane_path, 0).unwrap();
-
-        if active_len == 0 && sealed_len == 0 && persisted_len >= 2 && !l0.is_empty() {
-            flushed = true;
-            break;
-        }
-
-        thread::sleep(Duration::from_millis(25));
-    }
-
+    wait_for_background_flush(&storage, series_id, 2);
     assert!(
-            flushed,
-            "background flush pipeline did not refresh persisted indexes and evict flushed sealed chunks"
-        );
+        !load_segments_for_level(&lane_path, 0).unwrap().is_empty(),
+        "background flush should publish L0 segments before close",
+    );
     assert_eq!(
         storage
             .select("background_flush", &labels, 0, 10)
@@ -482,16 +506,6 @@ fn background_flush_pipeline_refreshes_persisted_index_and_evicts_sealed_chunks_
             .len(),
         3
     );
-    assert_eq!(
-        storage
-            .active_shard(series_id)
-            .read()
-            .get(&series_id)
-            .map_or(0, |state| state.point_count()),
-        0,
-        "background flush should seal the remaining current head once it becomes the freshness bottleneck",
-    );
-
     storage.close().unwrap();
 }
 
@@ -604,8 +618,6 @@ fn flush_pipeline_waits_for_inflight_tombstone_visibility_publication() {
 fn flush_pipeline_adopts_new_segments_without_full_inventory_scan() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
-    use std::thread;
-    use std::time::Instant;
 
     let temp_dir = TempDir::new().unwrap();
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
@@ -688,52 +700,11 @@ fn flush_pipeline_adopts_new_segments_without_full_inventory_scan() {
         .unwrap()
         .series_id;
 
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut flushed = false;
-    while Instant::now() < deadline {
-        let active_len = storage
-            .active_shard(series_id)
-            .read()
-            .get(&series_id)
-            .map_or(0, |state| state.point_count());
-        let sealed_len = storage
-            .sealed_shard(series_id)
-            .read()
-            .get(&series_id)
-            .map_or(0, |chunks| chunks.len());
-        let persisted_len = storage
-            .persisted
-            .persisted_index
-            .read()
-            .chunk_refs
-            .get(&series_id)
-            .map_or(0, |chunks| chunks.len());
-
-        if active_len == 0 && sealed_len == 0 && persisted_len >= 2 {
-            flushed = true;
-            break;
-        }
-
-        thread::sleep(Duration::from_millis(25));
-    }
-
-    assert!(
-        flushed,
-        "background flush did not persist the incremental series"
-    );
+    wait_for_background_flush(&storage, series_id, 2);
     assert_eq!(
         full_scans.load(Ordering::SeqCst),
         0,
         "steady-state flush should not trigger a full persisted inventory scan",
-    );
-    assert_eq!(
-        storage
-            .active_shard(series_id)
-            .read()
-            .get(&series_id)
-            .map_or(0, |state| state.point_count()),
-        0,
-        "background flush should seal the last current head once it is the only unpublished data",
     );
 
     storage.clear_full_inventory_scan_hook();
