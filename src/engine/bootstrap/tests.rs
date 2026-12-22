@@ -114,7 +114,7 @@ fn recovery_phase_rebuilds_registry_from_segments_when_checkpoint_load_fails() {
 }
 
 #[test]
-fn wal_open_phase_applies_replay_highwater_floor() {
+fn wal_open_phase_applies_append_floor() {
     let temp_dir = TempDir::new().unwrap();
     let builder = startup_builder(temp_dir.path());
     let plan = StoragePathLayout::from(&builder);

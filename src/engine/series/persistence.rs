@@ -249,6 +249,7 @@ impl SeriesRegistry {
                     series_id,
                     metric_id,
                     label_pairs,
+                    provisional: false,
                 },
                 value_family,
             ));

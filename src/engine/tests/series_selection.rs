@@ -4138,3 +4138,36 @@ fn time_range_selection_survives_compaction_at_the_index_read_boundary() -> crat
     assert_eq!(selected?, expected);
     db.close()
 }
+
+#[test]
+fn backfill_after_truncation_preserves_range_selection_and_deletion() -> crate::Result<()> {
+    use crate::Database;
+
+    let dir = TempDir::new()?;
+    let row = |ts| Row::new("temp", DataPoint::new(ts, ts));
+    let key = SeriesSelection::new()
+        .with_metric("temp")
+        .with_range(10..11);
+    for db in [Database::in_memory()?, Database::open(dir.path())?] {
+        // The first trim evicts 10 from the summary, leaving 12 as its floor.
+        db.insert_batch(&(10_i64..=74).step_by(2).map(row).collect::<Vec<_>>())?;
+        assert_eq!(db.series(&key)?.len(), 1);
+
+        // Join 12 and 14, then trim again. The first retained range starts
+        // at 5, but absence from the summary still says nothing about 10.
+        db.insert_batch(&[row(13), row(1), row(5)])?;
+        assert_eq!(
+            db.query("temp").range(10..11).collect()?,
+            [DataPoint::new(10, 10_i64)]
+        );
+        assert_eq!(db.series(&key)?.len(), 1);
+        assert_eq!(db.delete(&key)?.tombstones_applied, 1);
+        assert!(db.query("temp").range(10..11).collect()?.is_empty());
+        db.close()?;
+    }
+
+    let reopened = Database::open(dir.path())?;
+    assert!(reopened.series(&key)?.is_empty());
+    assert!(reopened.query("temp").range(10..11).collect()?.is_empty());
+    reopened.close()
+}

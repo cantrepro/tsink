@@ -112,5 +112,8 @@ pub struct LoadedSegmentIndexes {
     pub next_segment_id: u64,
     pub series: Vec<PersistedSeries>,
     pub indexed_segments: Vec<IndexedSegment>,
+    /// Batches through this position are covered by every enabled lane.
     pub wal_replay_highwater: WalHighWatermark,
+    /// New log positions must sort after every retained segment's checkpoint.
+    pub wal_append_floor: WalHighWatermark,
 }

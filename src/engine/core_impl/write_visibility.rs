@@ -171,27 +171,23 @@ impl<'a> SeriesTimestampWriteContext<'a> {
             return;
         }
 
-        let previous_floor = summary.exhaustive_floor_inclusive;
-        let previous_truncated = summary.truncated_before_floor;
         summary.ranges.extend(new_ranges);
         Self::normalize_series_visibility_ranges(&mut summary.ranges);
         if summary.ranges.len() > SERIES_VISIBILITY_SUMMARY_MAX_RANGES {
-            let drop_count = summary
-                .ranges
-                .len()
-                .saturating_sub(SERIES_VISIBILITY_SUMMARY_MAX_RANGES);
+            let drop_count = summary.ranges.len() - SERIES_VISIBILITY_SUMMARY_MAX_RANGES;
             summary.ranges.drain(..drop_count);
+            // Backfill can merge retained ranges and make room for older ones.
+            // Only a full rebuild can recover ranges discarded by an earlier trim.
+            let first_retained = summary.ranges.first().map(|range| range.min_ts);
+            summary.exhaustive_floor_inclusive = if summary.truncated_before_floor {
+                summary.exhaustive_floor_inclusive.max(first_retained)
+            } else {
+                first_retained
+            };
             summary.truncated_before_floor = true;
+        } else if !summary.truncated_before_floor {
             summary.exhaustive_floor_inclusive = summary.ranges.first().map(|range| range.min_ts);
-            return;
         }
-
-        summary.truncated_before_floor = previous_truncated;
-        summary.exhaustive_floor_inclusive = if previous_truncated {
-            previous_floor.or_else(|| summary.ranges.first().map(|range| range.min_ts))
-        } else {
-            summary.ranges.first().map(|range| range.min_ts)
-        };
     }
 
     fn merge_series_visible_timestamp_cache_updates(

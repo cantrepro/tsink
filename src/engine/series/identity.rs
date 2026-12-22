@@ -22,10 +22,17 @@ impl SeriesRegistry {
         let mut definitions = Vec::new();
         for shard in &self.series_shards {
             let shard = shard.read();
-            definitions.extend(shard.by_id.values().cloned().map(|definition| {
-                let family = shard.value_families.get(&definition.series_id).copied();
-                (definition, family)
-            }));
+            definitions.extend(
+                shard
+                    .by_id
+                    .values()
+                    .filter(|def| !def.provisional)
+                    .cloned()
+                    .map(|definition| {
+                        let family = shard.value_families.get(&definition.series_id).copied();
+                        (definition, family)
+                    }),
+            );
         }
         definitions
     }
@@ -261,7 +268,20 @@ impl SeriesRegistry {
         Ok(estimated_bytes)
     }
 
+    #[cfg(test)]
     pub fn resolve_or_insert(&self, metric: &str, labels: &[Label]) -> Result<SeriesResolution> {
+        let resolution = self.reserve_for_write(metric, labels)?;
+        if resolution.created {
+            self.commit_created_series(std::slice::from_ref(&resolution));
+        }
+        Ok(resolution)
+    }
+
+    pub(in crate::engine) fn reserve_for_write(
+        &self,
+        metric: &str,
+        labels: &[Label],
+    ) -> Result<SeriesResolution> {
         validate_metric(metric)?;
         let normalized_labels = canonicalize_labels(labels)?;
 
@@ -290,6 +310,7 @@ impl SeriesRegistry {
                 series_id,
                 metric_id,
                 label_pairs: label_pairs.clone(),
+                provisional: true,
             },
         );
         let added_series_bytes = Self::series_label_pairs_memory_bytes(&label_pairs);
@@ -382,6 +403,22 @@ impl SeriesRegistry {
         }
         self.pending_series_reservations
             .fetch_sub(released, Ordering::AcqRel);
+    }
+
+    pub(in crate::engine) fn commit_created_series(&self, created: &[SeriesResolution]) {
+        // The writer holds the identity fence until either commit or rollback.
+        for series in created {
+            let id = series.series_id;
+            let shard_idx = self
+                .load_series_registry_shard_idx(id)
+                .expect("reserved series has a registry shard");
+            let mut shard = self.series_shards[shard_idx].write();
+            shard
+                .by_id
+                .get_mut(&id)
+                .expect("reserved series is registered")
+                .provisional = false;
+        }
     }
 
     pub(crate) fn rollback_created_series(&mut self, created: &[SeriesResolution]) {
@@ -485,6 +522,7 @@ impl SeriesRegistry {
                 series_id,
                 metric_id,
                 label_pairs: label_pairs.clone(),
+                provisional: false,
             },
         );
         let added_series_bytes = Self::series_label_pairs_memory_bytes(&label_pairs);

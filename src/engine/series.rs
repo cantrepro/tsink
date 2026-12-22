@@ -65,6 +65,9 @@ pub struct SeriesDefinition {
     pub series_id: SeriesId,
     pub metric_id: DictionaryId,
     pub label_pairs: Vec<LabelPairId>,
+    // A live writer needs the key to encode its WAL batch before it commits.
+    // Checkpoints must omit that binding while rollback is still possible.
+    provisional: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

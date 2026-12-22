@@ -3375,3 +3375,63 @@ fn paused_snapshot_drains_writers_and_allows_reads_in_each_mode() {
         db.close().unwrap();
     }
 }
+
+#[test]
+fn checkpoint_during_failed_write_allows_retry_and_restart() -> crate::Result<()> {
+    use crate::Database;
+    use std::sync::{mpsc, Mutex};
+
+    let temp = TempDir::new()?;
+    let config = Config::new().with_data_path(temp.path());
+    let engine = super::super::bootstrap::open(config, false)?;
+    let db = Database::from_storage(engine.clone());
+    db.insert("existing", 1, 1_i64)?;
+    db.flush()?;
+
+    // Pause after reserving an ID, before WAL publication. Force the same
+    // full checkpoint a background flush makes at 4,096 pending definitions.
+    let (entered, ready) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let resume = Mutex::new(resume);
+    let wal = engine.persisted.wal.as_ref().unwrap();
+    wal.set_append_sync_hook(move || {
+        entered.send(()).unwrap();
+        resume
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        Err(TsinkError::Other("injected WAL sync failure".into()))
+    });
+    let writer = db.clone();
+    let job = std::thread::spawn(move || writer.insert("retry", 2, 42_i64));
+    ready.recv_timeout(Duration::from_secs(10)).unwrap();
+    {
+        let _gate = engine.compaction_gate();
+        engine.checkpoint_series_registry_index()?;
+    }
+    release.send(()).unwrap();
+    assert!(matches!(job.join().unwrap(), Err(TsinkError::Other(_))));
+    wal.clear_append_sync_hook();
+    assert!(db.query("retry").latest()?.is_none());
+    let checkpoint = SeriesRegistry::load_from_path(&temp.path().join(SERIES_INDEX_FILE_NAME))?;
+    assert!(checkpoint.resolve_existing("existing", &[]).is_some());
+    assert!(checkpoint.resolve_existing("retry", &[]).is_none());
+
+    db.insert("retry", 2, 42_i64)?;
+    // Leave the synchronized retry in the WAL without a shutdown checkpoint.
+    engine.stop_workers_and_release()?;
+    for _ in 0..2 {
+        let recovered = Database::open(temp.path())?;
+        assert_eq!(
+            recovered.query("retry").collect()?,
+            [DataPoint::new(2, 42_i64)]
+        );
+        assert_eq!(
+            recovered.query("existing").collect()?,
+            [DataPoint::new(1, 1_i64)]
+        );
+        recovered.close()?;
+    }
+    Ok(())
+}

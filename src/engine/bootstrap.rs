@@ -54,7 +54,11 @@ pub(super) fn open(config: Config, start_workers: bool) -> Result<Arc<ChunkStora
         storage.load_tombstones_index()?;
         // Opening the log can trim an unpublished suffix. Verify all input
         // formats and the deletion store before allowing that or index repairs.
-        storage.persisted.wal = open_wal(&config, paths.wal_path.as_deref(), replay_from)?;
+        storage.persisted.wal = open_wal(
+            &config,
+            paths.wal_path.as_deref(),
+            recovered.segments.wal_append_floor,
+        )?;
         if !recovered.checkpoint_registry {
             let registry = storage.catalog.registry.read();
             for segment in &recovered.segments.indexed_segments {
@@ -121,14 +125,14 @@ pub(super) fn open(config: Config, start_workers: bool) -> Result<Arc<ChunkStora
 fn open_wal(
     config: &Config,
     wal_path: Option<&Path>,
-    replay_from: WalHighWatermark,
+    append_floor: WalHighWatermark,
 ) -> Result<Option<FramedWal>> {
     let Some(path) = wal_path.filter(|_| config.wal_enabled()) else {
         return Ok(None);
     };
     let wal =
         FramedWal::open_with_buffer_size(path, config.wal_sync_mode(), config.wal_buffer_size)?;
-    wal.ensure_min_highwater(replay_from)?;
+    wal.ensure_min_highwater(append_floor)?;
     Ok(Some(wal))
 }
 
@@ -175,10 +179,15 @@ pub(super) fn merge_loaded_segment_indexes(
         (false, false) => WalHighWatermark::default(),
     };
 
+    // A NoWal snapshot can retain old segment checkpoints without the log.
+    // If the new log reused those positions, an interrupted two-lane flush
+    // could make the old lane appear to cover a newly acknowledged batch.
+    let append_floor = numeric.wal_append_floor.max(blob.wal_append_floor);
     Ok(LoadedSegmentIndexes {
         next_segment_id: numeric.next_segment_id.max(blob.next_segment_id).max(1),
         series: series_by_id.into_values().collect(),
         indexed_segments,
         wal_replay_highwater: replay_highwater,
+        wal_append_floor: append_floor,
     })
 }

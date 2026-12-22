@@ -103,20 +103,20 @@ impl<'a> WriteApplier<'a> {
     }
 
     pub(super) fn install(&self, applied: AppliedWrite<'a>) {
+        let created = &applied.staged.prepared.resolved.created_series;
+        if !created.is_empty() {
+            self.engine.series_validation.with_registry(|registry| {
+                registry.commit_created_series(created);
+            });
+        }
         self.engine.shard_mutation.install_changes(
             self.engine.memory,
             self.engine.publication,
             applied.changes,
         );
-        self.engine.publication.mark_series_pending(
-            applied
-                .staged
-                .prepared
-                .resolved
-                .created_series
-                .iter()
-                .map(|resolution| resolution.series_id),
-        );
+        self.engine
+            .publication
+            .mark_series_pending(created.iter().map(|resolution| resolution.series_id));
     }
 
     pub(super) fn apply_staged_write_or_rollback(

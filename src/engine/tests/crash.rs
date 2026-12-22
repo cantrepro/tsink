@@ -272,3 +272,52 @@ fn process_crashes_recover_complete_batches() {
         recover(point).unwrap_or_else(|err| panic!("failed at {point}: {err:?}"));
     }
 }
+
+#[test]
+fn restored_no_wal_snapshot_recovers_both_lanes_after_interrupted_flush() -> Result<()> {
+    let temp = TempDir::new()?;
+    let root = temp.path();
+    let live = root.join("live");
+    let snapshot = root.join("snapshot");
+    let point = "flush.published";
+
+    // Two separate flushes leave a blob checkpoint in a later WAL segment.
+    // Taking the snapshot with logging off omits the log but retains that checkpoint.
+    let cfg = config(root, point, false);
+    let db = cfg.clone().open(&live)?;
+    db.insert("s", -2, "old 1")?;
+    db.flush()?;
+    db.insert("s", -1, "old 2")?;
+    db.close()?;
+    let db = cfg.with_durability(Durability::NoWal).open(&live)?;
+    db.snapshot(&snapshot)?;
+    db.close()?;
+    Database::restore(&snapshot, root.join("db"))?;
+
+    // The child acknowledges two Sync batches, then publishes only the numeric lane.
+    terminate(root, point)?;
+    assert_eq!(fs::read(root.join("ack"))?, [1, 2]);
+    for _ in 0..2 {
+        let (_, db) = open(root, point, true)?;
+        assert_eq!(
+            db.query("n").collect()?,
+            [
+                DataPoint::new(1, 1_i64),
+                DataPoint::new(1, 101_i64),
+                DataPoint::new(2, 2_i64),
+                DataPoint::new(2, 102_i64)
+            ]
+        );
+        assert_eq!(
+            db.query("s").collect()?,
+            [
+                DataPoint::new(-2, "old 1"),
+                DataPoint::new(-1, "old 2"),
+                DataPoint::new(1, "batch 1"),
+                DataPoint::new(2, "batch 2")
+            ]
+        );
+        db.close()?;
+    }
+    Ok(())
+}

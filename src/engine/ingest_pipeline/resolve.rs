@@ -151,7 +151,7 @@ impl<'a> WriteResolver<'a> {
 
                 for plan_idx in missing_plan_indexes {
                     let plan = &pending_new_series_plans[plan_idx];
-                    let resolution = registry.resolve_or_insert(&plan.metric, &plan.labels)?;
+                    let resolution = registry.reserve_for_write(&plan.metric, &plan.labels)?;
                     pending_plan_series_ids[plan_idx] = resolution.series_id;
 
                     if resolution.created {

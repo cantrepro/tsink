@@ -327,6 +327,13 @@ fn replay_highwater_is_conservative_when_one_configured_lane_has_no_segments() {
     let loaded_blob = load_segment_indexes(&blob_lane_path).unwrap();
     let merged = merge_loaded_segment_indexes(loaded_numeric, loaded_blob, true, true).unwrap();
     assert_eq!(merged.wal_replay_highwater, WalHighWatermark::default());
+    assert_eq!(
+        merged.wal_append_floor,
+        WalHighWatermark {
+            segment: 3,
+            frame: 7
+        }
+    );
 }
 
 #[test]

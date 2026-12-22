@@ -170,6 +170,7 @@ fn finalize_loaded_segment_indexes(
         series: series_by_id.into_values().collect(),
         indexed_segments: parsed,
         wal_replay_highwater: max_wal_highwater,
+        wal_append_floor: max_wal_highwater,
     })
 }
 
