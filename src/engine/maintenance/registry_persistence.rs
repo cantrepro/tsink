@@ -85,8 +85,7 @@ impl ChunkStorage {
     fn checkpoint_registry_files(&self, path: &Path) -> Result<()> {
         let dir = SeriesRegistry::incremental_dir(path);
         SeriesRegistry::incremental_segment_paths(path)?;
-        let bytes = self.catalog.registry.read().snapshot_bytes()?;
-        crate::engine::fs_utils::write_file_atomically_and_sync_parent(path, &bytes)?;
+        self.catalog.registry.read().persist_to_path(path)?;
         remove_path_if_exists_and_sync_parent(&dir)
     }
 }

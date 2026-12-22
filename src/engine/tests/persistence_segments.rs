@@ -677,3 +677,75 @@ fn failed_split_flush_rolls_back_earlier_parts_and_can_be_retried() -> crate::Re
     }
     reopened.close()
 }
+
+#[test]
+fn flush_and_compaction_split_on_each_encoded_metadata_limit() -> crate::Result<()> {
+    use crate::engine::binio::with_metadata_limit;
+    use crate::engine::segment::{list_segment_dirs, read_segment_manifest};
+    // Each case needs four parts. The labels fit the expanded key budget.
+    // Only the indicated component of a four-series group (or an eight-chunk
+    // history) is too large before compression.
+    fn check(
+        limit: usize,
+        keys: usize,
+        points: i64,
+        labels: fn(usize) -> Vec<Label>,
+    ) -> crate::Result<()> {
+        let dir = TempDir::new()?;
+        let config = Config::new()
+            .with_data_path(dir.path())
+            .with_chunk_points(2);
+        let storage = super::super::bootstrap::open(config.clone(), false)?;
+        for id in 0..keys {
+            let rows = (1..=points)
+                .map(|t| Row::with_labels("m", labels(id), DataPoint::new(t, t)))
+                .collect::<Vec<_>>();
+            storage.insert_rows(&rows)?;
+        }
+        let highwater = storage
+            .persisted
+            .wal
+            .as_ref()
+            .unwrap()
+            .current_durable_highwater();
+        storage.set_persist_post_publish_hook(move |roots| {
+            assert_eq!(roots.len(), 4, "metadata limit {limit}");
+            for (i, root) in roots.iter().enumerate() {
+                let expected = if i == 3 {
+                    highwater
+                } else {
+                    WalHighWatermark::default()
+                };
+                assert_eq!(read_segment_manifest(root).unwrap().wal_highwater, expected);
+            }
+        });
+        with_metadata_limit(limit, || -> crate::Result<()> {
+            storage.flush()?;
+            storage.clear_persist_post_publish_hook();
+            storage.close()
+        })?;
+        let compacted = list_segment_dirs(dir.path().join(NUMERIC_LANE_ROOT))?;
+        assert_eq!(compacted.len(), 4);
+        for root in compacted {
+            assert!(read_segment_manifest(&root)?.level > 0);
+        }
+        let reopened = super::super::bootstrap::open(config, false)?;
+        for id in 0..keys {
+            let expected = (1..=points)
+                .map(|t| DataPoint::new(t, t))
+                .collect::<Vec<_>>();
+            assert_eq!(reopened.select("m", &labels(id), 0, points + 1)?, expected);
+        }
+        reopened.close()
+    }
+
+    check(620, 8, 1, |i| {
+        vec![Label::new("sensor", format!("{i:0120}"))]
+    })?;
+    check(600, 8, 1, |i| {
+        ["a", "b", "c"]
+            .map(|name| Label::new(name, i.to_string()))
+            .to_vec()
+    })?;
+    check(216, 1, 32, |_| vec![])
+}

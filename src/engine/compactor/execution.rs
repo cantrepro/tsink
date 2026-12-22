@@ -100,14 +100,13 @@ impl Compactor {
                                 || pending_bytes >= crate::engine::encoder::MAX_CHUNK_BYTES
                                 || exceeds_keys)
                         {
-                            let output_root = self.flush_compacted_segment(
+                            self.flush_compacted_segments(
                                 target_level,
                                 &registry,
-                                &pending_chunks,
+                                std::mem::take(&mut pending_chunks),
                                 source_wal_highwater,
+                                &mut output_roots,
                             )?;
-                            output_roots.push(output_root);
-                            pending_chunks.clear();
                             pending_points = 0;
                             pending_bytes = 0;
                             pending_key_bytes = 0;
@@ -128,13 +127,13 @@ impl Compactor {
             }
 
             if !pending_chunks.is_empty() {
-                let output_root = self.flush_compacted_segment(
+                self.flush_compacted_segments(
                     target_level,
                     &registry,
-                    &pending_chunks,
+                    pending_chunks,
                     source_wal_highwater,
+                    &mut output_roots,
                 )?;
-                output_roots.push(output_root);
             }
 
             Ok(())
@@ -169,23 +168,19 @@ impl Compactor {
         })
     }
 
-    fn flush_compacted_segment(
+    fn flush_compacted_segments(
         &self,
         target_level: u8,
         registry: &SeriesRegistry,
-        chunks_by_series: &HashMap<SeriesId, Vec<Chunk>>,
+        chunks_by_series: HashMap<SeriesId, Vec<Chunk>>,
         wal_highwater: WalHighWatermark,
-    ) -> Result<PathBuf> {
-        if chunks_by_series.is_empty() {
-            return Err(TsinkError::InvalidConfiguration(
-                "cannot flush empty compacted segment".to_string(),
-            ));
-        }
-
-        let next_segment_id = crate::engine::segment::allocate_id(&self.next_segment_id)?;
-        let writer = SegmentWriter::new(&self.data_path, target_level, next_segment_id)?;
-        writer.write_segment_with_wal_highwater(registry, chunks_by_series, wal_highwater)?;
-        Ok(writer.layout().root.clone())
+        published: &mut Vec<PathBuf>,
+    ) -> Result<()> {
+        SegmentWriter::write_parts(registry, chunks_by_series, published, |_| {
+            let id = crate::engine::segment::allocate_id(&self.next_segment_id)?;
+            let writer = SegmentWriter::new(&self.data_path, target_level, id)?;
+            Ok((writer, wal_highwater))
+        })
     }
 }
 

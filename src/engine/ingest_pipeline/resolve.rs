@@ -24,29 +24,6 @@ impl<'a> WriteResolveContext<'a> {
             .rollback_created_series(created);
     }
 
-    fn reserve_new_series_capacity(
-        self,
-        registry: &SeriesRegistry,
-        requested: usize,
-    ) -> Result<usize> {
-        if self.cardinality_limit == usize::MAX || requested == 0 {
-            return Ok(0);
-        }
-
-        registry.reserve_new_series_capacity(self.cardinality_limit, requested)?;
-        Ok(requested)
-    }
-
-    fn release_new_series_capacity(self, released: usize) {
-        if released == 0 {
-            return;
-        }
-
-        self.with_registry(|registry| {
-            registry.release_new_series_capacity(released);
-        });
-    }
-
     fn enforce_new_series_admission(self, estimated_registry_growth: usize) -> Result<()> {
         if let Some((budget, required)) = self.memory.shortfall(estimated_registry_growth) {
             return Err(TsinkError::MemoryBudgetExceeded { budget, required });
@@ -124,7 +101,6 @@ impl<'a> WriteResolver<'a> {
         if !pending_new_series_plans.is_empty() {
             let mut pending_plan_series_ids = vec![0; pending_new_series_plans.len()];
             let mut newly_created_series = Vec::<SeriesResolution>::new();
-            let mut reserved_capacity = 0usize;
 
             if let Err(err) = self.engine.with_registry(|registry| -> Result<()> {
                 let mut missing_plan_indexes = Vec::new();
@@ -136,10 +112,10 @@ impl<'a> WriteResolver<'a> {
                     }
                 }
 
-                let requested = missing_plan_indexes.len();
-                reserved_capacity = self
-                    .engine
-                    .reserve_new_series_capacity(registry, requested)?;
+                let mut reservation = registry.reserve_new_series_capacity(
+                    self.engine.cardinality_limit,
+                    missing_plan_indexes.len(),
+                )?;
 
                 if !missing_plan_indexes.is_empty() {
                     registry.prime_dictionaries_for_series(
@@ -151,7 +127,7 @@ impl<'a> WriteResolver<'a> {
 
                 for plan_idx in missing_plan_indexes {
                     let plan = &pending_new_series_plans[plan_idx];
-                    let resolution = registry.reserve_for_write(&plan.metric, &plan.labels)?;
+                    let resolution = reservation.resolve(&plan.metric, &plan.labels)?;
                     pending_plan_series_ids[plan_idx] = resolution.series_id;
 
                     if resolution.created {
@@ -161,12 +137,10 @@ impl<'a> WriteResolver<'a> {
 
                 Ok(())
             }) {
-                self.engine.release_new_series_capacity(reserved_capacity);
                 self.engine.rollback_created_series(&newly_created_series);
                 return Err(err);
             }
 
-            self.engine.release_new_series_capacity(reserved_capacity);
             created_series = newly_created_series;
             for (point_idx, plan_idx) in pending_new_point_refs {
                 pending_points[point_idx].series_id = pending_plan_series_ids[plan_idx];

@@ -53,15 +53,25 @@ for each new format that future releases must read.
 With `serde` enabled, the same suite checks that v1 rejects 0.10.2 JSON
 and bincode selections and preserves the bounds of v1 selections.
 
-The segment tests lower the expanded key limit on the test thread to
-force a flush and a compaction to produce multiple segments. They check
-the final WAL checkpoint, rollback on failure and recovery after retry.
+Tests lower the key and metadata limits on the test thread to force
+multiple segments and registry pages. They check the final WAL checkpoint,
+rollback on failure, page order, replay and snapshot restore. The registry
+reader also checks a frozen, independently encoded three-page index in
+`src/engine/series/tests/fixtures/ridx-v4.bin`.
 
 ```sh
 cargo test --locked --lib process_crashes_recover_complete_batches -- --nocapture
 cargo test --locked --lib tests::ingest_failures
 cargo test --locked --lib tests::failure_modes
 cargo test --locked --test recovery --test backup --test ordered_reads
+```
+
+The full-size registry regression uses several GiB of RAM. It writes
+32,768 labeled series, exceeding the original single-frame limit by
+79 bytes, then flushes, closes and reopens twice.
+
+```sh
+cargo test --locked --release --test recovery registry_crosses_metadata_limit -- --ignored
 ```
 
 The crash test starts a writer in a child process. The parent kills it at

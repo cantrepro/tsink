@@ -51,7 +51,10 @@ Writers hold the [identity locks](../src/engine/memory_shards.rs) through
 publication or rollback. This keeps a second writer from relying on
 an uncommitted series definition. During preparation and installation,
 writers share a batch lock. Registration holds a shared registry guard
-through interning and indexing. A failed registration takes exclusive
+through interning and indexing. Writers reserve capacity for new keys in
+one atomic count of registered and reserved series. Registering a key
+keeps its slot occupied. Unused reservations and rolled-back keys release
+their slots. A failed registration takes exclusive
 access during rollback to discard unused strings at the ends of the
 dictionaries. Earlier strings can remain charged when a concurrent
 registration needs a later ID. A flush takes exclusive access to the

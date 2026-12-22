@@ -203,3 +203,65 @@ fn concurrent_writers_to_distinct_label_sets() {
         );
     }
 }
+
+#[test]
+fn concurrent_creators_respect_the_last_cardinality_slot() -> tsink::Result<()> {
+    use tsink::TsinkError;
+
+    let dir = TempDir::new()?;
+    let open = || {
+        Config::new()
+            .with_max_writers(8)
+            .with_cardinality_limit(2)
+            .open(dir.path())
+    };
+    let db = open()?;
+    db.insert("first", 1, 1_i64)?;
+    db.close()?;
+    let db = open()?;
+
+    // A batch that fails validation after registration must return its slot.
+    assert!(matches!(
+        db.insert_batch(&[
+            Row::new("bad", DataPoint::new(1, 1_i64)),
+            Row::new("bad", DataPoint::new(2, 1.0)),
+        ]),
+        Err(TsinkError::ValueTypeMismatch { .. })
+    ));
+    let start = Arc::new(Barrier::new(8));
+    let writers = (0..8)
+        .map(|i| {
+            let db = db.clone();
+            let start = start.clone();
+            thread::spawn(move || {
+                let metric = format!("creator_{i}");
+                start.wait();
+                let result = db.insert(&metric, 1, i as i64);
+                (metric, result)
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let mut accepted = 0;
+    for writer in writers {
+        let (metric, result) = writer.join().unwrap();
+        match result {
+            Ok(()) => {
+                accepted += 1;
+                db.insert(&metric, 2, 42_i64)?;
+                assert_eq!(db.query(&metric).latest()?, Some(DataPoint::new(2, 42_i64)));
+            }
+            Err(TsinkError::CardinalityLimitExceeded {
+                limit: 2,
+                current: 2,
+                requested: 1,
+            }) => {
+                assert!(db.query(&metric).latest()?.is_none());
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    assert_eq!(accepted, 1);
+    assert_eq!(db.stats().series, 2);
+    db.close()
+}

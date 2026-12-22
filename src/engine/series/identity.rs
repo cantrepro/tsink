@@ -7,6 +7,38 @@ use super::*;
 use crate::validation::{canonicalize_labels, validate_metric};
 use crate::{Label, Result, TsinkError};
 
+/// A new identity takes over its slot until rollback or removal. Returning
+/// only unused slots on drop also covers partial registration failures.
+pub(in crate::engine) struct SeriesReservation<'a> {
+    registry: &'a SeriesRegistry,
+    remaining: usize,
+}
+
+impl SeriesReservation<'_> {
+    pub(in crate::engine) fn resolve(
+        &mut self,
+        metric: &str,
+        labels: &[Label],
+    ) -> Result<SeriesResolution> {
+        debug_assert!(self.remaining > 0);
+        let resolution = self.registry.reserve_for_write(metric, labels)?;
+        if resolution.created {
+            self.remaining -= 1;
+        }
+        Ok(resolution)
+    }
+}
+
+impl Drop for SeriesReservation<'_> {
+    fn drop(&mut self) {
+        if self.remaining != 0 {
+            self.registry
+                .occupied_slots
+                .fetch_sub(self.remaining, Ordering::AcqRel);
+        }
+    }
+}
+
 impl SeriesRegistry {
     pub(super) fn series_definitions(&self) -> Vec<SeriesDefinition> {
         let mut definitions = Vec::new();
@@ -270,18 +302,16 @@ impl SeriesRegistry {
 
     #[cfg(test)]
     pub fn resolve_or_insert(&self, metric: &str, labels: &[Label]) -> Result<SeriesResolution> {
-        let resolution = self.reserve_for_write(metric, labels)?;
+        let resolution = self
+            .reserve_new_series_capacity(usize::MAX, 1)?
+            .resolve(metric, labels)?;
         if resolution.created {
             self.commit_created_series(std::slice::from_ref(&resolution));
         }
         Ok(resolution)
     }
 
-    pub(in crate::engine) fn reserve_for_write(
-        &self,
-        metric: &str,
-        labels: &[Label],
-    ) -> Result<SeriesResolution> {
+    fn reserve_for_write(&self, metric: &str, labels: &[Label]) -> Result<SeriesResolution> {
         validate_metric(metric)?;
         let normalized_labels = canonicalize_labels(labels)?;
 
@@ -370,39 +400,39 @@ impl SeriesRegistry {
         Ok(resolutions)
     }
 
-    pub fn reserve_new_series_capacity(&self, limit: usize, requested: usize) -> Result<()> {
-        if limit == usize::MAX || requested == 0 {
-            return Ok(());
-        }
-
-        let mut pending = self.pending_series_reservations.load(Ordering::Acquire);
-        loop {
-            let current = self.series_count();
-            if current.saturating_add(pending).saturating_add(requested) > limit {
-                return Err(TsinkError::CardinalityLimitExceeded {
-                    limit,
-                    current: current.saturating_add(pending),
-                    requested,
-                });
+    pub(in crate::engine) fn reserve_new_series_capacity(
+        &self,
+        limit: usize,
+        requested: usize,
+    ) -> Result<SeriesReservation<'_>> {
+        // Committing a reservation must leave the compared count unchanged.
+        // Comparing pending reservations alone misses a concurrent writer
+        // that both reserves and finishes between the load and the CAS.
+        if requested != 0 {
+            let mut current = self.occupied_slots.load(Ordering::Acquire);
+            loop {
+                if requested > limit.saturating_sub(current) {
+                    return Err(TsinkError::CardinalityLimitExceeded {
+                        limit,
+                        current,
+                        requested,
+                    });
+                }
+                match self.occupied_slots.compare_exchange_weak(
+                    current,
+                    current + requested,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => current = observed,
+                }
             }
-            match self.pending_series_reservations.compare_exchange(
-                pending,
-                pending.saturating_add(requested),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Ok(()),
-                Err(observed) => pending = observed,
-            }
         }
-    }
-
-    pub fn release_new_series_capacity(&self, released: usize) {
-        if released == 0 {
-            return;
-        }
-        self.pending_series_reservations
-            .fetch_sub(released, Ordering::AcqRel);
+        Ok(SeriesReservation {
+            registry: self,
+            remaining: requested,
+        })
     }
 
     pub(in crate::engine) fn commit_created_series(&self, created: &[SeriesResolution]) {
@@ -459,6 +489,7 @@ impl SeriesRegistry {
                     .series_id_to_registry_shard
                     .remove(&resolution.series_id);
                 self.series_count.fetch_sub(1, Ordering::AcqRel);
+                self.occupied_slots.fetch_sub(1, Ordering::AcqRel);
                 self.sub_estimated_memory_bytes(removed_series_bytes);
                 removed_any = true;
             }
@@ -535,6 +566,8 @@ impl SeriesRegistry {
             .insert(series_id, shard_idx);
         self.index_series_locked(metric_id, series_id, &label_pairs);
         shard.by_key.insert(key, series_id);
+        // Replay and imports register existing IDs without a writer reservation.
+        self.occupied_slots.fetch_add(1, Ordering::AcqRel);
         self.series_count.fetch_add(1, Ordering::AcqRel);
         self.add_estimated_memory_bytes(added_series_bytes);
         self.reserve_series_id(series_id)?;

@@ -362,6 +362,25 @@ pub(crate) fn tmp_path_for(path: &Path) -> Result<PathBuf> {
 }
 
 pub(crate) fn write_tmp_and_sync(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
+    write_tmp_with(path, |out| out.write(bytes))
+}
+
+/// All parts of a metadata file share one temporary file and one sync.
+pub(in crate::engine) struct MetadataWriter(BufWriter<std::fs::File>);
+
+impl MetadataWriter {
+    pub(in crate::engine) fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        #[cfg(test)]
+        crate::engine::interruption::Fault::MetadataFull.partial(&mut self.0, bytes)?;
+        self.0.write_all(bytes)?;
+        Ok(())
+    }
+}
+
+fn write_tmp_with(
+    path: &Path,
+    write: impl FnOnce(&mut MetadataWriter) -> Result<()>,
+) -> Result<PathBuf> {
     let Some(parent) = path.parent() else {
         return Err(TsinkError::InvalidConfiguration(format!(
             "temporary file target has no parent directory: {}",
@@ -386,20 +405,22 @@ pub(crate) fn write_tmp_and_sync(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
                 })
             }
         };
-        if let Err(source) = (|| {
-            let mut writer = BufWriter::new(file);
-            #[cfg(test)]
-            crate::engine::interruption::Fault::MetadataFull.partial(&mut writer, bytes)?;
-            writer.write_all(bytes)?;
-            writer.flush()?;
-            writer.get_ref().sync_all()
+        if let Err(err) = (|| -> Result<()> {
+            let mut writer = MetadataWriter(BufWriter::new(file));
+            write(&mut writer)?;
+            writer.0.flush()?;
+            writer.0.get_ref().sync_all()?;
+            Ok(())
         })() {
             // Preserve the original write error. Recovery will also
             // recognize this exact path if removing it fails.
             let _ = remove_file_if_exists(&tmp_path);
-            return Err(TsinkError::IoWithPath {
-                path: tmp_path,
-                source,
+            return Err(match err {
+                TsinkError::Io(source) => TsinkError::IoWithPath {
+                    path: tmp_path,
+                    source,
+                },
+                other => other,
             });
         }
         #[cfg(test)]
@@ -570,7 +591,14 @@ pub(crate) fn sync_parent_dir(path: &Path) -> Result<()> {
 }
 
 pub fn write_file_atomically_and_sync_parent(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp_path = write_tmp_and_sync(path, bytes)?;
+    write_file_atomically_with(path, |out| out.write(bytes))
+}
+
+pub(in crate::engine) fn write_file_atomically_with(
+    path: &Path,
+    write: impl FnOnce(&mut MetadataWriter) -> Result<()>,
+) -> Result<()> {
+    let tmp_path = write_tmp_with(path, write)?;
     if let Err(err) = rename_tmp(&tmp_path, path) {
         let _ = remove_file_if_exists(&tmp_path);
         return Err(err);

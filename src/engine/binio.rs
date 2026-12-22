@@ -11,6 +11,34 @@ pub(crate) const FILE_FLAG_ZSTD_BODY: u16 = 0b0000_0001;
 const FILE_ZSTD_ORIGINAL_LEN_PREFIX_BYTES: usize = 4;
 const FILE_ZSTD_LEVEL_FAST: i32 = 1;
 
+// Exercise splitting in normal tests without changing reader limits or
+// affecting other writers. The production ceiling also applies to each page.
+pub(in crate::engine) fn metadata_write_limit() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = TEST_METADATA_LIMIT.get() {
+        return limit;
+    }
+    MAX_METADATA_FILE_BYTES
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_METADATA_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(in crate::engine) fn with_metadata_limit<T>(limit: usize, run: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_METADATA_LIMIT.set(None);
+        }
+    }
+    assert!(TEST_METADATA_LIMIT.replace(Some(limit)).is_none());
+    let _reset = Reset;
+    run()
+}
+
 pub(crate) fn checksum32(bytes: &[u8]) -> u32 {
     crc32fast::hash(bytes)
 }
@@ -227,7 +255,24 @@ pub(crate) fn decode_optional_zstd_framed_file<'a>(
     expected_version: u16,
     file_name: &str,
 ) -> Result<Cow<'a, [u8]>> {
-    if bytes.len() > MAX_METADATA_FILE_BYTES {
+    decode_metadata_frame(
+        bytes,
+        expected_magic,
+        expected_version,
+        file_name,
+        MAX_METADATA_FILE_BYTES,
+    )
+}
+
+pub(in crate::engine) fn decode_metadata_frame<'a>(
+    bytes: &'a [u8],
+    expected_magic: [u8; 4],
+    expected_version: u16,
+    file_name: &str,
+    limit: usize,
+) -> Result<Cow<'a, [u8]>> {
+    let limit = limit.min(MAX_METADATA_FILE_BYTES);
+    if bytes.len() > limit {
         return Err(TsinkError::DataCorruption(format!("oversized {file_name}")));
     }
     let mut pos = 0;
@@ -251,14 +296,7 @@ pub(crate) fn decode_optional_zstd_framed_file<'a>(
     header[..6].copy_from_slice(&bytes[..6]);
     header[6..].copy_from_slice(&(flags & !FILE_FLAG_ZSTD_BODY).to_le_bytes());
     let length = read_u32(bytes, &mut pos)? as usize;
-    decompress_exact(
-        &bytes[pos..],
-        length,
-        MAX_METADATA_FILE_BYTES,
-        file_name,
-        &header,
-    )
-    .map(Cow::Owned)
+    decompress_exact(&bytes[pos..], length, limit, file_name, &header).map(Cow::Owned)
 }
 
 pub(in crate::engine) fn read_metadata(file: std::fs::File, path: &Path) -> Result<Vec<u8>> {
@@ -285,6 +323,22 @@ pub(in crate::engine) fn read_metadata(file: std::fs::File, path: &Path) -> Resu
     Ok(data)
 }
 
+pub(in crate::engine) fn read_dictionary_entry<'a>(
+    bytes: &'a [u8],
+    pos: &mut usize,
+    expected: usize,
+    allowed: &std::ops::RangeInclusive<usize>,
+) -> Result<&'a str> {
+    let id = read_u32(bytes, pos)? as usize;
+    let len = read_u32(bytes, pos)? as usize;
+    if id != expected || !allowed.contains(&len) {
+        return Err(TsinkError::DataCorruption(format!(
+            "invalid dictionary entry {id} at position {expected}"
+        )));
+    }
+    std::str::from_utf8(read_bytes(bytes, pos, len)?).map_err(TsinkError::decode)
+}
+
 pub(in crate::engine) fn parse_dictionary(
     bytes: &[u8],
     pos: &mut usize,
@@ -301,14 +355,7 @@ pub(in crate::engine) fn parse_dictionary(
     let mut values = Vec::with_capacity(count.min(4096));
     let mut unique = std::collections::HashSet::new();
     for expected in 0..count {
-        let id = read_u32(bytes, pos)? as usize;
-        let len = read_u32(bytes, pos)? as usize;
-        if id != expected || !allowed.contains(&len) {
-            return Err(TsinkError::DataCorruption(format!(
-                "invalid dictionary entry {id} at position {expected}"
-            )));
-        }
-        let text = std::str::from_utf8(read_bytes(bytes, pos, len)?).map_err(TsinkError::decode)?;
+        let text = read_dictionary_entry(bytes, pos, expected, &allowed)?;
         if !unique.insert(text) {
             return Err(TsinkError::DataCorruption(format!(
                 "duplicate dictionary value at {expected}"

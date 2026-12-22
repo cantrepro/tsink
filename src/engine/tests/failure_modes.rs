@@ -235,3 +235,74 @@ fn read_only_log_directory_reports_permission_error_without_publishing() {
     );
     recovered.close().unwrap();
 }
+
+#[test]
+fn paged_registry_survives_interrupted_checkpoint_replay_and_restore() -> crate::Result<()> {
+    use crate::engine::interruption::Fault;
+    use crate::Database;
+    let root = TempDir::new()?;
+    let source = root.path().join("source");
+    let backup = root.path().join("backup");
+    let restored = root.path().join("restored");
+    let index = source.join(SERIES_INDEX_FILE_NAME);
+    let labels = |id| [Label::new("sensor", format!("{id:064}"))];
+    let rows: Vec<_> = (0..24_i64)
+        .map(|i| Row::with_labels("m", labels(i).into(), DataPoint::new(1, i)))
+        .collect();
+    crate::engine::binio::with_metadata_limit(512, || -> crate::Result<()> {
+        let (engine, db) = failure_fixture(&source);
+        let original = std::fs::read(&index)?;
+        db.insert_batch(&rows)?;
+        db.flush()?;
+        let deltas = SeriesRegistry::incremental_segment_paths(&index)?;
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(&std::fs::read(&deltas[0])?[..8], b"RIDX\x04\0\0\0");
+        for fault in [Fault::MetadataFull, Fault::RenameDenied] {
+            assert!(fault
+                .during(|| engine.checkpoint_series_registry_index())
+                .is_err());
+            assert_eq!(std::fs::read(&index)?, original);
+            assert_eq!(SeriesRegistry::incremental_segment_paths(&index)?, deltas);
+        }
+        db.insert("log", 2, "wal only")?;
+        db.snapshot(&backup)?;
+        engine.stop_workers_and_release()?;
+
+        // The old checkpoint, a paged delta and a WAL-only series must
+        // all survive the next open and consolidate on close.
+        let db = Database::open(&source)?;
+        assert_eq!(db.stats().series, 25);
+        db.close()?;
+        assert!(!SeriesRegistry::incremental_dir(&index).exists());
+        let mut checkpoint = std::fs::read(&index)?;
+        assert_eq!(&checkpoint[..8], b"RIDX\x04\0\0\0");
+        assert_eq!(
+            &std::fs::read(backup.join(SERIES_INDEX_FILE_NAME))?[..8],
+            b"RIDX\x04\0\0\0"
+        );
+        // Exercise startup rebuilding an oversized registry after a torn page.
+        checkpoint.pop();
+        std::fs::write(&index, checkpoint)?;
+        Database::restore(&backup, &restored)?;
+        for path in [&source, &restored] {
+            let db = Database::open(path)?;
+            assert_eq!(db.stats().series, 25);
+            assert_eq!(
+                db.query("log").latest()?,
+                Some(DataPoint::new(2, "wal only"))
+            );
+            for i in 0..24_i64 {
+                assert_eq!(
+                    db.query("m").labels(&labels(i)).latest()?,
+                    Some(DataPoint::new(1, i))
+                );
+            }
+            db.close()?;
+            assert_eq!(
+                SeriesRegistry::load_from_path(&path.join(SERIES_INDEX_FILE_NAME))?.series_count(),
+                25
+            );
+        }
+        Ok(())
+    })
+}

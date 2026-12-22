@@ -1,4 +1,7 @@
+mod pages;
+
 use std::fs;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 
@@ -9,12 +12,11 @@ use super::value_family::{
 };
 use super::*;
 use crate::engine::binio::{
-    append_u16, append_u32, append_u64, checksum32, decode_optional_zstd_framed_file,
-    encode_optional_zstd_framed_file, parse_dictionary, read_metadata, read_u16, read_u32,
-    read_u32_at, read_u64,
+    append_u16, append_u32, append_u64, metadata_write_limit, read_dictionary_entry, read_metadata,
+    read_u16, read_u32, read_u64,
 };
 use crate::engine::fs_utils::{
-    path_exists_no_follow, sync_parent_dir, write_file_atomically_and_sync_parent,
+    path_exists_no_follow, sync_parent_dir, write_file_atomically_with, MetadataWriter,
 };
 use crate::{Result, TsinkError};
 
@@ -72,169 +74,175 @@ impl SeriesRegistry {
     }
 
     pub fn persist_to_path(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        write_file_atomically_and_sync_parent(path, &self.snapshot_bytes()?)
+        write_file_atomically_with(path, |out| self.write_snapshot(out))
     }
 
-    pub(in crate::engine) fn snapshot_bytes(&self) -> Result<Vec<u8>> {
-        let metric_dict = self.metric_dict.read();
-        let label_name_dict = self.label_name_dict.read();
-        let label_value_dict = self.label_value_dict.read();
+    fn write_snapshot(&self, out: &mut MetadataWriter) -> Result<()> {
+        // While this registry is shared, dictionaries can only grow.
+        // Capture their prefixes after taking the committed definitions so
+        // all referenced strings are present without locking across I/O.
         let mut series = self.series_definitions_with_families();
-        series.sort_by_key(|(entry, _)| entry.series_id);
+        series.sort_unstable_by_key(|(entry, _)| entry.series_id);
+        let next_id = self.next_series_id_value();
+        let dictionaries = [
+            &self.metric_dict,
+            &self.label_name_dict,
+            &self.label_value_dict,
+        ];
 
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&REGISTRY_INDEX_MAGIC);
-        append_u16(&mut bytes, REGISTRY_INDEX_VERSION);
-        append_u16(&mut bytes, 0u16);
-        append_u64(&mut bytes, self.next_series_id_value());
-        append_u32(&mut bytes, metric_dict.len() as u32);
-        append_u32(&mut bytes, label_name_dict.len() as u32);
-        append_u32(&mut bytes, label_value_dict.len() as u32);
-        append_u64(&mut bytes, series.len() as u64);
-        append_u64(&mut bytes, REGISTRY_SECTION_VALUE_FAMILY);
-        append_u64(&mut bytes, 0u64);
+        // Size the logical v3 index before allocating or compressing it.
+        let mut size = 52usize + 4;
+        let counts = dictionaries.map(|lock| {
+            let dict = lock.read();
+            for (_, value) in dict.entries() {
+                size = size.saturating_add(8 + value.len());
+            }
+            dict.len()
+        });
+        for (entry, _) in &series {
+            size = size.saturating_add(16 + 8 * entry.label_pairs.len());
+        }
+        let mut pages = pages::Writer::new(out, size, metadata_write_limit())?;
+        let bytes = pages.record(44)?;
+        append_u64(bytes, next_id);
+        for count in counts {
+            let count = u32::try_from(count).map_err(|_| {
+                TsinkError::InvalidConfiguration("registry dictionary count exceeds u32".into())
+            })?;
+            append_u32(bytes, count);
+        }
+        append_u64(bytes, series.len() as u64);
+        append_u64(bytes, REGISTRY_SECTION_VALUE_FAMILY);
+        append_u64(bytes, 0);
 
-        for (id, value) in metric_dict.entries() {
-            write_dict_entry(&mut bytes, id, value)?;
-        }
-        for (id, value) in label_name_dict.entries() {
-            write_dict_entry(&mut bytes, id, value)?;
-        }
-        for (id, value) in label_value_dict.entries() {
-            write_dict_entry(&mut bytes, id, value)?;
+        for (lock, count) in dictionaries.into_iter().zip(counts) {
+            let mut dict = lock.read();
+            for id in 0..count {
+                let length = 8 + dict.by_id[id].len();
+                let bytes = if pages.fits(length) {
+                    pages.record(length)?
+                } else {
+                    parking_lot::RwLockReadGuard::unlocked(&mut dict, || pages.record(length))?
+                };
+                write_dict_entry(bytes, id as u32, &dict.by_id[id])?;
+            }
         }
 
-        drop((metric_dict, label_name_dict, label_value_dict));
         for (entry, family) in &series {
-            append_u64(&mut bytes, entry.series_id);
-            append_u32(&mut bytes, entry.metric_id);
+            let bytes = pages.record(16 + 8 * entry.label_pairs.len())?;
+            append_u64(bytes, entry.series_id);
+            append_u32(bytes, entry.metric_id);
             let pair_count = u16::try_from(entry.label_pairs.len()).map_err(|_| {
                 TsinkError::InvalidConfiguration(
                     "series label pair count exceeds u16 in registry index".to_string(),
                 )
             })?;
-            append_u16(&mut bytes, pair_count);
-            append_u16(&mut bytes, encode_optional_series_value_family(*family));
+            append_u16(bytes, pair_count);
+            append_u16(bytes, encode_optional_series_value_family(*family));
             for pair in &entry.label_pairs {
-                append_u32(&mut bytes, pair.name_id);
-                append_u32(&mut bytes, pair.value_id);
+                append_u32(bytes, pair.name_id);
+                append_u32(bytes, pair.value_id);
             }
         }
-
-        let checksum = checksum32(&bytes);
-        append_u32(&mut bytes, checksum);
-        encode_optional_zstd_framed_file(&bytes)
+        pages.flush_page()
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self> {
-        let raw_bytes = fs::File::open(path)
-            .map_err(TsinkError::Io)
-            .and_then(|file| read_metadata(file, path))
-            .map_err(|err| match err {
-                TsinkError::Io(source) => TsinkError::IoWithPath {
-                    path: path.into(),
-                    source,
-                },
-                other => other,
-            })?;
-        Self::decode_registry(&raw_bytes)
+        let load = || {
+            let mut file = fs::File::open(path)?;
+            let mut header = [0; 8];
+            if file.metadata()?.len() < 8 {
+                return Err(TsinkError::DataCorruption(
+                    "truncated series index header".into(),
+                ));
+            }
+            file.read_exact(&mut header)?;
+            if &header == pages::PAGED_HEADER {
+                return Self::decode_pages(pages::Reader::paged(&mut file));
+            }
+            if header[..4] == REGISTRY_INDEX_MAGIC
+                && header[4..6] != REGISTRY_INDEX_VERSION.to_le_bytes()
+            {
+                return Err(TsinkError::UnsupportedFormat(
+                    "unknown registry version or flags".into(),
+                ));
+            }
+            file.rewind()?;
+            Self::decode_registry(&read_metadata(file, path)?)
+        };
+        load().map_err(|err| match err {
+            TsinkError::Io(source) => TsinkError::IoWithPath {
+                path: path.into(),
+                source,
+            },
+            other => other,
+        })
     }
 
     pub(in crate::engine) fn decode_registry(raw_bytes: &[u8]) -> Result<Self> {
-        let decoded = decode_optional_zstd_framed_file(
-            raw_bytes,
-            REGISTRY_INDEX_MAGIC,
-            REGISTRY_INDEX_VERSION,
-            "series index",
-        )?;
-        // A registry has a 52-byte header followed by the dictionaries,
-        // series definitions and a CRC covering the entire uncompressed body.
-        if decoded.len() < 52 + 4 {
-            return Err(TsinkError::DataCorruption(
-                "series index file is too short".into(),
-            ));
-        }
-        let bytes = &decoded[..decoded.len() - 4];
-        if checksum32(bytes) != read_u32_at(&decoded, bytes.len())? {
-            return Err(TsinkError::DataCorruption(
-                "series index checksum mismatch".into(),
-            ));
-        }
+        Self::decode_pages(pages::Reader::single(raw_bytes)?)
+    }
 
-        let mut pos = 6;
-        if read_u16(bytes, &mut pos)? != 0 {
-            return Err(TsinkError::UnsupportedFormat(
-                "unknown registry flags".into(),
-            ));
-        }
-        let next_series_id = read_u64(bytes, &mut pos)?;
-        let metric_count = read_u32(bytes, &mut pos)? as usize;
-        let label_name_count = read_u32(bytes, &mut pos)? as usize;
-        let label_value_count = read_u32(bytes, &mut pos)? as usize;
-        let series_count = usize::try_from(read_u64(bytes, &mut pos)?).map_err(|_| {
+    fn decode_pages(mut pages: pages::Reader<'_>) -> Result<Self> {
+        let (bytes, pos) = pages.record()?;
+        let next_series_id = read_u64(bytes, pos)?;
+        let metric_count = read_u32(bytes, pos)? as usize;
+        let label_name_count = read_u32(bytes, pos)? as usize;
+        let label_value_count = read_u32(bytes, pos)? as usize;
+        let series_count = usize::try_from(read_u64(bytes, pos)?).map_err(|_| {
             TsinkError::DataCorruption("registry count exceeds platform range".into())
         })?;
-        let section_flags = read_u64(bytes, &mut pos)?;
+        let section_flags = read_u64(bytes, pos)?;
         if section_flags != REGISTRY_SECTION_VALUE_FAMILY {
             return Err(TsinkError::DataCorruption(format!(
                 "invalid series index section flags {section_flags:#018x}"
             )));
         }
-        if read_u64(bytes, &mut pos)? != 0 || next_series_id == 0 {
+        if read_u64(bytes, pos)? != 0 || next_series_id == 0 {
             return Err(TsinkError::DataCorruption("invalid registry header".into()));
         }
 
-        let metric_values = parse_dictionary(
-            bytes,
-            &mut pos,
+        let metric_dict = read_dictionary(
+            &mut pages,
             metric_count,
             1..=crate::label::MAX_METRIC_NAME_LEN,
+            "metric",
         )?;
-        let label_name_values = parse_dictionary(
-            bytes,
-            &mut pos,
+        let label_name_dict = read_dictionary(
+            &mut pages,
             label_name_count,
             1..=crate::label::MAX_LABEL_NAME_LEN,
+            "label name",
         )?;
-        let label_value_values = parse_dictionary(
-            bytes,
-            &mut pos,
+        let label_value_dict = read_dictionary(
+            &mut pages,
             label_value_count,
             0..=crate::label::MAX_LABEL_VALUE_LEN,
+            "label value",
         )?;
-
-        let metric_dict = StringDictionary::from_values(metric_values, "metric")?;
-        let label_name_dict = StringDictionary::from_values(label_name_values, "label name")?;
-        let label_value_dict = StringDictionary::from_values(label_value_values, "label value")?;
 
         let invalid =
             || TsinkError::DataCorruption("invalid or duplicate registry definition".into());
-        if series_count > (bytes.len() - pos) / 16 {
-            return Err(invalid());
-        }
         let mut previous = 0;
         let mut definitions = Vec::with_capacity(series_count.min(4096));
         for _ in 0..series_count {
-            let series_id = read_u64(bytes, &mut pos)?;
-            let metric_id = read_u32(bytes, &mut pos)?;
-            let pair_count = read_u16(bytes, &mut pos)? as usize;
-            let value_family = decode_optional_series_value_family(read_u16(bytes, &mut pos)?)?;
+            let (bytes, pos) = pages.record()?;
+            let series_id = read_u64(bytes, pos)?;
+            let metric_id = read_u32(bytes, pos)?;
+            let pair_count = read_u16(bytes, pos)? as usize;
+            let value_family = decode_optional_series_value_family(read_u16(bytes, pos)?)?;
             if series_id <= previous
                 || series_id >= next_series_id
                 || metric_id as usize >= metric_count
-                || pair_count > (bytes.len() - pos) / 8
+                || pair_count > (bytes.len() - *pos) / 8
             {
                 return Err(invalid());
             }
             previous = series_id;
             let mut label_pairs = Vec::with_capacity(pair_count);
             for _ in 0..pair_count {
-                let name_id = read_u32(bytes, &mut pos)?;
-                let value_id = read_u32(bytes, &mut pos)?;
+                let name_id = read_u32(bytes, pos)?;
+                let value_id = read_u32(bytes, pos)?;
                 if name_id as usize >= label_name_count || value_id as usize >= label_value_count {
                     return Err(invalid());
                 }
@@ -255,15 +263,11 @@ impl SeriesRegistry {
             ));
         }
 
-        if pos != bytes.len() {
-            return Err(TsinkError::DataCorruption(
-                "series index has trailing bytes".to_string(),
-            ));
-        }
+        pages.finish()?;
 
         let registry = Self {
             next_series_id: AtomicU64::new(next_series_id),
-            pending_series_reservations: AtomicUsize::new(0),
+            occupied_slots: AtomicUsize::new(definitions.len()),
             estimated_total_bytes: Arc::new(AtomicUsize::new(0)),
             postings_generation: AtomicU64::new(0),
             metric_dict: RwLock::new(metric_dict),
@@ -437,4 +441,23 @@ fn write_dict_entry(out: &mut Vec<u8>, id: u32, value: &str) -> Result<()> {
     append_u32(out, len);
     out.extend_from_slice(value_bytes);
     Ok(())
+}
+
+fn read_dictionary(
+    pages: &mut pages::Reader<'_>,
+    count: usize,
+    allowed: std::ops::RangeInclusive<usize>,
+    name: &str,
+) -> Result<StringDictionary> {
+    let mut dict = StringDictionary::default();
+    for expected in 0..count {
+        let (bytes, pos) = pages.record()?;
+        let value = read_dictionary_entry(bytes, pos, expected, &allowed)?;
+        if dict.intern(value, name)? as usize != expected {
+            return Err(TsinkError::DataCorruption(format!(
+                "duplicate {name} dictionary value at {expected}"
+            )));
+        }
+    }
+    Ok(dict)
 }

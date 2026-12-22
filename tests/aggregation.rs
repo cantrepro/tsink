@@ -139,3 +139,39 @@ fn empty_nan_infinite_and_finite_extremes_are_distinct() -> Result<()> {
     );
     db.close()
 }
+
+#[test]
+fn variance_retains_small_differences_between_large_counters() -> Result<()> {
+    let db = Database::in_memory()?;
+    let n = 1_i64 << 52;
+    for (ts, value) in [(1, n), (2, n + 1), (11, n + 1), (12, n)] {
+        db.insert("meter", ts, value)?;
+    }
+    for (op, expected) in [(Variance, 0.25), (StdDev, 0.5)] {
+        let query = db.query("meter");
+        for start in [0, 10] {
+            assert_eq!(
+                query.clone().range(start..start + 10).aggregate(op)?,
+                Some(DataPoint::new(start + 2, expected))
+            );
+        }
+        assert_eq!(
+            query.range(0..20).downsample(10, op)?,
+            [DataPoint::new(0, expected), DataPoint::new(10, expected)]
+        );
+    }
+
+    // Each step after the first is smaller than the mean's unit of
+    // precision. The correction must survive beyond a single update.
+    for i in 0..256 {
+        db.insert("long", i, n + i % 2)?;
+    }
+    let variance = db
+        .query("long")
+        .aggregate(Variance)?
+        .unwrap()
+        .value_as_f64()
+        .unwrap();
+    assert!((variance - 0.25).abs() < 1e-14, "{variance}");
+    db.close()
+}

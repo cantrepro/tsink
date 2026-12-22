@@ -59,28 +59,6 @@ impl StringDictionary {
             .enumerate()
             .map(|(idx, value)| (idx as DictionaryId, value.as_str()))
     }
-
-    pub(super) fn from_values(values: Vec<String>, dict_name: &str) -> Result<Self> {
-        if values.len().saturating_sub(1) > DictionaryId::MAX as usize {
-            return Err(TsinkError::InvalidConfiguration(format!(
-                "{dict_name} dictionary exceeded u32 id space"
-            )));
-        }
-
-        let mut by_value = HashMap::with_capacity(values.len());
-        for (idx, value) in values.iter().enumerate() {
-            by_value.insert(value.clone(), idx as DictionaryId);
-        }
-        let estimated_heap_bytes = values.iter().fold(0usize, |acc, value| {
-            acc.saturating_add(value.capacity().saturating_mul(2))
-        });
-
-        Ok(Self {
-            by_value,
-            by_id: values,
-            estimated_heap_bytes,
-        })
-    }
 }
 
 impl SeriesRegistry {

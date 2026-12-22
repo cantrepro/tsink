@@ -244,3 +244,118 @@ fn registry_rejects_impossible_counts_and_invalid_series_ids() {
         assert!(decode_changed(changed).is_err(), "offset {offset}");
     }
 }
+
+#[test]
+fn paged_registry_round_trips_ids_families_and_unfilled_ids() -> crate::Result<()> {
+    use super::super::SeriesValueFamily;
+    use crate::engine::binio::decode_optional_zstd_framed_file;
+    let root = TempDir::new()?;
+    let index = root.path().join("series_index.bin");
+    let registry = SeriesRegistry::new();
+    for id in 1..=24 {
+        let family = if id % 2 == 0 {
+            SeriesValueFamily::I64
+        } else {
+            SeriesValueFamily::Blob
+        };
+        registry.register_series_with_id(
+            id * 2,
+            "sensor",
+            &[
+                Label::new("zone", "west"),
+                Label::new("id", format!("{id:064}")),
+            ],
+        )?;
+        registry.record_series_value_family(id * 2, family)?;
+    }
+    registry.reserve_series_id(100)?;
+    let provisional = registry
+        .reserve_new_series_capacity(32, 1)?
+        .resolve("pending", &[])?;
+    registry.persist_to_path(&index)?;
+    let original = std::fs::read(&index)?;
+    let size = decode_optional_zstd_framed_file(&original, *b"RIDX", 3, "test")?.len();
+    crate::engine::binio::with_metadata_limit(size, || registry.persist_to_path(&index))?;
+    assert_eq!(std::fs::read(&index)?, original);
+    for limit in [size - 1, 128] {
+        crate::engine::binio::with_metadata_limit(limit, || registry.persist_to_path(&index))?;
+        assert_eq!(&std::fs::read(&index)?[..8], b"RIDX\x04\0\0\0");
+        let loaded = SeriesRegistry::load_from_path(&index)?;
+        assert_eq!(loaded.series_count(), 24);
+        for id in (2..=48).step_by(2) {
+            assert_eq!(loaded.decode_series_key(id), registry.decode_series_key(id));
+            assert_eq!(
+                loaded.series_value_family(id),
+                registry.series_value_family(id)
+            );
+        }
+        assert!(loaded.resolve_existing("pending", &[]).is_none());
+        assert!(loaded.resolve_or_insert("new", &[])?.series_id > provisional.series_id);
+        super::assert_memory_usage_reconciled(&loaded);
+    }
+    Ok(())
+}
+
+#[test]
+fn paged_registry_rejects_broken_frame_boundaries_and_order() -> crate::Result<()> {
+    use crate::engine::binio::{decode_optional_zstd_framed_file, read_u32};
+    let root = TempDir::new()?;
+    let path = root.path().join("series_index.bin");
+    let registry = SeriesRegistry::new();
+    for id in 0..20 {
+        registry.resolve_or_insert("meter", &[Label::new("sensor", format!("{id:064}"))])?;
+    }
+    crate::engine::binio::with_metadata_limit(160, || registry.persist_to_path(&path))?;
+    let data = std::fs::read(&path)?;
+    let check = |bytes: &[u8]| {
+        std::fs::write(&path, bytes).unwrap();
+        assert!(matches!(
+            SeriesRegistry::load_from_path(&path),
+            Err(crate::TsinkError::DataCorruption(_))
+        ));
+    };
+    let mut pos = 8;
+    let mut starts = Vec::new();
+    while pos < data.len() {
+        starts.push(pos);
+        check(&data[..pos]);
+        let size = read_u32(&data, &mut pos)? as usize;
+        let page = &data[pos..pos + size];
+        assert!(decode_optional_zstd_framed_file(page, *b"RIDX", 3, "test")?.len() <= 160);
+        pos += size;
+    }
+    assert!(starts.len() >= 4);
+    let mut changed = data.clone();
+    changed[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+    check(&changed);
+    check(&data[..data.len() - 1]);
+    check(&[&data[..], &[0]].concat());
+    let mut changed = data.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    check(&changed);
+    let (a, b, c) = (starts[1], starts[2], starts[3]);
+    check(&[&data[..a], &data[b..]].concat());
+    check(&[&data[..a], &data[b..c], &data[a..b], &data[c..]].concat());
+    Ok(())
+}
+
+#[test]
+fn reads_frozen_three_page_registry() -> crate::Result<()> {
+    use super::super::SeriesValueFamily;
+    // This independently encoded fixture has a global header and metric
+    // on page one, label dictionaries on page two, and a single ID on three.
+    let root = TempDir::new()?;
+    let path = root.path().join("series_index.bin");
+    std::fs::write(&path, include_bytes!("fixtures/ridx-v4.bin"))?;
+    let registry = SeriesRegistry::load_from_path(&path)?;
+    let series = registry
+        .resolve_existing("meter", &[Label::new("sensor", "west")])
+        .unwrap();
+    assert_eq!(series.series_id, 7);
+    assert_eq!(
+        registry.series_value_family(7),
+        Some(SeriesValueFamily::I64)
+    );
+    assert_eq!(registry.resolve_or_insert("next", &[])?.series_id, 20);
+    Ok(())
+}

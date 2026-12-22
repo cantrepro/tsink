@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use crate::engine::binio::metadata_write_limit;
 use crate::engine::chunk::Chunk;
 use crate::engine::fs_utils::{
     create_dir_all_synced, path_exists_no_follow, remove_path_if_exists_and_sync_parent,
@@ -47,6 +48,7 @@ impl SegmentWriter {
         })
     }
 
+    #[cfg(test)]
     pub fn layout(&self) -> &SegmentLayout {
         &self.layout
     }
@@ -67,6 +69,7 @@ impl SegmentWriter {
         )
     }
 
+    #[cfg(test)]
     pub fn write_segment_with_wal_highwater<T>(
         &self,
         registry: &SeriesRegistry,
@@ -80,25 +83,67 @@ impl SegmentWriter {
             .ok_or_else(super::format::expanded_series_overflow)
     }
 
-    // A flush may split the input and retry on None. All other failures
-    // propagate through the existing rollback path.
-    pub(in crate::engine) fn try_write_segment<T: AsRef<Chunk>>(
+    // Both flush and compaction can exceed a metadata limit. Record each
+    // published root immediately so the caller can roll back a partial set.
+    pub(in crate::engine) fn write_parts<T: AsRef<Chunk>>(
+        registry: &SeriesRegistry,
+        chunks: HashMap<SeriesId, Vec<T>>,
+        published: &mut Vec<PathBuf>,
+        mut writer_for_part: impl FnMut(bool) -> Result<(Self, WalHighWatermark)>,
+    ) -> Result<()> {
+        let mut pending = vec![chunks];
+        while let Some(part) = pending.pop() {
+            let (writer, checkpoint) = writer_for_part(pending.is_empty())?;
+            if writer
+                .try_write_segment(registry, &part, checkpoint)?
+                .is_some()
+            {
+                published.push(writer.layout.root);
+            } else if part.len() == 1 {
+                // A single very long history may need multiple chunk indexes.
+                let (id, mut chunks) = part.into_iter().next().unwrap();
+                if chunks.len() <= 1 {
+                    return Err(super::format::expanded_series_overflow());
+                }
+                let tail = chunks.split_off(chunks.len() / 2);
+                pending.push(HashMap::from([(id, tail)]));
+                pending.push(HashMap::from([(id, chunks)]));
+            } else {
+                // Retry smaller groups before publishing any of this part.
+                let mut series = part.into_iter().collect::<Vec<_>>();
+                series.sort_unstable_by_key(|(id, _)| *id);
+                pending.push(series.drain(series.len() / 2..).collect());
+                pending.push(series.into_iter().collect());
+            }
+        }
+        Ok(())
+    }
+
+    fn try_write_segment<T: AsRef<Chunk>>(
         &self,
         registry: &SeriesRegistry,
         chunks_by_series: &HashMap<SeriesId, Vec<T>>,
         wal_highwater: WalHighWatermark,
     ) -> Result<Option<SegmentManifest>> {
         ensure_publish_target_clear(&self.layout)?;
+        let chunk_count = chunks_by_series.values().map(Vec::len).sum();
+        if super::format::chunk_index_len(chunks_by_series.len(), chunk_count)
+            > metadata_write_limit()
+        {
+            return Ok(None);
+        }
         let Some(series_data) = build_segment_series_data(registry, chunks_by_series)? else {
-            if chunks_by_series.len() <= 1 {
-                return Err(super::format::expanded_series_overflow());
-            }
+            return Ok(None);
+        };
+        let Some(series_bytes) = build_series_file(&series_data)? else {
+            return Ok(None);
+        };
+        let Some(postings_bytes) = build_postings_file(&series_data)? else {
             return Ok(None);
         };
         let (chunks_bytes, mut chunk_index, chunk_count, point_count, min_ts, max_ts) =
             build_chunks_and_index(self.level, chunks_by_series)?;
-        let (series_bytes, series_count) = build_series_file(&series_data)?;
-        let postings_bytes = build_postings_file(&series_data)?;
+        let series_count = series_data.entries.len();
         let chunk_index_bytes = build_chunk_index_file(&mut chunk_index)?;
         let manifest_files = [
             ManifestFileEntry {

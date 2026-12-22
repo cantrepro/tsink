@@ -709,3 +709,34 @@ fn truncated_chunk_files_are_rejected_before_mapping() -> Result<()> {
     check_samples(&db)?;
     db.close()
 }
+
+#[test]
+#[ignore = "uses several GiB of RAM to cross the 512 MiB registry boundary"]
+fn registry_crosses_metadata_limit_after_acknowledged_batches() -> Result<()> {
+    let root = TempDir::new()?;
+    // The v3 logical index for these keys is 79 + 32768 * (16352 + 32)
+    // bytes, just 79 bytes over the single-frame limit before compression.
+    let labels = |id| [Label::new("sensor", format!("{id:016352}"))];
+    let db = Database::open(root.path())?;
+    for batch in 0..32_i64 {
+        let rows = (batch * 1024..(batch + 1) * 1024)
+            .map(|i| Row::with_labels("m", labels(i).into(), DataPoint::new(1, i)))
+            .collect::<Vec<_>>();
+        db.insert_batch(&rows)?;
+        db.flush()?;
+    }
+    db.close()?;
+    drop(db);
+    for _ in 0..2 {
+        let db = Database::open(root.path())?;
+        assert_eq!(db.stats().series, 32768);
+        for i in [0, 16384, 32767] {
+            assert_eq!(
+                db.query("m").labels(&labels(i)).latest()?,
+                Some(DataPoint::new(1, i))
+            );
+        }
+        db.close()?;
+    }
+    Ok(())
+}

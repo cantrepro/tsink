@@ -413,8 +413,10 @@ pub(crate) fn restore_missing_indexes(
         });
     let data = build_series_from_keys(registry, entries)?
         .ok_or_else(super::format::expanded_series_overflow)?;
-    let series = build_series_file(&data)?.0;
-    let postings = build_postings_file(&data)?;
+    let too_large =
+        || TsinkError::DataCorruption("restored segment metadata exceeds size limit".into());
+    let series = build_series_file(&data)?.ok_or_else(too_large)?;
+    let postings = build_postings_file(&data)?.ok_or_else(too_large)?;
     verify_file_manifest_entry(&manifest.files[2], FILE_KIND_SERIES, &series)?;
     verify_file_manifest_entry(&manifest.files[3], FILE_KIND_POSTINGS, &postings)?;
     if series_missing {

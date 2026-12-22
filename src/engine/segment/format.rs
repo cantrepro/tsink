@@ -4,9 +4,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::engine::binio::{
     append_i64, append_u16, append_u32, append_u64, append_u8, checksum32,
-    decode_optional_zstd_framed_file, encode_optional_zstd_framed_file, parse_dictionary,
-    read_array, read_bytes, read_i64, read_u16, read_u32, read_u32_at, read_u64, read_u8,
-    read_u8_at, write_u64_at,
+    decode_optional_zstd_framed_file, encode_optional_zstd_framed_file, metadata_write_limit,
+    parse_dictionary, read_array, read_bytes, read_i64, read_u16, read_u32, read_u32_at, read_u64,
+    read_u8, read_u8_at, write_u64_at,
 };
 use crate::engine::chunk::{Chunk, TimestampCodecId, ValueCodecId, ValueLane};
 use crate::engine::durability::WalHighWatermark;
@@ -41,6 +41,8 @@ const CHUNK_PAYLOAD_ZSTD_LEVEL_FAST: i32 = 1;
 
 pub(super) const CHUNKS_HEADER_LEN: usize = 16;
 const CHUNK_INDEX_HEADER_LEN: usize = 24;
+const CHUNK_INDEX_ENTRY_LEN: usize = 42;
+const SERIES_RANGE_LEN: usize = 24;
 const SERIES_HEADER_LEN: usize = 28;
 pub(super) const POSTINGS_HEADER_LEN: usize = 16;
 const MANIFEST_HEADER_LEN: usize = 96;
@@ -50,7 +52,6 @@ pub(super) const MANIFEST_LEN: usize =
 pub(super) const MANIFEST_FILE_ENTRY_COUNT: usize = 4;
 
 type BuildChunksAndIndexOutput = (Vec<u8>, ChunkIndex, usize, usize, Option<i64>, Option<i64>);
-type BuildSeriesFileOutput = (Vec<u8>, usize);
 
 #[derive(Debug, Clone)]
 pub(super) struct ManifestFileEntry {
@@ -88,6 +89,28 @@ pub(super) struct SegmentSeriesData {
     pub(super) label_names: Vec<String>,
     pub(super) label_values: Vec<String>,
     pub(super) entries: Vec<SegmentSeriesEntry>,
+}
+
+impl SegmentSeriesData {
+    // Expanded key bytes exclude IDs, lengths, series records and pair
+    // references. A table near the cap can overflow on those fields alone.
+    fn encoded_len(&self) -> usize {
+        let strings = self
+            .metrics
+            .iter()
+            .chain(&self.label_names)
+            .chain(&self.label_values);
+        let size = strings.fold(SERIES_HEADER_LEN, |n, s| n.saturating_add(8 + s.len()));
+        self.entries.iter().fold(size, |n, entry| {
+            n.saturating_add(24 + 8 * entry.label_pairs.len())
+        })
+    }
+}
+
+pub(super) fn chunk_index_len(series: usize, chunks: usize) -> usize {
+    CHUNK_INDEX_HEADER_LEN
+        .saturating_add(series.saturating_mul(SERIES_RANGE_LEN))
+        .saturating_add(chunks.saturating_mul(CHUNK_INDEX_ENTRY_LEN))
 }
 
 pub(super) fn build_chunks_and_index<T>(
@@ -367,8 +390,12 @@ pub(super) fn build_series_from_keys(
     }))
 }
 
-pub(super) fn build_series_file(series_data: &SegmentSeriesData) -> Result<BuildSeriesFileOutput> {
-    let mut bytes = Vec::new();
+pub(super) fn build_series_file(series_data: &SegmentSeriesData) -> Result<Option<Vec<u8>>> {
+    let size = series_data.encoded_len();
+    if size > metadata_write_limit() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::with_capacity(size);
     bytes.extend_from_slice(&SERIES_MAGIC);
     append_u16(&mut bytes, FORMAT_VERSION);
     append_u16(&mut bytes, SERIES_FLAG_VALUE_FAMILY);
@@ -413,10 +440,8 @@ pub(super) fn build_series_file(series_data: &SegmentSeriesData) -> Result<Build
     }
 
     bytes.extend_from_slice(&pairs_bytes);
-    Ok((
-        encode_optional_zstd_framed_file(&bytes)?,
-        series_data.entries.len(),
-    ))
+    debug_assert_eq!(bytes.len(), size);
+    encode_optional_zstd_framed_file(&bytes).map(Some)
 }
 
 fn write_dict_entry(out: &mut Vec<u8>, id: u32, value: &str) -> Result<()> {
@@ -545,7 +570,7 @@ fn append_postings_entry(
     Ok(())
 }
 
-pub(super) fn build_postings_file(series_data: &SegmentSeriesData) -> Result<Vec<u8>> {
+pub(super) fn build_postings_file(series_data: &SegmentSeriesData) -> Result<Option<Vec<u8>>> {
     postings_for(
         series_data
             .entries
@@ -556,7 +581,7 @@ pub(super) fn build_postings_file(series_data: &SegmentSeriesData) -> Result<Vec
 
 pub(super) fn postings_for<'a>(
     entries: impl Iterator<Item = (SeriesId, u32, &'a [LabelPairId])>,
-) -> Result<Vec<u8>> {
+) -> Result<Option<Vec<u8>>> {
     let lists = posting_lists(entries);
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&POSTINGS_MAGIC);
@@ -565,8 +590,11 @@ pub(super) fn postings_for<'a>(
     append_u64(&mut bytes, lists.len() as u64);
     for (key, ids) in lists {
         append_postings_entry(&mut bytes, key, &ids)?;
+        if bytes.len() > metadata_write_limit() {
+            return Ok(None);
+        }
     }
-    encode_optional_zstd_framed_file(&bytes)
+    encode_optional_zstd_framed_file(&bytes).map(Some)
 }
 
 pub(super) fn build_manifest_file(
@@ -1049,11 +1077,9 @@ pub(super) fn parse_chunk_index_file(bytes: &[u8]) -> Result<ChunkIndex> {
         TsinkError::DataCorruption("series_table_count exceeds platform range".into())
     })?;
 
-    const ENTRY_SIZE: usize = 42;
-    const SERIES_RANGE_SIZE: usize = 24;
     if entry_count
-        .checked_mul(ENTRY_SIZE)
-        .and_then(|total| total.checked_add(series_table_count.checked_mul(SERIES_RANGE_SIZE)?))
+        .checked_mul(CHUNK_INDEX_ENTRY_LEN)
+        .and_then(|total| total.checked_add(series_table_count.checked_mul(SERIES_RANGE_LEN)?))
         != Some(bytes.len() - pos)
         || series_table_count > entry_count
     {

@@ -217,3 +217,29 @@ fn conflicting_definitions_in_any_shard_fail_without_recursively_locking() {
     }
     assert_eq!(registry.series_count(), 1);
 }
+
+#[test]
+fn cardinality_transfers_only_created_slots_and_releases_unused_reservations() {
+    let mut registry = SeriesRegistry::new();
+    registry
+        .register_series_with_id(10, "existing", &[])
+        .unwrap();
+    let created = {
+        let mut reservation = registry.reserve_new_series_capacity(3, 2).unwrap();
+        let new = reservation.resolve("new", &[]).unwrap();
+        assert!(!reservation.resolve("existing", &[]).unwrap().created);
+        // The new series uses one of the two reserved slots, even before
+        // the rest of the batch is resolved.
+        assert!(matches!(
+            registry.reserve_new_series_capacity(3, 1),
+            Err(TsinkError::CardinalityLimitExceeded { current: 3, .. })
+        ));
+        new
+    };
+    let spare = registry.reserve_new_series_capacity(3, 1).unwrap();
+    assert_eq!(registry.series_count(), 2);
+    drop(spare);
+    registry.rollback_created_series(&[created]);
+    assert_eq!(registry.series_count(), 1);
+    registry.reserve_new_series_capacity(3, 2).unwrap();
+}

@@ -120,7 +120,7 @@ enum State {
     Sum(Option<Total>),
     Pick(Option<DataPoint>),
     Range(Option<(Value, Value)>),
-    Moments { mean: f64, m2: f64 },
+    Moments { mean: f64, residual: f64, m2: f64 },
     Median(Vec<f64>),
 }
 
@@ -141,7 +141,11 @@ impl Reducer {
             First | Last | Min | Max => State::Pick(None),
             Sum => State::Sum(None),
             Range => State::Range(None),
-            Mean | Variance | StdDev => State::Moments { mean: 0.0, m2: 0.0 },
+            Mean | Variance | StdDev => State::Moments {
+                mean: 0.0,
+                residual: 0.0,
+                m2: 0.0,
+            },
             Median => State::Median(Vec::new()),
         };
         Self {
@@ -190,22 +194,34 @@ impl Reducer {
                 }
             }
             State::Median(values) => values.push(number(&point.value)?),
-            State::Moments { mean, m2 } => {
+            State::Moments { mean, residual, m2 } => {
                 let x = number(&point.value)?;
-                // Welford's update avoids subtracting large squared totals.
-                // For opposite finite extremes scale before subtracting.
                 if !x.is_finite() || !mean.is_finite() {
                     *mean += x;
                     *m2 = f64::NAN;
                 } else {
                     let n = self.count as f64;
-                    let delta = x - *mean;
-                    *mean += if delta.is_finite() {
+                    let delta = (x - *mean) - *residual;
+                    let step = if delta.is_finite() {
                         delta / n
                     } else {
+                        // Scale opposite finite extremes before subtracting.
                         x / n - *mean / n
                     };
-                    *m2 += delta * (x - *mean);
+                    // In Welford's update, x - new_mean is delta - step.
+                    // Form it before rounding the mean, which can lose the
+                    // entire step for adjacent large counters.
+                    *m2 += delta * (delta - step);
+
+                    // Carry the rounding error of the addition to the next point.
+                    let increment = step + *residual;
+                    let next = *mean + increment;
+                    *residual = if mean.abs() >= increment.abs() {
+                        (*mean - next) + increment
+                    } else {
+                        (increment - next) + *mean
+                    };
+                    *mean = next;
                 }
             }
         }
@@ -230,7 +246,7 @@ impl Reducer {
             State::Sum(Some(total)) => total.finish()?,
             State::Range(Some((lo, hi))) => spread(lo, hi)?,
             State::Sum(None) | State::Range(None) => return Ok(None),
-            State::Moments { mean, m2 } => Value::F64(match self.op {
+            State::Moments { mean, m2, .. } => Value::F64(match self.op {
                 Aggregation::Mean => mean,
                 Aggregation::StdDev => (m2 / self.count as f64).sqrt(),
                 _ => m2 / self.count as f64,

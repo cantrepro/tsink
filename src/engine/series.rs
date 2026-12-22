@@ -147,7 +147,9 @@ fn registry_shards<T: Default>() -> Box<[RwLock<T>]> {
 #[derive(Debug)]
 pub struct SeriesRegistry {
     next_series_id: AtomicU64,
-    pending_series_reservations: AtomicUsize,
+    // Counts registered identities plus unfilled batch reservations.
+    // Only the former belong in series_count (queries and stats).
+    occupied_slots: AtomicUsize,
     estimated_total_bytes: Arc<AtomicUsize>,
     postings_generation: AtomicU64,
     metric_dict: RwLock<StringDictionary>,
@@ -171,7 +173,7 @@ impl SeriesRegistry {
     pub fn new() -> Self {
         Self {
             next_series_id: AtomicU64::new(1),
-            pending_series_reservations: AtomicUsize::new(0),
+            occupied_slots: AtomicUsize::new(0),
             estimated_total_bytes: Arc::new(AtomicUsize::new(0)),
             postings_generation: AtomicU64::new(0),
             metric_dict: RwLock::new(StringDictionary::default()),

@@ -42,6 +42,7 @@ fn single_and_shared_labels_keep_the_portable_postings_representation() {
         ]
         .into_iter(),
     )
+    .unwrap()
     .unwrap();
     let decoded = decode_optional_zstd_framed_file(&encoded, *b"PST2", 2, "test").unwrap();
     let mut expected = b"PST2\x02\0\0\0".to_vec();
