@@ -1,4 +1,6 @@
-# tsink
+<h1 align="center">
+  <img src="logo.svg" width="220" height="100" alt="tsink">
+</h1>
 
 tsink is an embedded time-series database for Rust. Store sensor readings,
 metrics or market data in memory or in a local directory, then query them
