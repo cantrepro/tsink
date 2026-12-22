@@ -1,11 +1,11 @@
+use super::super::super::metrics::MemoryUsage;
 use super::super::super::*;
-use crate::MemoryObservabilitySnapshot;
 
 fn tracked_bytes(counter: &AtomicU64) -> usize {
     counter.load(Ordering::Relaxed).min(usize::MAX as u64) as usize
 }
 
-impl MemoryObservabilitySnapshot {
+impl MemoryUsage {
     fn with_total(mut self) -> Self {
         self.budgeted_bytes = self
             .active_and_sealed_bytes
@@ -21,8 +21,8 @@ impl MemoryObservabilitySnapshot {
 impl MemoryAccountingState {
     // A sampled total may straddle concurrent changes. Derive it from
     // one read per component so there is no duplicate counter to drift.
-    fn snapshot(&self) -> MemoryObservabilitySnapshot {
-        MemoryObservabilitySnapshot {
+    fn snapshot(&self) -> MemoryUsage {
+        MemoryUsage {
             active_and_sealed_bytes: tracked_bytes(&self.chunk_bytes),
             registry_bytes: self.registry_used_bytes.load(Ordering::Acquire),
             metadata_cache_bytes: tracked_bytes(&self.metadata_used_bytes),
@@ -101,14 +101,14 @@ impl ChunkStorage {
             .saturating_add(visibility)
     }
 
-    fn measure_memory(&self) -> MemoryObservabilitySnapshot {
+    fn measure_memory(&self) -> MemoryUsage {
         let active_and_sealed_bytes = self.measure_buffers();
         let metadata_cache_bytes = self.measure_metadata();
         let registry_bytes = self.catalog.registry.read().memory_usage_bytes();
         let tombstone_bytes =
             Self::tombstone_map_memory_usage_bytes(&self.visibility.tombstones.read());
         let index = self.persisted.persisted_index.read();
-        MemoryObservabilitySnapshot {
+        MemoryUsage {
             active_and_sealed_bytes,
             registry_bytes,
             metadata_cache_bytes,
@@ -120,9 +120,7 @@ impl ChunkStorage {
         .with_total()
     }
 
-    pub(in crate::engine::storage_engine) fn memory_observability_snapshot(
-        &self,
-    ) -> MemoryObservabilitySnapshot {
+    pub(in crate::engine::storage_engine) fn memory_observability_snapshot(&self) -> MemoryUsage {
         if self.memory.accounting_enabled {
             self.memory.snapshot()
         } else {

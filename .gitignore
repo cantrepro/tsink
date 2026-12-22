@@ -1,5 +1,3 @@
-debug
-target
-**/*.rs.bk
+target/
+*.rs.bk
 *.pdb
-**/mutants.out*/

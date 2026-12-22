@@ -426,44 +426,20 @@ impl<'a> WriteCommitStageContext<'a> {
         self.synchronize_series_lanes_before_wal_stage(points)?;
 
         let mut wal_write =
-            match wal.begin_write(prepared_wal.encoded_bytes, self.wal_size_limit_bytes) {
-                Ok(wal_write) => wal_write,
-                Err(err) => {
-                    self.wal_metrics.record_append_error();
-                    return Err(err);
-                }
-            };
-
+            wal.begin_write(prepared_wal.encoded_bytes, self.wal_size_limit_bytes)?;
         for payload in &prepared_wal.encoded_series_definition_payloads {
-            if let Err(err) = wal_write.append_series_definition_payload(payload) {
-                self.wal_metrics.record_append_error();
-                return Err(err);
-            }
+            wal_write.append_series_definition_payload(payload)?;
         }
         #[cfg(test)]
         if !prepared_wal.encoded_series_definition_payloads.is_empty() {
-            if let Err(err) = wal_write.flush_pending() {
-                self.wal_metrics.record_append_error();
-                return Err(err);
-            }
+            wal_write.flush_pending()?;
             self.test_hooks.invoke_post_series_definitions_append_hook();
         }
 
-        if let Some(samples_payload) = prepared_wal.encoded_samples_payload.as_deref() {
-            if let Err(err) = wal_write.append_samples_payload(samples_payload) {
-                self.wal_metrics.record_append_error();
-                return Err(err);
-            }
+        if let Some(payload) = prepared_wal.encoded_samples_payload.as_deref() {
+            wal_write.append_samples_payload(payload)?;
         }
-
-        let committed_highwater = match wal_write.persist_pending() {
-            Ok(highwater) => highwater,
-            Err(err) => {
-                self.wal_metrics.record_append_error();
-                return Err(err);
-            }
-        };
-
+        let committed_highwater = wal_write.persist_pending()?;
         Ok(Some(StagedWalWrite {
             wal_write,
             committed_highwater,
@@ -474,7 +450,6 @@ impl<'a> WriteCommitStageContext<'a> {
 impl<'a> WriteCommitWalCompletionContext<'a> {
     pub(super) fn publish_wal_write(
         self,
-        prepared_wal: Option<&PreparedWalWrite>,
         staged_wal: &mut Option<StagedWalWrite<'a>>,
     ) -> Result<WriteAcknowledgement> {
         #[cfg(test)]
@@ -484,20 +459,11 @@ impl<'a> WriteCommitWalCompletionContext<'a> {
             }
             panic!("simulated crash after staging before WAL publish");
         }
-        let (Some(wal), Some(prepared), Some(staged)) = (self.wal, prepared_wal, staged_wal) else {
+        let (Some(wal), Some(staged)) = (self.wal, staged_wal) else {
             return Ok(WriteAcknowledgement::Volatile);
         };
-        let published = staged
-            .wal_write
-            .publish()
-            .inspect_err(|_| self.wal_metrics.record_append_error())?;
+        let published = staged.wal_write.publish()?;
         debug_assert_eq!(published, staged.committed_highwater);
-        self.wal_metrics.record_committed_append(
-            prepared.encoded_series_definition_payloads.len(),
-            prepared.sample_batch_count,
-            prepared.sample_point_count,
-            prepared.encoded_bytes,
-        );
         Ok(if wal.current_durable_highwater() >= published {
             WriteAcknowledgement::Durable
         } else {

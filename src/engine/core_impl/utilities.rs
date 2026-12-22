@@ -1,6 +1,5 @@
 use super::*;
 use std::borrow::Cow;
-use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(in crate::engine::storage_engine) struct MemoryDeltaBytes {
@@ -82,10 +81,6 @@ impl MemoryDeltaBytes {
 
 pub(in crate::engine::storage_engine) fn saturating_u64_from_usize(value: usize) -> u64 {
     value.min(u64::MAX as usize) as u64
-}
-
-pub(in crate::engine::storage_engine) fn elapsed_nanos_u64(started: Instant) -> u64 {
-    started.elapsed().as_nanos().min(u64::MAX as u128) as u64
 }
 
 pub(in crate::engine::storage_engine) fn duration_to_timestamp_units(

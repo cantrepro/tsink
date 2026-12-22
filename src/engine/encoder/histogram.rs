@@ -1,4 +1,4 @@
-//! Stable little-endian layout used by the original fixed-width bincode writer.
+//! Fixed-width, little-endian encoding for histogram samples.
 //! The length of each array is checked against the enclosing record **before**
 //! allocating. Neither serde options nor the ordering of Rust enum variants
 //! should be able to change this format.

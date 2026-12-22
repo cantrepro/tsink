@@ -363,9 +363,9 @@ fn per_append_acknowledged_rows_survive_simulated_crash_window() {
     let storage = new_wal_only_storage(&wal_dir, WalSyncMode::PerAppend);
 
     let write_result = storage
-        .insert_rows_with_result(&[Row::new("per_append_crash_window", DataPoint::new(1, 1.0))])
+        .insert_rows_impl(&[Row::new("per_append_crash_window", DataPoint::new(1, 1.0))])
         .unwrap();
-    assert_eq!(write_result.acknowledgement, WriteAcknowledgement::Durable);
+    assert_eq!(write_result, WriteAcknowledgement::Durable);
 
     let wal = storage.persisted.wal.as_ref().unwrap();
     let appended_highwater = wal.current_appended_highwater();
@@ -394,9 +394,9 @@ fn periodic_acknowledged_rows_can_be_lost_in_simulated_crash_window() {
     let storage = new_wal_only_storage(&wal_dir, WalSyncMode::Periodic(Duration::from_secs(3600)));
 
     let write_result = storage
-        .insert_rows_with_result(&[Row::new("periodic_crash_window", DataPoint::new(1, 1.0))])
+        .insert_rows_impl(&[Row::new("periodic_crash_window", DataPoint::new(1, 1.0))])
         .unwrap();
-    assert_eq!(write_result.acknowledgement, WriteAcknowledgement::Appended);
+    assert_eq!(write_result, WriteAcknowledgement::Appended);
 
     let wal = storage.persisted.wal.as_ref().unwrap();
     let appended_highwater = wal.current_appended_highwater();
@@ -1264,7 +1264,6 @@ fn startup_lists_recovered_series_from_the_registry() {
 fn startup_self_heals_corrupt_registry_checkpoint_after_segment_rebuild() {
     let temp_dir = TempDir::new().unwrap();
     let checkpoint_path = temp_dir.path().join(SERIES_INDEX_FILE_NAME);
-    let delta_path = SeriesRegistry::incremental_path(&checkpoint_path);
     let delta_dir = SeriesRegistry::incremental_dir(&checkpoint_path);
     let metric = "startup_registry_self_heal";
     let labels = vec![Label::new("host", "startup")];
@@ -1307,7 +1306,6 @@ fn startup_self_heals_corrupt_registry_checkpoint_after_segment_rebuild() {
     );
     let healed_checkpoint_bytes = std::fs::read(&checkpoint_path).unwrap();
     assert_ne!(healed_checkpoint_bytes, corrupt_checkpoint_bytes);
-    assert!(!delta_path.exists());
     assert!(!delta_dir.exists());
     let loaded_registry = SeriesRegistry::load_persisted_state(&checkpoint_path)
         .unwrap()
@@ -1335,7 +1333,6 @@ fn startup_self_heals_corrupt_registry_checkpoint_after_segment_rebuild() {
         std::fs::read(&checkpoint_path).unwrap(),
         checkpoint_before_second_restart
     );
-    assert!(!delta_path.exists());
     assert!(!delta_dir.exists());
     reopened.close().unwrap();
 }
@@ -1419,7 +1416,6 @@ fn startup_self_heals_conflicting_registry_snapshot_even_when_catalog_matches_se
     let temp_dir = TempDir::new().unwrap();
     let checkpoint_path = temp_dir.path().join(SERIES_INDEX_FILE_NAME);
     let catalog_path = super::super::registry_catalog::catalog_path(&checkpoint_path);
-    let delta_path = SeriesRegistry::incremental_path(&checkpoint_path);
     let delta_dir = SeriesRegistry::incremental_dir(&checkpoint_path);
     let metric = "startup_registry_catalog_conflict";
     let labels = vec![Label::new("host", "startup")];
@@ -1480,7 +1476,6 @@ fn startup_self_heals_conflicting_registry_snapshot_even_when_catalog_matches_se
         std::fs::read(&checkpoint_path).unwrap(),
         conflicting_checkpoint_bytes
     );
-    assert!(!delta_path.exists());
     assert!(!delta_dir.exists());
     let loaded_registry = SeriesRegistry::load_persisted_state(&checkpoint_path)
         .unwrap()
@@ -1914,7 +1909,7 @@ fn wal_marker_creation_failure_rolls_back_entire_batch_and_allows_retry() {
     let committed = wal.current_highwater();
     let temp_path = log.join("wal.published.tmp");
     std::fs::create_dir(&temp_path).unwrap();
-    let err = storage.insert_rows_with_result(&batch).unwrap_err();
+    let err = storage.insert_rows_impl(&batch).unwrap_err();
     assert!(matches!(err, TsinkError::IoWithPath { .. }));
     assert_eq!(
         storage.select("cpu", &[], 0, 3).unwrap(),
@@ -1927,8 +1922,8 @@ fn wal_marker_creation_failure_rolls_back_entire_batch_and_allows_retry() {
     assert_eq!(wal.current_durable_highwater(), committed);
     assert_eq!(wal.replay_committed_writes().unwrap().len(), 1);
     std::fs::remove_dir(&temp_path).unwrap();
-    let retry = storage.insert_rows_with_result(&batch).unwrap();
-    assert_eq!(retry.acknowledgement, WriteAcknowledgement::Durable);
+    let retry = storage.insert_rows_impl(&batch).unwrap();
+    assert_eq!(retry, WriteAcknowledgement::Durable);
     drop(storage);
     let recovered = new_wal_only_storage(&log, WalSyncMode::PerAppend);
     recovered
@@ -1952,7 +1947,7 @@ fn failed_wal_directory_sync_reports_uncertain_commit_without_truncation() {
         "injected marker sync failure",
     );
     let err = storage
-        .insert_rows_with_result(std::slice::from_ref(&row))
+        .insert_rows_impl(std::slice::from_ref(&row))
         .unwrap_err();
     drop(fault);
     assert!(matches!(err, TsinkError::CommitUncertain { .. }));

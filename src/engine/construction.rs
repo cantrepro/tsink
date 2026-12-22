@@ -112,7 +112,7 @@ impl ChunkStorage {
             background: Self::build_background_worker_supervision_state(
                 options.background_fail_fast,
             ),
-            observability: Arc::new(StorageObservabilityCounters::default()),
+            observability: Arc::new(EngineMetrics::default()),
             #[cfg(test)]
             current_time_override: AtomicI64::new(
                 options.current_time_override.unwrap_or(i64::MIN),

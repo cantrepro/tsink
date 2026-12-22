@@ -130,7 +130,7 @@ fn memory_budget_spills_to_l0_and_preserves_query_results() {
 }
 
 #[test]
-fn reduced_hot_chunk_state_fits_previous_spill_budget() {
+fn encoded_sealed_chunks_fit_the_memory_budget() {
     let temp_dir = TempDir::new().unwrap();
     let labels = vec![Label::new("host", "a")];
     let storage = new_memory_budget_test_storage(&temp_dir, 64 * 1024);
@@ -150,7 +150,7 @@ fn reduced_hot_chunk_state_fits_previous_spill_budget() {
     let l0_segments = load_segments_for_level(&lane_path, 0).unwrap();
     assert!(
         l0_segments.is_empty(),
-        "encoded-only sealed chunks should keep this workload under the previous spill budget"
+        "encoded-only sealed chunks should keep this workload under the configured memory budget"
     );
 
     assert_eq!(
@@ -207,7 +207,6 @@ fn memory_budget_stats_reflect_builder_configuration() {
 
     assert_eq!(storage.memory_budget(), 1234);
     assert_eq!(storage.memory_used(), snapshot.memory.budgeted_bytes);
-    assert_eq!(snapshot.memory.excluded_bytes, 0);
 }
 
 #[test]
@@ -439,8 +438,6 @@ fn restart_memory_reconciliation_counts_persisted_registry_and_index_state() {
         snapshot.memory.persisted_mmap_bytes > 0,
         "reopened storage should budget persisted mmap-backed segment state"
     );
-    assert_eq!(snapshot.memory.excluded_bytes, 0);
-    assert_eq!(snapshot.memory.excluded_persisted_mmap_bytes, 0);
 
     let tightened_budget = 1;
     reopened.close().unwrap();
@@ -609,8 +606,6 @@ fn runtime_persisted_segment_load_updates_memory_budget_accounting() {
         snapshot.memory.persisted_mmap_bytes > 0,
         "runtime persisted refresh should budget mmap-backed bytes"
     );
-    assert_eq!(snapshot.memory.excluded_bytes, 0);
-    assert_eq!(snapshot.memory.excluded_persisted_mmap_bytes, 0);
 
     let tightened_budget = storage.memory_used().saturating_sub(1).max(1);
     storage.memory.budget_bytes.store(

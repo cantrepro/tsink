@@ -1,21 +1,22 @@
 # Testing tsink
 
-Run these commands from the repository root with stable Rust. The library
-also supports Rust 1.89. It has no optional Cargo features.
+Run these commands from the repository root with stable Rust and a C
+compiler. CI also checks the minimum supported Rust version, 1.89, on
+Linux.
 
 ```sh
 cargo fmt --all --check
 cargo check --locked --all-targets
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-cargo test --locked --doc
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
 ```
 
 The normal suite includes model histories, corruption and I/O regressions,
-subprocess crashes, concurrent access, snapshots, migration and doctests.
-Each persistent test owns a temporary directory. The
-[historical fixtures](../tests/fixtures/README.md) are copied before use.
+subprocess crashes, concurrent access and snapshots. Integration tests
+create databases in temporary directories through the public API. Rustdoc
+runs the examples in the [README](../README.md), [query guide](queries.md)
+and API reference. Run them separately with `cargo test --locked --doc`.
 
 ## Reproduce a history
 
@@ -40,11 +41,11 @@ does not write local regression files.
 cargo test --locked --lib process_crashes_recover_complete_batches -- --nocapture
 cargo test --locked --lib tests::ingest_failures
 cargo test --locked --lib tests::failure_modes
-cargo test --locked --test compatibility --test backup --test ordered_reads
+cargo test --locked --test recovery --test backup --test ordered_reads
 ```
 
 The crash test starts a writer in a child process. The parent kills it at
-44 named boundaries in log publication and rotation, flush, compaction,
+boundaries in log publication and rotation, flush, compaction,
 retention, deletion and backup. A separate acknowledgement file records
 completed calls. Recovery allows an in-flight batch to be present as a
 whole or absent where appropriate. The parent checks a second recovery
@@ -53,7 +54,7 @@ syncs and renames separately. Neither method cuts power to the storage
 device. Validate that failure mode on the intended hardware and filesystem.
 
 The segment tests change bytes, truncate files and append trailing data
-in 70 deterministic cases across all five files. Each case requires
+in deterministic cases across all five files. Each case requires
 rejection and checks that the damaged file is unchanged. Recovery tests
 also check that an invalid deletion manifest or a damaged second lane
 cannot trigger premature cleanup. The backup tests change the process
@@ -93,15 +94,14 @@ cargo +nightly miri test --locked --lib -- engine::encoder:: \
 ```
 
 To check a release package locally, make a package from a clean checkout,
-inspect the file list and test the copy unpacked by Cargo. The example
-path below uses the current development version. Keep the original tests
-in the checkout for the full suite. The package includes the library,
-examples and doctests and excludes external test fixtures and benchmarks.
+inspect the file list and test the copy unpacked by Cargo. The package
+includes the library, guides, examples and doctests. Run integration tests
+and benchmarks from the repository.
 
 ```sh
 cargo package --locked --list
 cargo package --locked
-cargo test --locked --manifest-path target/package/tsink-0.10.2/Cargo.toml
+cargo test --locked --manifest-path target/package/tsink-1.0.0/Cargo.toml
 ```
 
 For measurement commands, datasets and limitations see

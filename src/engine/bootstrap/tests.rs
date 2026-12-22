@@ -53,7 +53,7 @@ fn build_storage_recovers_rows_from_preexisting_data_path() {
 #[test]
 fn incompatible_path_is_rejected_before_any_files_are_created() {
     let temp_dir = TempDir::new().unwrap();
-    let file = temp_dir.path().join("legacy");
+    let file = temp_dir.path().join("unrelated");
     std::fs::write(&file, b"keep").unwrap();
     assert!(matches!(
         startup_builder(temp_dir.path()).build(),
@@ -126,7 +126,6 @@ fn wal_open_phase_applies_replay_highwater_floor() {
             segment: 4,
             frame: 9,
         },
-        WalHighWatermark::default(),
     )
     .unwrap()
     .expect("startup plan should include a WAL path");
@@ -180,14 +179,17 @@ fn registry_io_and_incompatible_versions_fail_before_repair() {
         .unwrap()
         .join(SERIES_INDEX_FILE_NAME);
     let original = std::fs::read(&file).unwrap();
-    let mut future = original.clone();
-    future[4..6].copy_from_slice(&99u16.to_le_bytes());
-    std::fs::write(&file, &future).unwrap();
-    assert!(matches!(
-        config.clone().build(),
-        Err(TsinkError::UnsupportedFormat(_))
-    ));
-    assert_eq!(std::fs::read(&file).unwrap(), future);
+    let version = u16::from_le_bytes(original[4..6].try_into().unwrap());
+    for unsupported in [version - 1, version + 1] {
+        let mut modified = original.clone();
+        modified[4..6].copy_from_slice(&unsupported.to_le_bytes());
+        std::fs::write(&file, &modified).unwrap();
+        assert!(matches!(
+            config.clone().build(),
+            Err(TsinkError::UnsupportedFormat(_))
+        ));
+        assert_eq!(std::fs::read(&file).unwrap(), modified);
+    }
     std::fs::remove_file(&file).unwrap();
     std::fs::create_dir(&file).unwrap();
     assert!(

@@ -1,7 +1,7 @@
 use super::super::*;
 
 impl ChunkStorage {
-    pub(in super::super) fn evict_persisted_sealed_chunks(&self) -> usize {
+    pub(in super::super) fn evict_persisted_sealed_chunks(&self) {
         self.persisted_sealed_budget_context()
             .evict_persisted_sealed_chunks()
     }
@@ -28,7 +28,7 @@ impl ChunkStorage {
             return Ok(());
         }
 
-        self.persist_segment_with_outcome()?;
+        self.persist_segment()?;
 
         if self.memory.used_bytes_value() > budget {
             budget_enforcement.evict_persisted_sealed_chunks_to_budget_locked(budget);

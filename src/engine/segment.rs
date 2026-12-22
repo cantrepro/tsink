@@ -1,5 +1,4 @@
 mod format;
-pub(super) mod legacy;
 mod loader;
 mod postings;
 pub(in crate::engine) mod set;
@@ -11,6 +10,7 @@ mod writer;
 
 pub use crate::engine::durability::WalHighWatermark;
 
+pub(in crate::engine) use self::loader::merge_persisted_series;
 #[cfg(test)]
 pub(crate) use self::loader::{
     collect_expired_segment_dirs, load_segment_index_with_series, load_segment_indexes,

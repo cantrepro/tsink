@@ -613,7 +613,7 @@ fn retention_sweeper_uses_repaired_recency_after_deleting_anchor() {
             )])
             .unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
     }
     storage.set_current_time_override(anchor);
 
@@ -1167,7 +1167,7 @@ fn a_new_batch_recovers_after_retention_even_without_registry_files() {
 }
 
 #[test]
-fn a_legacy_samples_only_log_resolves_keys_before_registry_pruning() {
+fn replay_resolves_stored_series_ids_before_registry_pruning() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
     let db = open_without_workers(dir, 100);

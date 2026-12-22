@@ -450,7 +450,7 @@ fn load_segment(path: impl AsRef<Path>) -> Result<LoadedSegment> {
                 header: ChunkHeader {
                     series_id: entry.series_id,
                     lane: entry.lane,
-                    value_family: series.value_family,
+                    value_family: Some(series.value_family),
                     point_count: entry.point_count,
                     min_ts: entry.min_ts,
                     max_ts: entry.max_ts,
@@ -582,22 +582,13 @@ pub fn load_segment_index_with_series(
     })
 }
 
-fn merge_persisted_series(
+pub(in crate::engine) fn merge_persisted_series(
     series_by_id: &mut BTreeMap<SeriesId, PersistedSeries>,
     incoming: &[PersistedSeries],
 ) -> Result<()> {
     for series in incoming {
-        match series_by_id.get_mut(&series.series_id) {
-            Some(existing)
-                if existing.metric == series.metric
-                    && existing.labels == series.labels
-                    && existing
-                        .value_family
-                        .zip(series.value_family)
-                        .is_none_or(|(a, b)| a == b) =>
-            {
-                existing.value_family = existing.value_family.or(series.value_family);
-            }
+        match series_by_id.get(&series.series_id) {
+            Some(existing) if existing == series => {}
             Some(_) => {
                 return Err(TsinkError::DataCorruption(format!(
                     "series id {} conflicts across segments",

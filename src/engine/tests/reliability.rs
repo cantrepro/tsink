@@ -767,7 +767,6 @@ fn retention_maintenance_rejects_corrupt_runtime_inventory_before_rewriting_othe
     storage
         .apply_loaded_segment_indexes(loaded_segments, false)
         .unwrap();
-    storage.update_visible_segment_count();
 
     flip_first_byte(&corrupt_root.join("manifest.bin"));
     storage.set_current_time_override(100);

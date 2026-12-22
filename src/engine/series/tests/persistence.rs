@@ -99,10 +99,9 @@ fn merge_from_imports_incremental_series_without_rebinding_ids() {
 }
 
 #[test]
-fn load_persisted_state_merges_checkpoint_and_legacy_incremental_sidecar() {
+fn load_persisted_state_merges_checkpoint_and_delta() {
     let temp_dir = TempDir::new().unwrap();
     let snapshot_path = temp_dir.path().join("series_index.bin");
-    let delta_path = SeriesRegistry::incremental_path(&snapshot_path);
 
     let full = SeriesRegistry::new();
     let base = full
@@ -117,14 +116,16 @@ fn load_persisted_state_merges_checkpoint_and_legacy_incremental_sidecar() {
     let checkpoint = full.series_subset([base]).unwrap();
     let incremental = full.series_subset([delta]).unwrap();
     checkpoint.persist_to_path(&snapshot_path).unwrap();
-    incremental.persist_to_path(&delta_path).unwrap();
+    incremental
+        .persist_incremental_to_snapshot_path(&snapshot_path)
+        .unwrap();
 
     let LoadedSeriesRegistry {
         registry,
         delta_series_count,
     } = SeriesRegistry::load_persisted_state(&snapshot_path)
         .unwrap()
-        .expect("checkpoint or sidecar should load");
+        .expect("checkpoint and delta should load");
 
     assert_eq!(delta_series_count, 1);
     assert_eq!(registry.series_count(), 2);
@@ -137,22 +138,21 @@ fn load_persisted_state_merges_checkpoint_and_legacy_incremental_sidecar() {
 }
 
 #[test]
-fn load_persisted_state_merges_legacy_and_segmented_incremental_sidecars() {
+fn load_persisted_state_merges_multiple_deltas() {
     let temp_dir = TempDir::new().unwrap();
     let snapshot_path = temp_dir.path().join("series_index.bin");
-    let delta_path = SeriesRegistry::incremental_path(&snapshot_path);
 
     let full = SeriesRegistry::new();
     let checkpoint = full
         .resolve_or_insert("cpu", &[Label::new("host", "checkpoint")])
         .unwrap()
         .series_id;
-    let legacy_delta = full
-        .resolve_or_insert("cpu", &[Label::new("host", "legacy")])
+    let first_delta = full
+        .resolve_or_insert("cpu", &[Label::new("host", "first")])
         .unwrap()
         .series_id;
-    let segmented_delta = full
-        .resolve_or_insert("cpu", &[Label::new("host", "segmented")])
+    let second_delta = full
+        .resolve_or_insert("cpu", &[Label::new("host", "second")])
         .unwrap()
         .series_id;
 
@@ -160,11 +160,11 @@ fn load_persisted_state_merges_legacy_and_segmented_incremental_sidecars() {
         .unwrap()
         .persist_to_path(&snapshot_path)
         .unwrap();
-    full.series_subset([legacy_delta])
+    full.series_subset([first_delta])
         .unwrap()
-        .persist_to_path(&delta_path)
+        .persist_incremental_to_snapshot_path(&snapshot_path)
         .unwrap();
-    full.series_subset([segmented_delta])
+    full.series_subset([second_delta])
         .unwrap()
         .persist_incremental_to_snapshot_path(&snapshot_path)
         .unwrap();
@@ -174,7 +174,7 @@ fn load_persisted_state_merges_legacy_and_segmented_incremental_sidecars() {
         delta_series_count,
     } = SeriesRegistry::load_persisted_state(&snapshot_path)
         .unwrap()
-        .expect("checkpoint plus both incremental sidecars should load");
+        .expect("checkpoint and both deltas should load");
 
     assert_eq!(delta_series_count, 2);
     assert_eq!(registry.series_count(), 3);
@@ -182,10 +182,10 @@ fn load_persisted_state_merges_legacy_and_segmented_incremental_sidecars() {
         .resolve_existing("cpu", &[Label::new("host", "checkpoint")])
         .is_some());
     assert!(registry
-        .resolve_existing("cpu", &[Label::new("host", "legacy")])
+        .resolve_existing("cpu", &[Label::new("host", "first")])
         .is_some());
     assert!(registry
-        .resolve_existing("cpu", &[Label::new("host", "segmented")])
+        .resolve_existing("cpu", &[Label::new("host", "second")])
         .is_some());
 }
 
@@ -203,8 +203,7 @@ fn registry_rejects_impossible_counts_and_invalid_series_ids() {
     let mut logical = decode_optional_zstd_framed_file(&bytes, *b"RIDX", 3, "test")
         .unwrap()
         .into_owned();
-    // Check semantic validation independently of the v3 CRC using the v2
-    // encoding of the same registry. Every body edit must still be caught.
+    // First check that changing any body byte invalidates the checksum.
     assert!(SeriesRegistry::decode_registry(&logical).is_ok());
     for index in 8..logical.len() {
         logical[index] ^= 1;
@@ -214,28 +213,34 @@ fn registry_rejects_impossible_counts_and_invalid_series_ids() {
         );
         logical[index] ^= 1;
     }
-    logical.truncate(logical.len() - 4);
-    logical[4..6].copy_from_slice(&2u16.to_le_bytes());
     let decode = SeriesRegistry::decode_registry;
-    assert!(decode(&logical).is_ok());
     for end in 0..logical.len() {
         assert!(decode(&logical[..end]).is_err())
     }
-    let definition = logical.len() - 24;
+
+    // Recompute the CRC so malformed fields reach the structural checks.
+    let body_len = logical.len() - 4;
+    let decode_changed = |mut changed: Vec<u8>| {
+        let crc = crc32fast::hash(&changed[..body_len]);
+        write_u32_at(&mut changed, body_len, crc).unwrap();
+        decode(&changed)
+    };
+    let definition = body_len - 24;
     for offset in [16, 20, 24, definition + 8, definition + 16, definition + 20] {
         let mut changed = logical.to_vec();
         write_u32_at(&mut changed, offset, u32::MAX).unwrap();
-        assert!(decode(&changed).is_err(), "offset {offset}");
+        assert!(decode_changed(changed).is_err(), "offset {offset}");
     }
     for (offset, value) in [
         (8, 1),
         (28, u64::MAX),
+        (36, 0),
         (44, 1),
         (definition, 0),
         (definition, u64::MAX),
     ] {
         let mut changed = logical.to_vec();
         write_u64_at(&mut changed, offset, value).unwrap();
-        assert!(decode(&changed).is_err(), "offset {offset}");
+        assert!(decode_changed(changed).is_err(), "offset {offset}");
     }
 }

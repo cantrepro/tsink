@@ -1,5 +1,5 @@
 use super::{ChunkStorage, Result, Row, SamplesBatchFrame, ValueLane};
-use crate::WriteResult;
+use crate::WriteAcknowledgement;
 
 #[path = "ingest_pipeline.rs"]
 mod pipeline;
@@ -9,14 +9,14 @@ impl ChunkStorage {
         pipeline::IngestPipeline::new(self)
     }
 
-    pub(super) fn insert_rows_impl(&self, rows: &[Row]) -> Result<WriteResult> {
+    pub(super) fn insert_rows_impl(&self, rows: &[Row]) -> Result<WriteAcknowledgement> {
         self.ingest_pipeline().insert_rows(rows)
     }
 
     pub(super) fn replay_wal_sample_batches(
         &self,
         sample_batches: Vec<SamplesBatchFrame>,
-    ) -> Result<u64> {
+    ) -> Result<()> {
         self.ingest_pipeline()
             .replay_wal_sample_batches(sample_batches)
     }

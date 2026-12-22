@@ -352,8 +352,8 @@ mod tests {
     use super::super::resolve::WriteResolver;
     use super::*;
     use crate::engine::storage_engine::{ChunkStorage, ChunkStorageOptions, WAL_DIR_NAME};
+    use crate::engine::wal::WalSyncMode;
     use crate::engine::wal::{FramedWal, ReplayFrame};
-    use crate::wal::WalSyncMode;
     use crate::{DataPoint, Label, Row};
     use tempfile::TempDir;
 
@@ -367,30 +367,7 @@ mod tests {
         let reconciled = storage.memory_observability_snapshot();
 
         assert_eq!(incremental.budgeted_bytes, reconciled_total);
-        assert_eq!(incremental.budgeted_bytes, reconciled.budgeted_bytes);
-        assert_eq!(incremental.excluded_bytes, reconciled.excluded_bytes);
-        assert_eq!(
-            incremental.active_and_sealed_bytes,
-            reconciled.active_and_sealed_bytes
-        );
-        assert_eq!(incremental.registry_bytes, reconciled.registry_bytes);
-        assert_eq!(
-            incremental.metadata_cache_bytes,
-            reconciled.metadata_cache_bytes
-        );
-        assert_eq!(
-            incremental.persisted_index_bytes,
-            reconciled.persisted_index_bytes
-        );
-        assert_eq!(
-            incremental.persisted_mmap_bytes,
-            reconciled.persisted_mmap_bytes
-        );
-        assert_eq!(incremental.tombstone_bytes, reconciled.tombstone_bytes);
-        assert_eq!(
-            incremental.excluded_persisted_mmap_bytes,
-            reconciled.excluded_persisted_mmap_bytes
-        );
+        assert_eq!(incremental, reconciled);
     }
 
     #[test]

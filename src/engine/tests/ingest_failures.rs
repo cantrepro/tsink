@@ -329,7 +329,7 @@ fn wal_sync_failure_does_not_ingest_points_or_survive_reopen() {
 }
 
 #[test]
-fn wal_observability_distinguishes_appended_and_durable_progress_for_periodic_mode() {
+fn periodic_sync_advances_the_durable_boundary_to_the_appended_batch() {
     let temp_dir = TempDir::new().unwrap();
     let wal = FramedWal::open(
         temp_dir.path().join(WAL_DIR_NAME),
@@ -351,18 +351,15 @@ fn wal_observability_distinguishes_appended_and_durable_progress_for_periodic_mo
     .unwrap();
 
     storage
-        .insert_rows(&[Row::new("wal_observability_gap", DataPoint::new(1, 1.0))])
+        .insert_rows(&[Row::new("periodic_sync", DataPoint::new(1, 1.0))])
         .unwrap();
 
-    let obs = storage.observability_snapshot();
-    assert_eq!(obs.wal.sync_mode, "periodic");
-    assert!(!obs.wal.acknowledged_writes_durable);
-    assert_eq!(obs.wal.durable_highwater_segment, 0);
-    assert_eq!(obs.wal.durable_highwater_frame, 0);
-    assert!(
-        obs.wal.highwater_frame > obs.wal.durable_highwater_frame,
-        "periodic mode should expose appended WAL progress ahead of durable progress"
-    );
+    let wal = storage.persisted.wal.as_ref().unwrap();
+    let appended = wal.current_appended_highwater();
+    assert_eq!(wal.current_durable_highwater(), WalHighWatermark::default());
+    assert!(appended > wal.current_durable_highwater());
+    storage.sync().unwrap();
+    assert_eq!(wal.current_durable_highwater(), appended);
 }
 
 #[test]

@@ -28,11 +28,10 @@ impl ChunkStorage {
 
     /// Called once before publishing the database to workers or readers.
     pub(in crate::engine::storage_engine) fn load_tombstones_index(&self) -> Result<()> {
-        let loaded = tombstone::load_index(
-            self.persisted.numeric_lane_path.as_deref(),
-            self.persisted.blob_lane_path.as_deref(),
-            &self.catalog.registry.read(),
-        )?;
+        let Some(path) = self.tombstone_path() else {
+            return Ok(());
+        };
+        let loaded = tombstone::load_shards(&path, Some(&self.catalog.registry.read()))?;
         if let Some(id) = loaded.keys().copied().max() {
             self.catalog.registry.write().reserve_series_id(id)?;
         }

@@ -390,7 +390,7 @@ fn memory_admission_backpressure_uses_background_flush_without_sealing_current_h
         .budget_bytes
         .store(u64::MAX, std::sync::atomic::Ordering::Release);
     calibration.flush_background_eligible_active().unwrap();
-    calibration.persist_segment_with_outcome().unwrap();
+    calibration.persist_segment().unwrap();
     let post_relief_required =
         memory_required_for_rejected_write(&calibration, std::slice::from_ref(&fourth_row));
     assert!(
@@ -656,9 +656,9 @@ fn wal_size_limit_rejects_writes_against_many_segment_wals() {
     )
     .unwrap();
 
-    let snapshot = storage.observability_snapshot();
-    assert_eq!(snapshot.wal.size_bytes, wal_size_limit);
-    assert_eq!(snapshot.wal.segment_count, wal_segment_count);
+    let wal = storage.persisted.wal.as_ref().unwrap();
+    assert_eq!(wal.total_size_bytes(), wal_size_limit);
+    assert_eq!(wal.segment_count(), wal_segment_count);
 
     let err = storage
         .insert_rows(&[Row::new(

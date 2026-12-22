@@ -376,11 +376,6 @@ impl FramedWal {
     }
 
     #[cfg(test)]
-    pub fn sync_mode(&self) -> WalSyncMode {
-        self.sync_mode
-    }
-
-    #[cfg(test)]
     pub(in crate::engine) fn set_append_sync_hook<F>(&self, hook: F)
     where
         F: Fn() -> Result<()> + Send + Sync + 'static,

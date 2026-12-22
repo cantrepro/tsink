@@ -20,7 +20,7 @@ pub(super) use self::contexts::{
 };
 pub(super) use self::metadata_publication::*;
 pub(super) use self::utilities::{
-    current_unix_timestamp_units, duration_to_timestamp_units, elapsed_nanos_u64, lane_for_value,
+    current_unix_timestamp_units, duration_to_timestamp_units, lane_for_value,
     partition_id_for_timestamp, persisted_chunk_payload, saturating_u64_from_usize,
     value_heap_bytes, MemoryDeltaBytes,
 };
@@ -85,11 +85,7 @@ impl ChunkStorage {
                 .wal
                 .as_ref()
                 .map_or(0, |wal| wal.total_size_bytes()),
-            compactions: self
-                .observability
-                .compaction
-                .success_total
-                .load(Ordering::Relaxed),
+            compactions: self.observability.compactions.load(Ordering::Relaxed),
             background_error: self
                 .observability
                 .health

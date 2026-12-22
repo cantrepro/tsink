@@ -19,36 +19,11 @@ use crate::engine::fs_utils::{
 use crate::{Result, TsinkError};
 
 impl SeriesRegistry {
-    pub fn incremental_path(snapshot_path: &Path) -> PathBuf {
-        snapshot_path
-            .parent()
-            .map(|parent| parent.join(REGISTRY_INCREMENTAL_FILE_NAME))
-            .unwrap_or_else(|| PathBuf::from(REGISTRY_INCREMENTAL_FILE_NAME))
-    }
-
     pub fn incremental_dir(snapshot_path: &Path) -> PathBuf {
         snapshot_path
             .parent()
             .map(|parent| parent.join(REGISTRY_INCREMENTAL_DIR_NAME))
             .unwrap_or_else(|| PathBuf::from(REGISTRY_INCREMENTAL_DIR_NAME))
-    }
-
-    pub fn load_incremental_state(snapshot_path: &Path) -> Result<Option<LoadedSeriesRegistry>> {
-        let legacy_delta_path = Self::incremental_path(snapshot_path);
-        let legacy_delta = Self::load_optional_from_path(&legacy_delta_path)?.map(|registry| {
-            LoadedSeriesRegistry {
-                delta_series_count: registry.series_count(),
-                registry,
-            }
-        });
-        let segmented_delta = Self::load_incremental_segments(snapshot_path)?;
-
-        let mut loaded = legacy_delta;
-        if let Some(segmented_delta) = segmented_delta {
-            Self::merge_loaded_registry(&mut loaded, segmented_delta)?;
-        }
-
-        Ok(loaded)
     }
 
     pub fn load_persisted_state(snapshot_path: &Path) -> Result<Option<LoadedSeriesRegistry>> {
@@ -170,34 +145,23 @@ impl SeriesRegistry {
     }
 
     pub(in crate::engine) fn decode_registry(raw_bytes: &[u8]) -> Result<Self> {
-        let mut offset = 4;
-        let version = read_u16(raw_bytes, &mut offset)?;
-        let expected = match version {
-            // 0.9 and 0.10 wrote RIDX v2 without a file checksum.
-            2 => 2,
-            _ => REGISTRY_INDEX_VERSION,
-        };
         let decoded = decode_optional_zstd_framed_file(
             raw_bytes,
             REGISTRY_INDEX_MAGIC,
-            expected,
+            REGISTRY_INDEX_VERSION,
             "series index",
         )?;
-        let bytes = if version == REGISTRY_INDEX_VERSION {
-            let boundary = decoded.len().saturating_sub(4);
-            let (body, _) = decoded.split_at(boundary);
-            if checksum32(body) != read_u32_at(&decoded, boundary)? {
-                return Err(TsinkError::DataCorruption(
-                    "series index checksum mismatch".into(),
-                ));
-            }
-            body
-        } else {
-            decoded.as_ref()
-        };
-        if bytes.len() < 52 {
+        // A registry has a 52-byte header followed by the dictionaries,
+        // series definitions and a CRC covering the entire uncompressed body.
+        if decoded.len() < 52 + 4 {
             return Err(TsinkError::DataCorruption(
-                "series index file is too short".to_string(),
+                "series index file is too short".into(),
+            ));
+        }
+        let bytes = &decoded[..decoded.len() - 4];
+        if checksum32(bytes) != read_u32_at(&decoded, bytes.len())? {
+            return Err(TsinkError::DataCorruption(
+                "series index checksum mismatch".into(),
             ));
         }
 
@@ -215,7 +179,7 @@ impl SeriesRegistry {
             TsinkError::DataCorruption("registry count exceeds platform range".into())
         })?;
         let section_flags = read_u64(bytes, &mut pos)?;
-        if section_flags & !REGISTRY_SECTION_VALUE_FAMILY != 0 {
+        if section_flags != REGISTRY_SECTION_VALUE_FAMILY {
             return Err(TsinkError::DataCorruption(format!(
                 "invalid series index section flags {section_flags:#018x}"
             )));
@@ -258,14 +222,7 @@ impl SeriesRegistry {
             let series_id = read_u64(bytes, &mut pos)?;
             let metric_id = read_u32(bytes, &mut pos)?;
             let pair_count = read_u16(bytes, &mut pos)? as usize;
-            let value_family = if section_flags & REGISTRY_SECTION_VALUE_FAMILY != 0 {
-                decode_optional_series_value_family(read_u16(bytes, &mut pos)?)?
-            } else {
-                if read_u16(bytes, &mut pos)? != 0 {
-                    return Err(invalid());
-                }
-                None
-            };
+            let value_family = decode_optional_series_value_family(read_u16(bytes, &mut pos)?)?;
             if series_id <= previous
                 || series_id >= next_series_id
                 || metric_id as usize >= metric_count
@@ -368,7 +325,7 @@ impl SeriesRegistry {
         }
     }
 
-    fn load_incremental_segments(snapshot_path: &Path) -> Result<Option<LoadedSeriesRegistry>> {
+    pub fn load_incremental_state(snapshot_path: &Path) -> Result<Option<LoadedSeriesRegistry>> {
         let segment_paths = Self::incremental_segment_paths(snapshot_path)?;
         if segment_paths.is_empty() {
             return Ok(None);

@@ -29,6 +29,10 @@
 #[doc = include_str!("../README.md")]
 mod readme {}
 
+#[cfg(doctest)]
+#[doc = include_str!("../docs/queries.md")]
+mod queries {}
+
 pub(crate) mod concurrency;
 mod config;
 mod database;
@@ -43,7 +47,6 @@ pub(crate) mod query_matcher;
 mod storage;
 pub(crate) mod validation;
 mod value;
-mod wal;
 
 pub use error::{Result, TsinkError};
 pub use label::Label;
@@ -54,15 +57,8 @@ pub use storage::{
 pub use value::{HistogramBucketSpan, HistogramCount, HistogramResetHint, NativeHistogram, Value};
 
 #[cfg(test)]
-pub(crate) use storage::{
-    CompactionObservabilitySnapshot, FlushObservabilitySnapshot, QueryObservabilitySnapshot,
-    RetentionObservabilitySnapshot, StorageObservabilitySnapshot, WalObservabilitySnapshot,
-};
-pub(crate) use storage::{
-    MemoryObservabilitySnapshot, QueryOptions, WriteAcknowledgement, WriteResult,
-};
-#[cfg(test)]
-pub(crate) use wal::WalSyncMode;
+pub(crate) use engine::wal::WalSyncMode;
+pub(crate) use storage::{QueryOptions, WriteAcknowledgement};
 
 use serde::{Deserialize, Serialize};
 use std::fmt;

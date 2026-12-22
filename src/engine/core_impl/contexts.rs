@@ -140,7 +140,6 @@ impl ChunkStorage {
             persisted_chunk_watermarks: &self.chunks.persisted_chunk_watermarks,
             persisted_index: &self.persisted.persisted_index,
             sealed_chunks: &self.chunks.sealed_chunks,
-            flush_metrics: &self.observability.flush,
         }
     }
 
@@ -149,6 +148,7 @@ impl ChunkStorage {
     ) -> SeriesTimestampWriteContext<'_> {
         SeriesTimestampWriteContext {
             clock: self.clock_context(),
+            #[cfg(test)]
             retention_metrics: &self.observability.retention,
             tombstones: &self.visibility.tombstones,
             series_visibility_summaries: &self.visibility.series_visibility_summaries,
@@ -185,12 +185,6 @@ impl ChunkStorage {
             memory: &self.memory,
             #[cfg(test)]
             pre_publish_hook: &self.persist_test_hooks.pre_sealed_chunk_publish_hook,
-        }
-    }
-
-    pub(in crate::engine::storage_engine) fn wal_metrics_context(&self) -> WalMetricsContext<'_> {
-        WalMetricsContext {
-            metrics: &self.observability.wal,
         }
     }
 
@@ -297,13 +291,11 @@ impl ChunkStorage {
                 wal_size_limit_bytes: self.runtime.wal_size_limit_bytes,
                 chunks: self.chunk_context(),
                 wal: self.persisted.wal.as_ref(),
-                wal_metrics: self.wal_metrics_context(),
                 #[cfg(test)]
                 test_hooks: self.write_commit_test_hooks_context(),
             },
             wal_completion: WriteCommitWalCompletionContext {
                 wal: self.persisted.wal.as_ref(),
-                wal_metrics: self.wal_metrics_context(),
                 #[cfg(test)]
                 crash_before_publish_persisted: &self
                     .persist_test_hooks

@@ -1,67 +1,5 @@
 use super::*;
 
-// Version 0.10 used unchecksummed JSON replacement markers. Never delete
-// an input on the authority of such a path. Validate outputs and keep any
-// surviving whole inputs, which the exact-point merge handles as overlap.
-pub(in crate::engine) fn pending_replacement_markers(data_path: &Path) -> Result<Vec<PathBuf>> {
-    use std::io::Read;
-    let dir = data_path.join(COMPACTION_REPLACEMENT_DIR);
-    let mut markers = Vec::new();
-    if !dir.try_exists()? {
-        return Ok(markers);
-    }
-    for entry in fs::read_dir(&dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !entry.file_type()?.is_file() || name.starts_with('.') {
-            continue;
-        }
-        let invalid = || {
-            TsinkError::DataCorruption(format!(
-                "invalid replacement marker {}",
-                entry.path().display()
-            ))
-        };
-        if !name.starts_with("replace-") || !name.ends_with(".json") {
-            return Err(invalid());
-        }
-        let mut bytes = Vec::new();
-        fs::File::open(entry.path())?
-            .take(1024 * 1024 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > 1024 * 1024 {
-            return Err(invalid());
-        }
-        let marker: CompactionReplacementMarker =
-            serde_json::from_slice(&bytes).map_err(TsinkError::decode)?;
-        if marker.version != COMPACTION_REPLACEMENT_VERSION
-            || marker.source_segments.is_empty()
-            || marker.output_segments.is_empty()
-        {
-            return Err(invalid());
-        }
-        let mut keys = std::collections::BTreeSet::new();
-        for (root, output) in marker
-            .source_segments
-            .iter()
-            .map(|s| (s, false))
-            .chain(marker.output_segments.iter().map(|s| (s, true)))
-        {
-            let key = crate::engine::segment::segment_location(Path::new(root))?;
-            let expected = crate::engine::segment::SegmentLayout::new("", key.0, key.1).root;
-            if Path::new(root) != expected || !keys.insert(key) {
-                return Err(invalid());
-            }
-            if output {
-                crate::engine::segment::load_segment_index(data_path.join(expected))?;
-            }
-        }
-        markers.push(entry.path());
-    }
-    Ok(markers)
-}
-
 fn rollback_output_segments(output_segments: &[PathBuf]) -> Result<()> {
     for root in output_segments.iter().rev() {
         crate::engine::segment::retire_segment(root)?
@@ -112,13 +50,7 @@ impl Compactor {
             .iter()
             .map(|segment| segment.root.clone())
             .collect::<Vec<_>>();
-        let source_segments = segments.len();
         let grouped = collect_inputs(segments)?;
-        let source_chunks = segments.iter().map(|s| s.manifest.chunk_count).sum();
-        let source_points = segments
-            .iter()
-            .try_fold(0usize, |sum, s| sum.checked_add(s.manifest.point_count))
-            .ok_or_else(|| TsinkError::DataCorruption("source point count overflow".into()))?;
         if grouped.is_empty() {
             return Err(TsinkError::DataCorruption(
                 "compaction input has no series".into(),
@@ -141,9 +73,6 @@ impl Compactor {
         let mut pending_chunks = HashMap::<SeriesId, Vec<Chunk>>::new();
         let mut pending_points = 0usize;
         let mut pending_bytes = 0usize;
-        let mut emitted_segments = 0usize;
-        let mut emitted_chunks = 0usize;
-        let mut emitted_points = 0usize;
         let mut output_roots = Vec::<PathBuf>::new();
         let write_outputs_result = (|| -> Result<()> {
             for (series_id, inputs) in grouped {
@@ -156,9 +85,6 @@ impl Compactor {
                     tombstone_ranges,
                     retention_cutoff,
                     |chunk| {
-                        emitted_chunks = emitted_chunks.saturating_add(1);
-                        emitted_points =
-                            emitted_points.saturating_add(chunk.header.point_count as usize);
                         pending_points =
                             pending_points.saturating_add(chunk.header.point_count as usize);
                         pending_bytes = pending_bytes.saturating_add(chunk.encoded_payload.len());
@@ -179,7 +105,6 @@ impl Compactor {
                             pending_chunks.clear();
                             pending_points = 0;
                             pending_bytes = 0;
-                            emitted_segments = emitted_segments.saturating_add(1);
                         }
                         Ok(())
                     },
@@ -194,7 +119,6 @@ impl Compactor {
                     source_wal_highwater,
                 )?;
                 output_roots.push(output_root);
-                emitted_segments = emitted_segments.saturating_add(1);
             }
 
             Ok(())
@@ -224,17 +148,6 @@ impl Compactor {
         }
 
         Ok(CompactionOutcome {
-            stats: CompactionRunStats {
-                compacted: true,
-                source_level: None,
-                target_level: Some(target_level),
-                source_segments,
-                output_segments: emitted_segments,
-                source_chunks,
-                output_chunks: emitted_chunks,
-                source_points,
-                output_points: emitted_points,
-            },
             source_roots,
             output_roots,
         })
@@ -263,7 +176,6 @@ impl Compactor {
 struct SeriesInputs<'a> {
     series: &'a PersistedSeries,
     chunks: Vec<Input<'a>>,
-    family: Option<crate::engine::series::SeriesValueFamily>,
 }
 
 struct Input<'a> {
@@ -286,21 +198,13 @@ fn collect_inputs(segments: &[IndexedSegment]) -> Result<BTreeMap<SeriesId, Seri
                 .or_insert_with(|| SeriesInputs {
                     series,
                     chunks: Vec::new(),
-                    family: series.value_family,
                 });
-            if input.series.metric != series.metric
-                || input.series.labels != series.labels
-                || input
-                    .family
-                    .zip(series.value_family)
-                    .is_some_and(|(a, b)| a != b)
-            {
+            if input.series != series {
                 return Err(TsinkError::DataCorruption(format!(
                     "series id {} conflicts during compaction",
                     series.series_id
                 )));
             }
-            input.family = input.family.or(series.value_family);
             input.chunks.extend(entries.iter().map(|entry| Input {
                 file: segment.chunks_mmap.as_slice(),
                 entry,
@@ -321,11 +225,7 @@ fn stream_merge_series_chunks<F>(
 where
     F: FnMut(Chunk) -> Result<()>,
 {
-    let SeriesInputs {
-        mut chunks,
-        mut family,
-        ..
-    } = inputs;
+    let SeriesInputs { mut chunks, series } = inputs;
     let lane = chunks
         .first()
         .ok_or_else(|| TsinkError::DataCorruption("empty compaction input".into()))?
@@ -360,7 +260,7 @@ where
             let header = ChunkHeader {
                 series_id,
                 lane,
-                value_family: family,
+                value_family: Some(series.value_family),
                 point_count: entry.point_count,
                 min_ts: entry.min_ts,
                 max_ts: entry.max_ts,
@@ -369,9 +269,6 @@ where
             };
             let points: Vec<_> =
                 Encoder::decode_sorted(&header, &payload, i64::MIN..i64::MAX)?.collect();
-            if family.is_none() {
-                family = Some(Encoder::infer_series_value_family(&points, lane)?);
-            }
             merge.add(points);
             continue;
         }

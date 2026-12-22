@@ -1584,7 +1584,6 @@ fn flush_pipeline_writes_incremental_registry_sidecar_without_rewriting_checkpoi
     let temp_dir = TempDir::new().unwrap();
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
     let checkpoint_path = temp_dir.path().join(SERIES_INDEX_FILE_NAME);
-    let delta_path = SeriesRegistry::incremental_path(&checkpoint_path);
     let delta_dir = SeriesRegistry::incremental_dir(&checkpoint_path);
     let base_labels = vec![Label::new("host", "base")];
     let delta_labels = vec![Label::new("host", "delta")];
@@ -1627,7 +1626,6 @@ fn flush_pipeline_writes_incremental_registry_sidecar_without_rewriting_checkpoi
     storage.flush_pipeline_once().unwrap();
 
     assert_eq!(std::fs::read(&checkpoint_path).unwrap(), checkpoint_before);
-    assert!(!delta_path.exists());
     assert!(delta_dir.exists());
     assert_eq!(incremental_segment_paths(&checkpoint_path).len(), 1);
     let delta_registry = SeriesRegistry::load_incremental_state(&checkpoint_path)
@@ -1675,7 +1673,6 @@ fn dirty_reconcile_writes_incremental_registry_sidecar_without_rewriting_checkpo
     let temp_dir = TempDir::new().unwrap();
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
     let checkpoint_path = temp_dir.path().join(SERIES_INDEX_FILE_NAME);
-    let delta_path = SeriesRegistry::incremental_path(&checkpoint_path);
     let delta_dir = SeriesRegistry::incremental_dir(&checkpoint_path);
     let base_labels = vec![Label::new("host", "base")];
     let delta_labels = vec![Label::new("host", "reconcile")];
@@ -1725,7 +1722,6 @@ fn dirty_reconcile_writes_incremental_registry_sidecar_without_rewriting_checkpo
         .unwrap();
 
     assert_eq!(std::fs::read(&checkpoint_path).unwrap(), checkpoint_before);
-    assert!(!delta_path.exists());
     assert!(delta_dir.exists());
     assert_eq!(incremental_segment_paths(&checkpoint_path).len(), 1);
     let delta_registry = SeriesRegistry::load_incremental_state(&checkpoint_path)
@@ -1883,7 +1879,6 @@ fn checkpoint_rollover_compacts_incremental_registry_segments() {
     let temp_dir = TempDir::new().unwrap();
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
     let checkpoint_path = temp_dir.path().join(SERIES_INDEX_FILE_NAME);
-    let delta_path = SeriesRegistry::incremental_path(&checkpoint_path);
     let delta_dir = SeriesRegistry::incremental_dir(&checkpoint_path);
     let base_labels = vec![Label::new("host", "base")];
     let delta_labels_a = vec![Label::new("host", "delta-a")];
@@ -1952,7 +1947,6 @@ fn checkpoint_rollover_compacts_incremental_registry_segments() {
         std::fs::read(&checkpoint_path).unwrap(),
         checkpoint_before_rollover
     );
-    assert!(!delta_path.exists());
     assert!(!delta_dir.exists());
 
     let loaded_registry = SeriesRegistry::load_persisted_state(&checkpoint_path)
@@ -2241,9 +2235,7 @@ fn flush_snapshot_waits_for_active_to_sealed_publication() {
     let flush_storage = Arc::clone(&storage);
     let (flush_tx, flush_rx) = mpsc::channel();
     let flush_thread = thread::spawn(move || {
-        flush_tx
-            .send(flush_storage.persist_segment_with_outcome())
-            .unwrap();
+        flush_tx.send(flush_storage.persist_segment()).unwrap();
     });
 
     assert!(
@@ -2254,16 +2246,19 @@ fn flush_snapshot_waits_for_active_to_sealed_publication() {
     publish_release_tx.send(()).unwrap();
 
     writer_thread.join().unwrap().unwrap();
-    let outcome = flush_rx
+    let persisted = flush_rx
         .recv_timeout(Duration::from_secs(2))
         .unwrap()
         .unwrap();
     flush_thread.join().unwrap();
     storage.clear_ingest_pre_sealed_chunk_publish_hook();
 
-    assert!(outcome.persisted);
-    assert_eq!(outcome.series, 1);
-    assert_eq!(outcome.chunks, 1);
+    assert!(persisted);
+    {
+        let index = storage.persisted.persisted_index.read();
+        assert_eq!(index.chunk_refs.len(), 1);
+        assert_eq!(index.chunk_refs.values().next().unwrap().len(), 1);
+    }
     assert_eq!(
         storage.select(metric, &labels, 0, 10).unwrap(),
         vec![DataPoint::new(1, 1.0), DataPoint::new(2, 2.0)]

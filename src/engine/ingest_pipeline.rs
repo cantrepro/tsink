@@ -1,5 +1,5 @@
-use super::super::{saturating_u64_from_usize, ChunkStorage, Result, Row, SamplesBatchFrame};
-use crate::WriteResult;
+use super::super::{ChunkStorage, Result, Row, SamplesBatchFrame};
+use crate::WriteAcknowledgement;
 
 #[path = "ingest_pipeline/apply.rs"]
 mod apply;
@@ -30,10 +30,10 @@ impl<'a> IngestPipeline<'a> {
         Self { storage }
     }
 
-    pub(super) fn insert_rows(&self, rows: &[Row]) -> Result<WriteResult> {
+    pub(super) fn insert_rows(&self, rows: &[Row]) -> Result<WriteAcknowledgement> {
         self.storage.ensure_open()?;
         if rows.is_empty() {
-            return Ok(WriteResult::durable());
+            return Ok(WriteAcknowledgement::Durable);
         }
         // Keep the permit through post-commit pressure relief. It may still
         // publish segments and must finish before close releases the lock.
@@ -48,7 +48,7 @@ impl<'a> IngestPipeline<'a> {
         // Check the complete batch before hashing identities, taking registry
         // locks, or assigning an ID. This also bounds work for invalid input.
         crate::validation::validate_batch(rows)?;
-        let committed = {
+        let acknowledgement = {
             // This outer transaction lock is only about series-definition visibility. Once a
             // writer creates a series id, same-shard followers must stay behind it until the
             // defining WAL entry is either published or rolled back.
@@ -79,15 +79,15 @@ impl<'a> IngestPipeline<'a> {
         }
 
         self.storage.notify_flush_thread();
-        Ok(WriteResult::new(committed.acknowledgement))
+        Ok(acknowledgement)
     }
 
     pub(super) fn replay_wal_sample_batches(
         &self,
         sample_batches: Vec<SamplesBatchFrame>,
-    ) -> Result<u64> {
+    ) -> Result<()> {
         if sample_batches.is_empty() {
-            return Ok(0);
+            return Ok(());
         }
 
         // Grow only as successful decodes produce actual points. Counts in
@@ -105,10 +105,8 @@ impl<'a> IngestPipeline<'a> {
             }));
         }
 
-        let replayed_points = pending_points.len();
         self.applier()
-            .ingest_replayed_pending_points(pending_points)?;
-        Ok(saturating_u64_from_usize(replayed_points))
+            .ingest_replayed_pending_points(pending_points)
     }
 
     fn resolver(&self) -> WriteResolver<'a> {

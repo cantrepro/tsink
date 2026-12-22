@@ -34,7 +34,6 @@ struct Sources {
     maps: HashMap<usize, Arc<PlatformMmap>>,
     range: std::ops::Range<i64>,
     tombstones: Vec<TombstoneRange>,
-    reads: PersistedReads,
     #[cfg(test)]
     decode_hook: Option<Arc<IngestCommitHook>>,
 }
@@ -70,7 +69,6 @@ impl Sources {
                     end,
                     &mut points,
                 )?;
-                self.reads.record_chunk();
             }
             Input::Sealed(chunk) => {
                 decode_chunk_points_in_range_into(&chunk, start, end, &mut points)?
@@ -123,7 +121,6 @@ impl SeriesCursor {
             maps: persisted.segment_maps,
             range,
             tombstones,
-            reads: PersistedReads::default(),
             #[cfg(test)]
             decode_hook,
         };
@@ -152,10 +149,6 @@ impl SeriesCursor {
             #[cfg(test)]
             reordered: !sorted,
         }
-    }
-
-    pub(in super::super) fn reads(&self) -> PersistedReads {
-        self.sources.reads
     }
 
     pub(in super::super) fn next_visible(&mut self) -> Result<Option<DataPoint>> {

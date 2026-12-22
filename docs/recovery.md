@@ -19,16 +19,19 @@
    counts, values and deletions against application records. Close the
    restored handle and reapply the intended configuration for service.
 
-Run `cargo run --example backup` for a complete local drill. Restore
-verifies and publishes a private copy. Opening the only backup directly
-can replay logs, rewrite indexes or apply retention to that backup.
+Run `cargo run --example backup` for a [complete drill](../examples/backup.rs).
+Restore verifies and publishes a private copy. Opening the only backup
+directly can replay logs, rewrite indexes or apply retention to that backup.
 Keep the last known good copy until the replacement has been checked.
 
 ## Restart after interruption
 
-Open the original directory using its usual configuration. Give each
-database a separate directory outside the others. The root cannot be a
-symlink. Relative paths and links in parent directories are resolved at
+Open the original directory using its usual configuration. Check the path
+and mount first. Opening a missing or empty directory creates a database.
+A nonempty directory without a valid identity is refused unless it holds
+only the lock or temporary identity from interrupted initialization.
+Give each database a separate directory outside the others. The root
+cannot be a symlink. Relative paths and links in parent directories are resolved at
 open, so a later working directory change does not redirect an open handle.
 
 If there may be a pending WAL, use `Durability::Sync`. Opening checks the
@@ -49,7 +52,6 @@ timestamps and values. See [durability](durability.md) for retry semantics.
 | --- | --- |
 | `DatabaseLocked` | Stop or close the owner, or clone its handle in the same process. The file can exist after a normal close. Removing it defeats coordination. |
 | `InvalidConfiguration` | Check precision, limits, retention units and the presence of a pending WAL. |
-| `MigrationRequired` | Stop the legacy writer, make an offline backup and [migrate into a new directory](migration.md). |
 | `UnsupportedFormat` | Verify the path and writer version. Preserve all unrecognized files. |
 | `Io`, `IoWithPath`, `MemoryMap` | Check available space, permissions, mounts and device health. Restore service to the storage layer before retrying. |
 | `DataCorruption`, `Wal` or `Codec` | Stop writes. Preserve the entire closed directory, error text and version. Investigate a separate copy, or restore a verified backup to a fresh destination. |
@@ -59,7 +61,7 @@ lock file to force an open. A missing committed input is evidence of a
 potentially incomplete database. A backup, external source of samples or
 operator investigation is required when primary data cannot be validated.
 
-If interrupted during backup or migration, the destination may already
+If a snapshot or restore was interrupted, the destination may already
 have been published. Inspect it first. A private staging directory alone
 does not establish that validation completed. Retry into a fresh path
 using the original source.

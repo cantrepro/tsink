@@ -73,12 +73,12 @@ pub(crate) struct SegmentFileFingerprint {
     pub(crate) hash64: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedSeries {
     pub series_id: SeriesId,
     pub metric: String,
     pub labels: Vec<Label>,
-    pub value_family: Option<SeriesValueFamily>,
+    pub value_family: SeriesValueFamily,
 }
 
 #[cfg(test)]

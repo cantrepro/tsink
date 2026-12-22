@@ -4,7 +4,6 @@ use super::super::super::{
     SeriesId, SeriesResolution, SeriesValueFamily, TsinkError, Value, ValueLane, WalHighWatermark,
 };
 use crate::engine::wal::LogicalWalWrite;
-use crate::WriteAcknowledgement;
 
 #[derive(Debug)]
 pub(super) struct PendingPoint {
@@ -19,8 +18,6 @@ pub(super) struct PreparedWalWrite {
     pub(super) encoded_series_definition_payloads: Vec<Vec<u8>>,
     pub(super) encoded_samples_payload: Option<Vec<u8>>,
     pub(super) encoded_bytes: u64,
-    pub(super) sample_batch_count: usize,
-    pub(super) sample_point_count: usize,
 }
 
 #[derive(Debug)]
@@ -59,10 +56,6 @@ pub(super) struct AppliedWrite<'a> {
     pub(super) staged: StagedWrite<'a>,
     pub(super) changes: Vec<PreparedShard>,
     pub(super) _stable: parking_lot::RwLockReadGuard<'a, ()>,
-}
-
-pub(super) struct CommittedWrite {
-    pub(super) acknowledgement: WriteAcknowledgement,
 }
 
 pub(super) type PrepareResolvedWriteError = Box<(ResolvedWrite, TsinkError)>;

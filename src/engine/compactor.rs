@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -17,46 +16,19 @@ use crate::engine::tombstone::{
     load_tombstones, timestamp_is_tombstoned, TombstoneMap, TombstoneRange, TOMBSTONES_FILE_NAME,
 };
 use crate::{Result, TsinkError};
-use serde::Deserialize;
 
 #[path = "compactor/execution.rs"]
 mod execution;
 #[path = "compactor/planning.rs"]
 mod planning;
 
-pub(in crate::engine) use self::execution::pending_replacement_markers;
-
 const DEFAULT_L0_TRIGGER: usize = 4;
 const DEFAULT_L1_TRIGGER: usize = 4;
 const DEFAULT_SOURCE_WINDOW_SEGMENTS: usize = 8;
 const DEFAULT_OUTPUT_SEGMENT_CHUNK_MULTIPLIER: usize = 512;
-const COMPACTION_REPLACEMENT_DIR: &str = ".compaction-replacements";
-const COMPACTION_REPLACEMENT_VERSION: u16 = 1;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CompactionReplacementMarker {
-    version: u16,
-    source_segments: Vec<String>,
-    output_segments: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CompactionRunStats {
-    pub compacted: bool,
-    pub source_level: Option<u8>,
-    pub target_level: Option<u8>,
-    pub source_segments: usize,
-    pub output_segments: usize,
-    pub source_chunks: usize,
-    pub output_chunks: usize,
-    pub source_points: usize,
-    pub output_points: usize,
-}
 
 #[derive(Debug, Default)]
 pub(super) struct CompactionOutcome {
-    pub(super) stats: CompactionRunStats,
     pub(super) source_roots: Vec<PathBuf>,
     pub(super) output_roots: Vec<PathBuf>,
 }
@@ -110,12 +82,7 @@ impl Compactor {
 
     #[cfg(test)]
     pub fn compact_once(&self) -> Result<bool> {
-        Ok(self.compact_once_with_stats()?.compacted)
-    }
-
-    #[cfg(test)]
-    pub fn compact_once_with_stats(&self) -> Result<CompactionRunStats> {
-        Ok(self.compact_once_with_changes()?.stats)
+        Ok(!self.compact_once_with_changes()?.source_roots.is_empty())
     }
 }
 

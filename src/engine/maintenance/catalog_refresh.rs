@@ -9,13 +9,6 @@ use crate::engine::segment::{
 };
 
 impl ChunkStorage {
-    pub(in crate::engine::storage_engine) fn update_visible_segment_count(&self) {
-        self.observability.flush.segments_visible.store(
-            self.persisted.persisted_index.read().segments_by_root.len() as u64,
-            std::sync::atomic::Ordering::Relaxed,
-        );
-    }
-
     pub(in super::super) fn has_known_persisted_segment_changes(&self) -> bool {
         !self
             .persisted
@@ -62,7 +55,6 @@ impl ChunkStorage {
             }
             self.add_persisted_segments_from_loaded(segments)?;
             self.remove_persisted_segment_roots(&removed)?;
-            self.update_visible_segment_count();
         }
         self.persist_series_registry_index()?;
         self.persisted

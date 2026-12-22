@@ -16,10 +16,6 @@ pub enum TsinkError {
     #[error("Unsupported database format at {0}")]
     UnsupportedFormat(String),
 
-    /// A pre-1.0 database must first be copied using [`crate::Database::migrate`].
-    #[error("Database at {0} needs an upgrade. Use Database::migrate to create a verified copy")]
-    MigrationRequired(PathBuf),
-
     /// Another open handle or process owns this directory.
     #[error("Database directory is already locked: {0}")]
     DatabaseLocked(PathBuf),

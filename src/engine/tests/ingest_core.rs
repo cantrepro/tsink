@@ -529,7 +529,7 @@ fn too_late_write_overflow_rejects_entire_batch_before_materializing_series() {
 fn wal_stage_failure_rolls_back_new_series_visibility_and_metadata_publication() {
     use crate::engine::storage_engine::WAL_DIR_NAME;
     use crate::engine::wal::FramedWal;
-    use crate::wal::WalSyncMode;
+    use crate::engine::wal::WalSyncMode;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 

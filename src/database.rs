@@ -161,9 +161,10 @@ impl Database {
             })
     }
 
-    /// Read up to `limit` rows, by input series then timestamp. The continuation
-    /// offset is valid for the same selection and range. Independent calls see
-    /// new writes and deletions. Use a snapshot for repeatable pagination.
+    /// Read up to `limit` rows, by input series then timestamp. The limit
+    /// must be positive. Reuse the continuation offset with the same list and
+    /// range. Independent calls see new writes and deletions. Use a snapshot
+    /// for repeatable pagination.
     ///
     /// ```
     /// # fn main() -> tsink::Result<()> {
@@ -184,15 +185,9 @@ impl Database {
         offset: u64,
         limit: usize,
     ) -> Result<crate::QueryRowsPage> {
-        self.handle.storage.scan_series_rows(
-            series,
-            range.start,
-            range.end,
-            crate::storage::QueryRowsScanOptions {
-                max_rows: Some(limit),
-                row_offset: Some(offset),
-            },
-        )
+        self.handle
+            .storage
+            .scan_series_rows(series, range, offset, limit)
     }
 
     /// Hide matching points with deletion ranges, persisted on disk for local
@@ -270,30 +265,6 @@ impl Database {
     /// See [`snapshot`](Self::snapshot) for a complete example.
     pub fn restore(snapshot: impl AsRef<Path>, destination: impl AsRef<Path>) -> Result<()> {
         crate::engine::restore_storage_from_snapshot(snapshot.as_ref(), destination.as_ref())
-    }
-
-    /// Copy a compatible pre-1.0 database into a new directory and verify its data.
-    ///
-    /// Stop the old application and keep the source as a backup. Supply its
-    /// timestamp precision explicitly because old files do not record this
-    /// setting. The original directory is never upgraded in place.
-    ///
-    /// ```no_run
-    /// # fn main() -> tsink::Result<()> {
-    /// use tsink::{Config, Database, TimestampPrecision};
-    /// let unit = TimestampPrecision::Milliseconds;
-    /// Database::migrate("metrics-legacy", "metrics-new", unit)?;
-    /// let db = Config::new().with_timestamp_precision(unit).open("metrics-new")?;
-    /// println!("Migrated {} series", db.stats().series);
-    /// db.close()
-    /// # }
-    /// ```
-    pub fn migrate(
-        source: impl AsRef<Path>,
-        destination: impl AsRef<Path>,
-        precision: crate::TimestampPrecision,
-    ) -> Result<()> {
-        crate::engine::storage_engine::migrate(source.as_ref(), destination.as_ref(), precision)
     }
 
     /// Get approximate counts and memory usage. A full memory estimate can walk

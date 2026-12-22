@@ -1,14 +1,13 @@
-//! Ownership and compatibility checks for a local database directory.
+//! Ownership and format checks for a local database directory.
 
-use crate::engine::fs_utils::{canonical_counter, tmp_target};
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use super::{BLOB_LANE_ROOT, NUMERIC_LANE_ROOT, SERIES_INDEX_FILE_NAME, WAL_DIR_NAME};
-use crate::engine::fs_utils::{path_exists_no_follow, write_file_atomically_and_sync_parent};
-use crate::engine::segment::list_segment_dirs;
-use crate::engine::wal::{marker_format, parse_segment_file_name, MarkerFormat};
+use crate::engine::fs_utils::{
+    canonical_counter, path_exists_no_follow, tmp_target, write_file_atomically_and_sync_parent,
+};
 use crate::{Config, Result, TimestampPrecision, TsinkError};
 
 pub(super) use crate::engine::identity::{identity, IDENTITY};
@@ -79,6 +78,20 @@ pub(super) fn write_identity(
     write_file_atomically_and_sync_parent(&root.join(IDENTITY), &bytes)
 }
 
+fn check_file(entry: &fs::DirEntry) -> Result<()> {
+    if !entry.file_type()?.is_file() {
+        return Err(unsupported(&entry.path(), "expected an ordinary file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if entry.metadata()?.nlink() > 1 {
+            return Err(unsupported(&entry.path(), "hard-linked file"));
+        }
+    }
+    Ok(())
+}
+
 /// Do not follow links into another database while opening, copying, or removing files.
 /// Exclusive ownership of the directory by the application is required throughout use.
 pub(super) fn check_tree(root: &Path) -> Result<()> {
@@ -89,22 +102,10 @@ pub(super) fn check_tree(root: &Path) -> Result<()> {
         }
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
+            if entry.file_type()?.is_dir() {
                 dirs.push((entry.path(), depth + 1));
-            } else if !kind.is_file() {
-                return Err(unsupported(
-                    &entry.path(),
-                    "expected an ordinary file or directory",
-                ));
             } else {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    if entry.metadata()?.nlink() > 1 {
-                        return Err(unsupported(&entry.path(), "hard-linked file"));
-                    }
-                }
+                check_file(&entry)?;
             }
         }
     }
@@ -154,138 +155,45 @@ pub(super) fn preflight(config: &Config) -> Result<()> {
         return Err(unsupported(&lock, "invalid lock file"));
     }
     if read_identity(root, config.timestamp_precision)?.is_none() {
-        if check_legacy(root)? {
-            return Err(TsinkError::MigrationRequired(root.to_path_buf()));
-        }
+        check_uninitialized(root)?;
         check_new_root(root)?;
     }
     Ok(())
 }
 
-/// Returns true for an existing database and false for a new directory.
-pub(super) fn check_legacy(root: &Path) -> Result<bool> {
-    // These databases predate the directory marker. Only recognize the dedicated
-    // local layout. In particular a partition directory must not look like an
-    // empty store, even if it has a perfectly good metadata file.
-    let mut has_contents = false;
-    let mut identified = false;
+/// An interrupted first open can leave only the lock and a staged identity.
+/// Never interpret a partial database or an unrelated directory as empty.
+fn check_uninitialized(root: &Path) -> Result<()> {
+    let mut unrecognized = None;
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
-        let file_type = entry.file_type()?;
-        match name.to_str().unwrap_or_default() {
-            super::process_lock::DATA_PATH_LOCK_FILE_NAME if file_type.is_file() => continue,
-            NUMERIC_LANE_ROOT | BLOB_LANE_ROOT | WAL_DIR_NAME | "series_index.delta.d"
-                if file_type.is_dir() => {}
-            "series_index.catalog" => {
-                return Err(TsinkError::DataCorruption(format!(
-                    "missing current identity in {}",
-                    root.display()
-                )))
-            }
-            SERIES_INDEX_FILE_NAME | "series_index.delta.bin" | "series_index.catalog.json"
-                if file_type.is_file() => {}
-            name if file_type.is_file() && tmp_target(name).is_some_and(root_target) => continue,
-            _ => return Err(unsupported(&entry.path(), "unrecognized database contents")),
-        }
-        has_contents = true;
-    }
-    if !has_contents {
-        return Ok(false);
-    }
-    check_tree(root)?;
-    check_segment_layout(root)?;
-    for lane in [NUMERIC_LANE_ROOT, BLOB_LANE_ROOT] {
-        for file in [
-            crate::engine::tombstone::TOMBSTONES_FILE_NAME,
-            crate::engine::segment::set::FILE_NAME,
-        ] {
-            if root.join(lane).join(file).try_exists()? {
-                return Err(TsinkError::DataCorruption(format!(
-                    "missing current identity in {}",
-                    root.display()
-                )));
-            }
-        }
-    }
-    for lane in [NUMERIC_LANE_ROOT, BLOB_LANE_ROOT] {
-        for dir in list_segment_dirs(root.join(lane))? {
-            if let Err(err) = crate::engine::segment::legacy::check(&dir) {
-                return Err(match err {
-                    TsinkError::DataCorruption(msg) => {
-                        TsinkError::DataCorruption(format!("{}: {msg}", dir.display()))
-                    }
-                    other => other,
-                });
-            }
-            identified = true;
-        }
-    }
-    let index = root.join(SERIES_INDEX_FILE_NAME);
-    let logged = check_log(root, None)?;
-    if !identified && !logged && index.is_file() {
-        // An index header alone could be the last surviving fragment of
-        // a much larger database. Accept only a valid empty registry here.
-        identified = crate::engine::series::SeriesRegistry::load_persisted_state(&index)?
-            .is_some_and(|r| r.registry.is_empty());
-    }
-    if !logged && !identified {
-        return Err(unsupported(
-            root,
-            "missing identity and no recognized storage files",
-        ));
-    }
-    Ok(true)
-}
-
-fn check_log(root: &Path, flags: Option<u8>) -> Result<bool> {
-    let wal = root.join(WAL_DIR_NAME);
-    // Migration stages a legacy log with a provisional identity. Once the
-    // current marker has been published, never trust a shorter legacy prefix.
-    let marker = marker_format(&wal)?;
-    if flags.is_none() && matches!(marker, Some(MarkerFormat::Current)) {
-        return Err(TsinkError::DataCorruption(format!(
-            "missing database identity for current log {}",
-            wal.display()
-        )));
-    }
-    if flags.is_some_and(|f| f & HAS_LOG != 0) && !matches!(marker, Some(MarkerFormat::Current)) {
-        return Err(TsinkError::DataCorruption(format!(
-            "missing current WAL commit marker in {}",
-            wal.display()
-        )));
-    }
-    if !path_exists_no_follow(&wal)? {
-        return Ok(false);
-    }
-    let mut identified = marker.is_some();
-    let mut ids = std::collections::BTreeSet::new();
-    for entry in fs::read_dir(&wal)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !entry.file_type()?.is_file() {
-            return Err(unsupported(&entry.path(), "unexpected directory in WAL"));
-        }
-        if matches!(name.as_ref(), "wal.published" | "wal.published.tmp") {
+        let name = name.to_str().unwrap_or_default();
+        if name == super::process_lock::DATA_PATH_LOCK_FILE_NAME
+            || tmp_target(name) == Some(IDENTITY)
+        {
+            check_file(&entry)?;
             continue;
         }
-        let id = if name == "wal.log" {
-            0
-        } else {
-            parse_segment_file_name(&name)
-                .ok_or_else(|| unsupported(&entry.path(), "unrecognized log file"))?
-        };
-        if !ids.insert(id) {
-            return Err(unsupported(&entry.path(), "duplicate log segment ID"));
+        if name == "series_index.catalog"
+            || (entry.file_type()?.is_dir()
+                && matches!(name, NUMERIC_LANE_ROOT | BLOB_LANE_ROOT)
+                && entry
+                    .path()
+                    .join(crate::engine::segment::set::FILE_NAME)
+                    .try_exists()?)
+        {
+            return Err(TsinkError::DataCorruption(format!(
+                "missing database identity in {}",
+                root.display()
+            )));
         }
-        if !identified && entry.metadata()?.len() >= 4 {
-            let mut header = [0; 4];
-            fs::File::open(entry.path())?.read_exact(&mut header)?;
-            identified = &header == b"TSFR";
-        }
+        unrecognized = Some(entry.path());
     }
-    Ok(identified)
+    if let Some(path) = unrecognized {
+        return Err(unsupported(&path, "cannot initialize a nonempty directory"));
+    }
+    Ok(())
 }
 
 fn check_segment_layout(root: &Path) -> Result<Vec<PathBuf>> {
@@ -326,11 +234,7 @@ fn check_segment_layout(root: &Path) -> Result<Vec<PathBuf>> {
 fn root_target(target: &str) -> bool {
     matches!(
         target,
-        IDENTITY
-            | SERIES_INDEX_FILE_NAME
-            | "series_index.catalog"
-            | "series_index.delta.bin"
-            | "series_index.catalog.json"
+        IDENTITY | SERIES_INDEX_FILE_NAME | "series_index.catalog"
     )
 }
 
@@ -368,14 +272,11 @@ pub(super) fn validate_locked(config: &Config) -> Result<Vec<PathBuf>> {
     if flags.is_none() {
         // Identify a new directory before creating WAL files so an interrupted
         // first open is recognizable even if it left an empty log.
-        if check_legacy(path)? {
-            return Err(TsinkError::MigrationRequired(path.into()));
-        }
+        check_uninitialized(path)?;
         write_identity(path, config.timestamp_precision, false)?;
     } else {
         check_tree(path)?;
         stale = check_segment_layout(path)?;
-        check_log(path, flags)?;
     }
     if flags.is_some_and(|flags| flags & HAS_DELETIONS != 0) {
         let file = path
@@ -399,27 +300,13 @@ pub(super) fn validate_locked(config: &Config) -> Result<Vec<PathBuf>> {
             }
         }
     }
-    let log = path.join(WAL_DIR_NAME);
-    if !config.wal_enabled() && log.is_dir() {
-        crate::engine::wal::require_empty_log(&log)?;
-        for entry in fs::read_dir(log)? {
-            let entry = entry?;
-            if entry.path().extension().is_some_and(|ext| ext == "log")
-                && entry.metadata()?.len() != 0
-            {
-                return Err(TsinkError::InvalidConfiguration(
-                    "database has an outstanding log. Open with synchronized durability \
-                     and close cleanly before disabling it"
-                        .into(),
-                ));
-            }
-        }
-    }
+    crate::engine::wal::check_directory(
+        &path.join(WAL_DIR_NAME),
+        flags.is_some_and(|flags| flags & HAS_LOG != 0),
+        config.wal_enabled(),
+    )?;
     collect_temporary_files(path, root_target, &mut stale)?;
     for lane in [NUMERIC_LANE_ROOT, BLOB_LANE_ROOT] {
-        stale.extend(crate::engine::compactor::pending_replacement_markers(
-            &path.join(lane),
-        )?);
         collect_temporary_files(
             &path.join(lane),
             |name| {

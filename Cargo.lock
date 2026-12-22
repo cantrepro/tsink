@@ -796,7 +796,7 @@ dependencies = [
 
 [[package]]
 name = "tsink"
-version = "0.10.2"
+version = "1.0.0"
 dependencies = [
  "crc32fast",
  "criterion",
@@ -807,7 +807,6 @@ dependencies = [
  "regex-syntax",
  "roaring",
  "serde",
- "serde_json",
  "tempfile",
  "thiserror",
  "tracing",

@@ -174,7 +174,6 @@ impl ChunkStorage {
             let _visibility = self.visibility_write_fence();
             self.add_persisted_segments_from_loaded(rewrite.loaded)?;
             self.remove_persisted_segment_roots(&rewrite.inputs)?;
-            self.update_visible_segment_count();
             self.evict_persisted_sealed_chunks();
         }
         drop(deletion);
@@ -189,6 +188,7 @@ impl ChunkStorage {
         self.persisted
             .persisted_index_dirty
             .store(false, Ordering::Release);
+        #[cfg(test)]
         self.observability
             .flush
             .expired_segments_total

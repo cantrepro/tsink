@@ -1,4 +1,4 @@
-//! Sibling-directory publication for snapshots, restores and local upgrades.
+//! Sibling-directory publication for local snapshots and restores.
 //! Callers must own the source and destination trees. This protocol handles
 //! interruptions and cooperating processes, not hostile directory mutations.
 
@@ -30,7 +30,6 @@ fn checked_destination(source: &Path, destination: &Path) -> Result<PathBuf> {
     let target = absolute_root(destination)?;
     require_new(&target)?;
     directory::check_new_root(&target)?;
-    // A legacy source has no identity file for check_new_root to find.
     let source = source.canonicalize()?;
     if target.starts_with(&source) {
         return Err(TsinkError::InvalidConfiguration(format!(
@@ -154,166 +153,6 @@ impl ChunkStorage {
         crate::engine::interruption::hit("snapshot.verified");
         stage.publish()
     }
-}
-
-pub(crate) fn migrate(
-    source: &Path,
-    destination: &Path,
-    precision: TimestampPrecision,
-) -> Result<()> {
-    let source = absolute_root(source)?;
-    let source = source.as_path();
-    if !fs::symlink_metadata(source)?.is_dir() {
-        return Err(TsinkError::InvalidConfiguration(format!(
-            "expected a legacy directory at {}",
-            source.display()
-        )));
-    }
-    if directory::identity(source)?.is_some() {
-        return Err(TsinkError::InvalidConfiguration(
-            "this database already has a current format marker".into(),
-        ));
-    }
-    // Original installations have a lock file. An offline copy may omit it.
-    // Do not create a lock, clear a staged file or repair an index in the source.
-    let lock_path = source.join(process_lock::DATA_PATH_LOCK_FILE_NAME);
-    let lock = path_exists_no_follow(&lock_path)?
-        .then(|| DataPathProcessLock::existing(source))
-        .transpose()?;
-    if !directory::check_legacy(source)? {
-        return Err(TsinkError::UnsupportedFormat(format!(
-            "empty legacy database at {}",
-            source.display()
-        )));
-    }
-    check_legacy_catalog(source)?;
-    let stage = Stage::create(source, destination, "upgrade")?;
-    copy_dir_contents(source, &stage.root)?;
-    compare_legacy_files(source, &stage.root)?;
-    if lock.is_none() && path_exists_no_follow(&lock_path)? {
-        return Err(TsinkError::DatabaseLocked(source.to_path_buf()));
-    }
-    drop(lock);
-    if !directory::check_legacy(&stage.root)? {
-        return Err(TsinkError::DataCorruption(
-            "missing legacy database contents".into(),
-        ));
-    }
-    for lane in [NUMERIC_LANE_ROOT, BLOB_LANE_ROOT] {
-        for root in crate::engine::segment::list_segment_dirs(stage.root.join(lane))? {
-            crate::engine::segment::legacy::upgrade(&root)?;
-        }
-    }
-    // The old JSON catalog is only an acceleration index. Derive the new
-    // cache from the checked files in the private copy.
-    crate::engine::fs_utils::remove_file_if_exists(&stage.root.join("series_index.catalog.json"))?;
-    directory::write_identity(&stage.root, precision, false)?;
-    validate_copy(&stage.root, precision)?;
-    stage.publish()
-}
-
-// The optional 0.10 catalog can lag new segments. If a listed segment
-// is absent, only the old writer or a known-good backup can distinguish
-// intentional retirement from an incomplete copy.
-fn check_legacy_catalog(source: &Path) -> Result<()> {
-    #[derive(serde::Deserialize)]
-    struct Catalog {
-        version: u32,
-        segments: Vec<Entry>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Entry {
-        lane: String,
-        level: u8,
-        segment_id: u64,
-    }
-
-    let path = source.join("series_index.catalog.json");
-    if !path.try_exists()? {
-        return Ok(());
-    }
-    let bytes = crate::engine::binio::read_metadata(fs::File::open(&path)?, &path)?;
-    let catalog: Catalog = serde_json::from_slice(&bytes).map_err(|err| {
-        TsinkError::DataCorruption(format!("invalid legacy catalog {} ({err})", path.display()))
-    })?;
-    if !matches!(catalog.version, 1 | 2) {
-        return Err(TsinkError::UnsupportedFormat(format!(
-            "legacy catalog version {}",
-            catalog.version
-        )));
-    }
-    for entry in catalog.segments {
-        let lane = match entry.lane.as_str() {
-            "numeric" => NUMERIC_LANE_ROOT,
-            "blob" => BLOB_LANE_ROOT,
-            _ => {
-                return Err(TsinkError::UnsupportedFormat(
-                    "unknown legacy catalog lane".into(),
-                ))
-            }
-        };
-        let segment = crate::engine::segment::SegmentLayout::new(
-            source.join(lane),
-            entry.level,
-            entry.segment_id,
-        );
-        if !segment.root.try_exists()? {
-            return Err(TsinkError::DataCorruption(format!(
-                "legacy catalog references missing segment {}",
-                segment.root.display()
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Check a byte-identical backup before updating any historical headers.
-/// This pass also detects source changes when importing a copy without a lock.
-fn compare_legacy_files(source: &Path, destination: &Path) -> Result<()> {
-    use std::io::Read;
-    let mut dirs = vec![(source.to_owned(), destination.to_owned())];
-    let mut original = vec![0; 64 * 1024];
-    let mut copied = vec![0; original.len()];
-    while let Some((from, to)) = dirs.pop() {
-        for entry in fs::read_dir(&from)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if from == source && name == process_lock::DATA_PATH_LOCK_FILE_NAME {
-                continue;
-            }
-            let out = to.join(name);
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                dirs.push((entry.path(), out));
-                continue;
-            }
-            let changed = || {
-                TsinkError::DataCorruption(format!(
-                    "inconsistent legacy copy of {}",
-                    entry.path().display()
-                ))
-            };
-            if !kind.is_file() {
-                return Err(changed());
-            }
-            let mut a = fs::File::open(entry.path())?;
-            let mut b = fs::File::open(out)?;
-            loop {
-                let n = a.read(&mut original)?;
-                if n == 0 {
-                    if b.read(&mut copied)? != 0 {
-                        return Err(changed());
-                    }
-                    break;
-                }
-                b.read_exact(&mut copied[..n])?;
-                if original[..n] != copied[..n] {
-                    return Err(changed());
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn restore(source: &Path, destination: &Path) -> Result<()> {

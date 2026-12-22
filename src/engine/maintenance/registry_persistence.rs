@@ -2,7 +2,7 @@
 //! segments. Startup and the final checkpoint run with no competing pass.
 
 use super::super::*;
-use crate::engine::fs_utils::{path_exists_no_follow, remove_path_if_exists_and_sync_parent};
+use crate::engine::fs_utils::remove_path_if_exists_and_sync_parent;
 use crate::engine::segment::IndexedSegment;
 
 impl ChunkStorage {
@@ -83,18 +83,10 @@ impl ChunkStorage {
     }
 
     fn checkpoint_registry_files(&self, path: &Path) -> Result<()> {
-        let delta = SeriesRegistry::incremental_path(path);
         let dir = SeriesRegistry::incremental_dir(path);
         SeriesRegistry::incremental_segment_paths(path)?;
-        if path_exists_no_follow(&delta)? && !std::fs::symlink_metadata(&delta)?.is_file() {
-            return Err(TsinkError::UnsupportedFormat(format!(
-                "invalid incremental registry {}",
-                delta.display()
-            )));
-        }
         let bytes = self.catalog.registry.read().snapshot_bytes()?;
         crate::engine::fs_utils::write_file_atomically_and_sync_parent(path, &bytes)?;
-        remove_path_if_exists_and_sync_parent(&delta)?;
         remove_path_if_exists_and_sync_parent(&dir)
     }
 }

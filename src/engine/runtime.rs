@@ -1,7 +1,7 @@
 use super::{
-    elapsed_nanos_u64, Arc, AtomicU8, BackgroundWorkerSupervisorState, ChunkStorage, Duration,
-    Instant, Mutex, Ordering, Result, StorageObservabilityCounters, TsinkError,
-    DEFAULT_FLUSH_INTERVAL, STORAGE_CLOSED, STORAGE_CLOSING, STORAGE_OPEN,
+    Arc, AtomicU8, BackgroundWorkerSupervisorState, ChunkStorage, Duration, EngineMetrics, Instant,
+    Mutex, Ordering, Result, TsinkError, DEFAULT_FLUSH_INTERVAL, STORAGE_CLOSED, STORAGE_CLOSING,
+    STORAGE_OPEN,
 };
 
 #[path = "runtime/supervision.rs"]
@@ -31,14 +31,14 @@ enum BackgroundWorkerPass<G> {
 
 struct BackgroundWorkerControl<'a> {
     lifecycle: &'a AtomicU8,
-    observability: &'a StorageObservabilityCounters,
+    observability: &'a EngineMetrics,
     fail_fast_enabled: bool,
 }
 
 impl<'a> BackgroundWorkerControl<'a> {
     fn new(
         lifecycle: &'a AtomicU8,
-        observability: &'a StorageObservabilityCounters,
+        observability: &'a EngineMetrics,
         fail_fast_enabled: bool,
     ) -> Self {
         Self {
@@ -226,7 +226,7 @@ impl ChunkStorage {
                                 match Self::compact_compactors_with_changes(
                                     numeric_compactor.as_ref(),
                                     blob_compactor.as_ref(),
-                                    Some(observability.as_ref()),
+                                    &observability,
                                 ) {
                                     Ok(changes) if !changes.is_empty() => {
                                         pending_persisted_segment_diff
@@ -258,7 +258,7 @@ impl ChunkStorage {
 
     fn spawn_background_flush_thread(
         storage: std::sync::Weak<Self>,
-        observability: Arc<StorageObservabilityCounters>,
+        observability: Arc<EngineMetrics>,
         flush_interval: Duration,
     ) -> Result<Option<std::thread::JoinHandle<()>>> {
         let handle = BackgroundThreadKind::Flush.spawn(observability, move || {
@@ -313,7 +313,7 @@ impl ChunkStorage {
 
     fn spawn_background_persisted_refresh_thread(
         storage: std::sync::Weak<Self>,
-        observability: Arc<StorageObservabilityCounters>,
+        observability: Arc<EngineMetrics>,
     ) -> Result<Option<std::thread::JoinHandle<()>>> {
         let handle = BackgroundThreadKind::PersistedRefresh.spawn(observability, move || loop {
             let Some(storage) = storage.upgrade() else {
@@ -387,7 +387,7 @@ impl ChunkStorage {
     fn record_background_worker_error(
         worker: &'static str,
         error: &TsinkError,
-        observability: &StorageObservabilityCounters,
+        observability: &EngineMetrics,
         fail_fast_enabled: bool,
     ) {
         observability.record_background_worker_error(worker, error, fail_fast_enabled);
@@ -409,23 +409,6 @@ impl ChunkStorage {
     }
 
     fn flush_pipeline_once_with_policy(&self, policy: FlushPipelinePolicy) -> Result<()> {
-        let metrics = &self.observability.flush;
-        metrics.pipeline_runs_total.fetch_add(1, Ordering::Relaxed);
-        let started = Instant::now();
-        let result = self.run_flush(policy);
-        let outcome = if result.is_ok() {
-            &metrics.pipeline_success_total
-        } else {
-            &metrics.pipeline_errors_total
-        };
-        outcome.fetch_add(1, Ordering::Relaxed);
-        metrics
-            .pipeline_duration_nanos_total
-            .fetch_add(elapsed_nanos_u64(started), Ordering::Relaxed);
-        result
-    }
-
-    fn run_flush(&self, policy: FlushPipelinePolicy) -> Result<()> {
         if self.persisted.numeric_lane_path.is_none() && self.persisted.blob_lane_path.is_none() {
             return Ok(());
         }
@@ -434,7 +417,7 @@ impl ChunkStorage {
             FlushPipelinePolicy::BackgroundEligibleOnly => self.flush_background_eligible_active(),
             FlushPipelinePolicy::BackgroundBounded => self.flush_background_bounded_active(),
         }?;
-        self.persist_segment_with_outcome()?;
+        self.persist_segment()?;
         self.schedule_post_flush_maintenance()?;
         if self.persisted.persisted_index_dirty.load(Ordering::Acquire) {
             self.notify_persisted_refresh_thread();
@@ -472,7 +455,7 @@ mod tests {
     #[test]
     fn background_worker_pass_rechecks_lifecycle_after_guard_acquisition() {
         let lifecycle = AtomicU8::new(STORAGE_OPEN);
-        let observability = StorageObservabilityCounters::default();
+        let observability = EngineMetrics::default();
         let control = BackgroundWorkerControl::new(&lifecycle, &observability, false);
 
         let pass =

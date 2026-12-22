@@ -32,43 +32,6 @@ impl<'a> WorkerWakeContext<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(in crate::engine::storage_engine) struct WalMetricsContext<'a> {
-    pub(in crate::engine::storage_engine) metrics:
-        &'a super::super::metrics::WalObservabilityCounters,
-}
-
-impl<'a> WalMetricsContext<'a> {
-    pub(in crate::engine::storage_engine) fn record_append_error(self) {
-        self.metrics
-            .append_errors_total
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(in crate::engine::storage_engine) fn record_committed_append(
-        self,
-        series_definitions: usize,
-        sample_batches: usize,
-        sample_points: usize,
-        encoded_bytes: u64,
-    ) {
-        let metrics = self.metrics;
-        metrics.append_series_definitions_total.fetch_add(
-            saturating_u64_from_usize(series_definitions),
-            Ordering::Relaxed,
-        );
-        metrics
-            .append_sample_batches_total
-            .fetch_add(saturating_u64_from_usize(sample_batches), Ordering::Relaxed);
-        metrics
-            .append_points_total
-            .fetch_add(saturating_u64_from_usize(sample_points), Ordering::Relaxed);
-        metrics
-            .append_bytes_total
-            .fetch_add(encoded_bytes, Ordering::Relaxed);
-    }
-}
-
 #[cfg(test)]
 #[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct WriteApplyTestHooksContext<'a> {
@@ -136,7 +99,7 @@ pub(in crate::engine::storage_engine) struct WriteAdmissionControlContext<'a> {
     pub(in crate::engine::storage_engine) lifecycle: &'a AtomicU8,
     pub(in crate::engine::storage_engine) budget: PersistedSealedBudgetContext<'a>,
     pub(in crate::engine::storage_engine) workers: WorkerWakeContext<'a>,
-    pub(in crate::engine::storage_engine) observability: &'a StorageObservabilityCounters,
+    pub(in crate::engine::storage_engine) observability: &'a EngineMetrics,
     pub(in crate::engine::storage_engine) write_timeout: Duration,
     pub(in crate::engine::storage_engine) admission_poll_interval: Duration,
     pub(in crate::engine::storage_engine) admission_backpressure_lock: &'a Mutex<()>,
@@ -175,7 +138,6 @@ pub(in crate::engine::storage_engine) struct WriteCommitStageContext<'a> {
     pub(in crate::engine::storage_engine) wal_size_limit_bytes: u64,
     pub(in crate::engine::storage_engine) chunks: ChunkContext<'a>,
     pub(in crate::engine::storage_engine) wal: Option<&'a FramedWal>,
-    pub(in crate::engine::storage_engine) wal_metrics: WalMetricsContext<'a>,
     #[cfg(test)]
     pub(in crate::engine::storage_engine) test_hooks: WriteCommitTestHooksContext<'a>,
 }
@@ -183,7 +145,6 @@ pub(in crate::engine::storage_engine) struct WriteCommitStageContext<'a> {
 #[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct WriteCommitWalCompletionContext<'a> {
     pub(in crate::engine::storage_engine) wal: Option<&'a FramedWal>,
-    pub(in crate::engine::storage_engine) wal_metrics: WalMetricsContext<'a>,
     #[cfg(test)]
     pub(in crate::engine::storage_engine) crash_before_publish_persisted: &'a AtomicBool,
 }

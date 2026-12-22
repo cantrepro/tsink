@@ -91,7 +91,7 @@ fn unsorted_chunk(series_id: SeriesId, points: &[(i64, f64)]) -> Arc<Chunk> {
 #[test]
 fn unsorted_sealed_data_is_ordered_and_filtered() {
     let storage = live_storage(4);
-    let (mut snapshot, _) = storage.snapshot_series_read_sources(7, 0, 10).unwrap();
+    let mut snapshot = storage.snapshot_series_read_sources(7, 0, 10).unwrap();
     snapshot
         .sealed_chunks
         .push(unsorted_chunk(7, &[(2, 2.0), (1, 1.0)]));
@@ -117,7 +117,7 @@ fn overlapping_runs_and_active_points_use_the_same_order() {
         .resolve_existing("counter", &[])
         .unwrap()
         .series_id;
-    let (mut snapshot, _) = storage.snapshot_series_read_sources(id, 0, 10).unwrap();
+    let mut snapshot = storage.snapshot_series_read_sources(id, 0, 10).unwrap();
     snapshot
         .sealed_chunks
         .push(unsorted_chunk(id, &[(1, 20.0), (4, 40.0)]));
@@ -142,7 +142,7 @@ fn overlapping_runs_and_active_points_use_the_same_order() {
 #[test]
 fn pagination_follows_retention_tombstones_and_exact_deduplication() {
     let storage = live_storage(4);
-    let (mut snapshot, _) = storage.snapshot_series_read_sources(7, 0, 20).unwrap();
+    let mut snapshot = storage.snapshot_series_read_sources(7, 0, 20).unwrap();
     snapshot.sealed_chunks.push(unsorted_chunk(
         7,
         &[
@@ -218,19 +218,24 @@ fn snapshot_in_memory_series_sources_release_shard_locks_without_select_wrapper(
     let (snapshot_ready_tx, snapshot_ready_rx) = mpsc::channel();
     let (snapshot_release_tx, snapshot_release_rx) = mpsc::channel();
     let snapshot_thread = thread::spawn(move || {
-        let (snapshot, stats) =
-            snapshot_storage.snapshot_in_memory_series_sources(query_series_id, 0, 256);
+        let snapshot = snapshot_storage.snapshot_in_memory_series_sources(query_series_id, 0, 256);
         snapshot_ready_tx
-            .send((snapshot.active_point_count(), stats.snapshot_count()))
+            .send(snapshot.active_point_count())
             .unwrap();
         snapshot_release_rx.recv().unwrap();
     });
 
-    let (point_count, snapshots) = snapshot_ready_rx
+    let point_count = snapshot_ready_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("snapshot did not complete");
     assert_eq!(point_count, 192);
-    assert_eq!(snapshots, 1);
+    assert_eq!(
+        storage
+            .observability_snapshot()
+            .query
+            .merge_path_shard_snapshots_total,
+        1
+    );
 
     let writer_storage = Arc::clone(&storage);
     let (writer_tx, writer_rx) = mpsc::channel();
@@ -271,7 +276,7 @@ fn paged_and_full_reads_match_for_persisted_and_active_exact_duplicates() {
         ])
         .unwrap();
     storage.flush_all_active().unwrap();
-    assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+    assert!(storage.persist_segment().unwrap());
 
     storage
         .insert_rows(&[
@@ -288,10 +293,7 @@ fn paged_and_full_reads_match_for_persisted_and_active_exact_duplicates() {
         .unwrap()
         .series_id;
 
-    let merge_points = storage
-        .collect_points_for_series(series_id, 0, 10)
-        .unwrap()
-        .0;
+    let merge_points = storage.collect_points_for_series(series_id, 0, 10).unwrap();
     let page = storage
         .collect_raw_series_page(series_id, 0, 10, 0, None)
         .unwrap();

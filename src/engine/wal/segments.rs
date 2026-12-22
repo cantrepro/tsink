@@ -13,21 +13,7 @@ pub(super) struct WalSegmentFile {
 
 const MARKER_LEN: usize = 44;
 
-enum Marker {
-    Legacy(WalHighWatermark),
-    Current(Boundary),
-}
-
-impl Marker {
-    fn last(&self) -> WalHighWatermark {
-        match self {
-            Self::Legacy(last) => *last,
-            Self::Current(boundary) => boundary.last,
-        }
-    }
-}
-
-fn read_marker(path: &Path) -> Result<Option<Marker>> {
+fn read_marker(path: &Path) -> Result<Option<Boundary>> {
     let mut bytes = Vec::new();
     match File::open(path) {
         Ok(file) => file.take(MARKER_LEN as u64 + 1).read_to_end(&mut bytes)?,
@@ -37,14 +23,14 @@ fn read_marker(path: &Path) -> Result<Option<Marker>> {
     parse_marker(&bytes, path).map(Some)
 }
 
-fn parse_marker(bytes: &[u8], path: &Path) -> Result<Marker> {
+fn parse_marker(bytes: &[u8], path: &Path) -> Result<Boundary> {
     let invalid = || {
         TsinkError::DataCorruption(format!(
             "invalid WAL publish boundary or checksum at {}",
             path.display()
         ))
     };
-    if !matches!(bytes.len(), 24 | MARKER_LEN) {
+    if bytes.len() != MARKER_LEN || !bytes.starts_with(b"TSW2") {
         return Err(invalid());
     }
     let end = bytes.len() - 4;
@@ -55,49 +41,70 @@ fn parse_marker(bytes: &[u8], path: &Path) -> Result<Marker> {
         segment: read_u64_at(bytes, 4)?,
         frame: read_u64_at(bytes, 12)?,
     };
-    match (&bytes[..4], bytes.len()) {
-        (b"TSHW", 24) => Ok(Marker::Legacy(last)),
-        (b"TSW2", MARKER_LEN) => Ok(Marker::Current(Boundary {
-            last,
-            first_segment: read_u64_at(bytes, 20)?,
-            bytes: read_u64_at(bytes, 28)?,
-            headers_crc: read_u32_at(bytes, 36)?,
-        })),
-        _ => Err(invalid()),
+    Ok(Boundary {
+        last,
+        first_segment: read_u64_at(bytes, 20)?,
+        bytes: read_u64_at(bytes, 28)?,
+        headers_crc: read_u32_at(bytes, 36)?,
+    })
+}
+
+/// Validate the log namespace even when opening with logging disabled.
+/// A missing committed file must never look like an empty log.
+pub(in crate::engine) fn check_directory(
+    dir: &Path,
+    marker_required: bool,
+    logging_enabled: bool,
+) -> Result<()> {
+    let marker = read_marker(&dir.join(WAL_PUBLISHED_HIGHWATER_FILE_NAME))?;
+    if marker_required && marker.is_none() {
+        return Err(TsinkError::DataCorruption(format!(
+            "missing WAL commit marker in {}",
+            dir.display()
+        )));
     }
-}
-
-pub(in crate::engine) enum MarkerFormat {
-    Legacy,
-    Current,
-}
-
-pub(in crate::engine) fn marker_format(dir: &Path) -> Result<Option<MarkerFormat>> {
-    Ok(
-        read_marker(&dir.join(WAL_PUBLISHED_HIGHWATER_FILE_NAME))?.map(|marker| match marker {
-            Marker::Legacy(_) => MarkerFormat::Legacy,
-            Marker::Current(_) => MarkerFormat::Current,
-        }),
-    )
-}
-
-/// Disabling logging must not mask the loss of the last committed file.
-/// File sizes alone cannot establish this when a segment is missing.
-pub(in crate::engine) fn require_empty_log(dir: &Path) -> Result<()> {
-    if let Some(Marker::Current(boundary)) =
-        read_marker(&dir.join(WAL_PUBLISHED_HIGHWATER_FILE_NAME))?
-    {
+    if !dir.try_exists()? {
+        return Ok(());
+    }
+    let outstanding = || {
+        TsinkError::InvalidConfiguration(
+            "database has an outstanding log. Open with synchronized durability \
+             and close cleanly before disabling it"
+                .into(),
+        )
+    };
+    if let Some(boundary) = marker.filter(|_| !logging_enabled) {
         if boundary.bytes != 0 {
-            return Err(TsinkError::InvalidConfiguration("database has a committed log. Open with synchronized durability and close cleanly before disabling it".into()));
+            return Err(outstanding());
         }
-        let files = collect_wal_segment_files(dir)?;
         if boundary != Boundary::empty(boundary.last)
-            || !files.iter().any(|f| f.id == boundary.last.segment)
+            || !segment_path(dir, boundary.last.segment).is_file()
         {
             return Err(TsinkError::DataCorruption(format!(
-                "missing or invalid current log in {}",
+                "missing or invalid log in {}",
                 dir.display()
             )));
+        }
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let segment = parse_segment_file_name(&name).is_some();
+        if !entry.file_type()?.is_file()
+            || !(segment
+                || matches!(
+                    name.as_ref(),
+                    WAL_PUBLISHED_HIGHWATER_FILE_NAME | WAL_PUBLISHED_HIGHWATER_TMP_FILE_NAME
+                ))
+        {
+            return Err(TsinkError::UnsupportedFormat(format!(
+                "unexpected entry in WAL: {}",
+                entry.path().display()
+            )));
+        }
+        if !logging_enabled && segment && entry.metadata()?.len() != 0 {
+            return Err(outstanding());
         }
     }
     Ok(())
@@ -148,36 +155,25 @@ pub(super) fn publish_marker(dir: &Path, boundary: Boundary) -> Result<()> {
 }
 
 pub(super) fn collect_wal_segment_files(dir: &Path) -> Result<Vec<WalSegmentFile>> {
-    let mut files = BTreeMap::new();
+    let mut files = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let id = if name == WAL_FILE_NAME {
-            0
-        } else if let Some(id) = parse_segment_file_name(&name) {
-            id
-        } else {
+        let Some(id) = parse_segment_file_name(&entry.file_name().to_string_lossy()) else {
             continue;
         };
-        if !entry.file_type()?.is_file()
-            || files
-                .insert(
-                    id,
-                    WalSegmentFile {
-                        id,
-                        path: entry.path(),
-                    },
-                )
-                .is_some()
-        {
+        if !entry.file_type()?.is_file() {
             return Err(TsinkError::DataCorruption(format!(
-                "invalid or duplicate WAL segment {id} in {}",
-                dir.display()
+                "invalid WAL segment at {}",
+                entry.path().display()
             )));
         }
+        files.push(WalSegmentFile {
+            id,
+            path: entry.path(),
+        });
     }
-    Ok(files.into_values().collect())
+    files.sort_unstable_by_key(|file| file.id);
+    Ok(files)
 }
 
 pub(super) fn create_segment(dir: &Path, id: u64) -> Result<(WalSegmentFile, File)> {
@@ -202,11 +198,7 @@ pub(super) fn create_segment(dir: &Path, id: u64) -> Result<(WalSegmentFile, Fil
     Ok((WalSegmentFile { id, path }, file))
 }
 
-fn validate_prefix(
-    segments: &[WalSegmentFile],
-    marker: Option<&Marker>,
-    checkpoint: WalHighWatermark,
-) -> Result<(Boundary, u64)> {
+fn validate_prefix(segments: &[WalSegmentFile], marker: Boundary) -> Result<u64> {
     let Some(first) = segments.first() else {
         return Err(TsinkError::DataCorruption(
             "missing committed WAL segment".into(),
@@ -218,7 +210,6 @@ fn validate_prefix(
     });
     let mut payload = Vec::new();
     let mut active_len = 0;
-    let last = marker.map(Marker::last);
     let mut expected_segment = Some(first.id);
     for segment in segments {
         let id = segment.id;
@@ -228,21 +219,13 @@ fn validate_prefix(
         }
         expected_segment = id.checked_add(1);
         let mut reader = BufReader::new(File::open(&segment.path)?);
-        let end = last.filter(|hw| hw.segment == id);
-        let empty = match marker {
-            Some(Marker::Current(b)) => b.bytes == 0,
-            // 0.10.2 truncated its sole remaining file at checkpoint without
-            // updating the marker. Accept only with independent segment evidence.
-            Some(Marker::Legacy(hw)) => {
-                segments.len() == 1 && checkpoint >= *hw && reader.get_ref().metadata()?.len() == 0
+        let end = (marker.last.segment == id).then_some(marker.last);
+        if marker.bytes == 0 {
+            if segments.len() != 1 || end.is_none() {
+                return Err(corrupt("invalid empty log boundary"));
             }
-            None => false,
-        };
-        if empty {
-            if let Some(hw) = end {
-                boundary.last = hw;
-                continue;
-            }
+            boundary.last = marker.last;
+            break;
         }
         active_len = 0;
         let mut seq = 0_u64;
@@ -274,14 +257,12 @@ fn validate_prefix(
             return Err(corrupt("empty segment in published log"));
         }
     }
-    if last.is_some_and(|hw| hw != boundary.last)
-        || matches!(marker, Some(Marker::Current(b)) if b != &boundary)
-    {
+    if boundary != marker {
         return Err(TsinkError::DataCorruption(
             "WAL does not match its published boundary".into(),
         ));
     }
-    Ok((boundary, active_len))
+    Ok(active_len)
 }
 
 impl FramedWal {
@@ -290,8 +271,7 @@ impl FramedWal {
         Self::open_with_buffer_size(dir, sync_mode, DEFAULT_WAL_BUFFER_SIZE)
     }
 
-    #[cfg(test)]
-    pub fn open_with_buffer_size(
+    pub(in crate::engine) fn open_with_buffer_size(
         dir: impl AsRef<Path>,
         sync_mode: WalSyncMode,
         buffer_size: usize,
@@ -299,59 +279,35 @@ impl FramedWal {
         Self::open_with_options(dir, sync_mode, buffer_size, DEFAULT_WAL_SEGMENT_MAX_BYTES)
     }
 
-    #[cfg(test)]
-    pub(crate) fn open_with_options(
+    pub(in crate::engine) fn open_with_options(
         dir: impl AsRef<Path>,
         sync_mode: WalSyncMode,
         buffer_size: usize,
         segment_max_bytes: u64,
     ) -> Result<Self> {
-        Self::open_log(
-            dir.as_ref(),
-            sync_mode,
-            buffer_size,
-            segment_max_bytes,
-            WalHighWatermark::default(),
-        )
-    }
-
-    pub(in crate::engine) fn open_database_log(
-        dir: &Path,
-        sync_mode: WalSyncMode,
-        buffer_size: usize,
-        checkpoint: WalHighWatermark,
-    ) -> Result<Self> {
-        Self::open_log(
-            dir,
-            sync_mode,
-            buffer_size,
-            DEFAULT_WAL_SEGMENT_MAX_BYTES,
-            checkpoint,
-        )
-    }
-
-    fn open_log(
-        dir: &Path,
-        sync_mode: WalSyncMode,
-        buffer_size: usize,
-        segment_max_bytes: u64,
-        checkpoint: WalHighWatermark,
-    ) -> Result<Self> {
+        let dir = dir.as_ref();
         create_dir_all_synced(dir)?;
         let marker = read_marker(&dir.join(WAL_PUBLISHED_HIGHWATER_FILE_NAME))?;
         let mut files = collect_wal_segment_files(dir)?;
-        if files.is_empty() && marker.is_none() {
-            files.push(create_segment(dir, 0)?.0);
+        // Before the first marker is durable, the writer can only have
+        // created segment zero. Never promote uncommitted bytes to a log.
+        if marker.is_none() {
+            match files.as_slice() {
+                [] => files.push(create_segment(dir, 0)?.0),
+                [file] if file.id == 0 && fs::metadata(&file.path)?.len() == 0 => {}
+                _ => {
+                    return Err(TsinkError::DataCorruption(format!(
+                        "WAL segments without a commit marker in {}",
+                        dir.display()
+                    )))
+                }
+            }
         }
-        let first = match &marker {
-            Some(Marker::Current(b)) => b.first_segment,
-            _ => 0,
-        };
-        let through = marker.as_ref().map_or(u64::MAX, |m| m.last().segment);
-        let start = files.partition_point(|s| s.id < first);
-        let end = files.partition_point(|s| s.id <= through);
+        let published = marker.unwrap_or_else(|| Boundary::empty(WalHighWatermark::default()));
+        let start = files.partition_point(|s| s.id < published.first_segment);
+        let end = files.partition_point(|s| s.id <= published.last.segment);
         let retained = files.get(start..end).unwrap_or_default();
-        let (published, active_bytes) = validate_prefix(retained, marker.as_ref(), checkpoint)?;
+        let active_bytes = validate_prefix(retained, published)?;
         let active = retained
             .last()
             .ok_or_else(|| TsinkError::DataCorruption("missing active WAL segment".into()))?
@@ -362,15 +318,8 @@ impl FramedWal {
             file.sync_all()?;
         }
         remove_file_if_exists(&dir.join(WAL_PUBLISHED_HIGHWATER_TMP_FILE_NAME))?;
-        if !matches!(marker, Some(Marker::Current(_))) {
-            // Upgrade only a verified prefix. A crash here leaves either
-            // format pointing at the identical logical writes.
-            for segment in retained {
-                OpenOptions::new()
-                    .append(true)
-                    .open(&segment.path)?
-                    .sync_all()?;
-            }
+        if marker.is_none() {
+            file.sync_all()?;
             publish_marker(dir, published)?;
         }
         // A previous process may have died after rename and before syncing.
@@ -522,7 +471,7 @@ pub(super) fn next_segment_id(current: u64) -> Result<u64> {
     })
 }
 
-pub(in crate::engine) fn parse_segment_file_name(file_name: &str) -> Option<u64> {
+fn parse_segment_file_name(file_name: &str) -> Option<u64> {
     // Recovery removes files outside the published prefix. Only claim names
     // that the writer itself can generate, including the exact case and width.
     let hex = file_name

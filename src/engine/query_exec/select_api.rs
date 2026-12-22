@@ -1,9 +1,4 @@
-use std::sync::atomic::Ordering;
-use std::time::Instant;
-
-use super::{
-    elapsed_nanos_u64, saturating_u64_from_usize, ChunkStorage, PersistedReads, RawSeriesPagination,
-};
+use super::{saturating_u64_from_usize, ChunkStorage, RawSeriesPagination};
 use crate::query_aggregation::aggregate;
 use crate::validation::{validate_labels, validate_metric};
 use crate::{DataPoint, Label, MetricSeries, QueryOptions, Result, SeriesPoints, TsinkError};
@@ -16,7 +11,6 @@ impl ChunkStorage {
     ) -> Result<impl Iterator<Item = Result<DataPoint>> + Send + use<>> {
         self.ensure_open()?;
         Self::validate_select_request(metric, &opts.labels, opts.start, opts.end)?;
-        self.record_range_query();
         self.request_background_persisted_refresh_if_needed();
         let mut cursor = self.cursor_for_metric(metric, &opts.labels, opts.start, opts.end)?;
         let mut skip = opts.offset;
@@ -49,45 +43,9 @@ impl ChunkStorage {
         start: i64,
         end: i64,
     ) -> Result<Vec<DataPoint>> {
-        self.observability
-            .query
-            .select_calls_total
-            .fetch_add(1, Ordering::Relaxed);
-        let started = Instant::now();
-
-        let result = (|| -> Result<Vec<DataPoint>> {
-            self.ensure_open()?;
-            Self::validate_select_request(metric, labels, start, end)?;
-            self.request_background_persisted_refresh_if_needed();
-
-            let mut out = Vec::new();
-            let stats = self.select_into_impl(metric, labels, start, end, &mut out)?;
-            self.record_range_query();
-            self.record_persisted_reads(stats);
-            Ok(out)
-        })();
-
-        self.observability
-            .query
-            .select_duration_nanos_total
-            .fetch_add(elapsed_nanos_u64(started), Ordering::Relaxed);
-
-        match result {
-            Ok(points) => {
-                self.observability
-                    .query
-                    .select_points_returned_total
-                    .fetch_add(saturating_u64_from_usize(points.len()), Ordering::Relaxed);
-                Ok(points)
-            }
-            Err(err) => {
-                self.observability
-                    .query
-                    .select_errors_total
-                    .fetch_add(1, Ordering::Relaxed);
-                Err(err)
-            }
-        }
+        let mut out = Vec::new();
+        self.select_into(metric, labels, start, end, &mut out)?;
+        Ok(out)
     }
 
     pub fn select_into(
@@ -101,98 +59,54 @@ impl ChunkStorage {
         self.ensure_open()?;
         Self::validate_select_request(metric, labels, start, end)?;
         self.request_background_persisted_refresh_if_needed();
-        let stats = self.select_into_impl(metric, labels, start, end, out)?;
-        self.record_range_query();
-        self.record_persisted_reads(stats);
-        Ok(())
+        self.select_into_impl(metric, labels, start, end, out)
     }
 
     pub fn select_with_options(&self, metric: &str, opts: QueryOptions) -> Result<Vec<DataPoint>> {
-        self.observability
-            .query
-            .select_with_options_calls_total
-            .fetch_add(1, Ordering::Relaxed);
-        let started = Instant::now();
+        self.ensure_open()?;
+        Self::validate_select_request(metric, &opts.labels, opts.start, opts.end)?;
+        self.request_background_persisted_refresh_if_needed();
 
-        let result = (|| -> Result<Vec<DataPoint>> {
-            self.ensure_open()?;
-            validate_metric(metric)?;
-            validate_labels(&opts.labels)?;
-            self.request_background_persisted_refresh_if_needed();
-
-            if opts.start >= opts.end {
-                return Err(TsinkError::InvalidTimeRange {
-                    start: opts.start,
-                    end: opts.end,
-                });
-            }
-
-            if let Some(downsample) = opts.downsample {
-                if downsample.interval <= 0 {
-                    return Err(TsinkError::InvalidConfiguration(
-                        "downsample interval must be positive".to_string(),
-                    ));
-                }
-            }
-            self.record_range_query();
-
-            if opts.limit == Some(0) {
-                return Ok(Vec::new());
-            }
-
-            let Some(aggregation) = opts.aggregation else {
-                let page = self.select_raw_series_page(
-                    metric,
-                    &opts.labels,
-                    opts.start,
-                    opts.end,
-                    RawSeriesPagination::new(saturating_u64_from_usize(opts.offset), opts.limit),
-                )?;
-                self.record_persisted_reads(page.stats);
-                return Ok(page.points);
-            };
-            if opts.downsample.is_none() && opts.offset != 0 {
-                return Ok(Vec::new());
-            }
-            let Some(mut cursor) =
-                self.cursor_for_metric(metric, &opts.labels, opts.start, opts.end)?
-            else {
-                return Ok(Vec::new());
-            };
-            let processed = match (opts.downsample, aggregation) {
-                (None, crate::Aggregation::First) => cursor.next_visible()?.into_iter().collect(),
-                (None, crate::Aggregation::Last) => cursor.latest()?.into_iter().collect(),
-                _ => aggregate(
-                    std::iter::from_fn(|| cursor.next_visible().transpose()),
-                    aggregation,
-                    &opts,
-                )?,
-            };
-            self.record_persisted_reads(cursor.reads());
-            Ok(processed)
-        })();
-
-        self.observability
-            .query
-            .select_with_options_duration_nanos_total
-            .fetch_add(elapsed_nanos_u64(started), Ordering::Relaxed);
-
-        match result {
-            Ok(points) => {
-                self.observability
-                    .query
-                    .select_with_options_points_returned_total
-                    .fetch_add(saturating_u64_from_usize(points.len()), Ordering::Relaxed);
-                Ok(points)
-            }
-            Err(err) => {
-                self.observability
-                    .query
-                    .select_with_options_errors_total
-                    .fetch_add(1, Ordering::Relaxed);
-                Err(err)
+        if let Some(downsample) = opts.downsample {
+            if downsample.interval <= 0 {
+                return Err(TsinkError::InvalidConfiguration(
+                    "downsample interval must be positive".to_string(),
+                ));
             }
         }
+
+        if opts.limit == Some(0) {
+            return Ok(Vec::new());
+        }
+
+        let Some(aggregation) = opts.aggregation else {
+            let page = self.select_raw_series_page(
+                metric,
+                &opts.labels,
+                opts.start,
+                opts.end,
+                RawSeriesPagination::new(saturating_u64_from_usize(opts.offset), opts.limit),
+            )?;
+            return Ok(page.points);
+        };
+        if opts.downsample.is_none() && opts.offset != 0 {
+            return Ok(Vec::new());
+        }
+        let Some(mut cursor) =
+            self.cursor_for_metric(metric, &opts.labels, opts.start, opts.end)?
+        else {
+            return Ok(Vec::new());
+        };
+        let processed = match (opts.downsample, aggregation) {
+            (None, crate::Aggregation::First) => cursor.next_visible()?.into_iter().collect(),
+            (None, crate::Aggregation::Last) => cursor.latest()?.into_iter().collect(),
+            _ => aggregate(
+                std::iter::from_fn(|| cursor.next_visible().transpose()),
+                aggregation,
+                &opts,
+            )?,
+        };
+        Ok(processed)
     }
 
     pub fn select_many(
@@ -214,20 +128,13 @@ impl ChunkStorage {
         let resolved = self.resolve_series_batch(series);
 
         let mut out = Vec::with_capacity(resolved.len());
-        let mut persisted_stats = PersistedReads::default();
         for (series, series_id) in resolved {
             let points = match series_id {
-                Some(series_id) => {
-                    let (points, stats) = self.collect_points_for_series(series_id, start, end)?;
-                    persisted_stats.accumulate(stats);
-                    points
-                }
+                Some(series_id) => self.collect_points_for_series(series_id, start, end)?,
                 None => Vec::new(),
             };
             out.push(SeriesPoints { series, points });
         }
-        self.record_range_query();
-        self.record_persisted_reads(persisted_stats);
         Ok(out)
     }
 
@@ -237,71 +144,28 @@ impl ChunkStorage {
         start: i64,
         end: i64,
     ) -> Result<Vec<(Vec<Label>, Vec<DataPoint>)>> {
-        self.observability
-            .query
-            .select_all_calls_total
-            .fetch_add(1, Ordering::Relaxed);
-        let started = Instant::now();
+        self.ensure_open()?;
+        validate_metric(metric)?;
+        self.request_background_persisted_refresh_if_needed();
 
-        let result = (|| -> Result<Vec<(Vec<Label>, Vec<DataPoint>)>> {
-            self.ensure_open()?;
-            validate_metric(metric)?;
-            self.request_background_persisted_refresh_if_needed();
-
-            if start >= end {
-                return Err(TsinkError::InvalidTimeRange { start, end });
-            }
-
-            let mut series_with_labels = self.resolved_series_for_metric(metric);
-            if series_with_labels.is_empty() {
-                return Ok(Vec::new());
-            }
-            series_with_labels.sort_by(|a, b| a.1.labels.cmp(&b.1.labels));
-
-            let mut persisted_stats = PersistedReads::default();
-            let mut out = Vec::new();
-            for (series_id, series) in series_with_labels {
-                let (points, stats) = self.collect_points_for_series(series_id, start, end)?;
-                if points.is_empty() {
-                    continue;
-                }
-                persisted_stats.accumulate(stats);
-                out.push((series.labels, points));
-            }
-            self.record_range_query();
-            self.record_persisted_reads(persisted_stats);
-            Ok(out)
-        })();
-
-        self.observability
-            .query
-            .select_all_duration_nanos_total
-            .fetch_add(elapsed_nanos_u64(started), Ordering::Relaxed);
-
-        match result {
-            Ok(series) => {
-                let points_returned = series.iter().map(|(_, points)| points.len()).sum::<usize>();
-                self.observability
-                    .query
-                    .select_all_series_returned_total
-                    .fetch_add(saturating_u64_from_usize(series.len()), Ordering::Relaxed);
-                self.observability
-                    .query
-                    .select_all_points_returned_total
-                    .fetch_add(
-                        saturating_u64_from_usize(points_returned),
-                        Ordering::Relaxed,
-                    );
-                Ok(series)
-            }
-            Err(err) => {
-                self.observability
-                    .query
-                    .select_all_errors_total
-                    .fetch_add(1, Ordering::Relaxed);
-                Err(err)
-            }
+        if start >= end {
+            return Err(TsinkError::InvalidTimeRange { start, end });
         }
+
+        let mut series_with_labels = self.resolved_series_for_metric(metric);
+        if series_with_labels.is_empty() {
+            return Ok(Vec::new());
+        }
+        series_with_labels.sort_by(|a, b| a.1.labels.cmp(&b.1.labels));
+        let mut out = Vec::new();
+        for (series_id, series) in series_with_labels {
+            let points = self.collect_points_for_series(series_id, start, end)?;
+            if points.is_empty() {
+                continue;
+            }
+            out.push((series.labels, points));
+        }
+        Ok(out)
     }
 
     pub(super) fn validate_select_request(

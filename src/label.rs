@@ -309,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn test_unmarshal_rejects_legacy_raw_metric_bytes() {
+    fn test_unmarshal_rejects_unframed_metric_bytes() {
         let err = unmarshal_metric_name(b"cpu_usage").unwrap_err();
         assert!(matches!(err, TsinkError::DataCorruption(_)));
     }

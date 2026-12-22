@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, MutexGuard};
 use tracing::warn;
@@ -17,16 +17,13 @@ use crate::engine::chunk::{ChunkPoint, TimestampCodecId, ValueCodecId, ValueLane
 use crate::engine::encoder::{EncodablePoint, Encoder};
 use crate::engine::segment::WalHighWatermark;
 use crate::engine::series::SeriesId;
-use crate::wal::WalSyncMode;
 use crate::{Label, Result, TsinkError};
 
 mod codec;
 mod logical;
 mod replay;
 mod segments;
-pub(in crate::engine) use segments::{
-    marker_format, parse_segment_file_name, require_empty_log, MarkerFormat,
-};
+pub(in crate::engine) use segments::check_directory;
 #[cfg(test)]
 mod tests;
 
@@ -38,7 +35,6 @@ use replay::replay_from_path;
 #[cfg(test)]
 use segments::collect_wal_segment_files;
 
-const WAL_FILE_NAME: &str = "wal.log";
 const WAL_SEGMENT_FILE_PREFIX: &str = "wal-";
 const WAL_SEGMENT_FILE_SUFFIX: &str = ".log";
 const WAL_PUBLISHED_HIGHWATER_FILE_NAME: &str = "wal.published";
@@ -52,6 +48,13 @@ const MAX_FRAME_PAYLOAD_BYTES: usize = crate::validation::MAX_WRITE_BYTES;
 
 const FRAME_TYPE_SERIES_DEF: u8 = 1;
 const FRAME_TYPE_SAMPLES: u8 = 2;
+
+/// Synchronization policy for an enabled write-ahead log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WalSyncMode {
+    PerAppend,
+    Periodic(Duration),
+}
 
 #[cfg(test)]
 type WalAppendSyncHook = dyn Fn() -> Result<()> + Send + Sync + 'static;

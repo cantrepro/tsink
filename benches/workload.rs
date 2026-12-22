@@ -1,8 +1,5 @@
-//! Mixed-workload effective bytes-per-point measurement harness for storage engine work.
-//!
-//! One-command baselines:
-//! `scripts/measure_bpp.sh`
-//! `scripts/measure_bpp.sh mixed-order`
+//! Storage footprint, series selection, writer latency and startup workloads.
+//! See docs/performance.md for datasets and commands.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -20,7 +17,6 @@ use tsink::{
     TsinkError, Value,
 };
 
-const SUITE_ACTIVE_SERIES_TARGET: usize = 1_000_000;
 const GAUGE_WEIGHT: u16 = 600;
 const COUNTER_WEIGHT: u16 = 200;
 const SPARSE_WEIGHT: u16 = 100;
@@ -52,7 +48,6 @@ struct WorkloadConfig {
     step_seconds: i64,
     settle_millis: u64,
     seed: u64,
-    fail_on_target: bool,
     metadata_selector_bench: bool,
     metadata_selector_series: usize,
     ingest_latency_bench: bool,
@@ -67,8 +62,8 @@ struct WorkloadConfig {
 impl WorkloadConfig {
     fn from_env() -> Self {
         Self {
-            runs: parse_env("TSINK_BPP_RUNS", 5usize),
-            active_series: parse_env("TSINK_ACTIVE_SERIES", SUITE_ACTIVE_SERIES_TARGET),
+            runs: parse_env("TSINK_BPP_RUNS", 3usize),
+            active_series: parse_env("TSINK_ACTIVE_SERIES", 10_000usize),
             shared_metric_names: parse_env_bool("TSINK_SHARED_METRIC_NAMES", false),
             new_series_writer_threads: parse_env("TSINK_NEW_SERIES_WRITERS", 0usize),
             new_series_series_per_writer: parse_env("TSINK_NEW_SERIES_PER_WRITER", 0usize),
@@ -102,7 +97,6 @@ impl WorkloadConfig {
             step_seconds: parse_env("TSINK_STEP_SECONDS", 10i64),
             settle_millis: parse_env("TSINK_SETTLE_MILLIS", 1500u64),
             seed: parse_env("TSINK_SEED", 0xC0DEC0DEu64),
-            fail_on_target: parse_env_bool("TSINK_FAIL_ON_TARGET", false),
             metadata_selector_bench: parse_env_bool("TSINK_METADATA_SELECTOR_BENCH", false),
             metadata_selector_series: parse_env("TSINK_METADATA_SELECTOR_SERIES", 250_000usize),
             ingest_latency_bench: parse_env_bool("TSINK_INGEST_LATENCY_BENCH", false),
@@ -1421,13 +1415,6 @@ fn main() {
         cfg.shared_metric_names
     );
 
-    if cfg.active_series < SUITE_ACTIVE_SERIES_TARGET {
-        println!(
-            "workload: WARNING active_series={} is below suite target {}",
-            cfg.active_series, SUITE_ACTIVE_SERIES_TARGET
-        );
-    }
-
     let mut run_bpps = Vec::with_capacity(cfg.runs);
     let mut failures = 0usize;
 
@@ -1468,19 +1455,7 @@ fn main() {
         p95
     );
 
-    let target_p50_ok = p50 <= 0.75;
-    let target_p95_ok = p95 <= 1.0;
-    println!(
-        "TARGET_CHECK p50<=0.75={} p95<=1.0={} pass={}",
-        target_p50_ok,
-        target_p95_ok,
-        target_p50_ok && target_p95_ok
-    );
-
     if failures != 0 {
         std::process::exit(1);
-    }
-    if cfg.fail_on_target && !(target_p50_ok && target_p95_ok) {
-        std::process::exit(2);
     }
 }

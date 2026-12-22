@@ -93,8 +93,9 @@ impl<'a> VisibilityCacheReadContext<'a> {
 #[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct SeriesTimestampWriteContext<'a> {
     pub(in crate::engine::storage_engine) clock: ClockContext<'a>,
+    #[cfg(test)]
     pub(in crate::engine::storage_engine) retention_metrics:
-        &'a super::super::metrics::RetentionObservabilityCounters,
+        &'a super::super::test_metrics::RetentionCounters,
     pub(in crate::engine::storage_engine) tombstones:
         &'a RwLock<HashMap<SeriesId, Vec<crate::engine::tombstone::TombstoneRange>>>,
     pub(in crate::engine::storage_engine) series_visibility_summaries:
@@ -193,27 +194,6 @@ impl<'a> SeriesTimestampWriteContext<'a> {
         };
     }
 
-    fn record_future_skew_point(self, ts: i64) {
-        self.retention_metrics
-            .future_skew_points_total
-            .fetch_add(1, Ordering::Relaxed);
-
-        let mut current = self
-            .retention_metrics
-            .future_skew_max_timestamp
-            .load(Ordering::Acquire);
-        while ts > current {
-            match self
-                .retention_metrics
-                .future_skew_max_timestamp
-                .compare_exchange_weak(current, ts, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => break,
-                Err(actual) => current = actual,
-            }
-        }
-    }
-
     fn merge_series_visible_timestamp_cache_updates(
         self,
         visible_timestamps: HashMap<SeriesId, i64>,
@@ -275,8 +255,12 @@ impl<'a> SeriesTimestampWriteContext<'a> {
 
     pub(in crate::engine::storage_engine) fn record_ingested_timestamp(self, ts: i64) {
         update_atomic_max_timestamp(self.max_observed_timestamp, ts);
+        #[cfg(test)]
         if ts > self.clock.current_future_skew_cutoff() {
-            self.record_future_skew_point(ts);
+            self.retention_metrics
+                .future_skew_points_total
+                .fetch_add(1, Ordering::Relaxed);
+            update_atomic_max_timestamp(&self.retention_metrics.future_skew_max_timestamp, ts);
         }
     }
 

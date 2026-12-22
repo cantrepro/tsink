@@ -13,7 +13,7 @@ use super::super::inventory::SegmentLaneFamily;
 use super::{
     saturating_u64_from_usize, state, Arc, ChunkStorage, HashMap, Label,
     LifecyclePublicationContext, Ordering, Path, PathBuf, PersistedChunkRef, PersistedIndexState,
-    Result, SeriesId, SeriesRegistry, SeriesValueFamily, TsinkError,
+    Result, SeriesId, SeriesRegistry, TsinkError,
 };
 use crate::engine::segment::{
     IndexedSegment, LoadedSegmentIndexes, PersistedSeries, SegmentPostingsIndex,
@@ -62,7 +62,7 @@ impl ChunkStorage {
             return Ok(());
         };
 
-        self.register_persisted_series_and_value_families(&series, &indexed_segments)?;
+        self.register_persisted_series(&series)?;
         let state_update = self.apply_loaded_segments_state_update(indexed_segments, &series)?;
         self.install_visible_persisted_state(PersistedVisibleStateInstall {
             refresh_series_ids: state_update.affected_series,
@@ -97,10 +97,7 @@ impl ChunkStorage {
     ) -> Result<()> {
         Self::validate_loaded_segment_indexes(&loaded, has_registry)?;
         if !loaded.series.is_empty() {
-            self.register_persisted_series_and_value_families(
-                &loaded.series,
-                &loaded.indexed_segments,
-            )?;
+            self.register_persisted_series(&loaded.series)?;
         }
 
         let mut prepared_install = self.prepare_persisted_index_install(loaded)?;

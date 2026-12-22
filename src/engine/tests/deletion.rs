@@ -550,10 +550,8 @@ fn restart_without_registry_snapshot_keeps_tombstoned_series_ids_reserved() {
     assert!(numeric_tombstones_path.exists());
     clear_persisted_segments_but_keep_tombstones(&data_path);
     let checkpoint_path = data_path.join(SERIES_INDEX_FILE_NAME);
-    let delta_path = SeriesRegistry::incremental_path(&checkpoint_path);
     let delta_dir = SeriesRegistry::incremental_dir(&checkpoint_path);
     let _ = std::fs::remove_file(&checkpoint_path);
-    let _ = std::fs::remove_file(&delta_path);
     let _ = std::fs::remove_dir_all(&delta_dir);
 
     let replacement = deleted_labels.clone();
@@ -682,7 +680,7 @@ fn metadata_queries_reuse_cached_tombstone_liveness_without_persisted_payloads()
         ])
         .unwrap();
     storage.flush_all_active().unwrap();
-    assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+    assert!(storage.persist_segment().unwrap());
 
     storage
         .delete_series(
@@ -736,7 +734,7 @@ fn metadata_queries_rebuild_tombstone_liveness_cache_across_restart() {
             ])
             .unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
 
         storage
             .delete_series(

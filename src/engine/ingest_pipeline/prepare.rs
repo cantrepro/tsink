@@ -156,12 +156,8 @@ impl<'a> WritePrepareWalContext<'a> {
 
         drop(registry);
         let mut encoded_samples_payload = None;
-        let mut sample_batch_count = 0usize;
-        let mut sample_point_count = 0usize;
         if !grouped.is_empty() {
             let batches = WriteApplier::encode_wal_batches(points, grouped)?;
-            sample_batch_count = batches.len();
-            sample_point_count = batches.iter().map(|batch| batch.point_count as usize).sum();
             let payload = FramedWal::encode_samples_frame_payload(&batches)?;
             encoded_bytes = encoded_bytes
                 .saturating_add(FramedWal::frame_size_bytes_for_payload_len(payload.len()));
@@ -180,8 +176,6 @@ impl<'a> WritePrepareWalContext<'a> {
             encoded_series_definition_payloads,
             encoded_samples_payload,
             encoded_bytes,
-            sample_batch_count,
-            sample_point_count,
         }))
     }
 }
@@ -207,8 +201,11 @@ impl<'a> WriteAdmissionControlContext<'a> {
             return false;
         };
 
+        #[cfg(test)]
         self.observability
-            .record_admission_pressure_relief_request();
+            .flush
+            .admission_pressure_relief_requests_total
+            .fetch_add(1, Ordering::Relaxed);
         self.workers.notify_flush_thread();
         self.workers.notify_persisted_refresh_thread();
         true
@@ -222,8 +219,11 @@ impl<'a> WriteAdmissionControlContext<'a> {
             return;
         }
 
+        #[cfg(test)]
         self.observability
-            .record_admission_backpressure_delay(delay);
+            .flush
+            .admission_backpressure_delays_total
+            .fetch_add(1, Ordering::Relaxed);
         std::thread::sleep(delay);
     }
 
@@ -285,9 +285,12 @@ impl<'a> WriteAdmissionControlContext<'a> {
                 continue;
             }
 
+            #[cfg(test)]
             if relief_requested {
                 self.observability
-                    .record_admission_pressure_relief_observed();
+                    .flush
+                    .admission_pressure_relief_observed_total
+                    .fetch_add(1, Ordering::Relaxed);
             }
             return Ok(());
         }

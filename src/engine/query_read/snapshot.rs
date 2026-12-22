@@ -1,27 +1,5 @@
 use super::*;
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(super) struct MergePathShardSnapshotStats {
-    snapshots: u64,
-    wait_nanos: u64,
-    hold_nanos: u64,
-}
-
-impl MergePathShardSnapshotStats {
-    pub(super) fn single(wait_nanos: u64, hold_nanos: u64) -> Self {
-        Self {
-            snapshots: 1,
-            wait_nanos,
-            hold_nanos,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn snapshot_count(self) -> u64 {
-        self.snapshots
-    }
-}
-
 #[derive(Default)]
 pub(super) struct PersistedSeriesSourceSnapshot {
     pub(super) chunks: Vec<PersistedChunkRef>,
@@ -94,12 +72,14 @@ impl ChunkStorage {
         series_id: SeriesId,
         start: i64,
         end: i64,
-    ) -> (InMemorySeriesSourceSnapshot, MergePathShardSnapshotStats) {
-        let lock_wait_started = Instant::now();
+    ) -> InMemorySeriesSourceSnapshot {
+        #[cfg(test)]
+        self.observability
+            .query
+            .merge_path_shard_snapshots_total
+            .fetch_add(1, Ordering::Relaxed);
         let active = self.active_shard(series_id).read();
         let sealed = self.sealed_shard(series_id).read();
-        let lock_wait_nanos = elapsed_nanos_u64(lock_wait_started);
-        let lock_hold_started = Instant::now();
 
         let mut snapshot = InMemorySeriesSourceSnapshot::default();
         if let Some(chunks) = sealed.get(&series_id) {
@@ -116,14 +96,7 @@ impl ChunkStorage {
                 state.snapshot_in_range(start, end, self.runtime.partition_window);
         }
 
-        let lock_hold_nanos = elapsed_nanos_u64(lock_hold_started);
-        drop(sealed);
-        drop(active);
-
-        (
-            snapshot,
-            MergePathShardSnapshotStats::single(lock_wait_nanos, lock_hold_nanos),
-        )
+        snapshot
     }
 
     pub(super) fn snapshot_series_read_sources(
@@ -131,11 +104,10 @@ impl ChunkStorage {
         series_id: SeriesId,
         start: i64,
         end: i64,
-    ) -> Result<(SeriesReadSnapshot, MergePathShardSnapshotStats)> {
+    ) -> Result<SeriesReadSnapshot> {
         let visibility_guard = self.visibility_read_fence();
         let persisted = self.snapshot_persisted_series_sources(series_id, start, end)?;
-        let (in_memory, shard_snapshot_stats) =
-            self.snapshot_in_memory_series_sources(series_id, start, end);
+        let in_memory = self.snapshot_in_memory_series_sources(series_id, start, end);
         let tombstones = self
             .visibility
             .tombstones
@@ -150,49 +122,26 @@ impl ChunkStorage {
             active_points,
         } = in_memory;
 
-        Ok((
-            SeriesReadSnapshot {
-                series_id,
-                // Family is immutable for a series. Fetch it outside the
-                // visibility lock, and only for reads with disk inputs.
-                family: if persisted.chunks.is_empty() {
-                    None
-                } else {
-                    self.catalog.registry.read().series_value_family(series_id)
-                },
-                persisted,
-                sealed_chunks,
-                active_points,
-                tombstones,
-                cutoff,
-                #[cfg(test)]
-                decode_hook: self
-                    .persist_test_hooks
-                    .query_persisted_chunk_decode_hook
-                    .read()
-                    .clone(),
+        Ok(SeriesReadSnapshot {
+            series_id,
+            // Family is immutable for a series. Fetch it outside the
+            // visibility lock, and only for reads with disk inputs.
+            family: if persisted.chunks.is_empty() {
+                None
+            } else {
+                self.catalog.registry.read().series_value_family(series_id)
             },
-            shard_snapshot_stats,
-        ))
-    }
-}
-
-impl ChunkStorage {
-    pub(super) fn record_merge_path_shard_snapshot_stats(
-        &self,
-        stats: MergePathShardSnapshotStats,
-    ) {
-        self.observability
-            .query
-            .merge_path_shard_snapshots_total
-            .fetch_add(stats.snapshots, Ordering::Relaxed);
-        self.observability
-            .query
-            .merge_path_shard_snapshot_wait_nanos_total
-            .fetch_add(stats.wait_nanos, Ordering::Relaxed);
-        self.observability
-            .query
-            .merge_path_shard_snapshot_hold_nanos_total
-            .fetch_add(stats.hold_nanos, Ordering::Relaxed);
+            persisted,
+            sealed_chunks,
+            active_points,
+            tombstones,
+            cutoff,
+            #[cfg(test)]
+            decode_hook: self
+                .persist_test_hooks
+                .query_persisted_chunk_decode_hook
+                .read()
+                .clone(),
+        })
     }
 }

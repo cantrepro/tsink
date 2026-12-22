@@ -74,15 +74,6 @@ pub(super) struct ParsedManifest {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct ParsedSeriesEntry {
-    pub(super) series_id: SeriesId,
-    pub(super) metric_id: u32,
-    pub(super) lane: ValueLane,
-    pub(super) value_family: Option<SeriesValueFamily>,
-    pub(super) label_pairs: Vec<LabelPairId>,
-}
-
-#[derive(Debug, Clone)]
 pub(super) struct SegmentSeriesEntry {
     pub(super) series_id: SeriesId,
     pub(super) lane: ValueLane,
@@ -92,15 +83,7 @@ pub(super) struct SegmentSeriesEntry {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct ParsedSeriesFile {
-    pub(super) metrics: Vec<String>,
-    pub(super) label_names: Vec<String>,
-    pub(super) label_values: Vec<String>,
-    pub(super) entries: Vec<ParsedSeriesEntry>,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct BuiltSegmentSeriesData {
+pub(super) struct SegmentSeriesData {
     pub(super) metrics: Vec<String>,
     pub(super) label_names: Vec<String>,
     pub(super) label_values: Vec<String>,
@@ -282,7 +265,7 @@ pub(super) fn build_chunk_index_file(index: &mut ChunkIndex) -> Result<Vec<u8>> 
 pub(super) fn build_segment_series_data<T>(
     registry: &SeriesRegistry,
     chunks_by_series: &HashMap<SeriesId, Vec<T>>,
-) -> Result<BuiltSegmentSeriesData>
+) -> Result<SegmentSeriesData>
 where
     T: AsRef<Chunk>,
 {
@@ -305,7 +288,7 @@ where
 pub(super) fn build_series_from_keys(
     registry: &SeriesRegistry,
     series: impl IntoIterator<Item = Result<(SeriesId, ValueLane, SeriesValueFamily)>>,
-) -> Result<BuiltSegmentSeriesData> {
+) -> Result<SegmentSeriesData> {
     fn intern_dict(
         map: &mut HashMap<String, u32>,
         values: &mut Vec<String>,
@@ -375,7 +358,7 @@ pub(super) fn build_series_from_keys(
         });
     }
 
-    Ok(BuiltSegmentSeriesData {
+    Ok(SegmentSeriesData {
         metrics: metric_values,
         label_names: label_name_values,
         label_values: label_value_values,
@@ -383,9 +366,7 @@ pub(super) fn build_series_from_keys(
     })
 }
 
-pub(super) fn build_series_file(
-    series_data: &BuiltSegmentSeriesData,
-) -> Result<BuildSeriesFileOutput> {
+pub(super) fn build_series_file(series_data: &SegmentSeriesData) -> Result<BuildSeriesFileOutput> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&SERIES_MAGIC);
     append_u16(&mut bytes, FORMAT_VERSION);
@@ -563,7 +544,7 @@ fn append_postings_entry(
     Ok(())
 }
 
-pub(super) fn build_postings_file(series_data: &BuiltSegmentSeriesData) -> Result<Vec<u8>> {
+pub(super) fn build_postings_file(series_data: &SegmentSeriesData) -> Result<Vec<u8>> {
     postings_for(
         series_data
             .entries
@@ -630,10 +611,6 @@ pub(super) fn build_manifest_file(
 }
 
 pub(super) fn parse_manifest(bytes: &[u8]) -> Result<ParsedManifest> {
-    parse_manifest_version(bytes, FORMAT_VERSION)
-}
-
-pub(super) fn parse_manifest_version(bytes: &[u8], expected: u16) -> Result<ParsedManifest> {
     if bytes.len() < 10 {
         return Err(TsinkError::DataCorruption(
             "manifest.bin is too short".to_string(),
@@ -657,7 +634,7 @@ pub(super) fn parse_manifest_version(bytes: &[u8], expected: u16) -> Result<Pars
     }
 
     let version = read_u16(bytes, &mut pos)?;
-    if version != expected {
+    if version != FORMAT_VERSION {
         return Err(TsinkError::UnsupportedFormat(format!(
             "manifest version {version}"
         )));
@@ -804,7 +781,7 @@ pub(super) fn verify_file_manifest_entry(
     Ok(())
 }
 
-pub(super) fn parse_series_file(bytes: &[u8]) -> Result<ParsedSeriesFile> {
+pub(super) fn parse_series_file(bytes: &[u8]) -> Result<SegmentSeriesData> {
     let bytes =
         decode_optional_zstd_framed_file(bytes, SERIES_MAGIC, FORMAT_VERSION, "series.bin")?;
     if bytes.len() < SERIES_HEADER_LEN {
@@ -815,7 +792,7 @@ pub(super) fn parse_series_file(bytes: &[u8]) -> Result<ParsedSeriesFile> {
 
     let mut pos = 6;
     let flags = read_u16(&bytes, &mut pos)?;
-    if flags & !SERIES_FLAG_VALUE_FAMILY != 0 {
+    if flags != SERIES_FLAG_VALUE_FAMILY {
         return Err(TsinkError::DataCorruption(format!(
             "invalid series.bin flags {flags:#06x}"
         )));
@@ -862,23 +839,14 @@ pub(super) fn parse_series_file(bytes: &[u8]) -> Result<ParsedSeriesFile> {
     for _ in 0..series_count {
         let series_id = read_u64(&bytes, &mut pos)?;
         let lane = ValueLane::try_from(read_u8(&bytes, &mut pos)?)?;
-        let raw = read_u8(&bytes, &mut pos)?;
-        let value_family = if flags & SERIES_FLAG_VALUE_FAMILY != 0 {
-            let family = decode_series_value_family(raw)?;
-            if matches!(
-                family,
-                SeriesValueFamily::Blob | SeriesValueFamily::Histogram
-            ) != (lane == ValueLane::Blob)
-            {
-                return Err(invalid());
-            }
-            Some(family)
-        } else {
-            if raw != 0 {
-                return Err(invalid());
-            }
-            None
-        };
+        let value_family = decode_series_value_family(read_u8(&bytes, &mut pos)?)?;
+        if matches!(
+            value_family,
+            SeriesValueFamily::Blob | SeriesValueFamily::Histogram
+        ) != (lane == ValueLane::Blob)
+        {
+            return Err(invalid());
+        }
         let count = read_u16(&bytes, &mut pos)? as usize;
         let metric_id = read_u32(&bytes, &mut pos)?;
         let offset = read_u64(&bytes, &mut pos)?;
@@ -911,7 +879,7 @@ pub(super) fn parse_series_file(bytes: &[u8]) -> Result<ParsedSeriesFile> {
         if label_pairs.windows(2).any(|w| w[0].name_id == w[1].name_id) {
             return Err(invalid());
         }
-        entries.push(ParsedSeriesEntry {
+        entries.push(SegmentSeriesEntry {
             series_id,
             metric_id,
             lane,
@@ -922,7 +890,7 @@ pub(super) fn parse_series_file(bytes: &[u8]) -> Result<ParsedSeriesFile> {
     if pair_pos != bytes.len() {
         return Err(invalid());
     }
-    Ok(ParsedSeriesFile {
+    Ok(SegmentSeriesData {
         metrics,
         label_names,
         label_values,
@@ -930,7 +898,7 @@ pub(super) fn parse_series_file(bytes: &[u8]) -> Result<ParsedSeriesFile> {
     })
 }
 
-pub(super) fn decode_persisted_series(parsed: &ParsedSeriesFile) -> Result<Vec<PersistedSeries>> {
+pub(super) fn decode_persisted_series(parsed: &SegmentSeriesData) -> Result<Vec<PersistedSeries>> {
     let mut out = Vec::with_capacity(parsed.entries.len());
 
     for entry in &parsed.entries {
@@ -972,7 +940,7 @@ pub(super) fn decode_persisted_series(parsed: &ParsedSeriesFile) -> Result<Vec<P
 
 pub(super) fn parse_postings_file(
     bytes: &[u8],
-    parsed: &ParsedSeriesFile,
+    parsed: &SegmentSeriesData,
 ) -> Result<SegmentPostingsIndex> {
     let bytes =
         decode_optional_zstd_framed_file(bytes, POSTINGS_MAGIC, FORMAT_VERSION, "postings.bin")?;
@@ -1041,7 +1009,7 @@ pub(super) fn parse_postings_file(
     Ok(postings)
 }
 
-pub(super) fn check_series_index(series: &ParsedSeriesFile, index: &ChunkIndex) -> Result<()> {
+pub(super) fn check_series_index(series: &SegmentSeriesData, index: &ChunkIndex) -> Result<()> {
     let invalid = || TsinkError::DataCorruption("series table conflicts with chunk index".into());
     let mut entries = series.entries.iter();
     for group in index.entries.chunk_by(|a, b| a.series_id == b.series_id) {

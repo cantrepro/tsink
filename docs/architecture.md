@@ -13,7 +13,7 @@ Opening resolves the working directory and links in the parent path
 once, before taking the lock. Subsequent changes to either cannot move
 the writer to another directory. Use a dedicated root. The engine rejects
 a symlink at the root and refuses to create a store inside a directory
-with a current database marker.
+with a database identity. Initialization requires a new or empty directory.
 
 ## From a batch to visible points
 
@@ -47,7 +47,7 @@ is involved.
 
 ## Coordinating writers and maintenance
 
-Writers hold the [identity locks](../src/engine/shard_routing.rs) through
+Writers hold the [identity locks](../src/engine/memory_shards.rs) through
 publication or rollback. This keeps a second writer from relying on
 an uncommitted series definition. During preparation and installation,
 writers share a batch lock. Registration holds a shared registry guard
@@ -116,8 +116,9 @@ the flush boundary prevent a reset from discarding the newer records.
 
 L0 and L1 compaction select bounded windows, preferring overlap.
 Outputs go to the next level, up to L2. The merge uses the query ordering
-and applies deletion ranges. Replacement records and inventories allow
-recovery to distinguish new outputs from retired inputs. Readers can
+and applies deletion ranges. Once the outputs are durable, the lane
+inventory records which inputs can be retired. After a crash, recovery
+keeps all complete segments until it can verify the inventory. Readers can
 finish with their old references while later readers use the new index.
 A background refresh reconciles the searchable view with the files.
 

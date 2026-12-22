@@ -62,8 +62,6 @@ pub(in crate::engine::storage_engine) struct PersistedSealedBudgetContext<'a> {
     pub(in crate::engine::storage_engine) persisted_index: &'a RwLock<PersistedIndexState>,
     pub(in crate::engine::storage_engine) sealed_chunks:
         &'a [SealedChunkShard; IN_MEMORY_SHARD_COUNT],
-    pub(in crate::engine::storage_engine) flush_metrics:
-        &'a super::super::metrics::FlushObservabilityCounters,
 }
 
 impl<'a> PersistedSealedBudgetContext<'a> {
@@ -142,11 +140,6 @@ impl<'a> PersistedSealedBudgetContext<'a> {
                 ChunkStorage::chunk_memory_usage_bytes(chunk),
             ));
         }
-        if removed {
-            self.flush_metrics
-                .evicted_sealed_chunks_total
-                .fetch_add(1, Ordering::Relaxed);
-        }
         removed
     }
 
@@ -165,10 +158,9 @@ impl<'a> PersistedSealedBudgetContext<'a> {
         self.evict_persisted_sealed_chunks_to_budget_locked(budget);
     }
 
-    pub(in crate::engine::storage_engine) fn evict_persisted_sealed_chunks(self) -> usize {
+    pub(in crate::engine::storage_engine) fn evict_persisted_sealed_chunks(self) {
         let persisted = self.persisted_chunk_watermarks.read();
         let persisted_index = self.persisted_index.read();
-        let mut evicted = 0usize;
 
         for shard in self.sealed_chunks {
             let mut sealed = shard.write();
@@ -187,12 +179,9 @@ impl<'a> PersistedSealedBudgetContext<'a> {
                             *key,
                             chunk,
                         );
-                    if remove {
-                        evicted = evicted.saturating_add(1);
-                        if self.memory.accounting_enabled {
-                            removed_bytes = removed_bytes
-                                .saturating_add(ChunkStorage::chunk_memory_usage_bytes(chunk));
-                        }
+                    if remove && self.memory.accounting_enabled {
+                        removed_bytes = removed_bytes
+                            .saturating_add(ChunkStorage::chunk_memory_usage_bytes(chunk));
                     }
                     !remove
                 });
@@ -204,8 +193,6 @@ impl<'a> PersistedSealedBudgetContext<'a> {
                     .account_chunks(MemoryDeltaBytes::from_totals(0, removed_bytes));
             }
         }
-
-        evicted
     }
 
     pub(in crate::engine::storage_engine) fn evict_persisted_sealed_chunks_to_budget_locked(

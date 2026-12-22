@@ -34,10 +34,10 @@ pub(super) use crate::engine::segment::{
     WalHighWatermark,
 };
 pub(super) use crate::engine::series::{SeriesRegistry, SeriesValueFamily};
+pub(super) use crate::engine::wal::WalSyncMode;
 pub(super) use crate::engine::wal::{
     FramedWal, ReplayFrame, SamplesBatchFrame, SeriesDefinitionFrame,
 };
-pub(super) use crate::wal::WalSyncMode;
 pub(super) use crate::{
     Config, DataPoint, Label, MetricSeries, Row, SeriesMatcher, SeriesPoints, SeriesSelection,
     TimestampPrecision, TsinkError, Value,
@@ -88,30 +88,7 @@ pub(crate) fn assert_engine_memory_usage_reconciled(storage: &ChunkStorage) {
         incremental.budgeted_bytes, reconciled_total,
         "incremental engine memory accounting drifted from a full recompute: incremental={incremental:?} reconciled={reconciled:?}",
     );
-    assert_eq!(incremental.budgeted_bytes, reconciled.budgeted_bytes);
-    assert_eq!(incremental.excluded_bytes, reconciled.excluded_bytes);
-    assert_eq!(
-        incremental.active_and_sealed_bytes,
-        reconciled.active_and_sealed_bytes
-    );
-    assert_eq!(incremental.registry_bytes, reconciled.registry_bytes);
-    assert_eq!(
-        incremental.metadata_cache_bytes,
-        reconciled.metadata_cache_bytes
-    );
-    assert_eq!(
-        incremental.persisted_index_bytes,
-        reconciled.persisted_index_bytes
-    );
-    assert_eq!(
-        incremental.persisted_mmap_bytes,
-        reconciled.persisted_mmap_bytes
-    );
-    assert_eq!(incremental.tombstone_bytes, reconciled.tombstone_bytes);
-    assert_eq!(
-        incremental.excluded_persisted_mmap_bytes,
-        reconciled.excluded_persisted_mmap_bytes
-    );
+    assert_eq!(incremental, reconciled);
 }
 
 /// Low-level fixtures bypass normal directory creation to install specific

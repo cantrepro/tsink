@@ -1,4 +1,4 @@
-//! Public API microbenchmarks. Run with `scripts/measure_perf.sh quick`.
+//! Public API microbenchmarks. Run with `cargo bench --bench storage_benchmarks`.
 //! The workload benchmark separately measures storage footprint and concurrent writers.
 
 use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};
@@ -22,7 +22,7 @@ fn rows(start: i64, count: usize) -> Vec<Row> {
 }
 
 fn insertion(c: &mut Criterion) {
-    let mut group = c.benchmark_group("insert_rows");
+    let mut group = c.benchmark_group("insert_batch");
     for count in [1, 10, 100, 1_000, 10_000] {
         let data = rows(0, count);
         group.throughput(Throughput::Elements(count as u64));
@@ -55,7 +55,7 @@ fn reads(c: &mut Criterion) {
     drop(db);
     let db = config.open(root.path()).unwrap();
     assert_eq!(db.query("cpu").latest().unwrap().unwrap().timestamp, N - 1);
-    let mut group = c.benchmark_group("select");
+    let mut group = c.benchmark_group("collect_into");
     for count in [1, 10, 1_000, N] {
         let start = N - count;
         let mut points = Vec::new();

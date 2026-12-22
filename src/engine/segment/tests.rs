@@ -247,7 +247,7 @@ fn segment_writer_compresses_chunk_payloads_with_zstd() {
     let parsed_series = parse_series_file(&series_bytes).unwrap();
     assert_eq!(
         parsed_series.entries[0].value_family,
-        Some(SeriesValueFamily::F64)
+        SeriesValueFamily::F64
     );
 
     let loaded = load_segments(tmp.path()).unwrap();
@@ -259,7 +259,7 @@ fn segment_writer_compresses_chunk_payloads_with_zstd() {
             .series
             .iter()
             .find(|persisted| persisted.series_id == series.series_id)
-            .and_then(|persisted| persisted.value_family),
+            .map(|persisted| persisted.value_family),
         Some(SeriesValueFamily::F64)
     );
 }
@@ -283,7 +283,7 @@ fn segment_writer_rewrites_loaded_chunks_without_decoding_payload_family() {
                 .series
                 .iter()
                 .find(|persisted| persisted.series_id == series_id)
-                .and_then(|persisted| persisted.value_family)
+                .map(|persisted| persisted.value_family)
                 .unwrap(),
         )
         .unwrap();
@@ -305,7 +305,7 @@ fn segment_writer_rewrites_loaded_chunks_without_decoding_payload_family() {
             .series
             .iter()
             .find(|persisted| persisted.series_id == series_id)
-            .and_then(|persisted| persisted.value_family),
+            .map(|persisted| persisted.value_family),
         Some(SeriesValueFamily::F64)
     );
 }
@@ -627,6 +627,12 @@ fn hostile_counts_offsets_and_duplicate_posting_containers_fail_closed() {
     let parsed = parse_series_file(&series).unwrap();
     let postings = logical(&layout.postings_path, *b"PST2");
     parse_postings_file(&postings, &parsed).unwrap();
+    let mut missing_family_flag = series.clone();
+    missing_family_flag[6..8].fill(0);
+    assert!(matches!(
+        parse_series_file(&missing_family_flag),
+        Err(TsinkError::DataCorruption(_))
+    ));
     for i in 0..series.len() {
         assert!(parse_series_file(&series[..i]).is_err(), "cut {i}");
     }

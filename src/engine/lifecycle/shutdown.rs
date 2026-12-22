@@ -7,7 +7,7 @@ impl ChunkStorage {
             let changes = Self::compact_compactors_with_changes(
                 self.persisted.numeric_compactor.as_ref(),
                 self.persisted.blob_compactor.as_ref(),
-                Some(&self.observability),
+                &self.observability,
             )
             .inspect_err(|_| {
                 *self.persisted.pending_persisted_segment_diff.lock() =
@@ -30,42 +30,17 @@ impl ChunkStorage {
     pub(in super::super) fn compact_compactors_with_changes(
         numeric_compactor: Option<&Compactor>,
         blob_compactor: Option<&Compactor>,
-        observability: Option<&StorageObservabilityCounters>,
+        metrics: &EngineMetrics,
     ) -> Result<PendingPersistedSegmentDiff> {
         let mut changes = PendingPersistedSegmentDiff::default();
-        if let Some(compactor) = numeric_compactor {
-            changes.merge(Self::run_compactor_once(compactor, observability)?);
-        }
-        if let Some(compactor) = blob_compactor {
-            changes.merge(Self::run_compactor_once(compactor, observability)?);
+        for compactor in [numeric_compactor, blob_compactor].into_iter().flatten() {
+            let outcome = compactor.compact_once_with_changes()?;
+            if !outcome.source_roots.is_empty() {
+                metrics.compactions.fetch_add(1, Ordering::Relaxed);
+                changes.record_changes(outcome.output_roots, outcome.source_roots);
+            }
         }
         Ok(changes)
-    }
-
-    fn run_compactor_once(
-        compactor: &Compactor,
-        observability: Option<&StorageObservabilityCounters>,
-    ) -> Result<PendingPersistedSegmentDiff> {
-        let started = Instant::now();
-        match compactor.compact_once_with_changes() {
-            Ok(outcome) => {
-                let stats = outcome.stats;
-                if let Some(obs) = observability {
-                    obs.record_compaction_result(stats, elapsed_nanos_u64(started));
-                }
-                let mut changes = PendingPersistedSegmentDiff::default();
-                if stats.compacted {
-                    changes.record_changes(outcome.output_roots, outcome.source_roots);
-                }
-                Ok(changes)
-            }
-            Err(err) => {
-                if let Some(obs) = observability {
-                    obs.record_compaction_error(elapsed_nanos_u64(started));
-                }
-                Err(err)
-            }
-        }
     }
 
     fn execute_close_pipeline(&self) -> Result<()> {

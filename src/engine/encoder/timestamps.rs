@@ -19,8 +19,8 @@ pub(super) fn choose_best_timestamp_codec<P: EncodablePoint>(
     match encode_timestamps_delta_varint(points) {
         Ok(payload) => candidates.push((TimestampCodecId::DeltaVarint, payload)),
         Err(_) => {
-            // Every v1 timestamp is valid independent of its neighbours. A
-            // single gap can need 65 signed bits, especially in an unordered WAL batch.
+            // Two valid timestamps can differ by more than i64::MAX,
+            // especially in an unordered WAL batch.
             let mut payload = Vec::with_capacity(points.len() * 8);
             for point in points {
                 payload.extend_from_slice(&point.ts().to_le_bytes());

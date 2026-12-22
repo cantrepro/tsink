@@ -216,7 +216,7 @@ fn recover_inventory(base: &Path, set: &Inventory) -> Result<()> {
 }
 
 /// Record only a fully validated startup view, including verified outputs
-/// left by an interrupted publication or a compatible legacy installation.
+/// left by an interrupted publication.
 pub(in crate::engine) fn initialize(base: &Path) -> Result<()> {
     let prior = read(base)?;
     if let Some(set) = prior

@@ -862,27 +862,6 @@ fn test_build_with_new_data_path_and_wal_disabled() {
 }
 
 #[test]
-fn disabling_wal_does_not_erase_unknown_logs() {
-    let temp_dir = TempDir::new().unwrap();
-    let dir = temp_dir.path().join("wal");
-    fs::create_dir_all(&dir).unwrap();
-    let bytes = [0xFF, 0x00, 0x13, 0x37];
-    fs::write(dir.join("wal.log"), bytes).unwrap();
-    for enabled in [false, true] {
-        let result = Config::new()
-            .with_durability(if enabled {
-                crate::Durability::Sync
-            } else {
-                crate::Durability::NoWal
-            })
-            .open(temp_dir.path());
-        assert!(matches!(result, Err(TsinkError::UnsupportedFormat(_))));
-        assert_eq!(fs::read(dir.join("wal.log")).unwrap(), bytes);
-        assert_eq!(fs::read_dir(temp_dir.path()).unwrap().count(), 1);
-    }
-}
-
-#[test]
 fn disabling_wal_requires_clean_recovery_before_reenable() {
     let temp_dir = TempDir::new().unwrap();
     super::identify_fixture(temp_dir.path(), TimestampPrecision::Nanoseconds);
@@ -1030,7 +1009,7 @@ fn test_wal_sync_mode_can_be_switched() {
 }
 
 #[test]
-fn write_result_reports_volatile_without_wal() {
+fn writes_are_volatile_without_wal() {
     let temp_dir = TempDir::new().unwrap();
     let storage = Config::new()
         .with_data_path(temp_dir.path())
@@ -1039,15 +1018,14 @@ fn write_result_reports_volatile_without_wal() {
         .unwrap();
 
     let result = storage
-        .insert_rows_with_result(&[Row::new("volatile_write", DataPoint::new(1, 1.0))])
+        .insert_rows_impl(&[Row::new("volatile_write", DataPoint::new(1, 1.0))])
         .unwrap();
 
-    assert_eq!(result.acknowledgement, WriteAcknowledgement::Volatile);
-    assert!(!result.is_durable());
+    assert_eq!(result, WriteAcknowledgement::Volatile);
 }
 
 #[test]
-fn write_result_reports_wal_acknowledgement_level() {
+fn wal_acknowledgement_matches_sync_policy() {
     for (mode, expected) in [
         (crate::Durability::Sync, WriteAcknowledgement::Durable),
         (
@@ -1063,16 +1041,15 @@ fn write_result_reports_wal_acknowledgement_level() {
             .unwrap();
 
         let result = storage
-            .insert_rows_with_result(&[Row::new("ack_write", DataPoint::new(1, 1.0))])
+            .insert_rows_impl(&[Row::new("ack_write", DataPoint::new(1, 1.0))])
             .unwrap();
 
-        assert_eq!(result.acknowledgement, expected);
-        assert_eq!(result.is_durable(), expected.is_durable());
+        assert_eq!(result, expected);
     }
 }
 
 #[test]
-fn test_close_handles_partition_name_conflict() {
+fn close_preserves_unrelated_files_in_the_database_root() {
     let temp_dir = TempDir::new().unwrap();
     let storage = Config::new()
         .with_data_path(temp_dir.path())
@@ -1083,9 +1060,10 @@ fn test_close_handles_partition_name_conflict() {
         .insert_rows(&[Row::new("close_flush", DataPoint::new(1, 1.0))])
         .unwrap();
 
-    fs::write(temp_dir.path().join("p-1-1"), b"conflict").unwrap();
-
+    let note = temp_dir.path().join("notes.txt");
+    fs::write(&note, b"keep").unwrap();
     storage.close().unwrap();
+    assert_eq!(fs::read(note).unwrap(), b"keep");
 }
 
 #[test]

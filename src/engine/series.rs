@@ -28,7 +28,6 @@ pub type DictionaryId = u32;
 const REGISTRY_INDEX_MAGIC: [u8; 4] = *b"RIDX";
 const REGISTRY_INDEX_VERSION: u16 = 3;
 const REGISTRY_SECTION_VALUE_FAMILY: u64 = 0b0000_0001;
-pub const REGISTRY_INCREMENTAL_FILE_NAME: &str = "series_index.delta.bin";
 pub const REGISTRY_INCREMENTAL_DIR_NAME: &str = "series_index.delta.d";
 const REGISTRY_INCREMENTAL_SEGMENT_PREFIX: &str = "delta-";
 const REGISTRY_INCREMENTAL_SEGMENT_SUFFIX: &str = ".bin";

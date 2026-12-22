@@ -1,15 +1,14 @@
 use std::sync::atomic::Ordering;
 
 use crate::engine::series::{SeriesId, SeriesRegistry};
-use crate::storage::{QueryRowsPage, QueryRowsScanOptions};
 use crate::{MetricSeries, Result};
 
-use super::query_read::{PersistedReads, RawSeriesPagination, RawSeriesScanPage};
+use super::query_read::RawSeriesPagination;
 #[cfg(test)]
 use super::IngestCommitHook;
 use super::{
-    elapsed_nanos_u64, saturating_u64_from_usize, state, Chunk, ChunkStorage, PersistedChunkRef,
-    PersistedIndexState, SealedChunkKey, SeriesVisibilitySummary,
+    saturating_u64_from_usize, state, Chunk, ChunkStorage, PersistedChunkRef, PersistedIndexState,
+    SealedChunkKey, SeriesVisibilitySummary,
 };
 
 #[path = "query_exec/candidate_planner.rs"]
@@ -30,28 +29,11 @@ mod time_range_filter;
 mod time_range_planner;
 
 impl ChunkStorage {
-    fn record_range_query(&self) {
-        self.observability
-            .query
-            .range_queries_total
-            .fetch_add(1, Ordering::Relaxed);
-    }
-    fn record_persisted_reads(&self, reads: PersistedReads) {
-        self.observability
-            .query
-            .persisted_chunks_read_total
-            .fetch_add(reads.0, Ordering::Relaxed);
-    }
-
     fn request_background_persisted_refresh_if_needed(&self) {
         if self.persisted.persisted_index_dirty.load(Ordering::SeqCst) {
             self.notify_persisted_refresh_thread();
         }
     }
-}
-
-fn validate_query_rows_scan_options(options: QueryRowsScanOptions) -> Result<()> {
-    crate::storage::validate_query_rows_scan_options(options)
 }
 
 impl ChunkStorage {

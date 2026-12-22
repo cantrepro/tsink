@@ -256,10 +256,10 @@ fn rejects_i64_delta_overflow() {
 }
 
 #[test]
-fn histogram_matches_legacy_and_rejects_damaged_lengths_and_tags() {
+fn histogram_encoding_is_stable_and_rejects_damaged_lengths_and_tags() {
     use super::histogram::{decode, encode};
-    // sample_histogram serialized by 0.10.2 (848371b) with bincode 1.3.3.
-    let legacy: &[u8] = &[
+    // Pin the field order and tag widths independently of the decoder.
+    let expected: &[u8] = &[
         1, 0, 0, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 49, 64, 1, 0, 0, 0, 252, 169,
         241, 210, 77, 98, 80, 63, 1, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
         255, 255, 255, 255, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -270,10 +270,10 @@ fn histogram_matches_legacy_and_rejects_damaged_lengths_and_tags() {
     let h = sample_histogram();
     let mut out = Vec::new();
     encode(&h, &mut out);
-    assert_eq!(out, legacy);
-    assert_eq!(decode(legacy).unwrap(), h);
-    for end in 0..legacy.len() {
-        assert!(decode(&legacy[..end]).is_err(), "truncated at {end}");
+    assert_eq!(out, expected);
+    assert_eq!(decode(expected).unwrap(), h);
+    for end in 0..expected.len() {
+        assert!(decode(&expected[..end]).is_err(), "truncated at {end}");
     }
     out.push(0);
     assert!(decode(&out).is_err());
@@ -286,7 +286,7 @@ fn histogram_matches_legacy_and_rejects_damaged_lengths_and_tags() {
         (134, 4),
         (138, 8),
     ] {
-        let mut bad = legacy.to_vec();
+        let mut bad = expected.to_vec();
         bad[at..at + n].fill(0xff);
         assert!(decode(&bad).is_err(), "invalid field at {at}");
     }

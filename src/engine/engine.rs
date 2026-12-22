@@ -27,7 +27,6 @@ use parking_lot::{Mutex, MutexGuard, RwLock};
 
 #[path = "backup.rs"]
 mod backup;
-pub(crate) use backup::migrate;
 #[path = "bootstrap.rs"]
 mod bootstrap;
 #[path = "config.rs"]
@@ -48,11 +47,10 @@ mod inventory;
 mod lifecycle;
 #[path = "maintenance/mod.rs"]
 mod maintenance;
+#[path = "memory_shards.rs"]
+mod memory_shards;
 #[path = "metrics.rs"]
 mod metrics;
-#[cfg(test)]
-#[path = "observability.rs"]
-mod observability;
 #[path = "process_lock.rs"]
 mod process_lock;
 #[path = "query_exec.rs"]
@@ -63,13 +61,14 @@ mod query_read;
 mod registry_catalog;
 #[path = "runtime.rs"]
 mod runtime;
-#[path = "shard_routing.rs"]
-mod shard_routing;
 #[path = "state.rs"]
 mod state;
 #[cfg(test)]
 #[path = "test_hooks/mod.rs"]
 mod test_hooks;
+#[cfg(test)]
+#[path = "test_metrics.rs"]
+mod test_metrics;
 #[path = "visibility.rs"]
 mod visibility;
 #[path = "write_buffer.rs"]
@@ -78,7 +77,7 @@ mod write_buffer;
 use config::ChunkStorageOptions;
 pub(in crate::engine::storage_engine) use construction::PendingPersistedSegmentDiff;
 pub(in crate::engine::storage_engine) use core_impl::{
-    duration_to_timestamp_units, elapsed_nanos_u64, lane_for_value, partition_id_for_timestamp,
+    duration_to_timestamp_units, lane_for_value, partition_id_for_timestamp,
     persisted_chunk_payload, saturating_u64_from_usize, value_heap_bytes, CatalogContext,
     ChunkContext, LifecyclePublicationContext, MemoryDeltaBytes, WriteAdmissionControlContext,
     WriteApplyContext, WriteApplyPublicationContext, WriteApplyShardMutationContext,
@@ -86,7 +85,7 @@ pub(in crate::engine::storage_engine) use core_impl::{
     WriteCommitWalCompletionContext, WritePrepareContext, WritePrepareVisibilityContext,
     WritePrepareWalContext, WriteResolveContext, WriteSeriesValidationContext,
 };
-use metrics::StorageObservabilityCounters;
+use metrics::EngineMetrics;
 use process_lock::DataPathProcessLock;
 use state::{
     ActiveSeriesState, PersistedChunkRef, PersistedIndexState, SealedChunkKey,
@@ -236,7 +235,7 @@ pub struct ChunkStorage {
     memory: MemoryAccountingState,
     coordination: CoordinationState,
     background: BackgroundWorkerSupervisorState,
-    observability: Arc<StorageObservabilityCounters>,
+    observability: Arc<EngineMetrics>,
     #[cfg(test)]
     current_time_override: AtomicI64,
     #[cfg(test)]
@@ -249,11 +248,6 @@ impl ChunkStorage {
     }
 
     #[cfg(test)]
-    pub fn insert_rows_with_result(&self, rows: &[Row]) -> Result<WriteResult> {
-        self.insert_rows_impl(rows)
-    }
-
-    #[cfg(test)]
     pub fn memory_used(&self) -> usize {
         self.memory_observability_snapshot().budgeted_bytes
     }
@@ -261,11 +255,6 @@ impl ChunkStorage {
     #[cfg(test)]
     pub fn memory_budget(&self) -> usize {
         self.memory_budget_value()
-    }
-
-    #[cfg(test)]
-    pub fn observability_snapshot(&self) -> StorageObservabilitySnapshot {
-        self.observability_snapshot_impl()
     }
 
     pub fn close(&self) -> Result<()> {
@@ -290,6 +279,3 @@ pub fn restore_storage_from_snapshot(snapshot_path: &Path, data_path: &Path) -> 
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-use crate::{StorageObservabilitySnapshot, WriteResult};

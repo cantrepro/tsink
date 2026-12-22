@@ -32,27 +32,11 @@ impl RawSeriesPagination {
 pub(super) struct RawSeriesScanPage {
     pub(super) points: Vec<DataPoint>,
     pub(super) final_rows_seen: u64,
-    pub(super) reached_end: bool,
-    pub(super) stats: PersistedReads,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(super) struct PersistedReads(pub(super) u64);
-
-impl PersistedReads {
-    fn record_chunk(&mut self) {
-        self.0 = self.0.saturating_add(1);
-    }
-
-    pub(super) fn accumulate(&mut self, other: Self) {
-        self.0 = self.0.saturating_add(other.0);
-    }
 }
 
 impl ChunkStorage {
     fn series_cursor(&self, series_id: SeriesId, start: i64, end: i64) -> Result<SeriesCursor> {
-        let (snapshot, stats) = self.snapshot_series_read_sources(series_id, start, end)?;
-        self.record_merge_path_shard_snapshot_stats(stats);
+        let snapshot = self.snapshot_series_read_sources(series_id, start, end)?;
         #[cfg(test)]
         self.invoke_query_merge_in_memory_source_snapshot_hook();
         let cursor = SeriesCursor::new(snapshot, start, end);
@@ -94,23 +78,23 @@ impl ChunkStorage {
         start: i64,
         end: i64,
         out: &mut Vec<DataPoint>,
-    ) -> Result<PersistedReads> {
+    ) -> Result<()> {
         let mut cursor = self.series_cursor(series_id, start, end)?;
         out.clear();
         while let Some(point) = cursor.next_visible()? {
             out.push(point);
         }
-        Ok(cursor.reads())
+        Ok(())
     }
     pub(super) fn collect_points_for_series(
         &self,
         series_id: SeriesId,
         start: i64,
         end: i64,
-    ) -> Result<(Vec<DataPoint>, PersistedReads)> {
+    ) -> Result<Vec<DataPoint>> {
         let mut out = Vec::new();
-        let stats = self.collect_points_for_series_into(series_id, start, end, &mut out)?;
-        Ok((out, stats))
+        self.collect_points_for_series_into(series_id, start, end, &mut out)?;
+        Ok(out)
     }
 
     pub(super) fn select_into_impl(
@@ -120,7 +104,7 @@ impl ChunkStorage {
         start: i64,
         end: i64,
         out: &mut Vec<DataPoint>,
-    ) -> Result<PersistedReads> {
+    ) -> Result<()> {
         let Some(series_id) = self
             .catalog
             .registry
@@ -129,7 +113,7 @@ impl ChunkStorage {
             .map(|resolution| resolution.series_id)
         else {
             out.clear();
-            return Ok(PersistedReads::default());
+            return Ok(());
         };
         self.collect_points_for_series_into(series_id, start, end, out)
     }
@@ -149,10 +133,7 @@ impl ChunkStorage {
             .resolve_existing(metric, labels)
             .map(|resolution| resolution.series_id)
         else {
-            return Ok(RawSeriesScanPage {
-                reached_end: true,
-                ..Default::default()
-            });
+            return Ok(RawSeriesScanPage::default());
         };
         self.collect_raw_series_page(series_id, start, end, pagination.offset, pagination.limit)
     }
@@ -169,7 +150,6 @@ impl ChunkStorage {
         let mut page = RawSeriesScanPage::default();
         while limit.is_none_or(|n| page.points.len() < n) {
             let Some(point) = cursor.next_visible()? else {
-                page.reached_end = true;
                 break;
             };
             page.final_rows_seen = page.final_rows_seen.saturating_add(1);
@@ -177,7 +157,6 @@ impl ChunkStorage {
                 page.points.push(point);
             }
         }
-        page.stats = cursor.reads();
         Ok(page)
     }
 }

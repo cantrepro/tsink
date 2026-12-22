@@ -35,9 +35,7 @@ impl Compactor {
                 Some(shared) => shared.read().clone(),
                 None => load_tombstones(&self.data_path.join(TOMBSTONES_FILE_NAME))?,
             };
-            let mut outcome = self.rewrite_segments(level + 1, &inputs, &tombstones, None, true)?;
-            outcome.stats.source_level = Some(level);
-            return Ok(outcome);
+            return self.rewrite_segments(level + 1, &inputs, &tombstones, None, true);
         }
         Ok(CompactionOutcome::default())
     }

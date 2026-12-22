@@ -151,6 +151,10 @@ fn scan_progresses_over_absent_series() -> Result<()> {
         name: name.into(),
         labels: Vec::new(),
     });
+    assert!(matches!(
+        db.scan(&requested, 0..3, 0, 0),
+        Err(tsink::TsinkError::InvalidConfiguration(_))
+    ));
     let page = db.scan(&requested, 0..3, 0, 1)?;
     assert_eq!(page.rows.len(), 1);
     assert_eq!(page.next_row_offset, Some(1));
@@ -159,5 +163,13 @@ fn scan_progresses_over_absent_series() -> Result<()> {
     assert_eq!(rest.rows[0].data_point(), &DataPoint::new(2, false));
     assert!(!rest.truncated);
     assert_eq!(rest.next_row_offset, None);
+    let full = db.scan(&requested, 0..3, 0, 2)?;
+    assert_eq!(full.next_row_offset, Some(2));
+    let empty = db.scan(&requested, 0..3, 2, 2)?;
+    assert!(empty.rows.is_empty());
+    assert_eq!(empty.next_row_offset, None);
+    let past_end = db.scan(&requested, 0..3, u64::MAX, usize::MAX)?;
+    assert_eq!(past_end.rows_scanned, 0);
+    assert!(!past_end.truncated);
     db.close()
 }

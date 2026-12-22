@@ -1,10 +1,5 @@
-use super::SeriesId;
-use std::sync::atomic::Ordering;
-use std::time::Instant;
-
+use super::{ChunkStorage, MetricSeries, Result, SeriesId};
 use crate::storage::SeriesSelection;
-
-use super::{elapsed_nanos_u64, saturating_u64_from_usize, ChunkStorage, MetricSeries, Result};
 
 const METADATA_LIST_PAGE_SIZE: usize = 4_096;
 
@@ -37,48 +32,15 @@ impl ChunkStorage {
     }
 
     pub fn select_series(&self, selection: &SeriesSelection) -> Result<Vec<MetricSeries>> {
-        self.observability
-            .query
-            .select_series_calls_total
-            .fetch_add(1, Ordering::Relaxed);
-        let started = Instant::now();
-
-        let result = (|| -> Result<Vec<MetricSeries>> {
-            self.ensure_open()?;
-            self.request_background_persisted_refresh_if_needed();
-            if selection.normalized_time_range()?.is_some() {
-                self.record_range_query();
-                #[cfg(test)]
-                self.invoke_metadata_time_range_summary_hook();
-            }
-            self.select_series_impl(selection)
-        })();
-
-        self.observability
-            .query
-            .select_series_duration_nanos_total
-            .fetch_add(elapsed_nanos_u64(started), Ordering::Relaxed);
-
-        match result {
-            Ok(series) => {
-                self.observability
-                    .query
-                    .select_series_returned_total
-                    .fetch_add(saturating_u64_from_usize(series.len()), Ordering::Relaxed);
-                Ok(series)
-            }
-            Err(err) => {
-                self.observability
-                    .query
-                    .select_series_errors_total
-                    .fetch_add(1, Ordering::Relaxed);
-                Err(err)
-            }
+        self.ensure_open()?;
+        self.request_background_persisted_refresh_if_needed();
+        #[cfg(test)]
+        if selection.normalized_time_range()?.is_some() {
+            self.invoke_metadata_time_range_summary_hook();
         }
+        self.select_series_impl(selection)
     }
-}
 
-impl ChunkStorage {
     fn append_live_metric_series_page(
         &self,
         series_ids: &[SeriesId],

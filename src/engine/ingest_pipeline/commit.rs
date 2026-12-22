@@ -1,8 +1,7 @@
 use super::super::super::{Result, WriteCommitContext};
 use super::apply::WriteApplier;
-use super::phases::{
-    AppliedWrite, CommittedWrite, PreparedWrite, StagePreparedWriteError, StagedWrite,
-};
+use super::phases::{AppliedWrite, PreparedWrite, StagePreparedWriteError, StagedWrite};
+use crate::WriteAcknowledgement;
 
 pub(super) struct WriteCommitter<'a> {
     engine: WriteCommitContext<'a>,
@@ -51,11 +50,11 @@ impl<'a> WriteCommitter<'a> {
         &self,
         applier: &WriteApplier<'a>,
         mut applied: AppliedWrite<'a>,
-    ) -> Result<CommittedWrite> {
-        let result = self.engine.wal_completion.publish_wal_write(
-            applied.staged.prepared.prepared_wal.as_ref(),
-            &mut applied.staged.staged_wal,
-        );
+    ) -> Result<WriteAcknowledgement> {
+        let result = self
+            .engine
+            .wal_completion
+            .publish_wal_write(&mut applied.staged.staged_wal);
         match result {
             Ok(acknowledgement) => {
                 #[cfg(test)]
@@ -63,7 +62,7 @@ impl<'a> WriteCommitter<'a> {
                 applier.install(applied);
                 #[cfg(test)]
                 crate::engine::interruption::hit("wal.installed");
-                Ok(CommittedWrite { acknowledgement })
+                Ok(acknowledgement)
             }
             Err(err @ crate::TsinkError::CommitUncertain { .. }) => {
                 // The new marker is visible. Complete the in-memory handoff,
@@ -83,8 +82,8 @@ mod tests {
     use super::*;
     use crate::engine::storage_engine::{ChunkStorage, WAL_DIR_NAME};
     use crate::engine::wal::FramedWal;
-    use crate::wal::WalSyncMode;
-    use crate::{DataPoint, Label, Row, WriteAcknowledgement};
+    use crate::engine::wal::WalSyncMode;
+    use crate::{DataPoint, Label, Row};
     use tempfile::TempDir;
 
     #[test]
@@ -161,7 +160,7 @@ mod tests {
             vec![DataPoint::new(1, 1.0)]
         );
         assert!(matches!(
-            committed.acknowledgement,
+            committed,
             WriteAcknowledgement::Durable | WriteAcknowledgement::Appended
         ));
         assert_eq!(

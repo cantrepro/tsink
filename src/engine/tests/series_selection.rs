@@ -1,8 +1,8 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::Path;
 
 use super::*;
-use crate::storage::{QueryOptions, QueryRowsScanOptions};
+use crate::storage::QueryOptions;
 
 fn runtime_metadata_delta_series_ids(storage: &ChunkStorage) -> Vec<u64> {
     storage
@@ -62,80 +62,6 @@ fn summary_needs_exact_scan(
     summary
         .exhaustive_floor_inclusive
         .is_none_or(|floor| start < floor)
-}
-
-fn legacy_postings_contributors_memory_usage_bytes<K>(
-    contributors: &BTreeMap<K, Vec<usize>>,
-    key_bytes: impl Fn(&K) -> usize,
-) -> usize {
-    let mut bytes = 0usize;
-    for (key, slots) in contributors {
-        bytes = bytes
-            .saturating_add(std::mem::size_of::<(K, Vec<usize>)>())
-            .saturating_add(key_bytes(key))
-            .saturating_add(
-                slots
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<usize>()),
-            );
-    }
-    bytes
-}
-
-fn legacy_removed_persisted_metadata_bytes(
-    loaded: &crate::engine::segment::LoadedSegmentIndexes,
-) -> usize {
-    let mut bytes = loaded.indexed_segments.iter().fold(0usize, |acc, segment| {
-        acc.saturating_add(segment.postings.memory_usage_bytes())
-    });
-
-    let mut segment_roots_by_slot = HashMap::new();
-    let mut merged_metric_segments = BTreeMap::<String, Vec<usize>>::new();
-    let mut merged_label_name_segments = BTreeMap::<String, Vec<usize>>::new();
-    let mut merged_label_segments = BTreeMap::<(String, String), Vec<usize>>::new();
-    for (slot, segment) in loaded.indexed_segments.iter().enumerate() {
-        segment_roots_by_slot.insert(slot, segment.root.clone());
-        for metric in segment.postings.metric_postings.keys() {
-            merged_metric_segments
-                .entry(metric.clone())
-                .or_default()
-                .push(slot);
-        }
-        for label_name in segment.postings.label_name_postings.keys() {
-            merged_label_name_segments
-                .entry(label_name.clone())
-                .or_default()
-                .push(slot);
-        }
-        for label in segment.postings.label_postings.keys() {
-            merged_label_segments
-                .entry(label.clone())
-                .or_default()
-                .push(slot);
-        }
-    }
-
-    bytes = bytes.saturating_add(ChunkStorage::hash_map_memory_usage_bytes::<
-        usize,
-        std::path::PathBuf,
-    >(&segment_roots_by_slot));
-    for root in segment_roots_by_slot.values() {
-        bytes = bytes.saturating_add(root.as_os_str().len());
-    }
-
-    bytes = bytes.saturating_add(legacy_postings_contributors_memory_usage_bytes(
-        &merged_metric_segments,
-        |metric| metric.capacity(),
-    ));
-    bytes = bytes.saturating_add(legacy_postings_contributors_memory_usage_bytes(
-        &merged_label_name_segments,
-        |label_name| label_name.capacity(),
-    ));
-    bytes = bytes.saturating_add(legacy_postings_contributors_memory_usage_bytes(
-        &merged_label_segments,
-        |(label_name, label_value)| label_name.capacity().saturating_add(label_value.capacity()),
-    ));
-    bytes
 }
 
 #[test]
@@ -2039,13 +1965,13 @@ fn runtime_segment_adoption_uses_merged_persisted_postings_for_metadata_selectio
 }
 
 #[test]
-fn reopened_large_history_metadata_snapshots_drop_legacy_duplicate_postings_bytes() {
+fn reopened_segments_share_one_label_index_across_live_writes() {
     let temp_dir = TempDir::new().unwrap();
     let series_count = 2_048usize;
-    let segment_count = 4usize;
+    let flush_count = 4usize;
 
     let storage = persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Seconds, 1);
-    for segment_idx in 0..segment_count {
+    for flush_idx in 0..flush_count {
         let rows = (0..series_count)
             .map(|idx| {
                 Row::with_labels(
@@ -2056,8 +1982,8 @@ fn reopened_large_history_metadata_snapshots_drop_legacy_duplicate_postings_byte
                         Label::new("tenant", format!("tenant-{:02}", idx % 8)),
                     ],
                     DataPoint::new(
-                        10_000 * segment_idx as i64 + idx as i64,
-                        (segment_idx * series_count + idx) as f64,
+                        10_000 * flush_idx as i64 + idx as i64,
+                        (flush_idx * series_count + idx) as f64,
                     ),
                 )
             })
@@ -2070,17 +1996,19 @@ fn reopened_large_history_metadata_snapshots_drop_legacy_duplicate_postings_byte
     }
     storage.close().unwrap();
 
-    let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
-    let loaded = load_segment_indexes(&lane_path).unwrap();
-    assert!(
-        loaded.indexed_segments.len() >= segment_count,
-        "expected multiple persisted segments for the duplicated-postings regression",
-    );
-    let legacy_removed_bytes = legacy_removed_persisted_metadata_bytes(&loaded);
-
     let reopened =
         reopen_persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Seconds, 1);
-    let startup_snapshot = reopened.memory_observability_snapshot();
+    let index_bytes = || {
+        let index = reopened.persisted.persisted_index.read();
+        // Each flush may split the series across several segments.
+        assert!(index.segments_by_root.len() >= flush_count);
+        let postings = &index.merged_postings;
+        assert_eq!(postings.series_postings.len(), series_count as u64);
+        // All segments cover the same instances, jobs and tenants.
+        assert_eq!(postings.label_postings.len(), series_count + 64 + 8);
+        postings.memory_usage_bytes()
+    };
+    let startup_bytes = index_bytes();
 
     reopened
         .insert_rows(&[
@@ -2111,29 +2039,8 @@ fn reopened_large_history_metadata_snapshots_drop_legacy_duplicate_postings_byte
         1,
         "steady-state query should still see the live missing-label series",
     );
-    let steady_state_snapshot = reopened.memory_observability_snapshot();
-
-    let legacy_startup_bytes = startup_snapshot
-        .persisted_index_bytes
-        .saturating_add(legacy_removed_bytes);
-    let legacy_steady_state_bytes = steady_state_snapshot
-        .persisted_index_bytes
-        .saturating_add(legacy_removed_bytes);
-
-    assert!(
-        legacy_removed_bytes >= 512 * 1024,
-        "expected the removed duplicate runtime metadata to be material, observed only {legacy_removed_bytes} bytes",
-    );
-    assert!(
-        startup_snapshot.persisted_index_bytes * 4 <= legacy_startup_bytes * 3,
-        "startup persisted-index memory should drop materially after removing duplicated segment postings (actual={}, legacy={legacy_startup_bytes})",
-        startup_snapshot.persisted_index_bytes,
-    );
-    assert!(
-        steady_state_snapshot.persisted_index_bytes * 4 <= legacy_steady_state_bytes * 3,
-        "steady-state persisted-index memory should stay materially below the legacy duplicated footprint (actual={}, legacy={legacy_steady_state_bytes})",
-        steady_state_snapshot.persisted_index_bytes,
-    );
+    assert_eq!(index_bytes(), startup_bytes);
+    assert_eq!(runtime_metadata_delta_series_ids(&reopened).len(), 2);
 
     reopened.close().unwrap();
 }
@@ -2490,7 +2397,7 @@ fn select_series_time_range_uses_visible_timestamp_cache_before_persisted_decode
             ])
             .unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
     }
 
     let reopened =
@@ -2716,7 +2623,7 @@ fn select_series_time_range_respects_tombstones_exactly_for_persisted_series() {
             ])
             .unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
     }
 
     let reopened =
@@ -2830,7 +2737,7 @@ fn select_series_time_range_stays_decode_free_across_many_series_and_segments() 
                 .collect::<Vec<_>>();
             storage.insert_rows(&rows).unwrap();
             storage.flush_all_active().unwrap();
-            assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+            assert!(storage.persist_segment().unwrap());
         }
 
         storage.close().unwrap();
@@ -2931,7 +2838,7 @@ fn select_series_time_range_uses_timestamp_search_index_for_partial_persisted_ov
             ])
             .unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
         storage.close().unwrap();
     }
 
@@ -3022,7 +2929,7 @@ fn reconcile_live_metadata_indexes_uses_timestamp_search_index_for_bounded_overl
             ])
             .unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
         storage.close().unwrap();
     }
 
@@ -3080,7 +2987,7 @@ fn reconcile_live_metadata_indexes_uses_chunk_bounds_without_persisted_decode() 
                 )])
                 .unwrap();
             storage.flush_all_active().unwrap();
-            assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+            assert!(storage.persist_segment().unwrap());
         }
 
         storage.close().unwrap();
@@ -3144,7 +3051,7 @@ fn select_series_time_range_segment_prune_keeps_overlap_bitmap_bounded_to_candid
         .collect::<Vec<_>>();
     storage.insert_rows(&rows).unwrap();
     storage.flush_all_active().unwrap();
-    assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+    assert!(storage.persist_segment().unwrap());
 
     for segment_offset in 0..recent_segments {
         let ts = 1_000 + (segment_offset as i64 * 10);
@@ -3167,7 +3074,7 @@ fn select_series_time_range_segment_prune_keeps_overlap_bitmap_bounded_to_candid
             .collect::<Vec<_>>();
         storage.insert_rows(&rows).unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
     }
 
     let segment_prunes = Arc::new(AtomicUsize::new(0));
@@ -3259,7 +3166,7 @@ fn select_series_time_range_segment_prunes_persisted_exact_scans_at_high_cardina
             .collect::<Vec<_>>();
         storage.insert_rows(&old_rows).unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
 
         for segment_offset in 0..recent_segments {
             let ts = 1_000 + (segment_offset as i64 * 10);
@@ -3274,7 +3181,7 @@ fn select_series_time_range_segment_prunes_persisted_exact_scans_at_high_cardina
                 .collect::<Vec<_>>();
             storage.insert_rows(&rows).unwrap();
             storage.flush_all_active().unwrap();
-            assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+            assert!(storage.persist_segment().unwrap());
         }
 
         storage.close().unwrap();
@@ -3371,7 +3278,7 @@ fn select_series_time_range_segment_series_summaries_prune_truncated_old_history
             .collect::<Vec<_>>();
         storage.insert_rows(&mixed_rows).unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
 
         for segment_offset in 0..recent_segments {
             let ts = 2_000 + (segment_offset as i64 * 10);
@@ -3386,7 +3293,7 @@ fn select_series_time_range_segment_series_summaries_prune_truncated_old_history
                 .collect::<Vec<_>>();
             storage.insert_rows(&rows).unwrap();
             storage.flush_all_active().unwrap();
-            assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+            assert!(storage.persist_segment().unwrap());
         }
 
         storage.close().unwrap();
@@ -3477,7 +3384,7 @@ fn select_series_time_range_segment_prune_preserves_tombstone_exactness() {
             )])
             .unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
 
         for segment_offset in 0..recent_segments {
             storage
@@ -3491,7 +3398,7 @@ fn select_series_time_range_segment_prune_preserves_tombstone_exactness() {
                 )])
                 .unwrap();
             storage.flush_all_active().unwrap();
-            assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+            assert!(storage.persist_segment().unwrap());
         }
 
         storage.close().unwrap();
@@ -3575,7 +3482,7 @@ fn select_series_time_range_segment_prune_respects_retention_cutoff() {
             .collect::<Vec<_>>();
         storage.insert_rows(&retained_rows).unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
 
         for segment_offset in 0..40usize {
             let ts = 1_015 + (segment_offset as i64 * 10);
@@ -3590,7 +3497,7 @@ fn select_series_time_range_segment_prune_respects_retention_cutoff() {
                 .collect::<Vec<_>>();
             storage.insert_rows(&rows).unwrap();
             storage.flush_all_active().unwrap();
-            assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+            assert!(storage.persist_segment().unwrap());
         }
 
         storage.close().unwrap();
@@ -3719,7 +3626,7 @@ fn select_series_time_range_bucket_prunes_truncated_gap_history_at_high_cardinal
 
             storage.insert_rows(&rows).unwrap();
             storage.flush_all_active().unwrap();
-            assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+            assert!(storage.persist_segment().unwrap());
         }
 
         storage.close().unwrap();
@@ -3850,8 +3757,7 @@ fn retention_sweep_reconciles_live_metadata_indexes() {
         )])
         .unwrap();
     storage.flush_all_active().unwrap();
-    let expired_persist = storage.persist_segment_with_outcome().unwrap();
-    assert!(expired_persist.persisted);
+    assert!(storage.persist_segment().unwrap());
 
     storage.set_current_time_override(40);
     storage
@@ -3863,8 +3769,7 @@ fn retention_sweep_reconciles_live_metadata_indexes() {
         .unwrap();
 
     storage.flush_all_active().unwrap();
-    let persist_outcome = storage.persist_segment_with_outcome().unwrap();
-    assert!(persist_outcome.persisted);
+    assert!(storage.persist_segment().unwrap());
 
     assert_eq!(storage.materialized_series_snapshot().len(), 2);
     assert_eq!(storage.sweep_expired_persisted_segments().unwrap(), 1);
@@ -3947,7 +3852,9 @@ fn select_many_returns_points_in_request_order() {
 }
 
 #[test]
-fn select_into_and_select_many_record_query_observability_for_persisted_reads() {
+fn exact_and_batched_reads_decode_only_matching_persisted_chunks() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let temp_dir = TempDir::new().unwrap();
     let storage = persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Seconds, 1);
     let series_a = MetricSeries {
@@ -3972,27 +3879,23 @@ fn select_into_and_select_many_record_query_observability_for_persisted_reads() 
             )])
             .unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
     }
 
-    let before_select_into = storage.observability_snapshot();
+    let decodes = Arc::new(AtomicUsize::new(0));
+    storage.set_query_persisted_chunk_decode_hook({
+        let decodes = Arc::clone(&decodes);
+        move || {
+            decodes.fetch_add(1, Ordering::Relaxed);
+        }
+    });
     let mut out = vec![DataPoint::new(-1, -1.0)];
     storage
         .select_into("cpu", &series_a.labels, 0, 100, &mut out)
         .unwrap();
-    let after_select_into = storage.observability_snapshot();
-
     assert_eq!(out, vec![DataPoint::new(10, 1.0)]);
-    assert_eq!(
-        after_select_into.query.range_queries_total,
-        before_select_into.query.range_queries_total + 1,
-    );
-    assert_eq!(
-        after_select_into.query.persisted_chunks_read_total,
-        before_select_into.query.persisted_chunks_read_total + 1,
-    );
+    assert_eq!(decodes.swap(0, Ordering::Relaxed), 1);
 
-    let before_select_many = after_select_into;
     let selected = storage
         .select_many(
             &[series_b.clone(), missing.clone(), series_a.clone()],
@@ -4000,7 +3903,6 @@ fn select_into_and_select_many_record_query_observability_for_persisted_reads() 
             100,
         )
         .unwrap();
-    let after_select_many = storage.observability_snapshot();
 
     assert_eq!(
         selected,
@@ -4019,20 +3921,13 @@ fn select_into_and_select_many_record_query_observability_for_persisted_reads() 
             },
         ]
     );
-    assert_eq!(
-        after_select_many.query.range_queries_total,
-        before_select_many.query.range_queries_total + 1,
-    );
-    assert_eq!(
-        after_select_many.query.persisted_chunks_read_total,
-        before_select_many.query.persisted_chunks_read_total + 2,
-    );
-
-    let _ = storage.close();
+    assert_eq!(decodes.load(Ordering::Relaxed), 2);
+    storage.clear_query_persisted_chunk_decode_hook();
+    storage.close().unwrap();
 }
 
 #[test]
-fn select_with_options_zero_limit_records_query_plan_once() {
+fn zero_limit_skips_the_series_snapshot() {
     let storage = ChunkStorage::new(2, None);
     let labels = vec![Label::new("host", "zero-limit")];
     storage
@@ -4056,16 +3951,8 @@ fn select_with_options_zero_limit_records_query_plan_once() {
 
     assert!(selected.is_empty());
     assert_eq!(
-        after.query.select_with_options_calls_total,
-        before.query.select_with_options_calls_total + 1,
-    );
-    assert_eq!(
-        after.query.select_with_options_points_returned_total,
-        before.query.select_with_options_points_returned_total,
-    );
-    assert_eq!(
-        after.query.range_queries_total,
-        before.query.range_queries_total + 1,
+        after.query.merge_path_shard_snapshots_total,
+        before.query.merge_path_shard_snapshots_total,
     );
 }
 
@@ -4086,7 +3973,7 @@ fn select_with_options_pagination_stops_before_decoding_full_persisted_history()
             )])
             .unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
     }
 
     assert_eq!(
@@ -4105,7 +3992,6 @@ fn select_with_options_pagination_stops_before_decoding_full_persisted_history()
         }
     });
 
-    let before = storage.observability_snapshot();
     let selected = storage
         .select_with_options(
             "cpu",
@@ -4114,7 +4000,6 @@ fn select_with_options_pagination_stops_before_decoding_full_persisted_history()
                 .with_pagination(10, Some(5)),
         )
         .unwrap();
-    let after = storage.observability_snapshot();
     assert_eq!(
         selected,
         (10..15)
@@ -4124,18 +4009,6 @@ fn select_with_options_pagination_stops_before_decoding_full_persisted_history()
     assert!(
         persisted_decodes.load(Ordering::SeqCst) < total_points,
         "paginated select should stop before decoding every persisted chunk",
-    );
-    assert_eq!(
-        after.query.select_with_options_calls_total,
-        before.query.select_with_options_calls_total + 1,
-    );
-    assert_eq!(
-        after.query.select_with_options_points_returned_total,
-        before.query.select_with_options_points_returned_total + 5,
-    );
-    assert_eq!(
-        after.query.range_queries_total,
-        before.query.range_queries_total + 1,
     );
 
     for (aggregation, ts) in [
@@ -4173,7 +4046,7 @@ fn select_with_options_pagination_stops_before_decoding_full_persisted_history()
 }
 
 #[test]
-fn scan_metric_rows_paginates_without_materializing_every_metric_series() {
+fn scan_discovered_series_stops_after_the_first_page() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -4189,7 +4062,7 @@ fn scan_metric_rows_paginates_without_materializing_every_metric_series() {
             )])
             .unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
     }
 
     let persisted_decodes = Arc::new(AtomicUsize::new(0));
@@ -4200,17 +4073,10 @@ fn scan_metric_rows_paginates_without_materializing_every_metric_series() {
         }
     });
 
-    let page = storage
-        .scan_metric_rows(
-            "cpu",
-            0,
-            100,
-            QueryRowsScanOptions {
-                max_rows: Some(3),
-                ..QueryRowsScanOptions::default()
-            },
-        )
+    let series = storage
+        .select_series(&SeriesSelection::new().with_metric("cpu"))
         .unwrap();
+    let page = storage.scan_series_rows(&series, 0..100, 0, 3).unwrap();
     assert_eq!(page.rows_scanned, 3);
     assert!(page.truncated);
     assert_eq!(page.next_row_offset, Some(3));
@@ -4245,7 +4111,7 @@ fn scan_series_rows_paginates_in_request_order_without_full_selection_materializ
             )])
             .unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
     }
 
     let persisted_decodes = Arc::new(AtomicUsize::new(0));
@@ -4263,18 +4129,7 @@ fn scan_series_rows_paginates_in_request_order_without_full_selection_materializ
             labels: vec![Label::new("host", format!("host-{series_idx:04}"))],
         })
         .collect::<Vec<_>>();
-    let page = storage
-        .scan_series_rows(
-            &request,
-            0,
-            100,
-            QueryRowsScanOptions {
-                max_rows: Some(2),
-                ..QueryRowsScanOptions::default()
-            },
-        )
-        .unwrap();
-
+    let page = storage.scan_series_rows(&request, 0..100, 0, 2).unwrap();
     assert_eq!(page.rows_scanned, 2);
     assert!(page.truncated);
     assert_eq!(page.next_row_offset, Some(2));

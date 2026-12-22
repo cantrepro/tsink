@@ -24,15 +24,6 @@ impl SeriesValueFamily {
         }
     }
 
-    pub fn from_encoded(
-        lane: ValueLane,
-        value_codec: ValueCodecId,
-        payload: &[u8],
-    ) -> Result<Self> {
-        let (_, values) = crate::engine::encoder::split_chunk_payload(payload)?;
-        Self::from_value_payload(lane, value_codec, values)
-    }
-
     pub(in crate::engine) fn from_value_payload(
         lane: ValueLane,
         codec: ValueCodecId,

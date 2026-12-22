@@ -3,10 +3,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::engine::storage_engine::ChunkStorage;
+use crate::engine::wal::WalSyncMode;
 use crate::storage::{
     TimestampPrecision, DEFAULT_CHUNK_POINTS, DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
 };
-use crate::wal::WalSyncMode;
 use crate::{Database, Result, TsinkError};
 
 /// When inserts into a persistent database are acknowledged.

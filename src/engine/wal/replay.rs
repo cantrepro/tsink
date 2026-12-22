@@ -164,8 +164,8 @@ impl CommittedWalReplayStream {
                 }
                 Some(ReplayFrame::Samples(sample_batches)) => {
                     self.definition_bytes = 0;
-                    // A historical checkpoint may point inside a batch.
-                    // Consume all definitions before deciding to skip it.
+                    // Decide whether to skip a batch at the samples frame,
+                    // after consuming its complete set of definitions.
                     if self.raw.last_frame_highwater <= self.replay_after {
                         self.pending_series_definitions.clear();
                         continue;

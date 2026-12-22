@@ -26,7 +26,7 @@ impl BackgroundThreadKind {
 
     pub(super) fn spawn(
         self,
-        observability: Arc<StorageObservabilityCounters>,
+        observability: Arc<EngineMetrics>,
         run: impl FnOnce() + Send + 'static,
     ) -> std::io::Result<std::thread::JoinHandle<()>> {
         use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};

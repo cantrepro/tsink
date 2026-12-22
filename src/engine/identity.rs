@@ -57,8 +57,8 @@ fn decode_identity(bytes: &[u8; SIZE], path: &Path) -> Result<(TimestampPrecisio
     Ok((precision, bytes[7]))
 }
 
-/// Initial publication (and importing pre-1.0 data) can create these
-/// files. Every later update requires the previously published state.
+/// Only initialization can create these files. Later updates require
+/// the previously published state.
 pub(super) fn check_missing(lane: &Path, flag: u8, path: &Path) -> Result<()> {
     if let Some(root) = lane.parent() {
         if identity(root)?.is_some_and(|(_, flags)| flags & flag != 0) {

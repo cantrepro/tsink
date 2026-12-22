@@ -25,13 +25,6 @@ pub(super) fn open(config: Config, start_workers: bool) -> Result<Arc<ChunkStora
     let paths = StoragePathLayout::from(&config);
     let recovered = recovery::recover(&paths)?;
     let replay_from = recovered.segments.wal_replay_highwater;
-    let max_checkpoint = recovered
-        .segments
-        .indexed_segments
-        .iter()
-        .map(|s| s.manifest.wal_highwater)
-        .max()
-        .unwrap_or_default();
     // Neither compaction nor flushing may race with initial hydration and replay.
     let mut options = ChunkStorageOptions::from(&config);
     let background = start_workers && options.background_threads_enabled;
@@ -61,12 +54,7 @@ pub(super) fn open(config: Config, start_workers: bool) -> Result<Arc<ChunkStora
         storage.load_tombstones_index()?;
         // Opening the log can trim an unpublished suffix. Verify all input
         // formats and the deletion store before allowing that or index repairs.
-        storage.persisted.wal = open_wal(
-            &config,
-            paths.wal_path.as_deref(),
-            replay_from,
-            max_checkpoint,
-        )?;
+        storage.persisted.wal = open_wal(&config, paths.wal_path.as_deref(), replay_from)?;
         if !recovered.checkpoint_registry {
             let registry = storage.catalog.registry.read();
             for segment in &recovered.segments.indexed_segments {
@@ -79,7 +67,6 @@ pub(super) fn open(config: Config, start_workers: bool) -> Result<Arc<ChunkStora
         // Checkpoint removals before a new write can assign another ID to
         // the same key and leave the next WAL replay with both definitions.
         let pruned = reconcile && storage.retain_recovered_series()?;
-        storage.update_visible_segment_count();
         for lane in [
             storage.persisted.numeric_lane_path.as_deref(),
             storage.persisted.blob_lane_path.as_deref(),
@@ -90,11 +77,7 @@ pub(super) fn open(config: Config, start_workers: bool) -> Result<Arc<ChunkStora
             crate::engine::segment::set::initialize(lane)?;
         }
         if let Some(path) = storage.tombstone_path() {
-            crate::engine::tombstone::initialize(
-                &path,
-                &storage.visibility.tombstones.read(),
-                &storage.catalog.registry.read(),
-            )?;
+            crate::engine::tombstone::initialize(&path)?;
         }
         directory::record_identity(&config)?;
         directory::clean_staging(stale)?;
@@ -139,17 +122,12 @@ fn open_wal(
     config: &Config,
     wal_path: Option<&Path>,
     replay_from: WalHighWatermark,
-    max_checkpoint: WalHighWatermark,
 ) -> Result<Option<FramedWal>> {
     let Some(path) = wal_path.filter(|_| config.wal_enabled()) else {
         return Ok(None);
     };
-    let wal = FramedWal::open_database_log(
-        path,
-        config.wal_sync_mode(),
-        config.wal_buffer_size,
-        max_checkpoint,
-    )?;
+    let wal =
+        FramedWal::open_with_buffer_size(path, config.wal_sync_mode(), config.wal_buffer_size)?;
     wal.ensure_min_highwater(replay_from)?;
     Ok(Some(wal))
 }
@@ -167,8 +145,7 @@ pub(super) fn merge_loaded_segment_indexes(
 
     for series in blob.series.drain(..) {
         match series_by_id.get(&series.series_id) {
-            Some(existing)
-                if existing.metric == series.metric && existing.labels == series.labels => {}
+            Some(existing) if existing == &series => {}
             Some(_) => {
                 return Err(TsinkError::DataCorruption(format!(
                     "series id {} conflicts across lane segment families",

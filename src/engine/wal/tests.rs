@@ -7,16 +7,16 @@ use std::sync::Arc;
 use tempfile::TempDir;
 
 use super::{
-    checksum32, collect_wal_segment_files, encode_series_definition, replay_from_path, FramedWal,
-    ReplayFrame, SamplesBatchFrame, SeriesDefinitionFrame, FRAME_HEADER_LEN, FRAME_MAGIC,
-    FRAME_TYPE_SERIES_DEF, WAL_FILE_NAME,
+    checksum32, collect_wal_segment_files, encode_series_definition, replay_from_path,
+    segments::segment_path, FramedWal, ReplayFrame, SamplesBatchFrame, SeriesDefinitionFrame,
+    WalSyncMode, FRAME_HEADER_LEN, FRAME_MAGIC, FRAME_TYPE_SERIES_DEF,
 };
 use crate::engine::binio::{write_u32_at, write_u64_at};
 use crate::engine::chunk::{ChunkPoint, ValueLane};
 use crate::engine::segment::WalHighWatermark;
 use crate::{
-    wal::WalSyncMode, HistogramBucketSpan, HistogramCount, HistogramResetHint, Label,
-    NativeHistogram, TsinkError, Value,
+    HistogramBucketSpan, HistogramCount, HistogramResetHint, Label, NativeHistogram, TsinkError,
+    Value,
 };
 
 fn series_def_frame_header(seq: u64, payload_len: usize, crc32: u32) -> [u8; FRAME_HEADER_LEN] {
@@ -999,51 +999,25 @@ fn replay_default_mode_errors_at_truncated_tail_frame() {
     );
 }
 
+// Start with a real commit marker so open reaches the damaged frame.
+fn corrupt_middle_frame(dir: &Path) -> std::path::PathBuf {
+    let wal = FramedWal::open(dir, WalSyncMode::PerAppend).unwrap();
+    wal.append_series_definition(&definition(1)).unwrap();
+    let second = wal.total_size_bytes() as usize;
+    wal.append_series_definition(&definition(2)).unwrap();
+    wal.append_series_definition(&definition(3)).unwrap();
+    let path = wal.path();
+    drop(wal);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[second + FRAME_HEADER_LEN] ^= 1;
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
 #[test]
 fn replay_rejects_checksum_mismatch_before_later_frames() {
     let temp_dir = TempDir::new().unwrap();
-    let wal_path = temp_dir.path().join(WAL_FILE_NAME);
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&wal_path)
-        .unwrap();
-
-    let payload_a = encode_series_definition(&SeriesDefinitionFrame {
-        series_id: 1,
-        metric: "cpu_a".to_string(),
-        labels: vec![Label::new("host", "a")],
-    })
-    .unwrap();
-    let payload_b = encode_series_definition(&SeriesDefinitionFrame {
-        series_id: 2,
-        metric: "cpu_b".to_string(),
-        labels: vec![Label::new("host", "b")],
-    })
-    .unwrap();
-    let payload_c = encode_series_definition(&SeriesDefinitionFrame {
-        series_id: 3,
-        metric: "cpu_c".to_string(),
-        labels: vec![Label::new("host", "c")],
-    })
-    .unwrap();
-
-    let write_frame = |file: &mut std::fs::File, seq: u64, payload: &[u8], crc32: u32| {
-        let header = series_def_frame_header(seq, payload.len(), crc32);
-        file.write_all(&header).unwrap();
-        file.write_all(payload).unwrap();
-    };
-
-    write_frame(&mut file, 1, &payload_a, checksum32(&payload_a));
-    write_frame(
-        &mut file,
-        2,
-        &payload_b,
-        checksum32(&payload_b).wrapping_add(1),
-    );
-    write_frame(&mut file, 3, &payload_c, checksum32(&payload_c));
-    file.flush().unwrap();
+    let wal_path = corrupt_middle_frame(temp_dir.path());
 
     let default_err = replay_from_path(&wal_path, WalHighWatermark::default()).unwrap_err();
     assert!(matches!(
@@ -1057,49 +1031,7 @@ fn replay_rejects_checksum_mismatch_before_later_frames() {
 #[test]
 fn wal_open_preserves_corrupt_active_segment_and_refuses_new_appends() {
     let temp_dir = TempDir::new().unwrap();
-    let wal_path = temp_dir.path().join(WAL_FILE_NAME);
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&wal_path)
-        .unwrap();
-
-    let payload_a = encode_series_definition(&SeriesDefinitionFrame {
-        series_id: 1,
-        metric: "cpu_a".to_string(),
-        labels: vec![Label::new("host", "a")],
-    })
-    .unwrap();
-    let payload_b = encode_series_definition(&SeriesDefinitionFrame {
-        series_id: 2,
-        metric: "cpu_b".to_string(),
-        labels: vec![Label::new("host", "b")],
-    })
-    .unwrap();
-    let payload_c = encode_series_definition(&SeriesDefinitionFrame {
-        series_id: 3,
-        metric: "cpu_c".to_string(),
-        labels: vec![Label::new("host", "c")],
-    })
-    .unwrap();
-
-    let write_frame = |file: &mut std::fs::File, seq: u64, payload: &[u8], crc32: u32| {
-        let header = series_def_frame_header(seq, payload.len(), crc32);
-        file.write_all(&header).unwrap();
-        file.write_all(payload).unwrap();
-    };
-
-    write_frame(&mut file, 1, &payload_a, checksum32(&payload_a));
-    write_frame(
-        &mut file,
-        2,
-        &payload_b,
-        checksum32(&payload_b).wrapping_add(1),
-    );
-    write_frame(&mut file, 3, &payload_c, checksum32(&payload_c));
-    file.flush().unwrap();
-
+    let wal_path = corrupt_middle_frame(temp_dir.path());
     let original = fs::read(&wal_path).unwrap();
     for _ in 0..2 {
         assert!(matches!(
@@ -1273,81 +1205,62 @@ fn replay_rejects_corrupt_segment_tail_before_later_segments() {
 
 #[test]
 fn open_rejects_out_of_order_frames() {
-    let temp_dir = TempDir::new().unwrap();
-    let wal_path = temp_dir.path().join(WAL_FILE_NAME);
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&wal_path)
-        .unwrap();
-
-    let payload = encode_series_definition(&SeriesDefinitionFrame {
-        series_id: 42,
-        metric: "cpu".to_string(),
-        labels: vec![Label::new("host", "a")],
-    })
-    .unwrap();
-
-    let write_frame = |file: &mut std::fs::File, seq: u64, payload: &[u8]| {
-        let header = series_def_frame_header(seq, payload.len(), checksum32(payload));
-        file.write_all(&header).unwrap();
-        file.write_all(payload).unwrap();
-    };
-
-    write_frame(&mut file, 2, &payload);
-    write_frame(&mut file, 1, &payload);
-    file.flush().unwrap();
-
+    let temp = TempDir::new().unwrap();
+    let wal = FramedWal::open(temp.path(), WalSyncMode::PerAppend).unwrap();
+    wal.append_series_definition(&definition(1)).unwrap();
+    let second = wal.total_size_bytes() as usize;
+    wal.append_series_definition(&definition(2)).unwrap();
+    let path = wal.path();
+    drop(wal);
+    let mut bytes = fs::read(&path).unwrap();
+    write_u64_at(&mut bytes, second + 8, 1).unwrap();
+    fs::write(&path, &bytes).unwrap();
     assert!(matches!(
-        FramedWal::open(temp_dir.path(), WalSyncMode::PerAppend),
-        Err(TsinkError::DataCorruption(_))
+        FramedWal::open(temp.path(), WalSyncMode::PerAppend),
+        Err(TsinkError::DataCorruption(reason)) if reason.contains("invalid frame sequence")
     ));
+    assert_eq!(fs::read(path).unwrap(), bytes);
 }
 
 #[test]
 fn open_rejects_frame_with_checksum_mismatch() {
-    let temp_dir = TempDir::new().unwrap();
-    let wal_path = temp_dir.path().join(WAL_FILE_NAME);
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&wal_path)
-        .unwrap();
-
-    let payload = encode_series_definition(&SeriesDefinitionFrame {
-        series_id: 42,
-        metric: "cpu".to_string(),
-        labels: vec![Label::new("host", "a")],
-    })
-    .unwrap();
-
-    let write_frame = |file: &mut std::fs::File, seq: u64, payload: &[u8], crc32: u32| {
-        let header = series_def_frame_header(seq, payload.len(), crc32);
-        file.write_all(&header).unwrap();
-        file.write_all(payload).unwrap();
-    };
-
-    write_frame(&mut file, 2, &payload, checksum32(&payload));
-    write_frame(
-        &mut file,
-        10_000,
-        &payload,
-        checksum32(&payload).wrapping_add(1),
-    );
-    file.flush().unwrap();
-
+    let temp = TempDir::new().unwrap();
+    let wal = FramedWal::open(temp.path(), WalSyncMode::PerAppend).unwrap();
+    wal.append_series_definition(&definition(1)).unwrap();
+    let path = wal.path();
+    drop(wal);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[20] ^= 1;
+    fs::write(&path, &bytes).unwrap();
     assert!(matches!(
-        FramedWal::open(temp_dir.path(), WalSyncMode::PerAppend),
-        Err(TsinkError::DataCorruption(_))
+        FramedWal::open(temp.path(), WalSyncMode::PerAppend),
+        Err(TsinkError::DataCorruption(reason)) if reason.contains("checksum mismatch")
     ));
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+fn opening_without_a_marker_never_commits_unpublished_frames() {
+    let temp = TempDir::new().unwrap();
+    let wal = FramedWal::open(temp.path(), WalSyncMode::PerAppend).unwrap();
+    wal.append_series_definition(&definition(1)).unwrap();
+    let path = wal.path();
+    drop(wal);
+    let marker = temp.path().join(super::WAL_PUBLISHED_HIGHWATER_FILE_NAME);
+    let bytes = fs::read(&path).unwrap();
+    fs::remove_file(&marker).unwrap();
+    assert!(matches!(
+        FramedWal::open(temp.path(), WalSyncMode::PerAppend),
+        Err(TsinkError::DataCorruption(reason)) if reason.contains("without a commit marker")
+    ));
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    assert!(!marker.exists());
 }
 
 #[test]
 fn failed_append_does_not_advance_next_seq() {
     let temp_dir = TempDir::new().unwrap();
-    let wal_path = temp_dir.path().join(WAL_FILE_NAME);
+    let wal_path = segment_path(temp_dir.path(), 0);
     std::fs::File::create(&wal_path).unwrap();
 
     let wal = FramedWal::open(temp_dir.path(), WalSyncMode::PerAppend).unwrap();
@@ -1620,7 +1533,7 @@ fn interrupted_reset_keeps_old_log_until_new_empty_boundary_is_durable() {
 }
 
 #[test]
-fn legacy_checkpoint_in_a_write_preserves_definitions_needed_by_later_samples() {
+fn checkpoint_within_a_batch_preserves_definitions_needed_by_later_samples() {
     let root = TempDir::new().unwrap();
     let wal = FramedWal::open(root.path(), WalSyncMode::PerAppend).unwrap();
     wal.append_series_definition(&definition(1)).unwrap();

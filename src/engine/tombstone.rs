@@ -21,8 +21,6 @@ use crate::engine::series::{
 };
 use crate::{Result, TsinkError};
 
-mod legacy;
-
 pub(crate) const TOMBSTONES_FILE_NAME: &str = "tombstones.bin";
 const SHARDS: usize = 256;
 const MAX_FILE: usize = 64 * 1024 * 1024;
@@ -33,13 +31,8 @@ type Manifest = [u64; SHARDS];
 type Identity = (SeriesKey, Option<SeriesValueFamily>);
 pub(super) type Identities = HashMap<SeriesId, Identity>;
 
-// An older database may only have a numeric ID left after physical
-// reclamation. New deletes always preserve the key, even without a WAL.
-#[derive(Default)]
-struct Shard {
-    ranges: TombstoneMap,
-    keys: Identities,
-}
+// A deletion must keep its series key even after the last segment is retired.
+type Shard = BTreeMap<SeriesId, (Identity, Vec<TombstoneRange>)>;
 
 pub(super) fn identities(registry: &SeriesRegistry, updates: &TombstoneMap) -> Identities {
     updates
@@ -56,7 +49,7 @@ pub(super) fn identities(registry: &SeriesRegistry, updates: &TombstoneMap) -> I
         .collect()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TombstoneRange {
     pub(crate) start: i64,
     pub(crate) end: i64,
@@ -122,10 +115,6 @@ fn normalize_tombstone_map(map: &mut TombstoneMap) -> Result<()> {
     Ok(())
 }
 
-fn checked_len(n: u64) -> Result<usize> {
-    usize::try_from(n).map_err(|_| invalid("length"))
-}
-
 fn read_bounded(path: &Path, max: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)
@@ -171,6 +160,13 @@ fn check<'a>(bytes: &'a [u8], magic: &[u8]) -> Result<&'a [u8]> {
 
 fn read_manifest(path: &Path) -> Result<Option<Manifest>> {
     if !path.try_exists()? {
+        if let Some(lane) = path.parent() {
+            crate::engine::identity::check_missing(
+                lane,
+                crate::engine::identity::HAS_DELETIONS,
+                path,
+            )?;
+        }
         return Ok(None);
     }
     let bytes = read_bounded(path, MANIFEST_LEN)?;
@@ -243,12 +239,8 @@ fn decode_shard(bytes: &[u8], index: usize, generation: u64) -> Result<Shard> {
         {
             return Err(invalid("series entry"));
         }
-        let tag = read_u16(body, &mut p)?;
-        if tag != u16::MAX {
-            let family = decode_optional_series_value_family(tag)?;
-            let key = read_key(body, &mut p)?;
-            shard.keys.insert(id, (key, family));
-        }
+        let family = decode_optional_series_value_family(read_u16(body, &mut p)?)?;
+        let key = read_key(body, &mut p)?;
         last = id;
         let mut ranges = Vec::with_capacity(n);
         let mut prior_end = None;
@@ -261,7 +253,7 @@ fn decode_shard(bytes: &[u8], index: usize, generation: u64) -> Result<Shard> {
             ranges.push(TombstoneRange { start, end });
             prior_end = Some(end);
         }
-        shard.ranges.insert(id, ranges);
+        shard.insert(id, ((key, family), ranges));
     }
     if p != body.len() {
         return Err(invalid("shard trailing data"));
@@ -278,30 +270,23 @@ fn append_count(bytes: &mut Vec<u8>, n: usize) -> Result<()> {
 }
 
 fn write_shard(path: &Path, index: usize, previous: u64, shard: Shard) -> Result<u64> {
-    let map = shard.ranges;
-    if map.is_empty() {
+    if shard.is_empty() {
         return Ok(0);
     }
     let dir = shards(path);
     create_dir_all_synced(&dir)?;
     let mut generation = previous;
-    let mut entries = map.into_iter().collect::<Vec<_>>();
-    entries.sort_unstable_by_key(|(id, _)| *id);
     let mut bytes = Vec::new();
     bytes.extend_from_slice(SHARD_MAGIC);
     append_u16(&mut bytes, index as u16);
     append_u16(&mut bytes, 0);
     append_u64(&mut bytes, 0); // Filled with the exclusively reserved generation.
-    append_count(&mut bytes, entries.len())?;
-    for (id, ranges) in entries {
+    append_count(&mut bytes, shard.len())?;
+    for (id, ((key, family), ranges)) in shard {
         append_u64(&mut bytes, id);
         append_count(&mut bytes, ranges.len())?;
-        if let Some((key, family)) = shard.keys.get(&id) {
-            append_u16(&mut bytes, encode_optional_series_value_family(*family));
-            write_key(&mut bytes, &key.metric, &key.labels)?;
-        } else {
-            append_u16(&mut bytes, u16::MAX);
-        }
+        append_u16(&mut bytes, encode_optional_series_value_family(family));
+        write_key(&mut bytes, &key.metric, &key.labels)?;
         for r in ranges {
             append_i64(&mut bytes, r.start);
             append_i64(&mut bytes, r.end);
@@ -339,55 +324,31 @@ pub(crate) fn load_tombstones(path: &Path) -> Result<TombstoneMap> {
     load_shards(path, None)
 }
 
-fn load_shards(path: &Path, registry: Option<&SeriesRegistry>) -> Result<TombstoneMap> {
+pub(super) fn load_shards(path: &Path, registry: Option<&SeriesRegistry>) -> Result<TombstoneMap> {
     let mut map = TombstoneMap::new();
     if let Some(manifest) = read_manifest(path)? {
         for (index, generation) in manifest.into_iter().enumerate() {
-            let shard = read_shard(path, index, generation)?;
-            if let Some(registry) = registry {
-                for (id, (key, family)) in shard.keys {
+            for (id, ((key, family), ranges)) in read_shard(path, index, generation)? {
+                if let Some(registry) = registry {
                     registry.register_series_with_id(id, &key.metric, &key.labels)?;
                     if let Some(family) = family {
                         registry.record_series_value_family(id, family)?;
                     }
                 }
+                map.insert(id, ranges);
             }
-            map.extend(shard.ranges);
         }
     }
     Ok(map)
 }
 
-pub(crate) fn load_index(
-    numeric: Option<&Path>,
-    blob: Option<&Path>,
-    registry: &SeriesRegistry,
-) -> Result<TombstoneMap> {
-    let Some(lane) = numeric.or(blob) else {
-        return Ok(TombstoneMap::new());
-    };
-    let path = lane.join(TOMBSTONES_FILE_NAME);
-    if path.try_exists()? {
-        return load_shards(&path, Some(registry));
-    }
-    let mut result = TombstoneMap::new();
-    for base in [numeric, blob].into_iter().flatten() {
-        for (id, ranges) in legacy::load(base)? {
-            result.entry(id).or_default().extend(ranges);
-        }
-    }
-    normalize_tombstone_map(&mut result)?;
-    Ok(result)
-}
-
 /// No worker can hold a live manifest during this startup cleanup.
-pub(crate) fn initialize(
-    path: &Path,
-    initial: &TombstoneMap,
-    registry: &SeriesRegistry,
-) -> Result<()> {
+pub(crate) fn initialize(path: &Path) -> Result<()> {
     let Some(manifest) = read_manifest(path)? else {
-        return commit(path, initial, identities(registry, initial), true);
+        if let Some(parent) = path.parent() {
+            create_dir_all_synced(parent)?;
+        }
+        return publish(path, &[0; SHARDS]);
     };
     sync_parent_dir(path)?;
     let dir = shards(path);
@@ -428,61 +389,32 @@ pub(crate) fn initialize(
 pub(super) fn persist_tombstone_updates(
     path: &Path,
     updates: &TombstoneMap,
-    keys: Identities,
+    mut keys: Identities,
 ) -> Result<()> {
-    if keys.len() != updates.len() {
-        return Err(invalid("missing series definition"));
-    }
-    commit(path, updates, keys, false)
-}
-
-fn commit(path: &Path, updates: &TombstoneMap, mut keys: Identities, replace: bool) -> Result<()> {
     let mut updates = updates.clone();
     normalize_tombstone_map(&mut updates)?;
-    if !replace && updates.is_empty() {
+    if updates.is_empty() {
         return Ok(());
     }
-    let prior = read_manifest(path)?;
-    if prior.is_none() {
-        if let Some(lane) = path.parent() {
-            crate::engine::identity::check_missing(
-                lane,
-                crate::engine::identity::HAS_DELETIONS,
-                path,
-            )?;
-        }
-    }
-    let prior = prior.unwrap_or([0; SHARDS]);
-    let mut next = if replace { [0; SHARDS] } else { prior };
-    let mut changes = BTreeMap::<usize, TombstoneMap>::new();
+    let prior = read_manifest(path)?.unwrap_or([0; SHARDS]);
+    let mut next = prior;
+    let mut changes = BTreeMap::<usize, Shard>::new();
     for (id, ranges) in updates {
+        let key = keys
+            .remove(&id)
+            .ok_or_else(|| invalid("missing series definition"))?;
         changes
             .entry(shard_index(id))
             .or_default()
-            .insert(id, ranges);
+            .insert(id, (key, ranges));
     }
-    if let Some(parent) = path.parent() {
-        create_dir_all_synced(parent)?;
-    }
-    let any = !changes.is_empty();
     for (index, delta) in changes {
-        let mut shard = if replace {
-            Shard::default()
-        } else {
-            read_shard(path, index, prior[index])?
-        };
-        for (id, ranges) in delta {
-            if let Some(key) = keys.remove(&id) {
-                shard.keys.insert(id, key);
-            }
-            shard.ranges.insert(id, ranges);
-        }
+        let mut shard = read_shard(path, index, prior[index])?;
+        shard.extend(delta);
         next[index] = write_shard(path, index, prior[index], shard)?;
     }
     let dir = shards(path);
-    if any {
-        sync_dir(&dir)?
-    }
+    sync_dir(&dir)?;
     publish(path, &next)?;
     // Old generations are unreachable. Cleanup failure cannot invalidate a
     // successful delete. Startup retries orphan removal after verifying the store.
@@ -497,10 +429,6 @@ fn commit(path: &Path, updates: &TombstoneMap, mut keys: Identities, replace: bo
 }
 
 #[cfg(test)]
-pub(super) fn persist_tombstones(path: &Path, map: &TombstoneMap) -> Result<()> {
-    commit(path, map, Identities::new(), true)
-}
-#[cfg(test)]
 pub(crate) fn referenced_tombstone_shard_files(path: &Path) -> Result<Vec<Option<String>>> {
     Ok(read_manifest(path)?
         .unwrap_or([0; SHARDS])
@@ -514,6 +442,14 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    fn persist_tombstones(path: &Path, map: &TombstoneMap) -> Result<()> {
+        let registry = SeriesRegistry::new();
+        for &id in map.keys() {
+            registry.register_series_with_id(id, &format!("counter_{id}"), &[])?;
+        }
+        persist_tombstone_updates(path, map, identities(&registry, map))
+    }
 
     #[test]
     fn persist_tombstones_returns_error_when_parent_sync_fails() {
@@ -548,7 +484,7 @@ mod tests {
         let path = temp_dir.path().join(TOMBSTONES_FILE_NAME);
         let mut first = TombstoneMap::new();
         first.insert(1, vec![TombstoneRange { start: 10, end: 20 }]);
-        commit(&path, &first, Identities::new(), false).unwrap();
+        persist_tombstones(&path, &first).unwrap();
 
         let shard_files_after_first = referenced_tombstone_shard_files(&path).unwrap();
         assert_eq!(
@@ -559,7 +495,7 @@ mod tests {
 
         let mut second = TombstoneMap::new();
         second.insert(2, vec![TombstoneRange { start: 30, end: 40 }]);
-        commit(&path, &second, Identities::new(), false).unwrap();
+        persist_tombstones(&path, &second).unwrap();
 
         let shard_files_after_second = referenced_tombstone_shard_files(&path).unwrap();
         assert_eq!(
@@ -595,10 +531,10 @@ mod tests {
         let orphan = shards(&file).join(shard_name(1, 2));
         fs::write(&orphan, b"incomplete").unwrap();
         let second = HashMap::from([(1, vec![TombstoneRange { start: 1, end: 3 }])]);
-        commit(&file, &second, Identities::new(), false).unwrap();
+        persist_tombstones(&file, &second).unwrap();
         assert_eq!(read_manifest(&file).unwrap().unwrap()[1], 3);
         assert_eq!(fs::read(&orphan).unwrap(), b"incomplete");
-        initialize(&file, &second, &SeriesRegistry::new()).unwrap();
+        initialize(&file).unwrap();
         assert!(!orphan.exists());
         assert_eq!(load_tombstones(&file).unwrap(), second);
     }

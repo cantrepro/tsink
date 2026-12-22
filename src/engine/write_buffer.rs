@@ -94,107 +94,62 @@ impl ChunkStorage {
     }
 
     fn flush_active_with_policy(&self, policy: ActiveFlushPolicy) -> Result<()> {
-        self.observability
-            .flush
-            .active_flush_runs_total
-            .fetch_add(1, Ordering::Relaxed);
-
         let _batches = self.chunks.batch_gate.write();
-        let mut flushed_series = 0usize;
-        let mut flushed_chunks = 0usize;
-        let mut flushed_points = 0usize;
-
-        let result = (|| -> Result<()> {
-            let account_memory = self.memory.accounting_enabled;
-            for (shard_idx, shard) in self.chunks.active_builders.iter().enumerate() {
-                let mut active = shard.write();
-                for (series_id, state) in active.iter_mut() {
-                    let mut flushed_any_for_series = false;
-                    loop {
-                        let state_bytes_before = if account_memory {
-                            Self::active_state_memory_usage_bytes(state)
-                        } else {
-                            0
-                        };
-                        let result = match policy {
-                            ActiveFlushPolicy::All => state.flush_partial(),
-                            ActiveFlushPolicy::BackgroundEligible => {
-                                state.flush_background_eligible_partial()
-                            }
-                            ActiveFlushPolicy::BackgroundBounded => {
-                                state.flush_background_eligible_partial().and_then(|chunk| {
-                                    if chunk.is_some() {
-                                        Ok(chunk)
-                                    } else {
-                                        state.flush_current_partial()
-                                    }
-                                })
-                            }
-                        };
-                        // An empty head left by an exact chunk boundary
-                        // can disappear even when there is no chunk to emit.
-                        let mut delta = MemoryDeltaBytes::default();
-                        if account_memory {
-                            delta.record_change(
-                                state_bytes_before,
-                                Self::active_state_memory_usage_bytes(state),
-                            );
+        let account_memory = self.memory.accounting_enabled;
+        for (shard_idx, shard) in self.chunks.active_builders.iter().enumerate() {
+            let mut active = shard.write();
+            for (series_id, state) in active.iter_mut() {
+                loop {
+                    let state_bytes_before = if account_memory {
+                        Self::active_state_memory_usage_bytes(state)
+                    } else {
+                        0
+                    };
+                    let result = match policy {
+                        ActiveFlushPolicy::All => state.flush_partial(),
+                        ActiveFlushPolicy::BackgroundEligible => {
+                            state.flush_background_eligible_partial()
                         }
-                        let chunk = match result {
-                            Ok(Some(chunk)) => chunk,
-                            other => {
-                                self.memory.account_chunks(delta);
-                                other?;
-                                break;
-                            }
-                        };
-
-                        if !flushed_any_for_series {
-                            flushed_series = flushed_series.saturating_add(1);
-                            flushed_any_for_series = true;
+                        ActiveFlushPolicy::BackgroundBounded => {
+                            state.flush_background_eligible_partial().and_then(|chunk| {
+                                if chunk.is_some() {
+                                    Ok(chunk)
+                                } else {
+                                    state.flush_current_partial()
+                                }
+                            })
                         }
-                        flushed_chunks = flushed_chunks.saturating_add(1);
-                        flushed_points =
-                            flushed_points.saturating_add(chunk.header.point_count as usize);
-
-                        let mut sealed = self.chunks.sealed_chunks[shard_idx].write();
-                        self.append_finalized_chunks_to_sealed_locked(
-                            &mut sealed,
-                            std::iter::once((*series_id, chunk)),
-                            account_memory,
-                            &mut delta,
+                    };
+                    // An empty head left by an exact chunk boundary
+                    // can disappear even when there is no chunk to emit.
+                    let mut delta = MemoryDeltaBytes::default();
+                    if account_memory {
+                        delta.record_change(
+                            state_bytes_before,
+                            Self::active_state_memory_usage_bytes(state),
                         );
-                        self.memory.account_chunks(delta);
                     }
+                    let chunk = match result {
+                        Ok(Some(chunk)) => chunk,
+                        other => {
+                            self.memory.account_chunks(delta);
+                            other?;
+                            break;
+                        }
+                    };
+
+                    let mut sealed = self.chunks.sealed_chunks[shard_idx].write();
+                    self.append_finalized_chunks_to_sealed_locked(
+                        &mut sealed,
+                        std::iter::once((*series_id, chunk)),
+                        account_memory,
+                        &mut delta,
+                    );
+                    self.memory.account_chunks(delta);
                 }
             }
-
-            Ok(())
-        })();
-
-        match result {
-            Ok(()) => {
-                self.observability
-                    .flush
-                    .active_flushed_series_total
-                    .fetch_add(saturating_u64_from_usize(flushed_series), Ordering::Relaxed);
-                self.observability
-                    .flush
-                    .active_flushed_chunks_total
-                    .fetch_add(saturating_u64_from_usize(flushed_chunks), Ordering::Relaxed);
-                self.observability
-                    .flush
-                    .active_flushed_points_total
-                    .fetch_add(saturating_u64_from_usize(flushed_points), Ordering::Relaxed);
-                Ok(())
-            }
-            Err(err) => {
-                self.observability
-                    .flush
-                    .active_flush_errors_total
-                    .fetch_add(1, Ordering::Relaxed);
-                Err(err)
-            }
         }
+
+        Ok(())
     }
 }

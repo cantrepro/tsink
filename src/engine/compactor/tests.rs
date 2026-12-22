@@ -10,7 +10,9 @@ use crate::engine::chunk::{Chunk, ChunkHeader, ChunkPoint, ValueLane};
 use crate::engine::encoder::Encoder;
 use crate::engine::segment::{load_segments, load_segments_for_level, SegmentWriter};
 use crate::engine::series::{SeriesRegistry, SeriesValueFamily};
-use crate::engine::tombstone::{persist_tombstones, TombstoneRange, TOMBSTONES_FILE_NAME};
+use crate::engine::tombstone::{
+    identities, persist_tombstone_updates, TombstoneRange, TOMBSTONES_FILE_NAME,
+};
 use crate::{
     HistogramBucketSpan, HistogramCount, HistogramResetHint, Label, NativeHistogram, TsinkError,
     Value,
@@ -289,7 +291,12 @@ fn compactor_purges_tombstoned_points() {
 
     let mut tombstones = HashMap::new();
     tombstones.insert(series_id, vec![TombstoneRange { start: 15, end: 21 }]);
-    persist_tombstones(&temp_dir.path().join(TOMBSTONES_FILE_NAME), &tombstones).unwrap();
+    persist_tombstone_updates(
+        &temp_dir.path().join(TOMBSTONES_FILE_NAME),
+        &tombstones,
+        identities(&registry, &tombstones),
+    )
+    .unwrap();
 
     let compactor = Compactor::new(temp_dir.path(), 8);
     assert!(compactor.compact_once().unwrap());
@@ -371,7 +378,7 @@ fn compaction_fails_when_any_source_segment_is_corrupted() {
 }
 
 #[test]
-fn finalize_pending_replacements_removes_marked_source_segments() {
+fn inventory_recovery_removes_only_retired_inputs() {
     let temp_dir = TempDir::new().unwrap();
     let registry = SeriesRegistry::new();
 
@@ -522,30 +529,6 @@ fn failed_inventory_sync_preserves_sources_and_recovery_checks_outputs_first() {
 }
 
 #[test]
-fn legacy_marker_paths_cannot_remove_other_files() {
-    let temp = TempDir::new().unwrap();
-    let base = temp.path();
-    let dir = base.join(super::COMPACTION_REPLACEMENT_DIR);
-    fs::create_dir(&dir).unwrap();
-    let other = base.join("other");
-    fs::create_dir(&other).unwrap();
-    fs::write(other.join("manifest.bin"), b"unrelated").unwrap();
-    for candidate in [
-        "other",
-        ".",
-        "../other",
-        "segments/L0/../other",
-        "/tmp/segments/L1/seg-0000000000000001",
-    ] {
-        fs::write(dir.join("replace-01.json"),
-            serde_json::to_vec(&serde_json::json!({"version":1,"source_segments":[candidate],"output_segments":["other"]})).unwrap()
-        ).unwrap();
-        assert!(super::pending_replacement_markers(base).is_err());
-        assert_eq!(fs::read(other.join("manifest.bin")).unwrap(), b"unrelated");
-    }
-}
-
-#[test]
 fn fully_tombstoned_compaction_retires_inputs_once() {
     let temp = TempDir::new().unwrap();
     let base = temp.path();
@@ -560,7 +543,12 @@ fn fully_tombstoned_compaction_retires_inputs_once() {
     }
     crate::engine::segment::set::initialize(base).unwrap();
     let deletes = HashMap::from([(id, vec![TombstoneRange { start: 0, end: 2 }])]);
-    persist_tombstones(&base.join(TOMBSTONES_FILE_NAME), &deletes).unwrap();
+    persist_tombstone_updates(
+        &base.join(TOMBSTONES_FILE_NAME),
+        &deletes,
+        identities(&registry, &deletes),
+    )
+    .unwrap();
     let compactor = Compactor::new(base, 64);
     assert!(compactor.compact_once().unwrap());
     assert!(!compactor.compact_once().unwrap());
