@@ -25,8 +25,7 @@ mod logical;
 mod replay;
 mod segments;
 pub(in crate::engine) use segments::{
-    parse_segment_file_name, read_published_highwater, reject_unidentified_current_log,
-    require_empty_log,
+    marker_format, parse_segment_file_name, require_empty_log, MarkerFormat,
 };
 #[cfg(test)]
 mod tests;

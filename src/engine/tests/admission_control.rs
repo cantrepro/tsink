@@ -144,13 +144,54 @@ fn wal_pressure_with_busy_writer_permit_returns_limit_error_not_timeout() {
         )])
         .unwrap_err();
     assert!(matches!(err, TsinkError::WalSizeLimitExceeded { .. }));
+    // An empty log cannot hold this batch. Verify rejection without relying
+    // on timing or on the scheduler running a background flush.
+    let counters = storage.observability_snapshot().flush;
+    assert_eq!(counters.admission_backpressure_delays_total, 0);
+    assert_eq!(counters.admission_pressure_relief_requests_total, 0);
+    assert_eq!(
+        storage.persisted.wal.as_ref().unwrap().total_size_bytes(),
+        0
+    );
+    assert_eq!(storage.catalog.registry.read().series_count(), 0);
+}
+
+#[test]
+fn batch_larger_than_memory_budget_never_waits_for_a_flush() {
+    const BUDGET: usize = 128 * 1024;
+    let dir = TempDir::new().unwrap();
+    let storage = Config::new()
+        .with_data_path(dir.path())
+        .with_memory_budget(BUDGET)
+        .with_write_timeout(Duration::from_millis(100))
+        .build()
+        .unwrap();
+    let oversized = Row::new("packet", DataPoint::new(1, vec![42_u8; 2 * BUDGET]));
+    assert!(matches!(
+        storage.insert_rows(&[oversized]),
+        Err(TsinkError::MemoryBudgetExceeded { budget: BUDGET, required }) if required >= 2 * BUDGET
+    ));
+    let counters = storage.observability_snapshot().flush;
+    assert_eq!(counters.admission_backpressure_delays_total, 0);
+    assert_eq!(counters.admission_pressure_relief_requests_total, 0);
+    assert_eq!(storage.stats().wal_bytes, 0);
+    assert_eq!(storage.stats().series, 0);
+
+    let retry = DataPoint::new(1, 7_i64);
+    storage
+        .insert_rows(&[Row::new("packet", retry.clone())])
+        .unwrap();
+    storage.close().unwrap();
+    let reopened = Config::new().with_data_path(dir.path()).build().unwrap();
+    assert_eq!(reopened.select("packet", &[], 0, 2).unwrap(), [retry]);
+    reopened.close().unwrap();
 }
 
 #[test]
 fn close_cancels_writer_waiting_for_admission_pressure() {
     let temp_dir = TempDir::new().unwrap();
     let wal = FramedWal::open(temp_dir.path().join(WAL_DIR_NAME), WalSyncMode::PerAppend).unwrap();
-    let storage = Arc::new(
+    let mut storage = Arc::new(
         ChunkStorage::new_with_data_path_and_options(
             8,
             Some(wal),
@@ -169,7 +210,7 @@ fn close_cancels_writer_waiting_for_admission_pressure() {
                 write_timeout: Duration::from_secs(2),
                 memory_budget_bytes: u64::MAX,
                 cardinality_limit: usize::MAX,
-                wal_size_limit_bytes: 1,
+                wal_size_limit_bytes: u64::MAX,
                 admission_poll_interval: Duration::from_millis(5),
                 compaction_interval: DEFAULT_COMPACTION_INTERVAL,
                 background_threads_enabled: false,
@@ -180,6 +221,20 @@ fn close_cancels_writer_waiting_for_admission_pressure() {
         )
         .unwrap(),
     );
+
+    // Fill the log so the next batch could fit after a flush. The disabled
+    // workers keep that writer waiting until close cancels admission.
+    storage
+        .insert_rows(&[Row::new(
+            "existing_close_admission_pressure_metric",
+            DataPoint::new(0, 1.0),
+        )])
+        .unwrap();
+    let occupied = storage.persisted.wal.as_ref().unwrap().total_size_bytes();
+    Arc::get_mut(&mut storage)
+        .unwrap()
+        .runtime
+        .wal_size_limit_bytes = occupied;
 
     let writer_storage = Arc::clone(&storage);
     let writer = std::thread::spawn(move || {

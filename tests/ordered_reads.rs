@@ -80,6 +80,36 @@ fn same_timestamp_order_and_retries_survive_compaction_and_reopen() -> Result<()
 }
 
 #[test]
+fn latest_considers_ties_when_the_last_timestamp_is_hidden() -> Result<()> {
+    let dir = tempdir()?;
+    let db = Database::open(dir.path())?;
+    for points in [
+        [(1, 2_i64), (4, 7), (4, 3), (8, 11)],
+        [(2, 1_i64), (4, 5), (8, 10), (8, 13)],
+    ] {
+        db.insert_batch(&points.map(|(t, v)| Row::new("v", DataPoint::new(t, v))))?;
+        db.flush()?;
+    }
+    let check = |db: &Database| -> Result<()> {
+        for range in [0..4, 0..5, 2..8, 0..9, 5..9, 8..9] {
+            let query = db.query("v").range(range.clone());
+            let mut expected = query.clone().collect()?;
+            assert_eq!(query.latest()?, expected.pop(), "{range:?}");
+        }
+        Ok(())
+    };
+    assert_eq!(db.query("v").latest()?, Some(DataPoint::new(8, 13_i64)));
+    check(&db)?;
+    db.delete(&SeriesSelection::new().with_metric("v").with_range(8..9))?;
+    assert_eq!(db.query("v").latest()?, Some(DataPoint::new(4, 7_i64)));
+    check(&db)?;
+    db.close()?;
+    let reopened = Database::open(dir.path())?;
+    check(&reopened)?;
+    reopened.close()
+}
+
+#[test]
 fn compression_preserves_signed_zeros_and_nan_payloads_bit_for_bit() -> Result<()> {
     let temp = tempdir()?;
     let db = Config::new().with_chunk_points(2).open(temp.path())?;

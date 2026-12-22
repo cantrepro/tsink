@@ -6,10 +6,9 @@
 //! - dual-lane tests should opt into both lanes explicitly instead of
 //!   open-coding a larger `ChunkStorageOptions` block
 //!
-//! CI mirrors these boundaries with focused `cargo test --lib engine::tests::...`
-//! filters in `.github/workflows/ci.yml`. When a refactor changes an engine
-//! invariant, tighten the narrowest affected suite before broadening an
-//! end-to-end fixture.
+//! CI runs the full default suite on each supported platform. When a refactor
+//! changes an engine invariant, tighten the narrowest affected suite before
+//! broadening an end-to-end fixture.
 //!
 //! `src/engine/tests/mod.rs` is the shared test prelude and suite registry.
 //! Reusable storage-shape fixtures live under `src/engine/tests/fixtures/`.
@@ -66,6 +65,7 @@ mod ingest_core;
 mod ingest_failures;
 mod integration;
 mod model;
+mod performance;
 mod persistence_background;
 mod persistence_recovery;
 mod persistence_segments;

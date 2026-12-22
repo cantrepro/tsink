@@ -87,6 +87,33 @@ where
     DirectorySyncHookGuard { _lock: lock }
 }
 
+/// Anchor a database path before checking or locking it. Changes to the host
+/// working directory or a link in the parent path must not redirect later I/O.
+/// Leave the last component unresolved and strip trailing separators, which
+/// would otherwise make even symlink_metadata follow a directory link on Unix.
+pub(crate) fn absolute_root(path: &Path) -> Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(TsinkError::InvalidConfiguration(
+            "empty database path".into(),
+        ));
+    }
+    let absolute = std::path::absolute(path)?;
+    let mut existing = absolute.components().as_path();
+    let mut suffix = Vec::new();
+    while let Some(name) = existing.file_name() {
+        suffix.push(name);
+        existing = existing.parent().ok_or_else(|| {
+            TsinkError::InvalidConfiguration("database path has no parent".into())
+        })?;
+        if existing.try_exists()? {
+            break;
+        }
+    }
+    let mut root = existing.canonicalize()?;
+    root.extend(suffix.into_iter().rev());
+    Ok(root)
+}
+
 pub(crate) fn path_exists_no_follow(path: &Path) -> std::io::Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),

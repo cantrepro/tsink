@@ -659,53 +659,68 @@ fn interior_log_corruption_prevents_startup_even_with_later_valid_writes() {
     ));
 }
 
+fn persist_then_reapply_wal(root: &Path, now: i64, rows: &[Row]) {
+    // Capture the log before checkpointing. A second WAL opener can race
+    // the background flush worker retiring the segment under inspection.
+    let config = builder_at_time(now)
+        .with_data_path(root)
+        .with_timestamp_precision(TimestampPrecision::Seconds)
+        .with_chunk_points(2);
+    let storage = super::super::bootstrap::open(config, false).unwrap();
+    storage.insert_rows(rows).unwrap();
+    let stale_frames = storage
+        .persisted
+        .wal
+        .as_ref()
+        .unwrap()
+        .replay_frames()
+        .unwrap();
+    assert!(!stale_frames.is_empty(), "expected WAL frames before close");
+    storage.close().unwrap();
+    drop(storage);
+
+    let persisted = load_segment_indexes(root.join(NUMERIC_LANE_ROOT)).unwrap();
+    assert_eq!(
+        persisted
+            .indexed_segments
+            .iter()
+            .map(|s| s.manifest.point_count)
+            .sum::<usize>(),
+        rows.len()
+    );
+    let wal = FramedWal::open(root.join(WAL_DIR_NAME), WalSyncMode::PerAppend).unwrap();
+    let mut replayed = 0;
+    for frame in stale_frames {
+        match frame {
+            ReplayFrame::SeriesDefinition(definition) => {
+                wal.append_series_definition(&definition).unwrap();
+            }
+            ReplayFrame::Samples(batches) => {
+                replayed += batches
+                    .iter()
+                    .map(|b| usize::from(b.point_count))
+                    .sum::<usize>();
+                wal.append_samples(&batches).unwrap();
+            }
+        }
+    }
+    assert_eq!(replayed, rows.len());
+}
+
 #[test]
 fn stale_wal_with_already_persisted_points_does_not_duplicate_query_results() {
     let temp_dir = TempDir::new().unwrap();
     let labels = vec![Label::new("host", "a")];
-    let wal_dir = temp_dir.path().join(WAL_DIR_NAME);
     let now = 100i64;
-
-    let stale_frames = {
-        let storage = builder_at_time(now)
-            .with_data_path(temp_dir.path())
-            .with_timestamp_precision(TimestampPrecision::Seconds)
-            .with_chunk_points(2)
-            .build()
-            .unwrap();
-
-        storage
-            .insert_rows(&[
-                Row::with_labels("dupe_recovery", labels.clone(), DataPoint::new(1, 1.0)),
-                Row::with_labels("dupe_recovery", labels.clone(), DataPoint::new(2, 2.0)),
-                Row::with_labels("dupe_recovery", labels.clone(), DataPoint::new(3, 3.0)),
-            ])
-            .unwrap();
-
-        let wal = FramedWal::open(&wal_dir, WalSyncMode::PerAppend).unwrap();
-        let frames = wal.replay_frames().unwrap();
-        assert!(
-            !frames.is_empty(),
-            "expected WAL frames before close so we can simulate crash window replay"
-        );
-
-        storage.close().unwrap();
-        frames
-    };
-
-    {
-        let wal = FramedWal::open(&wal_dir, WalSyncMode::PerAppend).unwrap();
-        for frame in stale_frames {
-            match frame {
-                ReplayFrame::SeriesDefinition(definition) => {
-                    wal.append_series_definition(&definition).unwrap();
-                }
-                ReplayFrame::Samples(batches) => {
-                    wal.append_samples(&batches).unwrap();
-                }
-            }
-        }
-    }
+    persist_then_reapply_wal(
+        temp_dir.path(),
+        now,
+        &[
+            Row::with_labels("dupe_recovery", labels.clone(), DataPoint::new(1, 1.0)),
+            Row::with_labels("dupe_recovery", labels.clone(), DataPoint::new(2, 2.0)),
+            Row::with_labels("dupe_recovery", labels.clone(), DataPoint::new(3, 3.0)),
+        ],
+    );
 
     let reopened = builder_at_time(now)
         .with_data_path(temp_dir.path())
@@ -731,52 +746,19 @@ fn stale_wal_with_already_persisted_points_does_not_duplicate_query_results() {
 fn stale_wal_with_already_persisted_nan_points_does_not_duplicate_query_results() {
     let temp_dir = TempDir::new().unwrap();
     let labels = vec![Label::new("host", "a")];
-    let wal_dir = temp_dir.path().join(WAL_DIR_NAME);
     let now = 100i64;
-
-    let stale_frames = {
-        let storage = builder_at_time(now)
-            .with_data_path(temp_dir.path())
-            .with_timestamp_precision(TimestampPrecision::Seconds)
-            .with_chunk_points(2)
-            .build()
-            .unwrap();
-
-        storage
-            .insert_rows(&[
-                Row::with_labels(
-                    "dupe_recovery_nan",
-                    labels.clone(),
-                    DataPoint::new(1, f64::NAN),
-                ),
-                Row::with_labels("dupe_recovery_nan", labels.clone(), DataPoint::new(2, 2.0)),
-            ])
-            .unwrap();
-
-        let wal = FramedWal::open(&wal_dir, WalSyncMode::PerAppend).unwrap();
-        let frames = wal.replay_frames().unwrap();
-        assert!(
-            !frames.is_empty(),
-            "expected WAL frames before close so we can simulate crash window replay"
-        );
-
-        storage.close().unwrap();
-        frames
-    };
-
-    {
-        let wal = FramedWal::open(&wal_dir, WalSyncMode::PerAppend).unwrap();
-        for frame in stale_frames {
-            match frame {
-                ReplayFrame::SeriesDefinition(definition) => {
-                    wal.append_series_definition(&definition).unwrap();
-                }
-                ReplayFrame::Samples(batches) => {
-                    wal.append_samples(&batches).unwrap();
-                }
-            }
-        }
-    }
+    persist_then_reapply_wal(
+        temp_dir.path(),
+        now,
+        &[
+            Row::with_labels(
+                "dupe_recovery_nan",
+                labels.clone(),
+                DataPoint::new(1, f64::NAN),
+            ),
+            Row::with_labels("dupe_recovery_nan", labels.clone(), DataPoint::new(2, 2.0)),
+        ],
+    );
 
     let reopened = builder_at_time(now)
         .with_data_path(temp_dir.path())
@@ -891,7 +873,7 @@ fn startup_replays_only_logically_published_wal_writes() {
         "staged WAL metadata must stay hidden across restart until publication",
     );
 
-    let reopened_wal = FramedWal::open(&wal_dir, WalSyncMode::PerAppend).unwrap();
+    let reopened_wal = reopened.persisted.wal.as_ref().unwrap();
     assert_eq!(
         reopened_wal.current_published_highwater(),
         published_highwater
@@ -1053,7 +1035,7 @@ fn startup_rejects_manifest_corruption_without_modifying_either_segment() {
         assert!(err.to_string().contains("manifest crc32 mismatch"), "{err}");
         assert!(
             err.to_string()
-                .contains(&segment_root.display().to_string()),
+                .contains(&segment_root.canonicalize().unwrap().display().to_string()),
             "{err}"
         );
         assert_eq!(std::fs::read(&damaged).unwrap(), bytes);
@@ -1106,7 +1088,7 @@ fn startup_rejects_chunk_index_corruption_without_modifying_either_segment() {
         );
         assert!(
             err.to_string()
-                .contains(&segment_root.display().to_string()),
+                .contains(&segment_root.canonicalize().unwrap().display().to_string()),
             "{err}"
         );
         assert_eq!(std::fs::read(&damaged).unwrap(), bytes);
@@ -1159,7 +1141,7 @@ fn startup_rejects_chunk_payload_corruption_without_modifying_either_segment() {
         );
         assert!(
             err.to_string()
-                .contains(&segment_root.display().to_string()),
+                .contains(&segment_root.canonicalize().unwrap().display().to_string()),
             "{err}"
         );
         assert_eq!(std::fs::read(&damaged).unwrap(), bytes);

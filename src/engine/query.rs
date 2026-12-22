@@ -92,13 +92,7 @@ pub fn decode_encoded_chunk_payload_in_range_into(
     out: &mut Vec<DataPoint>,
 ) -> Result<()> {
     let decoded = Encoder::decode_sorted(header, payload, start..end)?;
-    out.reserve(decoded.len());
-    for point in decoded {
-        out.push(DataPoint {
-            timestamp: point.ts,
-            value: point.value,
-        });
-    }
+    out.extend(decoded.map(|point| DataPoint::new(point.ts, point.value)));
     Ok(())
 }
 

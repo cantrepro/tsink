@@ -32,26 +32,25 @@ pub(super) fn open(config: Config, start_workers: bool) -> Result<Arc<ChunkStora
         .map(|s| s.manifest.wal_highwater)
         .max()
         .unwrap_or_default();
-    let wal = open_wal(&config, &paths, replay_from, max_checkpoint)?;
-
     // Neither compaction nor flushing may race with initial hydration and replay.
     let mut options = ChunkStorageOptions::from(&config);
     let background = start_workers && options.background_threads_enabled;
+    let defer_maintenance = background && !config.background_fail_fast;
     let compaction_interval = options.compaction_interval;
     options.background_threads_enabled = false;
-    let storage = Arc::new(ChunkStorage::new_with_data_path_and_options(
+    let mut storage = ChunkStorage::new_with_data_path_and_options(
         config.chunk_points,
-        wal,
+        None,
         paths.numeric_lane_path,
         paths.blob_lane_path,
         recovered.segments.next_segment_id,
         options,
-    )?);
+    )?;
     if let Some(lock) = lock {
         storage.install_data_path_process_lock(lock);
     }
 
-    let opened = (|| -> Result<()> {
+    let hydrated = (|| -> Result<()> {
         let reconcile = recovered.registry.is_some();
         if let Some(loaded) = recovered.registry {
             storage.replace_registry_from_persisted_state(
@@ -60,6 +59,20 @@ pub(super) fn open(config: Config, start_workers: bool) -> Result<Arc<ChunkStora
             )?;
         }
         storage.load_tombstones_index()?;
+        // Opening the log can trim an unpublished suffix. Verify all input
+        // formats and the deletion store before allowing that or index repairs.
+        storage.persisted.wal = open_wal(
+            &config,
+            paths.wal_path.as_deref(),
+            replay_from,
+            max_checkpoint,
+        )?;
+        if !recovered.checkpoint_registry {
+            let registry = storage.catalog.registry.read();
+            for segment in &recovered.segments.indexed_segments {
+                crate::engine::segment::restore_missing_indexes(segment, &registry)?;
+            }
+        }
         storage.apply_loaded_segment_indexes(recovered.segments, reconcile)?;
         storage.replay_from_wal(replay_from)?;
         // A delta can add a definition but cannot revoke a stale binding.
@@ -86,7 +99,6 @@ pub(super) fn open(config: Config, start_workers: bool) -> Result<Arc<ChunkStora
         directory::record_identity(&config)?;
         directory::clean_staging(stale)?;
 
-        let defer_maintenance = background && !config.background_fail_fast;
         if !defer_maintenance {
             storage.sweep_expired_persisted_segments()?;
             storage.reconcile_live_metadata_indexes()?;
@@ -101,6 +113,10 @@ pub(super) fn open(config: Config, start_workers: bool) -> Result<Arc<ChunkStora
             storage.enforce_memory_budget_if_needed()?;
         }
 
+        Ok(())
+    })();
+    let storage = Arc::new(storage);
+    let opened = hydrated.and_then(|()| {
         if background {
             storage.start_background_flush_thread(DEFAULT_FLUSH_INTERVAL)?;
             storage.start_background_persisted_refresh_thread()?;
@@ -110,7 +126,7 @@ pub(super) fn open(config: Config, start_workers: bool) -> Result<Arc<ChunkStora
             }
         }
         Ok(())
-    })();
+    });
     if let Err(err) = opened {
         // Drop must never checkpoint a partially hydrated view over the original.
         storage.stop_workers_and_release()?;
@@ -121,11 +137,11 @@ pub(super) fn open(config: Config, start_workers: bool) -> Result<Arc<ChunkStora
 
 fn open_wal(
     config: &Config,
-    paths: &StoragePathLayout,
+    wal_path: Option<&Path>,
     replay_from: WalHighWatermark,
     max_checkpoint: WalHighWatermark,
 ) -> Result<Option<FramedWal>> {
-    let Some(path) = paths.wal_path.as_ref().filter(|_| config.wal_enabled()) else {
+    let Some(path) = wal_path.filter(|_| config.wal_enabled()) else {
         return Ok(None);
     };
     let wal = FramedWal::open_database_log(

@@ -1,0 +1,108 @@
+# Testing tsink
+
+Run these commands from the repository root with stable Rust. The library
+also supports Rust 1.89. It has no optional Cargo features.
+
+```sh
+cargo fmt --all --check
+cargo check --locked --all-targets
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo test --locked --doc
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
+```
+
+The normal suite includes model histories, corruption and I/O regressions,
+subprocess crashes, concurrent access, snapshots, migration and doctests.
+Each persistent test owns a temporary directory. The
+[historical fixtures](../tests/fixtures/README.md) are copied before use.
+
+## Reproduce a history
+
+The reference model stores distinct samples in ordered sets and applies
+deletion ranges and an explicit clock. It compares public reads with the
+model after writes, retries, expiry, deletes, flushes, compactions and
+reopens. The default run uses 24 cases with a fixed seed. To extend a run
+or reproduce a failure, keep both the seed and case count.
+
+```sh
+TSINK_MODEL_SEED=2432378 TSINK_MODEL_CASES=512 \
+  cargo test --locked --lib generated_histories_match_the_reference -- --nocapture
+```
+
+On failure, save the minimized operation history printed by proptest and
+turn it into a regression case in `src/engine/tests/model.rs`. The runner
+does not write local regression files.
+
+## Persistence failures
+
+```sh
+cargo test --locked --lib process_crashes_recover_complete_batches -- --nocapture
+cargo test --locked --lib tests::ingest_failures
+cargo test --locked --lib tests::failure_modes
+cargo test --locked --test compatibility --test backup --test ordered_reads
+```
+
+The crash test starts a writer in a child process. The parent kills it at
+44 named boundaries in log publication and rotation, flush, compaction,
+retention, deletion and backup. A separate acknowledgement file records
+completed calls. Recovery allows an in-flight batch to be present as a
+whole or absent where appropriate. The parent checks a second recovery
+and another write and reopen. Test-only I/O hooks exercise failed writes,
+syncs and renames separately. Neither method cuts power to the storage
+device. Validate that failure mode on the intended hardware and filesystem.
+
+The segment tests change bytes, truncate files and append trailing data
+in 70 deterministic cases across all five files. Each case requires
+rejection and checks that the damaged file is unchanged. Recovery tests
+also check that an invalid deletion manifest or a damaged second lane
+cannot trigger premature cleanup. The backup tests change the process
+working directory in a child process to check where later writes land.
+
+## Sustained concurrent use
+
+```sh
+cargo test --locked --release --test soak -- --ignored --nocapture
+TSINK_SOAK_CYCLES=128 TSINK_SOAK_SERIES=8192 \
+  cargo test --locked --release --test soak -- --ignored --nocapture
+```
+
+The default run inserts eight batches per cycle into 4,096 series for
+32 cycles. A concurrent reader checks that each result is a complete
+prefix. A pinned iterator must still return its original view after
+compaction and close. The test reopens the same database, verifies all
+series at the end, and checks for temporary files after each cycle.
+Linux also checks for file descriptors pointing into the database and
+prints process RSS after dropping all handles. Expect disk and mapping
+usage to rise as the test retains every batch. Compare runs at the same
+scale and account for allocator reuse when interpreting RSS.
+
+## Additional checks
+
+With a nightly toolchain containing Miri and the Rust sources, run the
+pure codec tests, owned-file reader, sparse block, label index and
+registry rollback tests under the interpreter. Run memory mapping and
+Zstandard compression, including the on-disk postings comparison, in
+the native suite. Miri cannot execute the Zstandard C calls.
+
+```sh
+cargo +nightly miri test --locked --lib -- engine::encoder:: \
+  mmap::tests::owned_segments unique_label_ids_promote sparse_tail_grows \
+  rollback_reclaims_unused_strings rollback_preserves_shared_strings \
+  rollback_invalidates_missing_label
+```
+
+To check a release package locally, make a package from a clean checkout,
+inspect the file list and test the copy unpacked by Cargo. The example
+path below uses the current development version. Keep the original tests
+in the checkout for the full suite. The package includes the library,
+examples and doctests and excludes external test fixtures and benchmarks.
+
+```sh
+cargo package --locked --list
+cargo package --locked
+cargo test --locked --manifest-path target/package/tsink-0.10.2/Cargo.toml
+```
+
+For measurement commands, datasets and limitations see
+[Performance](performance.md). Run timings separately from correctness tests.

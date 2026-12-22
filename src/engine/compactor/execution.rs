@@ -3,12 +3,12 @@ use super::*;
 // Version 0.10 used unchecksummed JSON replacement markers. Never delete
 // an input on the authority of such a path. Validate outputs and keep any
 // surviving whole inputs, which the exact-point merge handles as overlap.
-pub(in crate::engine) fn finalize_pending_compaction_replacements(data_path: &Path) -> Result<()> {
-    use crate::engine::fs_utils::remove_path_if_exists_and_sync_parent;
+pub(in crate::engine) fn pending_replacement_markers(data_path: &Path) -> Result<Vec<PathBuf>> {
     use std::io::Read;
     let dir = data_path.join(COMPACTION_REPLACEMENT_DIR);
+    let mut markers = Vec::new();
     if !dir.try_exists()? {
-        return Ok(());
+        return Ok(markers);
     }
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
@@ -57,9 +57,9 @@ pub(in crate::engine) fn finalize_pending_compaction_replacements(data_path: &Pa
                 crate::engine::segment::load_segment_index(data_path.join(expected))?;
             }
         }
-        remove_path_if_exists_and_sync_parent(&entry.path())?;
+        markers.push(entry.path());
     }
-    Ok(())
+    Ok(markers)
 }
 
 fn rollback_output_segments(output_segments: &[PathBuf]) -> Result<()> {
@@ -367,7 +367,8 @@ where
                 ts_codec: entry.ts_codec,
                 value_codec: entry.value_codec,
             };
-            let points = Encoder::decode_sorted(&header, &payload, i64::MIN..i64::MAX)?;
+            let points: Vec<_> =
+                Encoder::decode_sorted(&header, &payload, i64::MIN..i64::MAX)?.collect();
             if family.is_none() {
                 family = Some(Encoder::infer_series_value_family(&points, lane)?);
             }

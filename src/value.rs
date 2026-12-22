@@ -19,7 +19,9 @@ fn f64_slice_eq(lhs: &[f64], rhs: &[f64]) -> bool {
 /// Count representation for a native histogram sample.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum HistogramCount {
+    /// Whole observations, preserved as an unsigned integer.
     Int(u64),
+    /// Fractional or weighted observations.
     Float(f64),
 }
 
@@ -36,6 +38,7 @@ impl PartialEq for HistogramCount {
 impl Eq for HistogramCount {}
 
 impl HistogramCount {
+    /// Convert either representation to a float. Large integers can lose precision.
     pub fn as_f64(&self) -> f64 {
         match self {
             Self::Int(value) => *value as f64,
@@ -47,34 +50,54 @@ impl HistogramCount {
 /// Sparse bucket span used by native histogram payloads.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct HistogramBucketSpan {
+    /// First bucket index, or the gap after the preceding span.
     pub offset: i32,
+    /// Number of consecutive buckets represented by this span.
     pub length: u32,
 }
 
 /// Reset hint attached to a native histogram sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum HistogramResetHint {
+    /// The producer did not specify whether the counter reset.
     Unknown,
+    /// The counter reset since the previous observation.
     Yes,
+    /// The counter continued from the previous observation.
     No,
+    /// This histogram is a gauge and can decrease without a reset.
     Gauge,
 }
 
-/// First-class native histogram payload stored inside a data point.
+/// A histogram stored as one sample. The caller supplies the schema and
+/// bucket arrays. tsink preserves them without rebucketing or inferring resets.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NativeHistogram {
+    /// Total number or weight of observations, if known.
     pub count: Option<HistogramCount>,
+    /// Sum of observed values.
     pub sum: f64,
+    /// Producer's identifier for the bucket layout.
     pub schema: i32,
+    /// Absolute threshold of the bucket around zero.
     pub zero_threshold: f64,
+    /// Observations assigned to the zero bucket, if known.
     pub zero_count: Option<HistogramCount>,
+    /// Runs of populated negative buckets.
     pub negative_spans: Vec<HistogramBucketSpan>,
+    /// Successive differences of integer counts on the negative side.
     pub negative_deltas: Vec<i64>,
+    /// Absolute floating-point counts on the negative side.
     pub negative_counts: Vec<f64>,
+    /// Runs of populated positive buckets.
     pub positive_spans: Vec<HistogramBucketSpan>,
+    /// Successive differences of integer counts on the positive side.
     pub positive_deltas: Vec<i64>,
+    /// Absolute floating-point counts on the positive side.
     pub positive_counts: Vec<f64>,
+    /// Producer's interpretation of changes from the preceding sample.
     pub reset_hint: HistogramResetHint,
+    /// Explicit bucket boundaries for custom layouts.
     pub custom_values: Vec<f64>,
 }
 
@@ -98,15 +121,26 @@ impl PartialEq for NativeHistogram {
 
 impl Eq for NativeHistogram {}
 
-/// Typed payload value stored in a data point.
+/// A sample's typed payload. A series keeps one value family. Binary and
+/// UTF-8 values share a family and retain their distinct tags.
+///
+/// Equality treats all NaNs as equal and both signs of zero as equal.
+/// Storage preserves their bits and collapses only bit-identical retries.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Value {
+    /// An IEEE 754 double, including signed zeros, infinities and NaNs.
     F64(f64),
+    /// A signed integer stored without conversion to floating point.
     I64(i64),
+    /// An unsigned integer spanning the full `u64` range.
     U64(u64),
+    /// A two-state signal.
     Bool(bool),
+    /// An arbitrary sequence of bytes.
     Bytes(Vec<u8>),
+    /// UTF-8 text, including the empty string.
     String(String),
+    /// A complete distribution recorded at one timestamp.
     Histogram(Box<NativeHistogram>),
 }
 
@@ -212,6 +246,7 @@ impl NativeHistogram {
 }
 
 impl Value {
+    /// Return a short type name such as `"i64"` or `"histogram"`.
     pub fn kind(&self) -> &'static str {
         match self {
             Value::F64(_) => "f64",
@@ -224,6 +259,7 @@ impl Value {
         }
     }
 
+    /// Return a numeric value if it is exactly representable as `f64`.
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Value::F64(v) => Some(*v),
@@ -233,6 +269,7 @@ impl Value {
         }
     }
 
+    /// Return an integer within the signed 64-bit range. Floats return `None`.
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Value::I64(v) => Some(*v),
@@ -241,6 +278,7 @@ impl Value {
         }
     }
 
+    /// Return a nonnegative integer. Floats and negative values return `None`.
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             Value::U64(v) => Some(*v),
@@ -249,6 +287,7 @@ impl Value {
         }
     }
 
+    /// Return the boolean for a [`Self::Bool`] value.
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             Value::Bool(v) => Some(*v),
@@ -256,6 +295,7 @@ impl Value {
         }
     }
 
+    /// Borrow raw bytes from [`Self::Bytes`]. Text retains its own type.
     pub fn as_bytes(&self) -> Option<&[u8]> {
         match self {
             Value::Bytes(v) => Some(v.as_slice()),
@@ -263,6 +303,7 @@ impl Value {
         }
     }
 
+    /// Borrow text from [`Self::String`]. Binary data is never decoded implicitly.
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Value::String(v) => Some(v.as_str()),
@@ -270,6 +311,7 @@ impl Value {
         }
     }
 
+    /// Borrow the distribution in [`Self::Histogram`] without cloning its buckets.
     pub fn as_histogram(&self) -> Option<&NativeHistogram> {
         match self {
             Value::Histogram(histogram) => Some(histogram.as_ref()),

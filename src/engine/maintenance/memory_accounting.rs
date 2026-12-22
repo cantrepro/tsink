@@ -54,61 +54,30 @@ impl ChunkStorage {
     }
 
     pub(in super::super) fn active_state_memory_usage_bytes(state: &ActiveSeriesState) -> usize {
-        std::mem::size_of::<ActiveSeriesState>()
-            .saturating_add(
-                state
-                    .partition_head_count()
-                    .saturating_mul(
-                        std::mem::size_of::<super::super::state::ActivePartitionHead>(),
-                    ),
-            )
-            .saturating_add(state.partition_heads.values().fold(0usize, |acc, head| {
-                acc.saturating_add(
-                    head.builder
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<ChunkPoint>()),
-                )
-                .saturating_add(
-                    head.builder
-                        .point_block_capacity()
-                        .saturating_mul(std::mem::size_of::<Arc<Vec<ChunkPoint>>>()),
-                )
-                .saturating_add(
-                    head.builder
-                        .frozen_point_block_count()
-                        .saturating_mul(std::mem::size_of::<Vec<ChunkPoint>>()),
-                )
-                .saturating_add(head.builder_value_heap_bytes)
-            }))
+        Self::active_state_bytes_with(state, |head| head.builder_value_heap_bytes)
     }
 
     fn active_state_memory_usage_bytes_reconciled(state: &ActiveSeriesState) -> usize {
-        let mut bytes = std::mem::size_of::<ActiveSeriesState>().saturating_add(
-            state
-                .partition_head_count()
-                .saturating_mul(std::mem::size_of::<super::super::state::ActivePartitionHead>()),
-        );
-        for head in state.partition_heads.values() {
-            bytes = bytes.saturating_add(
-                head.builder
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<ChunkPoint>()),
-            );
-            bytes = bytes.saturating_add(
-                head.builder
-                    .point_block_capacity()
-                    .saturating_mul(std::mem::size_of::<Arc<Vec<ChunkPoint>>>()),
-            );
-            bytes = bytes.saturating_add(
-                head.builder
-                    .frozen_point_block_count()
-                    .saturating_mul(std::mem::size_of::<Vec<ChunkPoint>>()),
-            );
-            for point in head.builder.iter_points() {
-                bytes = bytes.saturating_add(value_heap_bytes(&point.value));
-            }
-        }
-        bytes
+        Self::active_state_bytes_with(state, |head| {
+            head.builder.iter_points().fold(0usize, |bytes, point| {
+                bytes.saturating_add(value_heap_bytes(&point.value))
+            })
+        })
+    }
+
+    fn active_state_bytes_with(
+        state: &ActiveSeriesState,
+        value_bytes: impl Fn(&state::ActivePartitionHead) -> usize,
+    ) -> usize {
+        state.partition_heads.values().fold(
+            std::mem::size_of::<ActiveSeriesState>(),
+            |bytes, head| {
+                bytes
+                    .saturating_add(state::ActivePartitionHead::ENTRY_BYTES)
+                    .saturating_add(head.builder.allocated_bytes())
+                    .saturating_add(value_bytes(head))
+            },
+        )
     }
 
     pub(in super::super) fn chunk_memory_usage_bytes(chunk: &Chunk) -> usize {

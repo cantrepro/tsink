@@ -8,6 +8,46 @@ use super::assert_memory_usage_reconciled;
 use crate::Label;
 
 #[test]
+fn unique_label_ids_promote_and_demote_without_truncating_or_duplicating_ids() {
+    use super::super::PostingList;
+    use roaring::RoaringTreemap;
+
+    let mut list = PostingList::default();
+    let mut reference = RoaringTreemap::new();
+    let large = u64::from(u32::MAX) + 2;
+    let filter = [large, u64::MAX].into_iter().collect::<RoaringTreemap>();
+    for (insert, id) in [
+        (true, large),
+        (true, large),
+        (false, 1),
+        (true, 1),
+        (true, u64::MAX),
+        (false, large),
+        (false, 1),
+        (false, u64::MAX),
+    ] {
+        if insert {
+            list.insert(id);
+            reference.insert(id);
+        } else {
+            list.remove(id);
+            reference.remove(id);
+        }
+        assert_eq!(list.bitmap().as_ref(), &reference);
+        assert_eq!(list.clone().into_bitmap(), reference);
+        assert_eq!(
+            list.intersection(&filter).into_bitmap(),
+            &reference & &filter
+        );
+        let mut union = filter.clone();
+        list.union_into(&mut union);
+        assert_eq!(union, &reference | &filter);
+        assert_eq!(matches!(list, PostingList::Single(_)), reference.len() == 1);
+        assert_eq!(list.estimated_bytes() == 0, reference.is_empty());
+    }
+}
+
+#[test]
 fn postings_track_all_series_for_same_label_pair() {
     let registry = SeriesRegistry::new();
 
@@ -91,7 +131,7 @@ fn missing_label_cache_invalidates_after_new_series_changes() {
 
 #[test]
 fn rollback_invalidates_missing_label_cache_for_untouched_shards() {
-    let registry = SeriesRegistry::new();
+    let mut registry = SeriesRegistry::new();
     registry
         .resolve_or_insert("cpu", &[Label::new("host", "a"), Label::new("job", "api")])
         .unwrap();

@@ -24,7 +24,7 @@ mod execution;
 #[path = "compactor/planning.rs"]
 mod planning;
 
-pub(in crate::engine) use self::execution::finalize_pending_compaction_replacements;
+pub(in crate::engine) use self::execution::pending_replacement_markers;
 
 const DEFAULT_L0_TRIGGER: usize = 4;
 const DEFAULT_L1_TRIGGER: usize = 4;

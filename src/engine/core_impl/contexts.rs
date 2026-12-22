@@ -232,6 +232,7 @@ impl ChunkStorage {
             },
             visibility: WritePrepareVisibilityContext {
                 clock: self.clock_context(),
+                tombstones: &self.visibility.tombstones,
                 pending_series_ids: &self.catalog.pending_series_ids,
                 materialized_series: self.materialized_series_read_context(),
                 visibility_cache: self.visibility_cache_read_context(),

@@ -121,7 +121,7 @@ fn wal_open_phase_applies_replay_highwater_floor() {
 
     let wal = open_wal(
         &builder,
-        &plan,
+        plan.wal_path.as_deref(),
         WalHighWatermark {
             segment: 4,
             frame: 9,
@@ -174,7 +174,11 @@ fn registry_io_and_incompatible_versions_fail_before_repair() {
     let root = TempDir::new().unwrap();
     let config = startup_builder(root.path());
     config.clone().build().unwrap().close().unwrap();
-    let file = root.path().join(SERIES_INDEX_FILE_NAME);
+    let file = root
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(SERIES_INDEX_FILE_NAME);
     let original = std::fs::read(&file).unwrap();
     let mut future = original.clone();
     future[4..6].copy_from_slice(&99u16.to_le_bytes());

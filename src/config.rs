@@ -28,6 +28,19 @@ pub enum Durability {
 
 /// Options for new database handles. Retention and resource limits are opt-in.
 /// The default timestamp unit is a nanosecond.
+///
+/// ```
+/// # fn main() -> tsink::Result<()> {
+/// use std::time::Duration;
+/// use tsink::{Config, TimestampPrecision};
+/// let db = Config::new()
+///     .with_timestamp_precision(TimestampPrecision::Seconds)
+///     .with_retention(Duration::from_secs(86_400))
+///     .with_cardinality_limit(10_000)
+///     .in_memory()?;
+/// db.close()
+/// # }
+/// ```
 #[derive(Debug, Clone)]
 pub struct Config {
     data_path: Option<PathBuf>,
@@ -73,6 +86,9 @@ impl Default for Config {
 
 impl Config {
     /// Create or open a persistent database using these settings.
+    /// The engine resolves relative paths and parent links once at open.
+    /// Use a dedicated directory outside any existing database. A link at
+    /// the database root is rejected.
     pub fn open(self, path: impl AsRef<Path>) -> Result<Database> {
         Ok(Database::from_storage(self.with_data_path(path).build()?))
     }
@@ -89,6 +105,7 @@ impl Config {
         self
     }
 
+    /// Start with the same settings as [`Config::default`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -100,24 +117,36 @@ impl Config {
         self
     }
 
+    /// Hide points older than this duration and reject writes before the cutoff.
+    /// The cutoff includes its lower endpoint. It tracks the later of wall time
+    /// and the bounded data timestamp. Samples hidden by deletion ranges
+    /// and samples more than 15 minutes ahead of the clock when observed
+    /// do not advance that reference.
+    /// The duration must contain at least one whole timestamp unit.
     #[must_use]
     pub fn with_retention(mut self, retention: Duration) -> Self {
         self.retention = Some(retention);
         self
     }
 
+    /// Choose the unit for timestamps and query intervals. Reopen a persistent
+    /// database with the original unit. No automatic rescaling takes place.
     #[must_use]
     pub fn with_timestamp_precision(mut self, precision: TimestampPrecision) -> Self {
         self.timestamp_precision = precision;
         self
     }
 
+    /// Seal a chunk after this many points, from 1 to 65,535 (default 2,048).
+    /// Large variable-size values and explicit flushes can seal it earlier.
     #[must_use]
     pub fn with_chunk_points(mut self, points: usize) -> Self {
         self.chunk_points = points;
         self
     }
 
+    /// Limit simultaneous writers. Zero chooses the default, the available
+    /// parallelism reported by the operating system or one if unavailable.
     #[must_use]
     pub fn with_max_writers(mut self, max_writers: usize) -> Self {
         self.max_writers = if max_writers == 0 {
@@ -130,12 +159,16 @@ impl Config {
         self
     }
 
+    /// Set the admission wait for a writer permit (default 30 seconds).
+    /// Filesystem work after admission can take longer.
     #[must_use]
     pub fn with_write_timeout(mut self, timeout: Duration) -> Self {
         self.write_timeout = timeout;
         self
     }
 
+    /// Group active chunks into time partitions of this width (default one hour).
+    /// Boundaries align to multiples of the width on both sides of timestamp zero.
     #[must_use]
     pub fn with_partition_duration(mut self, duration: Duration) -> Self {
         self.partition_duration = duration;
@@ -163,11 +196,12 @@ impl Config {
     /// Allow headroom for the data retained on disk and its indexes.
     ///
     /// This controls write admission. A write may trigger a flush, wait for
-    /// space or fail with [`crate::TsinkError::MemoryBudgetExceeded`]. A
-    /// database larger than this budget can still open for reads. Concurrent
-    /// writes can overshoot. Query results, detached iterators, temporary
-    /// buffers, allocator overhead and the host application's memory are
-    /// outside this estimate.
+    /// space or fail with [`crate::TsinkError::MemoryBudgetExceeded`]. If the
+    /// batch's estimated growth alone exceeds the budget, admission rejects
+    /// it without waiting for a flush. A database larger than this budget
+    /// can still open for reads. Concurrent writes can overshoot. Query
+    /// results, detached iterators, temporary buffers, allocator overhead
+    /// and the host application's memory are outside this estimate.
     #[must_use]
     pub fn with_memory_budget(mut self, bytes: usize) -> Self {
         self.memory_budget_bytes = bytes;
@@ -183,9 +217,13 @@ impl Config {
         self
     }
 
-    /// Sets a hard upper bound for on-disk WAL bytes across all WAL segments.
+    /// Limit the bytes of log records admitted across all active WAL segments.
     ///
-    /// `usize::MAX` disables the limit.
+    /// Includes series definitions and frame headers. A batch larger than
+    /// the limit is rejected without waiting for a flush. Other batches may
+    /// wait for earlier records to retire. Reserve separate disk space for
+    /// the commit marker, staged files and compacted segments.
+    /// The default (`usize::MAX`) disables the limit.
     #[must_use]
     pub fn with_wal_size_limit(mut self, bytes: usize) -> Self {
         self.wal_size_limit_bytes = bytes;
@@ -217,15 +255,9 @@ impl Config {
         self
     }
 
-    pub(crate) fn build(self) -> Result<Arc<ChunkStorage>> {
-        if self
-            .data_path
-            .as_ref()
-            .is_some_and(|path| path.as_os_str().is_empty())
-        {
-            return Err(TsinkError::InvalidConfiguration(
-                "empty database path".into(),
-            ));
+    pub(crate) fn build(mut self) -> Result<Arc<ChunkStorage>> {
+        if let Some(path) = &mut self.data_path {
+            *path = crate::engine::fs_utils::absolute_root(path)?;
         }
         if Instant::now().checked_add(self.write_timeout).is_none() {
             return Err(TsinkError::InvalidConfiguration(

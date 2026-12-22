@@ -19,12 +19,13 @@ pub(super) struct Recovered {
 pub(super) fn recover(paths: &StoragePathLayout) -> Result<Recovered> {
     let numeric = paths.numeric_lane_path.as_deref();
     let blob = paths.blob_lane_path.as_deref();
+    let mut retired = BTreeSet::new();
     for lane in [numeric, blob].into_iter().flatten() {
-        crate::engine::compactor::finalize_pending_compaction_replacements(lane)?;
-        crate::engine::segment::set::recover(lane)?;
+        retired.extend(crate::engine::segment::set::pending_retirements(lane)?);
     }
-    let inventory =
+    let mut inventory =
         build_segment_inventory_fail_on_invalid(numeric, blob, SegmentValidationContext::Startup)?;
+    inventory.exclude_retired(&retired);
     let mut registry = None;
     let mut catalog = None;
     if let Some(index) = &paths.series_index_path {
@@ -60,10 +61,6 @@ pub(super) fn recover(paths: &StoragePathLayout) -> Result<Recovered> {
             warn!("Rebuilding inconsistent registry from segment metadata");
             registry = None;
             segments = load(true)?;
-        } else {
-            for segment in &segments.indexed_segments {
-                crate::engine::segment::restore_missing_indexes(segment, &loaded.registry)?;
-            }
         }
     }
     Ok(Recovered {

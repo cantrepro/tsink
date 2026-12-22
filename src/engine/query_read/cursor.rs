@@ -44,9 +44,8 @@ impl Sources {
         self.range.contains(&ts) && !timestamp_is_tombstoned(ts, &self.tombstones)
     }
 
-    fn decode(&mut self, input: Input) -> Result<Vec<DataPoint>> {
+    fn decode(&mut self, input: Input, start: i64) -> Result<Vec<DataPoint>> {
         let mut points = Vec::new();
-        let start = self.range.start;
         let end = self.range.end;
         match input {
             Input::Persisted(chunk) => {
@@ -175,7 +174,8 @@ impl SeriesCursor {
                 .is_some_and(|chunk| chunk.min_ts() <= next_ts)
             {
                 if let Some(input) = self.sources.inputs.pop() {
-                    self.merge.add(self.sources.decode(input)?);
+                    self.merge
+                        .add(self.sources.decode(input, self.sources.range.start)?);
                     continue;
                 }
             }
@@ -224,7 +224,20 @@ impl SeriesCursor {
             if best.as_ref().is_some_and(|p| p.timestamp > input.max_ts()) {
                 break;
             }
-            if let Some(new) = self.sources.decode(input)?.into_iter().max_by(compare) {
+            // A visible upper bound is an actual point in this chunk. Decode
+            // all ties at that timestamp. A tombstone or range end can hide
+            // the upper bound, in which case earlier values still matter.
+            let start = if self.sources.visible(input.max_ts()) {
+                input.max_ts()
+            } else {
+                self.sources.range.start
+            };
+            if let Some(new) = self
+                .sources
+                .decode(input, start)?
+                .into_iter()
+                .max_by(compare)
+            {
                 if best.as_ref().is_none_or(|old| compare(&new, old).is_gt()) {
                     best = Some(new);
                 }

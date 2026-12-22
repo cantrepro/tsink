@@ -1,16 +1,105 @@
 name: Embedded library
-on: [push, pull_request]
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
 permissions:
   contents: read
 
 jobs:
   test:
+    name: Test on ${{ matrix.os }} with Rust ${{ matrix.rust }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        rust: [stable]
+        include:
+          - os: ubuntu-latest
+            rust: 1.89.0
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+      - run: cargo check --locked --all-targets
+      # Includes subprocess recovery tests, integration tests and doctests.
+      - run: cargo test --locked
+      - name: Run the examples
+        shell: bash
+        run: |
+          for file in examples/*.rs; do
+            cargo run --locked --quiet --example "$(basename "$file" .rs)"
+          done
+
+  quality:
     runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - run: cargo fmt --all --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo doc --locked --no-deps --all-features
+      - run: cargo package --locked
+      - run: cargo fmt --manifest-path benchmarks/sqlite/Cargo.toml --check
+      - run: cargo clippy --manifest-path benchmarks/sqlite/Cargo.toml --locked --all-targets -- -D warnings
+
+  model:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      TSINK_MODEL_CASES: '2048'
+      TSINK_MODEL_SEED: '2432378'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --lib generated_histories_match_the_reference -- --nocapture
+
+  miri:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - run: >-
+          cargo miri test --locked --lib -- engine::encoder::
+          mmap::tests::owned_segments unique_label_ids_promote sparse_tail_grows
+          rollback_reclaims_unused_strings rollback_preserves_shared_strings
+          rollback_invalidates_missing_label
+
+  soak:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      TSINK_SOAK_CYCLES: '128'
+      TSINK_SOAK_SERIES: '8192'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --release --test soak -- --ignored --nocapture
+
+  benchmarks:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo bench --locked --bench storage_benchmarks -- --test
+      - name: Check large label selections
+        env:
+          TSINK_BPP_RUNS: '1'
+          TSINK_METADATA_SELECTOR_BENCH: '1'
+        run: cargo bench --locked --bench workload
+      - run: >-
+          cargo test --locked --release --lib tests::performance::
+          -- --ignored --nocapture --test-threads=1
+      - run: cargo run --locked --release --manifest-path benchmarks/sqlite/Cargo.toml

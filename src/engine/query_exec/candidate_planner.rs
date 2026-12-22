@@ -124,6 +124,7 @@ mod tests {
     use roaring::RoaringTreemap;
 
     use super::*;
+    use crate::engine::series::PostingList;
     use crate::query_matcher::compile_series_matchers;
     use crate::{Label, SeriesMatcher};
 
@@ -222,11 +223,11 @@ mod tests {
         fn for_each_postings_for_label_name(
             &self,
             label_name: &str,
-            mut visit: impl FnMut(&str, &RoaringTreemap),
+            mut visit: impl FnMut(&str, &PostingList),
         ) {
             for ((candidate_name, label_value), series_ids) in &self.label_postings {
                 if candidate_name == label_name {
-                    visit(label_value, series_ids);
+                    visit(label_value, &PostingList::Bitmap(series_ids.clone()));
                 }
             }
         }

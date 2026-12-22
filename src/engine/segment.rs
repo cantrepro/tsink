@@ -59,7 +59,9 @@ pub(crate) fn segment_location(root: &std::path::Path) -> crate::Result<(u8, u64
 
 pub(crate) use self::format::chunk_payload_from_record;
 #[cfg(test)]
-pub(crate) use self::format::CHUNK_FLAG_PAYLOAD_ZSTD;
+pub(in crate::engine) use self::format::{
+    decompress_chunk_payload_zstd, encode_chunk_payload_for_storage, CHUNK_FLAG_PAYLOAD_ZSTD,
+};
 
 pub(crate) use self::loader::{
     load_segment_indexes_from_dirs_strict_with_series, restore_missing_indexes,

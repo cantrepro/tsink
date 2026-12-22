@@ -20,6 +20,53 @@ use crate::engine::series::{SeriesRegistry, SeriesValueFamily};
 use crate::{Label, TsinkError, Value};
 
 #[test]
+fn single_and_shared_labels_keep_the_portable_postings_representation() {
+    use crate::engine::binio::decode_optional_zstd_framed_file;
+    use crate::engine::series::LabelPairId;
+    use roaring::RoaringTreemap;
+
+    let first = [LabelPairId {
+        name_id: 0,
+        value_id: 0,
+    }];
+    let second = [LabelPairId {
+        name_id: 0,
+        value_id: 1,
+    }];
+    let ids = [1_u64, 65_537, (1 << 32) + 1];
+    let encoded = super::format::postings_for(
+        [
+            (ids[0], 0, first.as_slice()),
+            (ids[1], 0, second.as_slice()),
+            (ids[2], 0, second.as_slice()),
+        ]
+        .into_iter(),
+    )
+    .unwrap();
+    let decoded = decode_optional_zstd_framed_file(&encoded, *b"PST2", 2, "test").unwrap();
+    let mut expected = b"PST2\x02\0\0\0".to_vec();
+    expected.extend_from_slice(&4_u64.to_le_bytes());
+    for (kind, value, members) in [
+        (1, 0_u32, &ids[..]),
+        (2, 0, &ids[..]),
+        (3, 0, &ids[..1]),
+        (3, 1, &ids[1..]),
+    ] {
+        let mut bitmap = RoaringTreemap::new();
+        for &id in members {
+            bitmap.insert(id);
+        }
+        expected.extend_from_slice(&[kind, 0, 0, 0]);
+        expected.extend_from_slice(&0_u32.to_le_bytes());
+        expected.extend_from_slice(&value.to_le_bytes());
+        expected.extend_from_slice(&(members.len() as u32).to_le_bytes());
+        expected.extend_from_slice(&(bitmap.serialized_size() as u32).to_le_bytes());
+        bitmap.serialize_into(&mut expected).unwrap();
+    }
+    assert_eq!(decoded.as_ref(), expected.as_slice());
+}
+
+#[test]
 fn segment_roundtrip_preserves_series_and_chunks() {
     let tmp = TempDir::new().unwrap();
     let (registry, chunks_by_series) = sample_segment_input();
@@ -606,6 +653,28 @@ fn hostile_counts_offsets_and_duplicate_posting_containers_fail_closed() {
     let mut extra = postings.clone();
     extra.extend_from_slice(&postings[16..]);
     assert!(parse_postings_file(&extra, &parsed).is_err());
+}
+
+#[test]
+fn payload_compression_must_save_space_including_the_length_prefix() {
+    use super::format::{decompress_chunk_payload_zstd, encode_chunk_payload_for_storage};
+    use std::borrow::Cow;
+
+    for len in 1..=64 {
+        let raw = vec![42_u8; len];
+        let compressed = zstd::bulk::compress(&raw, 1).unwrap();
+        let (flags, payload) = encode_chunk_payload_for_storage(&raw).unwrap();
+        if compressed.len() + 4 >= len {
+            assert_eq!(flags, 0);
+            assert_eq!(payload, Cow::Borrowed(&raw[..]));
+            assert_eq!(payload.as_ptr(), raw.as_ptr());
+        } else {
+            assert_eq!(flags, CHUNK_FLAG_PAYLOAD_ZSTD);
+            assert_eq!(&payload[..4], &(len as u32).to_le_bytes());
+            assert_eq!(&payload[4..], &compressed);
+            assert_eq!(decompress_chunk_payload_zstd(&payload).unwrap(), raw);
+        }
+    }
 }
 
 #[test]

@@ -238,12 +238,12 @@ impl SeriesRegistry {
             let shard_idx = Self::label_postings_shard_idx(pair.name_id);
             let shard = self.label_postings_shards[shard_idx].read();
             let mut updated = shard.postings.get(&pair).cloned().unwrap_or_default();
-            let before = Self::bitmap_memory_usage_bytes(&updated);
+            let before = updated.estimated_bytes();
             for series_id in series_ids {
                 updated.insert(series_id);
             }
-            estimated_bytes = estimated_bytes
-                .saturating_add(Self::bitmap_memory_usage_bytes(&updated).saturating_sub(before));
+            estimated_bytes =
+                estimated_bytes.saturating_add(updated.estimated_bytes().saturating_sub(before));
             if !shard.postings.contains_key(&pair)
                 && shard
                     .label_name_states
@@ -317,18 +317,17 @@ impl SeriesRegistry {
     pub fn resolve_existing(&self, metric: &str, labels: &[Label]) -> Option<SeriesResolution> {
         validate_metric(metric).ok()?;
         let metric_id = self.metric_dict.read().get_id(metric)?;
-        let normalized_labels = canonicalize_labels(labels).ok()?;
-        let label_pairs = self.lookup_label_pairs(&normalized_labels)?;
+        // Lookup already validates the labels and sorts the interned pairs.
         let key = SeriesKeyIds {
             metric_id,
-            label_pairs: label_pairs.clone(),
+            label_pairs: self.lookup_label_pairs(labels)?,
         };
         let shard_idx = Self::key_shard_idx_for_key(&key);
         let series_id = *self.series_shards[shard_idx].read().by_key.get(&key)?;
         Some(SeriesResolution {
             series_id,
             metric_id,
-            label_pairs,
+            label_pairs: key.label_pairs,
             created: false,
         })
     }
@@ -385,7 +384,7 @@ impl SeriesRegistry {
             .fetch_sub(released, Ordering::AcqRel);
     }
 
-    pub(crate) fn rollback_created_series(&self, created: &[SeriesResolution]) {
+    pub(crate) fn rollback_created_series(&mut self, created: &[SeriesResolution]) {
         if created.is_empty() {
             return;
         }
@@ -428,6 +427,7 @@ impl SeriesRegistry {
             }
         }
         if removed_any {
+            self.trim_unused_dictionary_tails();
             self.bump_postings_generation();
         }
     }

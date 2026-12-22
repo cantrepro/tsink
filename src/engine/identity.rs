@@ -26,6 +26,10 @@ pub(super) fn identity(root: &Path) -> Result<Option<(TimestampPrecision, u8)>> 
     }
     let mut bytes = [0; SIZE];
     fs::File::open(&path)?.read_exact(&mut bytes)?;
+    decode_identity(&bytes, &path).map(Some)
+}
+
+fn decode_identity(bytes: &[u8; SIZE], path: &Path) -> Result<(TimestampPrecision, u8)> {
     if &bytes[..4] != MAGIC || bytes[8..] != crc32fast::hash(&bytes[..8]).to_le_bytes() {
         return Err(TsinkError::DataCorruption(format!(
             "invalid database identity or checksum at {}",
@@ -50,7 +54,7 @@ pub(super) fn identity(root: &Path) -> Result<Option<(TimestampPrecision, u8)>> 
         2 => TimestampPrecision::Microseconds,
         _ => TimestampPrecision::Nanoseconds,
     };
-    Ok(Some((precision, bytes[7])))
+    Ok((precision, bytes[7]))
 }
 
 /// Initial publication (and importing pre-1.0 data) can create these

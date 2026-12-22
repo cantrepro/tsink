@@ -5,25 +5,38 @@ use crate::{DataPoint, Label, Result, Row, TsinkError};
 pub(crate) const DEFAULT_CHUNK_POINTS: usize = 2048;
 pub const DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES: usize = 8;
 
+/// Unit of signed timestamps, query endpoints and downsampling intervals.
+/// Retention compares these values with Unix time in the same unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TimestampPrecision {
+    /// One billion ticks per second, the default.
     Nanoseconds,
+    /// One million ticks per second.
     Microseconds,
+    /// One thousand ticks per second.
     Milliseconds,
+    /// One tick per second.
     Seconds,
 }
 
+/// An exact series key returned by [`crate::Database::series`].
+/// Label order has no effect on lookup.
 #[derive(
     Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
 pub struct MetricSeries {
+    /// Metric name shared by all label sets of this metric.
     pub name: String,
+    /// Complete set of labels identifying the series.
     pub labels: Vec<Label>,
 }
 
+/// A series and its ordered samples for one multi-series read.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SeriesPoints {
+    /// Identity to which all the samples belong.
     pub series: MetricSeries,
+    /// Samples in ascending time order, with exact repeats collapsed.
     pub points: Vec<DataPoint>,
 }
 
@@ -35,6 +48,9 @@ pub enum SeriesMatcherOp {
     RegexNoMatch,
 }
 
+/// A predicate on one label. Missing labels compare as empty strings.
+/// The name `__name__` matches the metric. Regular expressions are anchored
+/// to the complete value and validated when the selection is executed.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SeriesMatcher {
     pub(crate) name: String,
@@ -56,27 +72,48 @@ impl SeriesMatcher {
         }
     }
 
+    /// Require the specified value. An empty value also matches missing labels.
     #[must_use]
     pub fn equal(name: impl Into<String>, value: impl Into<String>) -> Self {
         Self::new(name, SeriesMatcherOp::Equal, value)
     }
 
+    /// Exclude an exact value. Excluding the empty string requires a nonempty label.
     #[must_use]
     pub fn not_equal(name: impl Into<String>, value: impl Into<String>) -> Self {
         Self::new(name, SeriesMatcherOp::NotEqual, value)
     }
 
+    /// Require the entire label value to match a Rust `regex` pattern.
     #[must_use]
     pub fn regex_match(name: impl Into<String>, value: impl Into<String>) -> Self {
         Self::new(name, SeriesMatcherOp::RegexMatch, value)
     }
 
+    /// Exclude values that match the entire regular expression.
     #[must_use]
     pub fn regex_no_match(name: impl Into<String>, value: impl Into<String>) -> Self {
         Self::new(name, SeriesMatcherOp::RegexNoMatch, value)
     }
 }
 
+/// Intersect metric, label and time restrictions for discovery or deletion.
+/// An empty selection matches all visible series.
+///
+/// ```
+/// # fn main() -> tsink::Result<()> {
+/// use tsink::{Database, Label, SeriesMatcher, SeriesSelection};
+/// let db = Database::in_memory()?;
+/// db.insert_labeled("cpu", &[Label::new("host", "web-1")], 3, 0.7)?;
+/// let web = SeriesSelection::new()
+///     .with_metric("cpu")
+///     .with_matcher(SeriesMatcher::regex_match("host", "web-[0-9]+"))
+///     .with_range(0..10);
+/// let series = db.series(&web)?;
+/// assert_eq!(series.len(), 1);
+/// assert_eq!(db.read_many(&series, 0..10)?[0].points.len(), 1);
+/// # db.close() }
+/// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SeriesSelection {
     pub(crate) metric: Option<String>,
@@ -85,23 +122,27 @@ pub struct SeriesSelection {
 }
 
 impl SeriesSelection {
+    /// Begin with no restrictions. Take particular care with [`crate::Database::delete`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Set or replace the exact metric name.
     #[must_use]
     pub fn with_metric(mut self, metric: impl Into<String>) -> Self {
         self.metric = Some(metric.into());
         self
     }
 
+    /// Add a predicate. A series must satisfy every predicate.
     #[must_use]
     pub fn with_matcher(mut self, matcher: SeriesMatcher) -> Self {
         self.matchers.push(matcher);
         self
     }
 
+    /// Replace all label predicates, keeping the metric and time restrictions.
     #[must_use]
     pub fn with_matchers(mut self, matchers: Vec<SeriesMatcher>) -> Self {
         self.matchers = matchers;
@@ -138,11 +179,17 @@ pub struct QueryRowsScanOptions {
     pub row_offset: Option<u64>,
 }
 
+/// A page of rows from [`crate::Database::scan`], in input series order.
 #[derive(Debug, Clone)]
 pub struct QueryRowsPage {
+    /// Number of rows returned on this page, excluding the skipped offset.
     pub rows_scanned: u64,
+    /// The page filled before the scan confirmed exhaustion. A subsequent
+    /// page can be empty when the last row filled the page exactly.
     pub truncated: bool,
+    /// Pass this offset to the next scan over the same series and range, if present.
     pub next_row_offset: Option<u64>,
+    /// Rows for this page, ordered by timestamp within each series.
     pub rows: Vec<Row>,
 }
 
@@ -195,12 +242,12 @@ impl WriteResult {
     }
 }
 
-/// Outcome metadata for a delete-series operation.
-/// `matched_series` counts selector matches and `tombstones_applied` counts
-/// only the matched series whose tombstone state changed.
+/// Counts of series affected by [`crate::Database::delete`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeleteSeriesResult {
+    /// Series matched by the selection before applying deletion ranges.
     pub matched_series: u64,
+    /// Matched series for which the hidden time ranges changed.
     pub tombstones_applied: u64,
 }
 
@@ -374,19 +421,39 @@ pub(crate) fn validate_query_rows_scan_options(options: QueryRowsScanOptions) ->
     Ok(())
 }
 
+/// A reduction over a range or a nonempty downsampling window.
+///
+/// First and last preserve NaNs. Other reductions ignore them. With only
+/// NaNs, count returns zero and the remaining numeric reductions return
+/// no point. Empty ranges of data never produce a point.
+///
+/// Reductions returning floats require exactly representable integer
+/// inputs. An overflowing integer sum or range returns
+/// [`TsinkError::AggregationOverflow`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Aggregation {
+    /// Numeric sum in the series' original type.
     Sum,
+    /// Smallest scalar sample, with its timestamp.
     Min,
+    /// Largest scalar sample, with its timestamp.
     Max,
+    /// Arithmetic mean as a float.
     Mean,
+    /// First sample in storage order, including its original value type.
     First,
+    /// Last sample in storage order, also available through [`crate::Query::latest`].
     Last,
+    /// Number of non-NaN samples as a `u64`.
     Count,
+    /// Exact middle value or midpoint as a float. Buffers the current window.
     Median,
+    /// Numeric maximum minus minimum.
     Range,
+    /// Population variance as a float, using the number of observations as divisor.
     Variance,
+    /// Square root of the population variance.
     StdDev,
 }
 

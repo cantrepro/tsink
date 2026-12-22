@@ -42,6 +42,12 @@ impl SegmentInventory {
         &self.entries
     }
 
+    pub(super) fn exclude_retired(&mut self, retired: &BTreeSet<PathBuf>) {
+        if !retired.is_empty() {
+            self.entries.retain(|entry| !retired.contains(&entry.root));
+        }
+    }
+
     pub(super) fn root_set(&self) -> BTreeSet<PathBuf> {
         self.entries
             .iter()

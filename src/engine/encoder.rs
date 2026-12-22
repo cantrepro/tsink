@@ -281,7 +281,7 @@ impl Encoder {
         header: &ChunkHeader,
         payload: &[u8],
         range: std::ops::Range<i64>,
-    ) -> Result<Vec<ChunkPoint>> {
+    ) -> Result<impl ExactSizeIterator<Item = ChunkPoint>> {
         let point_count = usize::from(header.point_count);
         let (ts_payload, value_payload) = split_chunk_payload(payload)?;
         let timestamps = decode_timestamps(header.ts_codec, ts_payload, point_count)?;
@@ -299,18 +299,18 @@ impl Encoder {
         let first = timestamps.partition_point(|ts| *ts < start);
         let last = timestamps.partition_point(|ts| *ts < end);
 
-        if first >= last {
-            return Ok(Vec::new());
-        }
-
-        let values = decode_values_in_index_range(
-            header.value_codec,
-            header.lane,
-            value_payload,
-            point_count,
-            first,
-            last,
-        )?;
+        let values = if first < last {
+            decode_values_in_index_range(
+                header.value_codec,
+                header.lane,
+                value_payload,
+                point_count,
+                first,
+                last,
+            )?
+        } else {
+            Vec::new()
+        };
 
         if values.len() != last.saturating_sub(first) {
             return Err(TsinkError::DataCorruption(
@@ -326,12 +326,12 @@ impl Encoder {
                 )));
             }
         }
-        Ok(timestamps[first..last]
-            .iter()
-            .copied()
+        // Let queries and compaction collect directly into their own point type.
+        Ok(timestamps
+            .into_iter()
+            .skip(first)
             .zip(values)
-            .map(|(ts, value)| ChunkPoint { ts, value })
-            .collect())
+            .map(|(ts, value)| ChunkPoint { ts, value }))
     }
 }
 

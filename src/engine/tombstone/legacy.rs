@@ -28,7 +28,16 @@ fn invalid() -> TsinkError {
 
 pub(super) fn load(lane: &Path) -> Result<TombstoneMap> {
     let file = lane.join("tombstones.json");
+    let shards = lane.join("tombstones.json.store").join("shards");
     if !file.try_exists()? {
+        // Unpublished generations and a lost manifest are indistinguishable.
+        // Guessing either way could hide valid data or revive deleted points.
+        if shards.try_exists()? && std::fs::read_dir(shards)?.next().transpose()?.is_some() {
+            return Err(TsinkError::DataCorruption(format!(
+                "missing legacy deletion manifest {}",
+                file.display()
+            )));
+        }
         return Ok(TombstoneMap::new());
     }
     let bytes = read_bounded(&file, MAX_FILE)?;
@@ -36,10 +45,7 @@ pub(super) fn load(lane: &Path) -> Result<TombstoneMap> {
     if bytes.starts_with(b"TSINKTM2") {
         for (index, entry) in decode_manifest(&bytes)?.into_iter().enumerate() {
             if let Some(generation) = entry {
-                let path = lane
-                    .join("tombstones.json.store")
-                    .join("shards")
-                    .join(shard_name(index, generation));
+                let path = shards.join(shard_name(index, generation));
                 decode_shard(&read_bounded(&path, MAX_FILE)?, index, &mut result)?;
             }
         }

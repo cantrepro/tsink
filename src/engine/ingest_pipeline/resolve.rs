@@ -7,28 +7,6 @@ use super::super::super::{
 use super::phases::{PendingPoint, ResolvedWrite};
 use crate::engine::series::SeriesKey;
 
-struct PendingNewSeriesPlan {
-    metric: String,
-    labels: Vec<Label>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RawSeriesKey {
-    metric: String,
-    labels: Vec<Label>,
-}
-
-impl RawSeriesKey {
-    fn new(metric: &str, labels: &[Label]) -> Self {
-        let mut normalized_labels = labels.to_vec();
-        normalized_labels.sort();
-        Self {
-            metric: metric.to_string(),
-            labels: normalized_labels,
-        }
-    }
-}
-
 impl<'a> WriteResolveContext<'a> {
     fn with_registry<R>(self, f: impl FnOnce(&SeriesRegistry) -> R) -> R {
         let registry = self.catalog.registry.read();
@@ -40,9 +18,10 @@ impl<'a> WriteResolveContext<'a> {
             return;
         }
 
-        self.with_registry(|registry| {
-            registry.rollback_created_series(created);
-        });
+        self.catalog
+            .registry
+            .write()
+            .rollback_created_series(created);
     }
 
     fn reserve_new_series_capacity(
@@ -89,8 +68,8 @@ impl<'a> WriteResolver<'a> {
     pub(super) fn resolve_write_rows(&self, rows: &[Row]) -> Result<ResolvedWrite> {
         let mut pending_points = Vec::with_capacity(rows.len());
         let mut created_series = Vec::<SeriesResolution>::new();
-        let mut pending_new_series = HashMap::<RawSeriesKey, usize>::new();
-        let mut pending_new_series_plans = Vec::<PendingNewSeriesPlan>::new();
+        let mut pending_new_series = HashMap::<(&str, Vec<&Label>), usize>::new();
+        let mut pending_new_series_plans = Vec::<SeriesKey>::new();
         let mut pending_new_point_refs = Vec::<(usize, usize)>::new();
 
         self.engine.with_registry(|registry| {
@@ -108,18 +87,20 @@ impl<'a> WriteResolver<'a> {
                     continue;
                 }
 
-                let key = RawSeriesKey::new(row.metric(), row.labels());
-                let plan_idx = if let Some(existing) = pending_new_series.get(&key) {
-                    *existing
-                } else {
-                    let next = pending_new_series_plans.len();
-                    pending_new_series.insert(key, next);
-                    pending_new_series_plans.push(PendingNewSeriesPlan {
-                        metric: row.metric().to_string(),
-                        labels: row.labels().to_vec(),
+                // Borrow keys for batch deduplication. Only the first occurrence
+                // of a new identity needs to own its labels.
+                let mut labels: Vec<_> = row.labels().iter().collect();
+                labels.sort_unstable();
+                let plan_idx = *pending_new_series
+                    .entry((row.metric(), labels))
+                    .or_insert_with(|| {
+                        let next = pending_new_series_plans.len();
+                        pending_new_series_plans.push(SeriesKey {
+                            metric: row.metric().to_string(),
+                            labels: row.labels().to_vec(),
+                        });
+                        next
                     });
-                    next
-                };
 
                 let point_idx = pending_points.len();
                 pending_points.push(PendingPoint {
@@ -132,16 +113,9 @@ impl<'a> WriteResolver<'a> {
             }
         });
 
-        if !pending_new_series_plans.is_empty() {
-            let planned_series = pending_new_series_plans
-                .iter()
-                .map(|plan| SeriesKey {
-                    metric: plan.metric.clone(),
-                    labels: plan.labels.clone(),
-                })
-                .collect::<Vec<_>>();
+        if !pending_new_series_plans.is_empty() && self.engine.memory.budget() != usize::MAX {
             let estimated_registry_growth = self.engine.with_registry(|registry| {
-                registry.estimate_new_series_memory_growth_bytes(&planned_series)
+                registry.estimate_new_series_memory_growth_bytes(&pending_new_series_plans)
             })?;
             self.engine
                 .enforce_new_series_admission(estimated_registry_growth)?;
@@ -168,17 +142,11 @@ impl<'a> WriteResolver<'a> {
                     .reserve_new_series_capacity(registry, requested)?;
 
                 if !missing_plan_indexes.is_empty() {
-                    let planned_series = missing_plan_indexes
-                        .iter()
-                        .map(|plan_idx| {
-                            let plan = &pending_new_series_plans[*plan_idx];
-                            SeriesKey {
-                                metric: plan.metric.clone(),
-                                labels: plan.labels.clone(),
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    registry.prime_dictionaries_for_series(&planned_series)?;
+                    registry.prime_dictionaries_for_series(
+                        missing_plan_indexes
+                            .iter()
+                            .map(|&i| &pending_new_series_plans[i]),
+                    )?;
                 }
 
                 for plan_idx in missing_plan_indexes {
@@ -199,7 +167,7 @@ impl<'a> WriteResolver<'a> {
             }
 
             self.engine.release_new_series_capacity(reserved_capacity);
-            created_series.extend(newly_created_series.iter().cloned());
+            created_series = newly_created_series;
             for (point_idx, plan_idx) in pending_new_point_refs {
                 pending_points[point_idx].series_id = pending_plan_series_ids[plan_idx];
             }

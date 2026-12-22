@@ -67,34 +67,38 @@ fn read(base: &Path) -> Result<Option<Inventory>> {
         }
         Err(source) => return Err(TsinkError::IoWithPath { path: file, source }),
     };
-    let invalid =
-        || TsinkError::DataCorruption(format!("invalid segment inventory {}", file.display()));
-    const MAX_LEN: usize = OVERHEAD + MAX_ENTRIES * ENTRY_LEN;
     let mut bytes = Vec::new();
     input.take((MAX_LEN + 1) as u64).read_to_end(&mut bytes)?;
+    decode_inventory(&bytes, &file).map(Some)
+}
+
+const MAX_LEN: usize = OVERHEAD + MAX_ENTRIES * ENTRY_LEN;
+fn decode_inventory(bytes: &[u8], file: &Path) -> Result<Inventory> {
+    let invalid =
+        || TsinkError::DataCorruption(format!("invalid segment inventory {}", file.display()));
     if !(OVERHEAD..=MAX_LEN).contains(&bytes.len())
         || !(bytes.len() - OVERHEAD).is_multiple_of(ENTRY_LEN)
     {
         return Err(invalid());
     }
     let end = bytes.len() - 4;
-    if checksum32(&bytes[..end]) != read_u32_at(&bytes, end)? {
+    if checksum32(&bytes[..end]) != read_u32_at(bytes, end)? {
         return Err(invalid());
     }
     let mut pos = 0;
-    if read_array::<4>(&bytes, &mut pos)? != MAGIC
-        || read_u16(&bytes, &mut pos)? != VERSION
-        || read_u16(&bytes, &mut pos)? != 0
+    if read_array::<4>(bytes, &mut pos)? != MAGIC
+        || read_u16(bytes, &mut pos)? != VERSION
+        || read_u16(bytes, &mut pos)? != 0
     {
         return Err(TsinkError::UnsupportedFormat(file.display().to_string()));
     }
     let mut set = Inventory::new();
     while pos < end {
-        let level = read_u8(&bytes, &mut pos)?;
-        let state = read_u8(&bytes, &mut pos)?;
-        let reserved = read_u16(&bytes, &mut pos)?;
-        let id = read_u64(&bytes, &mut pos)?;
-        let hash = read_u64(&bytes, &mut pos)?;
+        let level = read_u8(bytes, &mut pos)?;
+        let state = read_u8(bytes, &mut pos)?;
+        let reserved = read_u16(bytes, &mut pos)?;
+        let id = read_u64(bytes, &mut pos)?;
+        let hash = read_u64(bytes, &mut pos)?;
         if level > 2
             || state > 1
             || reserved != 0
@@ -112,7 +116,7 @@ fn read(base: &Path) -> Result<Option<Inventory>> {
             return Err(invalid());
         }
     }
-    Ok(Some(set))
+    Ok(set)
 }
 
 fn write(base: &Path, set: &Inventory) -> Result<()> {
@@ -164,8 +168,16 @@ fn check(base: &Path, set: &Inventory) -> Result<Vec<PathBuf>> {
     Ok(retired)
 }
 
-/// Validate the entire replacement before finishing any interrupted removal.
-/// This also synchronizes a marker whose previous owner died after rename.
+/// Startup must exclude retired inputs from its view without removing
+/// anything until both lanes, deletion metadata and replay have succeeded.
+pub(in crate::engine) fn pending_retirements(base: &Path) -> Result<Vec<PathBuf>> {
+    match read(base)? {
+        Some(set) => check(base, &set),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Runtime refresh validates the replacement before finishing interrupted removal.
 pub(in crate::engine) fn recover(base: &Path) -> Result<()> {
     let Some(set) = read(base)? else {
         return Ok(());
@@ -207,6 +219,12 @@ fn recover_inventory(base: &Path, set: &Inventory) -> Result<()> {
 /// left by an interrupted publication or a compatible legacy installation.
 pub(in crate::engine) fn initialize(base: &Path) -> Result<()> {
     let prior = read(base)?;
+    if let Some(set) = prior
+        .as_ref()
+        .filter(|set| set.values().any(|entry| entry.retired))
+    {
+        recover_inventory(base, set)?;
+    }
     let mut set = Inventory::new();
     for root in list_segment_dirs(base)? {
         let (key, hash) = identify(base, &root)?;

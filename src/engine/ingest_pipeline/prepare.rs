@@ -3,10 +3,10 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use super::super::super::{
-    partition_id_for_timestamp, state, value_heap_bytes, ActiveSeriesState, ChunkPoint, FramedWal,
-    MemoryAccountingState, Result, SeriesDefinitionFrame, SeriesId, SeriesRegistry,
-    SeriesResolution, SeriesValueFamily, SeriesVisibilitySummary, TsinkError, ValueLane,
-    WriteAdmissionControlContext, WritePrepareContext, WritePrepareVisibilityContext,
+    partition_id_for_timestamp, state, value_heap_bytes, ActiveSeriesState, ChunkPoint,
+    ChunkStorage, FramedWal, MemoryAccountingState, Result, SeriesDefinitionFrame, SeriesId,
+    SeriesRegistry, SeriesResolution, SeriesValueFamily, SeriesVisibilitySummary, TsinkError,
+    ValueLane, WriteAdmissionControlContext, WritePrepareContext, WritePrepareVisibilityContext,
     WritePrepareWalContext, STORAGE_OPEN,
 };
 use super::apply::WriteApplier;
@@ -28,11 +28,21 @@ impl<'a> WritePrepareVisibilityContext<'a> {
         if current_bounded != i64::MIN {
             effective_reference = effective_reference.max(current_bounded);
         }
+        // Use the same visible timestamps as publication and replay. A write
+        // hidden by a prior deletion cannot advance the cutoff for its peers.
+        let tombstones = self.tombstones.read();
         for point in points {
-            if point.ts <= skew_cutoff {
-                effective_reference = effective_reference.max(point.ts);
+            if point.ts > effective_reference
+                && point.ts <= skew_cutoff
+                && ChunkStorage::timestamp_survives_tombstones(
+                    point.ts,
+                    tombstones.get(&point.series_id).map(Vec::as_slice),
+                )
+            {
+                effective_reference = point.ts;
             }
         }
+        drop(tombstones);
 
         let cutoff = effective_reference.saturating_sub(self.retention_window);
         for point in points {
@@ -100,23 +110,15 @@ impl<'a> WritePrepareVisibilityContext<'a> {
 }
 
 impl<'a> WritePrepareWalContext<'a> {
-    fn size_shortfall(self, estimated_growth_bytes: u64) -> Result<Option<(u64, u64)>> {
+    fn size_shortfall(self, estimated_growth_bytes: u64) -> Option<(u64, u64)> {
         let limit = self.wal_size_limit_bytes;
         if limit == u64::MAX || estimated_growth_bytes == 0 {
-            return Ok(None);
+            return None;
         }
 
-        let Some(wal) = self.wal else {
-            return Ok(None);
-        };
-
-        if estimated_growth_bytes > limit {
-            return Ok(Some((limit, estimated_growth_bytes)));
-        }
-
-        let current = wal.total_size_bytes();
+        let current = self.wal?.total_size_bytes();
         let required = current.saturating_add(estimated_growth_bytes);
-        Ok((required > limit).then_some((limit, required)))
+        (required > limit).then_some((limit, required))
     }
 
     fn prepare_wal_write(
@@ -166,6 +168,14 @@ impl<'a> WritePrepareWalContext<'a> {
             encoded_samples_payload = Some(payload);
         }
 
+        // A flush can retire earlier records, but this batch must fit even
+        // in an empty log. Do not hold a permit waiting for impossible relief.
+        if encoded_bytes > self.wal_size_limit_bytes {
+            return Err(TsinkError::WalSizeLimitExceeded {
+                limit: self.wal_size_limit_bytes,
+                required: encoded_bytes,
+            });
+        }
         Ok(Some(PreparedWalWrite {
             encoded_series_definition_payloads,
             encoded_samples_payload,
@@ -239,9 +249,12 @@ impl<'a> WriteAdmissionControlContext<'a> {
             // after the lifecycle transition would hold close() hostage until the write timeout.
             self.ensure_accepting_writes()?;
 
-            if let Some((budget, _required)) =
-                memory_budget.shortfall(estimated_memory_growth_bytes)
+            if let Some((budget, required)) = memory_budget.shortfall(estimated_memory_growth_bytes)
             {
+                // Eviction and flushing can only free space occupied by earlier writes.
+                if estimated_memory_growth_bytes > budget {
+                    return Err(TsinkError::MemoryBudgetExceeded { budget, required });
+                }
                 self.budget.evict_persisted_sealed_chunks_to_budget(budget);
 
                 if let Some((post_budget, post_required)) =
@@ -261,22 +274,15 @@ impl<'a> WriteAdmissionControlContext<'a> {
                 }
             }
 
-            if let Some((_limit, _required)) = wal.size_shortfall(estimated_wal_growth_bytes)? {
-                if let Some((post_limit, post_required)) =
-                    wal.size_shortfall(estimated_wal_growth_bytes)?
-                {
-                    if Instant::now() >= deadline {
-                        return Err(TsinkError::WalSizeLimitExceeded {
-                            limit: post_limit,
-                            required: post_required,
-                        });
-                    }
-                    if !relief_requested {
-                        relief_requested = self.request_admission_pressure_relief();
-                    }
-                    self.delay_for_admission_backpressure(deadline);
-                    continue;
+            if let Some((limit, required)) = wal.size_shortfall(estimated_wal_growth_bytes) {
+                if Instant::now() >= deadline {
+                    return Err(TsinkError::WalSizeLimitExceeded { limit, required });
                 }
+                if !relief_requested {
+                    relief_requested = self.request_admission_pressure_relief();
+                }
+                self.delay_for_admission_backpressure(deadline);
+                continue;
             }
 
             if relief_requested {
@@ -459,19 +465,24 @@ impl<'a> WritePreparer<'a> {
         created_series: &[SeriesResolution],
         pending_series_families: &BTreeMap<SeriesId, SeriesValueFamily>,
     ) -> usize {
+        if self.engine.memory_budget.budget() == usize::MAX {
+            return 0;
+        }
         let per_point_bytes = std::mem::size_of::<ChunkPoint>();
         let point_storage_bytes = points.len().saturating_mul(per_point_bytes);
         let heap_bytes = points.iter().fold(0usize, |acc, point| {
             acc.saturating_add(value_heap_bytes(&point.value))
         });
 
-        let per_new_partition_head = std::mem::size_of::<state::ActivePartitionHead>()
-            .saturating_add(
-                self.engine
-                    .config
-                    .chunk_point_cap
-                    .saturating_mul(std::mem::size_of::<ChunkPoint>()),
-            );
+        // Incoming points are already charged above. Only the tail block can
+        // have spare slots, even for a series with a very large chunk limit.
+        let per_new_partition_head = state::ActivePartitionHead::ENTRY_BYTES.saturating_add(
+            self.engine
+                .config
+                .chunk_point_cap
+                .min(crate::engine::chunk::ACTIVE_POINT_SNAPSHOT_BLOCK_POINTS)
+                .saturating_mul(std::mem::size_of::<ChunkPoint>()),
+        );
         let mut new_active_series = 0usize;
         let mut new_partition_heads = 0usize;
         for (series_id, (_, indexes)) in grouped {

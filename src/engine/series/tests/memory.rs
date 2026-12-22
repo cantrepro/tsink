@@ -8,7 +8,7 @@ use crate::Label;
 fn incremental_memory_usage_matches_recomputed_totals_across_mutation_and_reload_paths() {
     let temp_dir = TempDir::new().unwrap();
     let snapshot_path = temp_dir.path().join("series_index.bin");
-    let registry = SeriesRegistry::new();
+    let mut registry = SeriesRegistry::new();
 
     let fresh = registry
         .resolve_or_insert("cpu", &[Label::new("host", "a"), Label::new("job", "api")])
@@ -54,8 +54,8 @@ fn incremental_memory_usage_matches_recomputed_totals_across_mutation_and_reload
 }
 
 #[test]
-fn rollback_created_series_removes_series_without_rewinding_ids_or_dictionaries() {
-    let registry = SeriesRegistry::new();
+fn rollback_reclaims_unused_strings_without_reusing_series_ids() {
+    let mut registry = SeriesRegistry::new();
     registry
         .resolve_or_insert("cpu", &[Label::new("host", "a")])
         .unwrap();
@@ -64,6 +64,7 @@ fn rollback_created_series_removes_series_without_rewinding_ids_or_dictionaries(
     let baseline_metric_dict_len = registry.metric_dictionary_len();
     let baseline_label_name_dict_len = registry.label_name_dictionary_len();
     let baseline_label_value_dict_len = registry.label_value_dictionary_len();
+    let baseline_bytes = registry.memory_usage_bytes();
 
     let phantom_labels = vec![Label::new("zone", "use1"), Label::new("env", "prod")];
     let created = registry
@@ -73,13 +74,23 @@ fn rollback_created_series_removes_series_without_rewinding_ids_or_dictionaries(
     assert!(registry
         .resolve_existing("phantom_metric", &phantom_labels)
         .is_some());
+    // A concurrent selector can cache the complement of an in-flight label.
+    let name = registry.label_name_id("zone").unwrap();
+    assert_eq!(registry.missing_label_postings_for_id(name).len(), 1);
 
     registry.rollback_created_series(std::slice::from_ref(&created));
 
     assert_eq!(registry.series_count(), baseline_series);
-    assert!(registry.metric_dictionary_len() >= baseline_metric_dict_len);
-    assert!(registry.label_name_dictionary_len() >= baseline_label_name_dict_len);
-    assert!(registry.label_value_dictionary_len() >= baseline_label_value_dict_len);
+    assert_eq!(registry.memory_usage_bytes(), baseline_bytes);
+    assert_eq!(registry.metric_dictionary_len(), baseline_metric_dict_len);
+    assert_eq!(
+        registry.label_name_dictionary_len(),
+        baseline_label_name_dict_len
+    );
+    assert_eq!(
+        registry.label_value_dictionary_len(),
+        baseline_label_value_dict_len
+    );
     assert!(registry
         .resolve_existing("phantom_metric", &phantom_labels)
         .is_none());
@@ -88,6 +99,37 @@ fn rollback_created_series_removes_series_without_rewinding_ids_or_dictionaries(
         .resolve_or_insert("cpu", &[Label::new("host", "b")])
         .unwrap();
     assert!(next.series_id > created.series_id);
+}
+
+#[test]
+fn rollback_preserves_shared_strings_and_interleaved_reservations() {
+    let mut registry = SeriesRegistry::new();
+    let discarded = registry
+        .resolve_or_insert("discarded", &[Label::new("rack", "shared")])
+        .unwrap();
+    let labels = [Label::new("host", "shared")];
+    let survivor = registry.resolve_or_insert("live", &labels).unwrap();
+    let later = registry
+        .resolve_or_insert("live", &[Label::new("host", "unused")])
+        .unwrap();
+    registry.rollback_created_series(&[discarded, later]);
+
+    let found = registry.resolve_existing("live", &labels).unwrap();
+    assert_eq!(found.series_id, survivor.series_id);
+    assert_eq!(found.metric_id, survivor.metric_id);
+    assert_eq!(found.label_pairs, survivor.label_pairs);
+    assert_eq!(registry.label_value_dictionary_len(), 1);
+    assert_eq!(
+        registry.decode_series_key(found.series_id).unwrap().labels,
+        labels
+    );
+    assert_memory_usage_reconciled(&registry);
+
+    registry.rollback_created_series(&[survivor]);
+    assert_eq!(registry.metric_dictionary_len(), 0);
+    assert_eq!(registry.label_name_dictionary_len(), 0);
+    assert_eq!(registry.label_value_dictionary_len(), 0);
+    assert_memory_usage_reconciled(&registry);
 }
 
 #[test]

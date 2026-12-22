@@ -34,6 +34,10 @@ fn read_marker(path: &Path) -> Result<Option<Marker>> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     };
+    parse_marker(&bytes, path).map(Some)
+}
+
+fn parse_marker(bytes: &[u8], path: &Path) -> Result<Marker> {
     let invalid = || {
         TsinkError::DataCorruption(format!(
             "invalid WAL publish boundary or checksum at {}",
@@ -44,40 +48,37 @@ fn read_marker(path: &Path) -> Result<Option<Marker>> {
         return Err(invalid());
     }
     let end = bytes.len() - 4;
-    if checksum32(&bytes[..end]) != read_u32_at(&bytes, end)? {
+    if checksum32(&bytes[..end]) != read_u32_at(bytes, end)? {
         return Err(invalid());
     }
     let last = WalHighWatermark {
-        segment: read_u64_at(&bytes, 4)?,
-        frame: read_u64_at(&bytes, 12)?,
+        segment: read_u64_at(bytes, 4)?,
+        frame: read_u64_at(bytes, 12)?,
     };
     match (&bytes[..4], bytes.len()) {
-        (b"TSHW", 24) => Ok(Some(Marker::Legacy(last))),
-        (b"TSW2", MARKER_LEN) => Ok(Some(Marker::Current(Boundary {
+        (b"TSHW", 24) => Ok(Marker::Legacy(last)),
+        (b"TSW2", MARKER_LEN) => Ok(Marker::Current(Boundary {
             last,
-            first_segment: read_u64_at(&bytes, 20)?,
-            bytes: read_u64_at(&bytes, 28)?,
-            headers_crc: read_u32_at(&bytes, 36)?,
-        }))),
+            first_segment: read_u64_at(bytes, 20)?,
+            bytes: read_u64_at(bytes, 28)?,
+            headers_crc: read_u32_at(bytes, 36)?,
+        })),
         _ => Err(invalid()),
     }
 }
 
-pub(in crate::engine) fn read_published_highwater(path: &Path) -> Result<Option<WalHighWatermark>> {
-    Ok(read_marker(path)?.map(|m| m.last()))
+pub(in crate::engine) enum MarkerFormat {
+    Legacy,
+    Current,
 }
 
-pub(in crate::engine) fn reject_unidentified_current_log(dir: &Path) -> Result<()> {
-    if matches!(
-        read_marker(&dir.join(WAL_PUBLISHED_HIGHWATER_FILE_NAME))?,
-        Some(Marker::Current(_))
-    ) {
-        return Err(TsinkError::DataCorruption(format!(
-            "missing database identity for current log {}",
-            dir.display()
-        )));
-    }
-    Ok(())
+pub(in crate::engine) fn marker_format(dir: &Path) -> Result<Option<MarkerFormat>> {
+    Ok(
+        read_marker(&dir.join(WAL_PUBLISHED_HIGHWATER_FILE_NAME))?.map(|marker| match marker {
+            Marker::Legacy(_) => MarkerFormat::Legacy,
+            Marker::Current(_) => MarkerFormat::Current,
+        }),
+    )
 }
 
 /// Disabling logging must not mask the loss of the last committed file.
@@ -522,25 +523,14 @@ pub(super) fn next_segment_id(current: u64) -> Result<u64> {
 }
 
 pub(in crate::engine) fn parse_segment_file_name(file_name: &str) -> Option<u64> {
-    if !file_name.starts_with(WAL_SEGMENT_FILE_PREFIX)
-        || !file_name.ends_with(WAL_SEGMENT_FILE_SUFFIX)
-    {
+    // Recovery removes files outside the published prefix. Only claim names
+    // that the writer itself can generate, including the exact case and width.
+    let hex = file_name
+        .strip_prefix(WAL_SEGMENT_FILE_PREFIX)?
+        .strip_suffix(WAL_SEGMENT_FILE_SUFFIX)?;
+    if !crate::engine::fs_utils::canonical_counter(hex) {
         return None;
     }
-
-    let hex_start = WAL_SEGMENT_FILE_PREFIX.len();
-    let hex_end = file_name
-        .len()
-        .saturating_sub(WAL_SEGMENT_FILE_SUFFIX.len());
-    if hex_end <= hex_start {
-        return None;
-    }
-
-    let hex = &file_name[hex_start..hex_end];
-    if hex.len() != 16 {
-        return None;
-    }
-
     u64::from_str_radix(hex, 16).ok()
 }
 

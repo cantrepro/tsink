@@ -2866,6 +2866,54 @@ fn select_series_time_range_stays_decode_free_across_many_series_and_segments() 
 }
 
 #[test]
+fn one_timestamp_needs_no_search_index_even_with_distinct_values_and_deletions() {
+    use crate::engine::tombstone::TombstoneRange;
+
+    let temp_dir = TempDir::new().unwrap();
+    let storage = persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Seconds, 8);
+    storage
+        .insert_rows(&[
+            Row::new("cpu", DataPoint::new(10, 1.0)),
+            Row::new("cpu", DataPoint::new(10, 2.0)),
+        ])
+        .unwrap();
+    storage.close().unwrap();
+
+    let reopened =
+        reopen_persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Seconds, 8);
+    {
+        let index = reopened.persisted.persisted_index.read();
+        let refs = index.chunk_refs.values().next().unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].point_count, 2);
+        assert!(index.chunk_timestamp_indexes.is_empty());
+        let latest = |floor, ceiling, tombstones: &[TombstoneRange]| {
+            reopened
+                .latest_visible_timestamp_in_persisted_chunk(
+                    &index,
+                    &refs[0],
+                    Some(tombstones),
+                    floor,
+                    ceiling,
+                )
+                .unwrap()
+        };
+        assert_eq!(latest(9, 10, &[]), Some(10));
+        assert_eq!(latest(10, 11, &[]), None);
+        assert_eq!(latest(8, 9, &[]), None);
+        assert_eq!(
+            latest(9, 10, &[TombstoneRange { start: 9, end: 10 }]),
+            Some(10)
+        );
+        assert_eq!(
+            latest(9, 10, &[TombstoneRange { start: 10, end: 11 }]),
+            None
+        );
+    }
+    reopened.close().unwrap();
+}
+
+#[test]
 fn select_series_time_range_uses_timestamp_search_index_for_partial_persisted_overlap() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;

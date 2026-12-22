@@ -96,7 +96,7 @@ pub struct ChunkPoint {
     pub value: Value,
 }
 
-const ACTIVE_POINT_SNAPSHOT_BLOCK_POINTS: usize = 64;
+pub(in crate::engine) const ACTIVE_POINT_SNAPSHOT_BLOCK_POINTS: usize = 64;
 
 #[derive(Debug)]
 pub struct Chunk {
@@ -361,7 +361,9 @@ impl ChunkBuilder {
             max_points,
             point_block_max_points,
             frozen_point_blocks: Vec::new(),
-            tail_points: Vec::with_capacity(point_block_max_points),
+            // Most high-cardinality series start with just a few samples.
+            // Grow the first block on demand and preallocate only after it fills.
+            tail_points: Vec::new(),
             point_count: 0,
             variable_bytes: 0,
             is_sorted_by_ts: true,
@@ -402,12 +404,21 @@ impl ChunkBuilder {
             })
     }
 
-    pub(crate) fn point_block_capacity(&self) -> usize {
-        self.frozen_point_blocks.capacity()
-    }
-
-    pub(crate) fn frozen_point_block_count(&self) -> usize {
-        self.frozen_point_blocks.len()
+    /// Vector storage, including frozen block bounds and shared Vec headers.
+    /// Callers track variable-size values separately.
+    pub(in crate::engine) fn allocated_bytes(&self) -> usize {
+        self.capacity()
+            .saturating_mul(std::mem::size_of::<ChunkPoint>())
+            .saturating_add(
+                self.frozen_point_blocks
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<FrozenPointBlock>()),
+            )
+            .saturating_add(
+                self.frozen_point_blocks
+                    .len()
+                    .saturating_mul(std::mem::size_of::<Vec<ChunkPoint>>()),
+            )
     }
 
     pub fn is_empty(&self) -> bool {
@@ -497,12 +508,16 @@ impl ChunkBuilder {
             return;
         }
 
-        let mut frozen = Vec::with_capacity(self.point_block_max_points);
-        std::mem::swap(&mut frozen, &mut self.tail_points);
+        let remaining = self.max_points.saturating_sub(self.point_count);
+        let next = Vec::with_capacity(remaining.min(self.point_block_max_points));
+        let frozen = std::mem::replace(&mut self.tail_points, next);
         self.frozen_point_blocks.push(FrozenPointBlock::new(frozen));
     }
 
     fn into_points(self) -> Vec<ChunkPoint> {
+        if self.frozen_point_blocks.is_empty() {
+            return self.tail_points;
+        }
         let mut points = Vec::with_capacity(self.point_count);
         for block in self.frozen_point_blocks {
             points.extend(block.into_points());
@@ -516,6 +531,25 @@ impl ChunkBuilder {
 mod tests {
     use super::{ChunkBuilder, ValueLane};
     use crate::value::Value;
+
+    #[test]
+    fn sparse_tail_grows_on_demand_and_still_shares_finished_blocks() {
+        let mut builder = ChunkBuilder::new(1, ValueLane::Numeric, 2048);
+        assert_eq!(builder.capacity(), 0);
+        builder.append(0, Value::I64(0));
+        assert!(builder.capacity() <= 4);
+        for ts in 1..64 {
+            builder.append(ts, Value::I64(ts));
+        }
+        assert_eq!(builder.frozen_point_blocks.len(), 1);
+        let before = builder.snapshot_in_range(0, 128);
+        for ts in 64..128 {
+            builder.append(ts, Value::I64(ts));
+        }
+        assert_eq!(builder.frozen_point_blocks.len(), 2);
+        assert!(before.into_points().iter().map(|p| p.ts).eq(0..64));
+        assert!(builder.iter_points().map(|p| p.ts).eq(0..128));
+    }
 
     #[test]
     fn builder_tracks_monotonic_timestamps() {

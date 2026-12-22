@@ -114,7 +114,7 @@ impl WorkloadConfig {
             ingest_latency_duration_secs: parse_env("TSINK_INGEST_LATENCY_DURATION_SECS", 5u64),
             ingest_latency_memory_budget_bytes: parse_env(
                 "TSINK_INGEST_LATENCY_MEMORY_LIMIT_BYTES",
-                256 * 1024usize,
+                256 * 1024 * 1024usize,
             ),
             ingest_latency_chunk_points: parse_env("TSINK_INGEST_LATENCY_CHUNK_POINTS", 16usize),
             ingest_latency_batch_size: parse_env("TSINK_INGEST_LATENCY_BATCH_SIZE", 32usize),
@@ -558,6 +558,25 @@ fn sample_from_range(rng: &mut XorShift64, range: &Range<usize>) -> usize {
     range.start + rng.next_usize_bounded(range.end - range.start)
 }
 
+fn write_error(storage: &Database, error: TsinkError) -> String {
+    // A failed background flush can stop admission before the next insert.
+    if matches!(error, TsinkError::StorageShuttingDown) {
+        if let Some(cause) = storage.stats().background_error {
+            return format!("{error} ({cause})");
+        }
+    }
+    error.to_string()
+}
+
+fn join_writers<T>(handles: Vec<thread::JoinHandle<Result<T, String>>>) -> Result<Vec<T>, String> {
+    // Finish every writer before an error can drop the temporary database.
+    let results: Vec<_> = handles.into_iter().map(thread::JoinHandle::join).collect();
+    results
+        .into_iter()
+        .map(|result| result.unwrap_or_else(|_| Err("workload writer panicked".into())))
+        .collect()
+}
+
 fn insert_rows_with_late_write_retry(
     storage: &Database,
     rows: &[Row],
@@ -582,7 +601,7 @@ fn insert_rows_with_late_write_retry(
             accepted_points: 0,
             late_rejected_points: rows.len() as u64,
         }),
-        Err(err) => Err(format!("insert failed: {err}")),
+        Err(err) => Err(write_error(storage, err)),
     }
 }
 
@@ -681,9 +700,12 @@ fn prime_missing_label_cache(storage: &Database, cached_label_names: usize) -> R
             )
         })
         .collect::<Vec<_>>();
-    storage
-        .insert_batch(&rows)
-        .map_err(|e| format!("missing-label cache seed insert failed: {e}"))?;
+    storage.insert_batch(&rows).map_err(|e| {
+        format!(
+            "missing-label cache seed insert failed: {}",
+            write_error(storage, e)
+        )
+    })?;
 
     for idx in 0..cached_label_names {
         let selection = SeriesSelection::new()
@@ -756,23 +778,21 @@ fn run_parallel_new_series_once(
                 .collect::<Vec<_>>();
             writer_start.wait();
             let started = Instant::now();
-            writer_storage
-                .insert_batch(&rows)
-                .map_err(|e| format!("parallel new-series insert failed: {e}"))?;
+            for batch in rows.chunks(usize::from(u16::MAX)) {
+                writer_storage.insert_batch(batch).map_err(|e| {
+                    format!(
+                        "parallel new-series insert failed: {}",
+                        write_error(&writer_storage, e)
+                    )
+                })?;
+            }
             Ok(started.elapsed().as_secs_f64() * 1000.0)
         }));
     }
 
     start_barrier.wait();
     let started = Instant::now();
-    let mut writer_latencies_ms = Vec::with_capacity(writer_count);
-    for handle in handles {
-        writer_latencies_ms.push(
-            handle
-                .join()
-                .map_err(|_| "parallel new-series worker panicked".to_string())??,
-        );
-    }
+    let writer_latencies_ms = join_writers(handles)?;
     let elapsed = started.elapsed();
 
     storage
@@ -867,9 +887,12 @@ fn run_ingest_latency_once(
                         })
                         .collect::<Vec<_>>();
                     let started = Instant::now();
-                    writer_storage
-                        .insert_batch(&rows)
-                        .map_err(|e| format!("ingest latency insert failed: {e}"))?;
+                    writer_storage.insert_batch(&rows).map_err(|e| {
+                        format!(
+                            "ingest latency insert failed: {}",
+                            write_error(&writer_storage, e)
+                        )
+                    })?;
                     latencies_ms.push(started.elapsed().as_secs_f64() * 1000.0);
                     total_points = total_points.saturating_add(rows.len());
                     next_ts = next_ts.saturating_add(1);
@@ -884,10 +907,7 @@ fn run_ingest_latency_once(
 
     let mut latencies_ms = Vec::new();
     let mut total_points = 0usize;
-    for handle in handles {
-        let (writer_latencies, writer_points) = handle
-            .join()
-            .map_err(|_| "ingest latency worker panicked".to_string())??;
+    for (writer_latencies, writer_points) in join_writers(handles)? {
         latencies_ms.extend(writer_latencies);
         total_points = total_points.saturating_add(writer_points);
     }
@@ -946,7 +966,10 @@ fn run_metadata_selector_once(
         .map_err(|e| format!("storage build failed: {e}"))?;
 
     let write_ts = current_unix_seconds();
-    let mut rows = Vec::with_capacity(cfg.metadata_selector_series);
+    // Each row creates a new WAL sample group. Bound the setup batch
+    // independently of the cardinality being queried.
+    let batch_size = cfg.batch_size.clamp(1, usize::from(u16::MAX));
+    let mut rows = Vec::with_capacity(batch_size);
     for series_idx in 0..cfg.metadata_selector_series {
         let mut labels = vec![
             Label::new("instance", format!("instance-{series_idx:06}")),
@@ -961,10 +984,16 @@ fn run_metadata_selector_once(
             labels,
             DataPoint::new(write_ts, series_idx as f64),
         ));
+        if rows.len() == batch_size || series_idx + 1 == cfg.metadata_selector_series {
+            storage.insert_batch(&rows).map_err(|e| {
+                format!(
+                    "metadata selector insert failed: {}",
+                    write_error(&storage, e)
+                )
+            })?;
+            rows.clear();
+        }
     }
-    storage
-        .insert_batch(&rows)
-        .map_err(|e| format!("metadata selector insert failed: {e}"))?;
 
     let exact = SeriesSelection::new()
         .with_metric("cpu")
@@ -1039,6 +1068,20 @@ fn run_metadata_selector_once(
         .map_err(|e| format!("metadata selector negative regex failed: {e}"))?
         .len();
     let broad_negative_regex_elapsed = started.elapsed();
+
+    // Job values repeat every 96 rows. Multiples of three lack the label,
+    // so jobs 003 and 009 cannot match the positive alternatives.
+    let n = cfg.metadata_selector_series;
+    let job_count = |job| n / 96 + usize::from(job < n % 96);
+    assert_eq!(exact_count, usize::from(n > 123));
+    assert_eq!(missing_count, n.div_ceil(3));
+    assert_eq!(broad_present_label_count, n - missing_count);
+    assert_eq!(
+        broad_regex_count,
+        job_count(8) + job_count(10) + job_count(11)
+    );
+    assert_eq!(broad_empty_regex_count, n);
+    assert_eq!(broad_negative_regex_count, n - job_count(4));
 
     storage
         .close()
@@ -1167,7 +1210,44 @@ impl XorShift64 {
     }
 }
 
+// The startup driver launches a new process for each sample. Never time
+// population, verification, printing or shutdown as part of Database::open.
+fn startup_sample(prepare: bool) -> tsink::Result<()> {
+    const N: i64 = 320_000;
+    let path = Path::new("startup-data");
+    if prepare {
+        fs::create_dir(path)?;
+        let db = Database::open(path)?;
+        for start in (0..N).step_by(10_000) {
+            let rows = (start..start + 10_000)
+                .map(|t| {
+                    Row::new(
+                        "cpu",
+                        DataPoint::new(t, 50.0 + 45.0 * (t as f64 / 30.0).sin()),
+                    )
+                })
+                .collect::<Vec<_>>();
+            db.insert_batch(&rows)?;
+            db.flush()?;
+        }
+        return db.close();
+    }
+    assert!(path.join("tsink.meta").is_file());
+    let start = Instant::now();
+    let db = Database::open(path)?;
+    let elapsed = start.elapsed();
+    assert_eq!(db.query("cpu").latest()?.unwrap().timestamp, N - 1);
+    db.close()?;
+    println!("{}", elapsed.as_nanos());
+    Ok(())
+}
+
 fn main() {
+    match env::args().nth(1).as_deref() {
+        Some("--startup-prepare") => return startup_sample(true).unwrap(),
+        Some("--startup-open") => return startup_sample(false).unwrap(),
+        _ => {}
+    }
     let cfg = WorkloadConfig::from_env();
 
     if cfg.ingest_latency_bench {
@@ -1221,6 +1301,9 @@ fn main() {
             percentile(p95s.clone(), 0.50),
             percentile(p95s, 0.95),
         );
+        if failures != 0 {
+            std::process::exit(1);
+        }
         return;
     }
 
@@ -1235,21 +1318,21 @@ fn main() {
             match run_metadata_selector_once(&cfg, run_id) {
                 Ok(result) => {
                     println!(
-                        "METADATA_SELECTOR_RESULT run={} series={} exact_count={} exact_ms={} missing_count={} missing_ms={} broad_present_label_count={} broad_present_label_ms={} broad_regex_count={} broad_regex_ms={} broad_empty_regex_count={} broad_empty_regex_ms={} broad_negative_regex_count={} broad_negative_regex_ms={}",
+                        "METADATA_SELECTOR_RESULT run={} series={} exact_count={} exact_ms={:.3} missing_count={} missing_ms={:.3} broad_present_label_count={} broad_present_label_ms={:.3} broad_regex_count={} broad_regex_ms={:.3} broad_empty_regex_count={} broad_empty_regex_ms={:.3} broad_negative_regex_count={} broad_negative_regex_ms={:.3}",
                         run_id + 1,
                         result.series,
                         result.exact_count,
-                        result.exact_elapsed.as_millis(),
+                        result.exact_elapsed.as_secs_f64() * 1e3,
                         result.missing_count,
-                        result.missing_elapsed.as_millis(),
+                        result.missing_elapsed.as_secs_f64() * 1e3,
                         result.broad_present_label_count,
-                        result.broad_present_label_elapsed.as_millis(),
+                        result.broad_present_label_elapsed.as_secs_f64() * 1e3,
                         result.broad_regex_count,
-                        result.broad_regex_elapsed.as_millis(),
+                        result.broad_regex_elapsed.as_secs_f64() * 1e3,
                         result.broad_empty_regex_count,
-                        result.broad_empty_regex_elapsed.as_millis(),
+                        result.broad_empty_regex_elapsed.as_secs_f64() * 1e3,
                         result.broad_negative_regex_count,
-                        result.broad_negative_regex_elapsed.as_millis(),
+                        result.broad_negative_regex_elapsed.as_secs_f64() * 1e3,
                     );
                 }
                 Err(err) => {
@@ -1313,6 +1396,9 @@ fn main() {
             percentile(writer_p95_ms.clone(), 0.50),
             percentile(writer_p95_ms, 0.95),
         );
+        if failures != 0 {
+            std::process::exit(1);
+        }
         return;
     }
 
@@ -1391,6 +1477,9 @@ fn main() {
         target_p50_ok && target_p95_ok
     );
 
+    if failures != 0 {
+        std::process::exit(1);
+    }
     if cfg.fail_on_target && !(target_p50_ok && target_p95_ok) {
         std::process::exit(2);
     }

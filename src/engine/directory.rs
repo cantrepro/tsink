@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use super::{BLOB_LANE_ROOT, NUMERIC_LANE_ROOT, SERIES_INDEX_FILE_NAME, WAL_DIR_NAME};
 use crate::engine::fs_utils::{path_exists_no_follow, write_file_atomically_and_sync_parent};
 use crate::engine::segment::list_segment_dirs;
-use crate::engine::wal::{parse_segment_file_name, read_published_highwater};
+use crate::engine::wal::{marker_format, parse_segment_file_name, MarkerFormat};
 use crate::{Config, Result, TimestampPrecision, TsinkError};
 
 pub(super) use crate::engine::identity::{identity, IDENTITY};
@@ -124,6 +124,22 @@ fn check_root(root: &Path) -> Result<bool> {
     }
 }
 
+/// A child store would write files outside the parent's locking protocol.
+/// Check the resolved path before creating even an empty directory.
+pub(super) fn check_new_root(root: &Path) -> Result<()> {
+    if root
+        .ancestors()
+        .skip(1)
+        .any(|dir| dir.join(IDENTITY).is_file())
+    {
+        return Err(TsinkError::InvalidConfiguration(format!(
+            "path is inside a database: {}",
+            root.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Check identity before creating a lock in a possibly unrelated directory. Recheck
 /// under the lock because another opener might have won a race to initialize it.
 pub(super) fn preflight(config: &Config) -> Result<()> {
@@ -131,14 +147,17 @@ pub(super) fn preflight(config: &Config) -> Result<()> {
         return Ok(());
     };
     if !check_root(root)? {
-        return Ok(());
+        return check_new_root(root);
     }
     let lock = root.join(super::process_lock::DATA_PATH_LOCK_FILE_NAME);
     if path_exists_no_follow(&lock)? && !fs::symlink_metadata(&lock)?.is_file() {
         return Err(unsupported(&lock, "invalid lock file"));
     }
-    if read_identity(root, config.timestamp_precision)?.is_none() && check_legacy(root)? {
-        return Err(TsinkError::MigrationRequired(root.to_path_buf()));
+    if read_identity(root, config.timestamp_precision)?.is_none() {
+        if check_legacy(root)? {
+            return Err(TsinkError::MigrationRequired(root.to_path_buf()));
+        }
+        check_new_root(root)?;
     }
     Ok(())
 }
@@ -189,7 +208,6 @@ pub(super) fn check_legacy(root: &Path) -> Result<bool> {
             }
         }
     }
-    crate::engine::wal::reject_unidentified_current_log(&root.join(WAL_DIR_NAME))?;
     for lane in [NUMERIC_LANE_ROOT, BLOB_LANE_ROOT] {
         for dir in list_segment_dirs(root.join(lane))? {
             if let Err(err) = crate::engine::segment::legacy::check(&dir) {
@@ -204,7 +222,7 @@ pub(super) fn check_legacy(root: &Path) -> Result<bool> {
         }
     }
     let index = root.join(SERIES_INDEX_FILE_NAME);
-    let logged = check_log(root)?;
+    let logged = check_log(root, None)?;
     if !identified && !logged && index.is_file() {
         // An index header alone could be the last surviving fragment of
         // a much larger database. Accept only a valid empty registry here.
@@ -220,12 +238,27 @@ pub(super) fn check_legacy(root: &Path) -> Result<bool> {
     Ok(true)
 }
 
-fn check_log(root: &Path) -> Result<bool> {
+fn check_log(root: &Path, flags: Option<u8>) -> Result<bool> {
     let wal = root.join(WAL_DIR_NAME);
+    // Migration stages a legacy log with a provisional identity. Once the
+    // current marker has been published, never trust a shorter legacy prefix.
+    let marker = marker_format(&wal)?;
+    if flags.is_none() && matches!(marker, Some(MarkerFormat::Current)) {
+        return Err(TsinkError::DataCorruption(format!(
+            "missing database identity for current log {}",
+            wal.display()
+        )));
+    }
+    if flags.is_some_and(|f| f & HAS_LOG != 0) && !matches!(marker, Some(MarkerFormat::Current)) {
+        return Err(TsinkError::DataCorruption(format!(
+            "missing current WAL commit marker in {}",
+            wal.display()
+        )));
+    }
     if !path_exists_no_follow(&wal)? {
         return Ok(false);
     }
-    let mut identified = read_published_highwater(&wal.join("wal.published"))?.is_some();
+    let mut identified = marker.is_some();
     let mut ids = std::collections::BTreeSet::new();
     for entry in fs::read_dir(&wal)? {
         let entry = entry?;
@@ -342,7 +375,7 @@ pub(super) fn validate_locked(config: &Config) -> Result<Vec<PathBuf>> {
     } else {
         check_tree(path)?;
         stale = check_segment_layout(path)?;
-        check_log(path)?;
+        check_log(path, flags)?;
     }
     if flags.is_some_and(|flags| flags & HAS_DELETIONS != 0) {
         let file = path
@@ -367,12 +400,6 @@ pub(super) fn validate_locked(config: &Config) -> Result<Vec<PathBuf>> {
         }
     }
     let log = path.join(WAL_DIR_NAME);
-    if flags.is_some_and(|value| value & HAS_LOG != 0) && !log.join("wal.published").is_file() {
-        return Err(TsinkError::DataCorruption(format!(
-            "missing WAL commit marker in {}",
-            log.display()
-        )));
-    }
     if !config.wal_enabled() && log.is_dir() {
         crate::engine::wal::require_empty_log(&log)?;
         for entry in fs::read_dir(log)? {
@@ -390,6 +417,9 @@ pub(super) fn validate_locked(config: &Config) -> Result<Vec<PathBuf>> {
     }
     collect_temporary_files(path, root_target, &mut stale)?;
     for lane in [NUMERIC_LANE_ROOT, BLOB_LANE_ROOT] {
+        stale.extend(crate::engine::compactor::pending_replacement_markers(
+            &path.join(lane),
+        )?);
         collect_temporary_files(
             &path.join(lane),
             |name| {

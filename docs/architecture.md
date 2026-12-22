@@ -1,0 +1,159 @@
+# How a database works
+
+A `Database` is a synchronous, cloneable handle to one local engine.
+The process lock is held for the lifetime of the open directory. A disk
+database has workers for flushing, refreshing the persisted index and
+compacting. An in-memory database creates none. Cloning a handle shares
+the engine and workers. There is no separate read-only open. A second
+open of the same path, including from another process, can return
+`DatabaseLocked` after a short retry. The OS releases a terminated
+process's lock. Leave the lock file in place for the next open.
+
+Opening resolves the working directory and links in the parent path
+once, before taking the lock. Subsequent changes to either cannot move
+the writer to another directory. Use a dedicated root. The engine rejects
+a symlink at the root and refuses to create a store inside a directory
+with a current database marker.
+
+## From a batch to visible points
+
+1. Take a writer permit and recheck that the engine is open. Validate
+   metrics, labels, timestamps and batch bounds before locking the
+   affected registry shards in ascending order.
+   Resolve metric and canonical label sets to integer series IDs. Interned
+   strings avoid repeating every label in every in-memory point.
+2. Check value families, expiry, partition fanout and capacity. Prepare
+   updates privately. One series uses the numeric lane for numbers and
+   booleans, or the blob lane for bytes, strings and histograms. The lanes
+   share the registry and the batch commit boundary.
+3. When logging is enabled, serialize a definition for every affected
+   series followed by its grouped samples. The extra definitions let
+   recovery reconstruct a series even after retention retires its last
+   older segment. The WAL writer serializes publication through the
+   in-memory handoff. See [durability](durability.md) for acknowledgement
+   rules and errors after a marker rename.
+4. Install the prepared batch under the visibility lock. Failed
+   preparation releases reservations. Readers capture either side of a
+   publication without seeing a partially installed batch in one series.
+
+Each series can have several active time partitions. A builder grows its
+first point block on demand. Readers share completed blocks that fall
+entirely within the query range. They copy matching points from partially
+covered blocks and the unfinished tail. A full builder seals an ordered
+chunk. Time partitioning limits the work of inserting late samples
+without keeping an unbounded number of builders. Partition and
+memory limits can reject new writes. No external service or async runtime
+is involved.
+
+## Coordinating writers and maintenance
+
+Writers hold the [identity locks](../src/engine/shard_routing.rs) through
+publication or rollback. This keeps a second writer from relying on
+an uncommitted series definition. During preparation and installation,
+writers share a batch lock. Registration holds a shared registry guard
+through interning and indexing. A failed registration takes exclusive
+access during rollback to discard unused strings at the ends of the
+dictionaries. Earlier strings can remain charged when a concurrent
+registration needs a later ID. A flush takes exclusive access to the
+batch lock to capture whole batches. After commit, the writer releases
+identity locks before trying to relieve memory pressure. It keeps its
+permit until that work finishes so close cannot release the directory
+lock underneath it.
+
+A foreground flush [drains writer permits](../src/engine/core_impl/utilities.rs)
+before taking the maintenance lock shared by flush and refresh workers.
+Otherwise a writer waiting for space could be waiting for a paused
+worker. Operations that also need to exclude compaction take its lock
+next. Never wait for these locks while holding the visibility lock.
+Persisted updates stage file work before taking exclusive visibility
+access to swap the readable state. Readers take shared access only while
+capturing their view.
+
+## Reading and indexing
+
+An exact lookup resolves one series key. Discovery can start from metric,
+label name or label pair postings, intersect candidate bitmaps, then
+check live time bounds and deletion ranges. Regex selection can visit
+many distinct label values. Narrow predicates reduce both the candidate
+set and the cost of constructing result keys.
+
+A label pair that identifies one series holds the ID directly. When another
+series shares the pair, the index promotes it to a Roaring bitmap. Both
+forms use the same portable bitmap format on disk. A chunk covering only
+one timestamp needs no separate timestamp search index. Its bounds suffice
+to decide whether it overlaps a query and survives deletion.
+
+A single-series iterator captures active blocks, sealed chunks, immutable
+segment references, applicable deletions and time bounds. It releases
+engine locks before returning. The cursor merges overlapping inputs in
+timestamp and stored-value order. It discards exact duplicates regardless
+of which generation supplied them. A latest-point query examines large
+upper bounds first. When the upper endpoint is visible it needs all values
+tied there. When it is hidden the search must include earlier points.
+
+The cursor decodes matching chunks as needed. Peak memory depends on
+overlap, variable payloads and the requested operation. A collecting query
+also owns the result vector. Most reductions maintain running state,
+while exact median buffers a window. `read_many` and successive `scan`
+calls can observe intervening changes. Use a [snapshot](recovery.md) for
+a common view across series or multiple pages.
+
+## From chunks to immutable segments
+
+Sealing chooses timestamp and value encodings independently. Regular
+timestamps favor fixed steps. Irregular intervals can use delta or
+delta-of-delta encodings. Value choices include integer deltas, XOR of
+floating-point bits, packed booleans, constant runs and length-prefixed
+records. Optional Zstandard compression trades CPU for space. Codecs
+preserve the original typed values and float bit patterns.
+
+A flush writes staged segment files and their manifest, synchronizes
+them and publishes the directory. Each lane's inventory identifies
+required and retired segment generations. Log reset can advance only
+after the data it covers has been published. A new empty log boundary
+is published before older files are removed. Concurrent writes beyond
+the flush boundary prevent a reset from discarding the newer records.
+
+L0 and L1 compaction select bounded windows, preferring overlap.
+Outputs go to the next level, up to L2. The merge uses the query ordering
+and applies deletion ranges. Replacement records and inventories allow
+recovery to distinguish new outputs from retired inputs. Readers can
+finish with their old references while later readers use the new index.
+A background refresh reconciles the searchable view with the files.
+
+On Unix, immutable chunk files can be memory mapped. The sole unsafe
+mapping operation depends on file immutability. Retirement unlinks a
+file without truncating it, and reference ownership keeps its mapping
+alive. Windows uses owned buffers so file replacement can proceed. A
+long-lived iterator can therefore retain storage after close. External
+file changes during use violate the ownership contract.
+
+## Deletion, retention and recovery
+
+Deletion matches currently visible series and combines their half-open
+ranges. One manifest publishes changed deletion shards across both lanes.
+A deletion continues to mask later writes in its range. Retaining the
+key alongside the deletion prevents reuse of an identity from reviving
+old samples.
+
+Retention filters reads and admission before reclaiming disk space.
+Maintenance retires fully expired segments and rewrites partially expired
+ones. It rechecks the cutoff before publication because deleting a recent
+point can move the data-based clock backwards. Recapturing older data
+after reclamation requires an independent backup.
+
+Opening checks the [file versions and inventories](storage-format.md)
+and excludes retired inputs from the recovery view. The engine validates
+deletion metadata before trimming an unpublished WAL suffix or repairing
+missing indexes. It finishes interrupted segment removals after both lanes
+have loaded and replay has succeeded, before starting workers. When lanes
+have different checkpoints, replay starts conservatively to avoid
+skipping either lane. Repeated samples are safe to merge. A broken
+primary segment stops recovery. The engine never treats it as an empty
+series just to get the database open.
+
+Explicit close stops admission, drains work, flushes, applies maintenance,
+checkpoints the registry and releases the lock. Workers use weak
+references so the last user handle can initiate shutdown. See the
+[testing guide](testing.md) for the crash and concurrency checks behind
+these invariants.

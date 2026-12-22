@@ -38,11 +38,15 @@ impl MemoryAccountingState {
         self.snapshot().budgeted_bytes
     }
 
+    pub(in crate::engine::storage_engine) fn budget(&self) -> usize {
+        tracked_bytes(&self.budget_bytes)
+    }
+
     pub(in crate::engine::storage_engine) fn shortfall(
         &self,
         growth: usize,
     ) -> Option<(usize, usize)> {
-        let budget = tracked_bytes(&self.budget_bytes);
+        let budget = self.budget();
         if budget == usize::MAX {
             return None;
         }
@@ -59,7 +63,7 @@ impl MemoryAccountingState {
 
 impl ChunkStorage {
     pub(in crate::engine::storage_engine) fn memory_budget_value(&self) -> usize {
-        tracked_bytes(&self.memory.budget_bytes)
+        self.memory.budget()
     }
 
     fn measure_buffers(&self) -> usize {

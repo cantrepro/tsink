@@ -73,7 +73,6 @@ pub(super) fn infer_value_family<P: EncodablePoint>(
 }
 
 pub(super) fn encode_values_f64_xor<P: EncodablePoint>(points: &[P]) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(points.len().saturating_mul(8));
     let mut prev = match points.first() {
         Some(point) => match point.value() {
             Value::F64(v) => v.to_bits(),
@@ -84,16 +83,11 @@ pub(super) fn encode_values_f64_xor<P: EncodablePoint>(points: &[P]) -> Result<V
                 });
             }
         },
-        None => return Ok(out),
+        None => return Ok(Vec::new()),
     };
 
-    out.extend_from_slice(&prev.to_le_bytes());
-
-    if points.len() <= 1 {
-        return Ok(out);
-    }
-
-    let mut writer = BitWriter::with_capacity(points.len().saturating_mul(2));
+    let mut writer = BitWriter::with_capacity(points.len().saturating_mul(8));
+    writer.bytes.extend_from_slice(&prev.to_le_bytes());
     let mut prev_leading = 0u8;
     let mut prev_trailing = 0u8;
     let mut has_prev_window = false;
@@ -139,9 +133,7 @@ pub(super) fn encode_values_f64_xor<P: EncodablePoint>(points: &[P]) -> Result<V
         prev = bits;
     }
 
-    out.extend_from_slice(&writer.finish());
-
-    Ok(out)
+    Ok(writer.finish())
 }
 
 pub(super) fn encode_values_i64_delta<P: EncodablePoint>(points: &[P]) -> Result<Vec<u8>> {
@@ -654,10 +646,19 @@ impl BitWriter {
     }
 
     fn write_bits(&mut self, bits: u64, bit_count: u8) {
-        let bit_count = usize::from(bit_count);
-        for shift in (0..bit_count).rev() {
-            self.write_bit(((bits >> shift) & 1) != 0);
+        // Each field occupies at most nine bytes, including a partial byte
+        // shared with the preceding field. Discard unused high bits first.
+        debug_assert!((1..=64).contains(&bit_count));
+        let offset = self.bit_in_byte;
+        let end = offset + bit_count;
+        let field = ((u128::from(bits) << (128 - bit_count)) >> offset).to_be_bytes();
+        if offset != 0 {
+            let last = self.bytes.len() - 1;
+            self.bytes[last] |= field[0];
         }
+        self.bytes
+            .extend_from_slice(&field[usize::from(offset != 0)..usize::from(end.div_ceil(8))]);
+        self.bit_in_byte = end % 8;
     }
 
     fn finish(self) -> Vec<u8> {
@@ -690,14 +691,19 @@ impl<'a> BitReader<'a> {
     }
 
     fn read_bits(&mut self, bit_count: u8) -> Result<u64> {
-        let mut out = 0u64;
-        for _ in 0..bit_count {
-            out <<= 1;
-            if self.read_bit()? {
-                out |= 1;
-            }
-        }
-        Ok(out)
+        debug_assert!((1..=64).contains(&bit_count));
+        let end = self.bit_pos + usize::from(bit_count);
+        let bytes = self
+            .bytes
+            .get(self.bit_pos / 8..end.div_ceil(8))
+            .ok_or_else(|| {
+                TsinkError::DataCorruption("f64 xor payload is truncated while reading bits".into())
+            })?;
+        let mut field = [0; 16];
+        field[..bytes.len()].copy_from_slice(bytes);
+        let aligned = u128::from_be_bytes(field) << (self.bit_pos % 8);
+        self.bit_pos = end;
+        Ok((aligned >> (128 - bit_count)) as u64)
     }
 
     fn ensure_terminated(&self) -> Result<()> {
@@ -719,5 +725,48 @@ impl<'a> BitReader<'a> {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BitReader, BitWriter};
+
+    #[test]
+    fn xor_fields_match_most_significant_bit_first_layout_at_every_alignment() {
+        for offset in 0..8 {
+            for width in 1..=64 {
+                let value = 0x9b02_7176_3df0_c3a5u64;
+                let mut writer = BitWriter::with_capacity(0);
+                for i in 0..offset {
+                    writer.write_bit(i % 2 == 0);
+                }
+                writer.write_bits(value, width);
+                let bytes = writer.finish();
+
+                // An independent bit-by-bit reference pins the existing wire format.
+                let bits = (0..offset)
+                    .map(|i| i % 2 == 0)
+                    .chain((0..width).rev().map(|i| (value >> i) & 1 == 1));
+                let mut expected = vec![0; (offset + usize::from(width)).div_ceil(8)];
+                for (i, bit) in bits.enumerate() {
+                    expected[i / 8] |= u8::from(bit) << (7 - i % 8);
+                }
+                assert_eq!(bytes, expected, "offset={offset}, width={width}");
+                let mut reader = BitReader::new(&bytes);
+                for i in 0..offset {
+                    assert_eq!(reader.read_bit().unwrap(), i % 2 == 0);
+                }
+                assert_eq!(
+                    reader.read_bits(width).unwrap(),
+                    value & (u64::MAX >> (64 - width))
+                );
+                reader.ensure_terminated().unwrap();
+
+                let mut short = BitReader::new(&bytes[..bytes.len() - 1]);
+                short.bit_pos = offset;
+                assert!(short.read_bits(width).is_err());
+            }
+        }
     }
 }

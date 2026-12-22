@@ -8,6 +8,92 @@ use tsink::{
 };
 
 #[test]
+fn relative_open_stays_with_the_locked_directory() -> Result<()> {
+    // Changing cwd affects every thread. Keep it out of the parent test process.
+    const CHILD: &str = "TSINK_TEST_RELATIVE_OPEN_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "relative_open_stays_with_the_locked_directory",
+                "--nocapture",
+            ])
+            .current_dir(root.path())
+            .env(CHILD, "1")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+
+    let original = std::env::current_dir()?;
+    let other = original.join("other");
+    fs::create_dir_all(other.join("db/wal"))?;
+    let db = Database::open("db")?;
+    std::env::set_current_dir(&other)?;
+    db.insert("events", 1, 42_i64)?;
+    assert_eq!(fs::read_dir("db/wal")?.count(), 0);
+    db.flush()?;
+    db.snapshot("backup")?;
+    db.close()?;
+
+    assert_eq!(fs::read_dir("db")?.count(), 1);
+    for path in [original.join("db"), other.join("backup")] {
+        let db = Database::open(path)?;
+        assert_eq!(db.query("events").collect()?, [DataPoint::new(1, 42_i64)]);
+        db.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn opening_a_child_cannot_change_an_existing_database() -> Result<()> {
+    let root = tempdir()?;
+    let path = root.path().join("live");
+    let db = Database::open(&path)?;
+    db.insert("events", 1, 42_i64)?;
+    let child = path.join("wal/child");
+    assert!(matches!(
+        Database::open(&child),
+        Err(TsinkError::InvalidConfiguration(_))
+    ));
+    assert!(!child.exists());
+    #[cfg(unix)]
+    {
+        let alias = root.path().join("logs");
+        std::os::unix::fs::symlink(path.join("wal"), &alias)?;
+        assert!(Database::open(alias.join("child/other")).is_err());
+        assert!(!child.exists());
+    }
+    db.close()?;
+    let db = Database::open(&path)?;
+    assert_eq!(db.query("events").collect()?, [DataPoint::new(1, 42_i64)]);
+    db.close()
+}
+
+#[cfg(unix)]
+#[test]
+fn changing_a_parent_link_does_not_redirect_an_open_database() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let root = tempdir()?;
+    let current = root.path().join("current");
+    let original = root.path().join("first");
+    let next = root.path().join("second");
+    fs::create_dir(&original)?;
+    fs::create_dir_all(next.join("db/wal"))?;
+    symlink(&original, &current)?;
+    let db = Database::open(current.join("db"))?;
+    fs::remove_file(&current)?;
+    symlink(&next, &current)?;
+    db.insert("events", 1, 42_i64)?;
+    assert_eq!(fs::read_dir(next.join("db/wal"))?.count(), 0);
+    db.close()?;
+    let db = Database::open(original.join("db"))?;
+    assert_eq!(db.query("events").collect()?, [DataPoint::new(1, 42_i64)]);
+    db.close()
+}
+
+#[test]
 fn snapshot_captures_unflushed_rows_and_deletes_in_both_lanes() -> Result<()> {
     for mode in [
         Durability::Sync,

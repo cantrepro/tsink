@@ -1,54 +1,13 @@
 use super::*;
 
-fn next_u64(state: &mut u64) -> u64 {
-    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-    *state
-}
-
-fn copy_dir_recursive(source: &std::path::Path, destination: &std::path::Path) {
-    std::fs::create_dir_all(destination).unwrap();
-    for entry in std::fs::read_dir(source).unwrap() {
-        let entry = entry.unwrap();
-        let source_path = entry.path();
-        let destination_path = destination.join(entry.file_name());
-        let file_type = entry.file_type().unwrap();
-        if file_type.is_dir() {
-            copy_dir_recursive(&source_path, &destination_path);
-        } else if file_type.is_file() {
-            std::fs::copy(source_path, destination_path).unwrap();
-        }
-    }
-}
-
-fn collect_bin_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let entry = entry.unwrap();
-            let path = entry.path();
-            let file_type = entry.file_type().unwrap();
-            if file_type.is_dir() {
-                stack.push(path);
-            } else if file_type.is_file()
-                && path.extension().and_then(|ext| ext.to_str()) == Some("bin")
-            {
-                out.push(path);
-            }
-        }
-    }
-    out.sort();
-    out
-}
-
 #[test]
-fn segment_loading_tolerates_random_corruption_without_panics() {
+fn segment_loading_rejects_damaged_files_without_changing_them() {
     let base_dir = TempDir::new().unwrap();
     let lane_path = base_dir.path().join(NUMERIC_LANE_ROOT);
-    let labels = vec![Label::new("host", "fuzz")];
+    let labels = vec![Label::new("host", "server")];
     let registry = SeriesRegistry::new();
     let series_id = registry
-        .resolve_or_insert("segment_fuzz", &labels)
+        .resolve_or_insert("readings", &labels)
         .unwrap()
         .series_id;
     let mut chunks_by_series = HashMap::new();
@@ -59,57 +18,47 @@ fn segment_loading_tolerates_random_corruption_without_panics() {
             &[(1, 1.0), (2, 2.0)],
         )],
     );
-    SegmentWriter::new(&lane_path, 0, 1)
-        .unwrap()
-        .write_segment(&registry, &chunks_by_series)
-        .unwrap();
-
-    for seed in 0u64..48 {
-        let run_dir = TempDir::new().unwrap();
-        let run_lane = run_dir.path().join(NUMERIC_LANE_ROOT);
-        copy_dir_recursive(&lane_path, &run_lane);
-
-        let mut files = collect_bin_files(&run_lane);
-        assert!(!files.is_empty());
-
-        let mut state = seed.wrapping_mul(31).wrapping_add(7);
-        let target_index = (next_u64(&mut state) as usize) % files.len();
-        let target = files.swap_remove(target_index);
-        let mut bytes = std::fs::read(&target).unwrap();
-        match (next_u64(&mut state) % 3) as u8 {
-            0 => {
-                if !bytes.is_empty() {
-                    let offset = (next_u64(&mut state) as usize) % bytes.len();
-                    bytes[offset] ^= ((next_u64(&mut state) as u8) | 1).max(1);
-                } else {
-                    bytes.push(0xff);
-                }
+    let writer = SegmentWriter::new(&lane_path, 0, 1).unwrap();
+    writer.write_segment(&registry, &chunks_by_series).unwrap();
+    let layout = writer.layout();
+    for target in [
+        &layout.manifest_path,
+        &layout.chunks_path,
+        &layout.chunk_index_path,
+        &layout.series_path,
+        &layout.postings_path,
+    ] {
+        let original = std::fs::read(target).unwrap();
+        let check = |damaged: &[u8]| {
+            std::fs::write(target, damaged).unwrap();
+            match load_segment_indexes(&lane_path) {
+                Err(TsinkError::DataCorruption(_) | TsinkError::UnsupportedFormat(_)) => {}
+                Err(err) => panic!("{} returned {err}", target.display()),
+                Ok(_) => panic!("accepted damage in {}", target.display()),
             }
-            1 => {
-                if !bytes.is_empty() {
-                    let cut = ((next_u64(&mut state) as usize) % bytes.len()).max(1);
-                    bytes.truncate(cut);
-                }
-            }
-            _ => {
-                let extra = ((next_u64(&mut state) % 16) + 1) as usize;
-                for _ in 0..extra {
-                    bytes.push((next_u64(&mut state) & 0xff) as u8);
-                }
-            }
+            assert_eq!(std::fs::read(target).unwrap(), damaged);
+        };
+
+        // Check magic, version, flags, the first body byte, interior and end.
+        for offset in [0, 4, 7, 8, original.len() / 2, original.len() - 1] {
+            let mut altered = original.clone();
+            altered[offset] ^= 0x80;
+            check(&altered);
+            check(&original[..offset]);
         }
-        std::fs::write(&target, bytes).unwrap();
-
-        let result = load_segment_indexes(&run_lane);
-        match result {
-            Ok(_) => {}
-            Err(TsinkError::DataCorruption(_)) => {}
-            Err(TsinkError::Io(_)) => {}
-            Err(TsinkError::IoWithPath { .. }) => {}
-            Err(TsinkError::InvalidConfiguration(_)) => {}
-            Err(TsinkError::MemoryMap { .. }) => {}
-            Err(other) => panic!("unexpected error variant during corruption fuzz: {other}"),
+        for extra in [1, 16] {
+            let mut extended = original.clone();
+            extended.resize(original.len() + extra, 0xff);
+            check(&extended);
         }
+        std::fs::write(target, original).unwrap();
+        assert_eq!(
+            load_segment_indexes(&lane_path)
+                .unwrap()
+                .indexed_segments
+                .len(),
+            1
+        );
     }
 }
 
@@ -121,7 +70,7 @@ fn snapshot_failure_leaves_no_partial_destination_or_discards_a_completed_one() 
     db.insert("v", 5, true).unwrap();
     let dest = root.path().join("backup");
     {
-        let base = root.path().to_path_buf();
+        let base = root.path().canonicalize().unwrap();
         let _guard = fail_directory_sync_matching_once(
             move |p| {
                 p.starts_with(&base)
@@ -135,7 +84,8 @@ fn snapshot_failure_leaves_no_partial_destination_or_discards_a_completed_one() 
     assert!(!dest.exists());
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
     {
-        let _guard = fail_directory_sync_once(root.path().to_path_buf(), "publishing copy");
+        let _guard =
+            fail_directory_sync_once(root.path().canonicalize().unwrap(), "publishing copy");
         assert!(matches!(
             db.snapshot(&dest),
             Err(crate::TsinkError::CommitUncertain { .. })

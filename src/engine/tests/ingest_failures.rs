@@ -103,6 +103,7 @@ fn failed_insert_rolls_back_new_series_metadata_immediately() {
 #[test]
 fn repeated_failed_high_cardinality_inserts_keep_registry_memory_accounting_aligned() {
     let storage = ChunkStorage::new(4, None);
+    let before = storage.memory_used();
 
     for series_idx in 0..256 {
         let labels = vec![
@@ -144,6 +145,11 @@ fn repeated_failed_high_cardinality_inserts_keep_registry_memory_accounting_alig
     assert!(
         storage.list_metrics().unwrap().is_empty(),
         "repeated rollback churn should not materialize any committed series",
+    );
+    assert_eq!(
+        storage.memory_used(),
+        before,
+        "rejected label strings must be released"
     );
 }
 

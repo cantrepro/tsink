@@ -8,7 +8,9 @@ pub(in crate::engine::storage_engine) struct ActiveSeriesState {
     pub(in crate::engine::storage_engine) series_id: SeriesId,
     pub(in crate::engine::storage_engine) lane: ValueLane,
     pub(in crate::engine::storage_engine) point_cap: usize,
-    pub(in crate::engine::storage_engine) partition_heads: BTreeMap<i64, ActivePartitionHead>,
+    // A B-tree node has room for several entries, but most series use one
+    // partition. Keep unused slots pointer-sized instead of reserving builders.
+    pub(in crate::engine::storage_engine) partition_heads: BTreeMap<i64, Box<ActivePartitionHead>>,
     pub(in crate::engine::storage_engine) current_partition_id: Option<i64>,
 }
 
@@ -59,6 +61,10 @@ pub(in crate::engine::storage_engine) fn partition_to_evict<T>(
 }
 
 impl ActivePartitionHead {
+    // Owned allocation and the key and pointer in the series' partition map.
+    pub(in crate::engine::storage_engine) const ENTRY_BYTES: usize =
+        std::mem::size_of::<Self>() + std::mem::size_of::<(i64, Box<Self>)>();
+
     fn new(series_id: SeriesId, lane: ValueLane, point_cap: usize) -> Self {
         Self {
             builder: ChunkBuilder::new(series_id, lane, point_cap),
@@ -112,10 +118,13 @@ impl ActiveSeriesState {
             None => None,
         };
         self.current_partition_id = Some(id);
-        let head = self
-            .partition_heads
-            .entry(id)
-            .or_insert_with(|| ActivePartitionHead::new(self.series_id, self.lane, self.point_cap));
+        let head = self.partition_heads.entry(id).or_insert_with(|| {
+            Box::new(ActivePartitionHead::new(
+                self.series_id,
+                self.lane,
+                self.point_cap,
+            ))
+        });
         head.builder_value_heap_bytes = head
             .builder_value_heap_bytes
             .saturating_add(super::super::value_heap_bytes(&value));
@@ -254,7 +263,7 @@ impl ActiveSeriesState {
             return Ok(None);
         };
         // A failed encoder must leave the original head available to retry.
-        let chunk = self.finalize_head_chunk(head.clone())?;
+        let chunk = self.finalize_head_chunk(head.as_ref().clone())?;
         self.partition_heads.remove(&partition_id);
         if self.current_partition_id == Some(partition_id) {
             self.current_partition_id = self.partition_heads.keys().next_back().copied();

@@ -12,10 +12,12 @@ pub const MAX_LABEL_VALUE_LEN: usize = 16 * 1024;
 /// Maximum metric-name length that can be marshaled losslessly by the current binary format.
 pub const MAX_METRIC_NAME_LEN: usize = u16::MAX as usize;
 
-/// Metric label. Empty names are invalid; empty values are valid.
+/// A key and value that distinguish a series within a metric.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Label {
+    /// A nonempty UTF-8 key of at most 256 bytes, unique in the series.
     pub name: String,
+    /// A UTF-8 value of up to 16 KiB. The empty string is valid.
     pub value: String,
 }
 

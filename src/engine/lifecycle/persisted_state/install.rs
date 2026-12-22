@@ -258,9 +258,11 @@ impl ChunkStorage {
                 segment_slot,
             };
 
+            // A sparse series usually contributes just one chunk. Both indexes
+            // would otherwise reserve several references on the first push.
             refs_by_series
                 .entry(entry.series_id)
-                .or_default()
+                .or_insert_with(|| Vec::with_capacity(1))
                 .push(chunk_ref);
             if let Some(time_bucket_postings) = time_bucket_postings.as_mut() {
                 time_bucket_postings.insert_series_range(
@@ -282,11 +284,15 @@ impl ChunkStorage {
             persisted_index
                 .chunk_refs
                 .entry(entry.series_id)
-                .or_default()
+                .or_insert_with(|| Vec::with_capacity(1))
                 .push(chunk_ref);
-            persisted_index
-                .chunk_timestamp_indexes
-                .insert(sequence, std::sync::OnceLock::new());
+            // A timestamp search can only be necessary inside a nonempty
+            // interval. A single timestamp is fully described by the bounds.
+            if entry.min_ts < entry.max_ts {
+                persisted_index
+                    .chunk_timestamp_indexes
+                    .insert(sequence, std::sync::OnceLock::new());
+            }
             affected_series.insert(entry.series_id);
         }
 

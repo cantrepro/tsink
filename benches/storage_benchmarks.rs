@@ -3,6 +3,7 @@
 
 use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};
 use std::hint::black_box;
+use std::sync::Barrier;
 use tempfile::tempdir;
 use tsink::{
     Aggregation, Config, DataPoint, Database, Durability, Label, Row, SeriesMatcher,
@@ -40,14 +41,20 @@ fn insertion(c: &mut Criterion) {
 fn reads(c: &mut Criterion) {
     const N: i64 = 1_000_000;
     let root = tempdir().unwrap();
-    let db = Config::default()
+    // Each batch fills five complete chunks. Reopen after close so the last
+    // chunk's shape and residency do not depend on background flush timing.
+    let config = Config::default()
         .with_durability(Durability::NoWal)
-        .open(root.path())
-        .unwrap();
+        .with_chunk_points(2_000);
+    let db = config.clone().open(root.path()).unwrap();
     for start in (0..N).step_by(10_000) {
         db.insert_batch(&rows(start, 10_000)).unwrap();
     }
     db.flush().unwrap();
+    db.close().unwrap();
+    drop(db);
+    let db = config.open(root.path()).unwrap();
+    assert_eq!(db.query("cpu").latest().unwrap().unwrap().timestamp, N - 1);
     let mut group = c.benchmark_group("select");
     for count in [1, 10, 1_000, N] {
         let start = N - count;
@@ -126,6 +133,62 @@ fn metadata(c: &mut Criterion) {
     group.finish();
 }
 
+fn multi_series(c: &mut Criterion) {
+    let db = Database::in_memory().unwrap();
+    for id in 0..64 {
+        let labels = vec![Label::new("sensor", id.to_string())];
+        let data = (0..256)
+            .map(|t| {
+                Row::with_labels(
+                    "temperature",
+                    labels.clone(),
+                    DataPoint::new(t, 20.0 + id as f64),
+                )
+            })
+            .collect::<Vec<_>>();
+        db.insert_batch(&data).unwrap();
+    }
+    let sensors = db
+        .series(&SeriesSelection::new().with_metric("temperature"))
+        .unwrap();
+    assert_eq!(sensors.len(), 64);
+    let results = db.read_many(&sensors, 0..256).unwrap();
+    assert!(results.iter().all(|series| series.points.len() == 256));
+    c.bench_function("read_many/64x256", |b| {
+        b.iter(|| black_box(db.read_many(black_box(&sensors), 0..256).unwrap()))
+    });
+}
+
+fn mixed(c: &mut Criterion) {
+    let input = rows(0, 8192);
+    c.bench_function("mixed/32_batches_32_latest", |b| {
+        b.iter_batched_ref(
+            || {
+                let db = Database::in_memory().unwrap();
+                db.insert("cpu", -1, 0.0).unwrap();
+                db
+            },
+            |db| {
+                let db = &*db;
+                let start = Barrier::new(2);
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        start.wait();
+                        for batch in input.chunks(256) {
+                            db.insert_batch(batch).unwrap();
+                        }
+                    });
+                    start.wait();
+                    for _ in 0..32 {
+                        black_box(db.query("cpu").latest().unwrap().unwrap());
+                    }
+                });
+            },
+            BatchSize::PerIteration,
+        )
+    });
+}
+
 fn lifecycle(c: &mut Criterion) {
     let root = tempdir().unwrap();
     let db = Database::open(root.path()).unwrap();
@@ -157,5 +220,13 @@ fn lifecycle(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, insertion, reads, metadata, lifecycle);
+criterion_group!(
+    benches,
+    insertion,
+    reads,
+    metadata,
+    multi_series,
+    mixed,
+    lifecycle
+);
 criterion_main!(benches);

@@ -174,6 +174,122 @@ fn unsupported_formats_do_not_change_existing_files() -> Result<()> {
 }
 
 #[test]
+fn failed_open_preserves_pending_retirements_in_the_other_lane() -> Result<()> {
+    let dir = TempDir::new()?;
+    let root = dir.path();
+    let db = Database::open(root)?;
+    db.insert("events", 1, 9_i64)?;
+    db.close()?;
+    // A committed retention pass can mark the last segment retired and
+    // then be interrupted before removing the directory.
+    let numeric = root.join("lane_numeric/segments.current");
+    let mut inventory = fs::read(&numeric)?;
+    assert_eq!(inventory.len(), 32);
+    inventory[9] = 1;
+    let end = inventory.len() - 4;
+    let checksum = crc32fast::hash(&inventory[..end]);
+    inventory[end..].copy_from_slice(&checksum.to_le_bytes());
+    fs::write(numeric, inventory)?;
+
+    let blob = root.join("lane_blob/segments.current");
+    let original = fs::read(&blob)?;
+    future_version(&blob);
+    let before = files(root);
+    for _ in 0..2 {
+        assert!(matches!(
+            Database::open(root),
+            Err(TsinkError::UnsupportedFormat(_))
+        ));
+        assert_eq!(files(root), before);
+    }
+    fs::write(blob, original)?;
+    for _ in 0..2 {
+        let db = Database::open(root)?;
+        assert!(db.query("events").collect()?.is_empty());
+        db.close()?;
+        assert!(!root
+            .join("lane_numeric/segments/L0/seg-0000000000000001")
+            .exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_deletions_leave_unpublished_log_bytes_and_missing_indexes_untouched() -> Result<()> {
+    let dir = TempDir::new()?;
+    let root = dir.path();
+    let db = Database::open(root)?;
+    db.insert("events", 1, 9_i64)?;
+    db.close()?;
+    let index = root.join("lane_numeric/segments/L0/seg-0000000000000001/series.bin");
+    let series = fs::read(&index)?;
+    fs::remove_file(&index)?;
+    let log = fs::read_dir(root.join("wal"))?
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "log"))
+        .unwrap();
+    assert_eq!(fs::metadata(&log)?.len(), 0);
+    fs::write(&log, b"unpublished")?;
+    let manifest = root.join("lane_numeric/tombstones.bin");
+    let original = fs::read(&manifest)?;
+    fs::write(&manifest, b"invalid")?;
+    let before = files(root);
+    for _ in 0..2 {
+        assert!(matches!(
+            Database::open(root),
+            Err(TsinkError::DataCorruption(_))
+        ));
+        assert!(!index.exists());
+        assert_eq!(fs::read(&log)?, b"unpublished");
+        assert_eq!(files(root), before);
+    }
+    fs::write(&manifest, original)?;
+    let db = Database::open(root)?;
+    assert_eq!(db.query("events").collect()?, [DataPoint::new(1, 9_i64)]);
+    assert_eq!(fs::read(index)?, series);
+    assert_eq!(fs::metadata(log)?.len(), 0);
+    db.close()
+}
+
+#[test]
+fn valid_checksums_do_not_override_format_invariants() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let db = Database::open(root)?;
+    db.insert("events", 1, 9_i64)?;
+    db.close()?;
+    let inventory = "lane_numeric/segments.current";
+    for (name, offset, invalid) in [
+        ("tsink.meta", 6, 4),    // unknown precision
+        ("tsink.meta", 7, 0x80), // unknown required features
+        (inventory, 8, 3),       // unsupported level
+        (inventory, 9, 2),       // unknown retirement state
+        (inventory, 10, 1),      // reserved field
+    ] {
+        let path = root.join(name);
+        let original = fs::read(&path)?;
+        let mut bytes = original.clone();
+        bytes[offset] = invalid;
+        let end = bytes.len() - 4;
+        let crc = crc32fast::hash(&bytes[..end]);
+        bytes[end..].copy_from_slice(&crc.to_le_bytes());
+        fs::write(&path, bytes)?;
+        let before = files(root);
+        let result = Database::open(root);
+        if name == inventory {
+            assert!(matches!(result, Err(TsinkError::DataCorruption(_))));
+        } else {
+            assert!(matches!(result, Err(TsinkError::UnsupportedFormat(_))));
+        }
+        assert_eq!(files(root), before);
+        fs::write(path, original)?;
+    }
+    let db = Database::open(root)?;
+    assert_eq!(db.query("events").collect()?, [DataPoint::new(1, 9_i64)]);
+    db.close()
+}
+
+#[test]
 fn incompatible_log_names_levels_and_unrelated_contents_are_refused() -> Result<()> {
     for file in [
         "unrelated",
@@ -196,6 +312,54 @@ fn incompatible_log_names_levels_and_unrelated_contents_are_refused() -> Result<
         assert_eq!(before, files(copy.path()));
     }
     Ok(())
+}
+
+#[test]
+fn recovery_leaves_similarly_named_files_outside_the_wal_protocol() -> Result<()> {
+    for name in ["wal-+00000000000000f.log", "wal-000000000000000F.log"] {
+        let root = tempfile::tempdir()?;
+        Database::open(root.path())?.close()?;
+        fs::write(root.path().join("wal").join(name), b"unrelated")?;
+        let before = files(root.path());
+        assert!(
+            matches!(
+                Database::open(root.path()),
+                Err(TsinkError::UnsupportedFormat(_))
+            ),
+            "{name}"
+        );
+        assert_eq!(files(root.path()), before);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_legacy_boundary_cannot_truncate_a_current_snapshot() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let snapshot = root.path().join("snapshot");
+    let db = Database::open(root.path().join("live"))?;
+    db.insert("v", 1, 42_i64)?;
+    db.snapshot(&snapshot)?;
+    db.close()?;
+
+    let path = snapshot.join("wal/wal.published");
+    let current = fs::read(&path)?;
+    assert_eq!(&current[..4], b"TSW2");
+    let mut legacy = b"TSHW".to_vec();
+    legacy.extend_from_slice(&current[4..12]); // same segment, before the first frame
+    legacy.extend_from_slice(&0_u64.to_le_bytes());
+    legacy.extend_from_slice(&crc32fast::hash(&legacy).to_le_bytes());
+    fs::write(&path, legacy)?;
+    let before = files(&snapshot);
+    assert!(matches!(
+        Database::open(&snapshot),
+        Err(TsinkError::DataCorruption(_))
+    ));
+    assert_eq!(files(&snapshot), before);
+    fs::write(path, current)?;
+    let db = Database::open(&snapshot)?;
+    assert_eq!(db.query("v").collect()?, [DataPoint::new(1, 42_i64)]);
+    db.close()
 }
 
 #[test]
@@ -246,6 +410,33 @@ fn opening_refuses_to_follow_links() -> Result<()> {
         ));
         assert_eq!(fs::read(&victim)?, b"precious");
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn trailing_separators_do_not_bypass_source_link_checks() -> Result<()> {
+    let root = TempDir::new()?;
+    let live = root.path().join("live");
+    let link = root.path().join("alias");
+    let dest = root.path().join("copy");
+    fs::create_dir(&live)?;
+    std::os::unix::fs::symlink(&live, &link)?;
+    for path in [link.clone(), link.join(""), link.join(".")] {
+        assert!(matches!(
+            Database::open(&path),
+            Err(TsinkError::UnsupportedFormat(_))
+        ));
+        assert_eq!(fs::read_dir(&live)?.count(), 0);
+    }
+    Database::open(&live)?.close()?;
+    assert!(Database::restore(link.join(""), &dest).is_err());
+    assert!(!dest.exists());
+    let legacy = fixture("interrupted");
+    let alias = root.path().join("legacy");
+    std::os::unix::fs::symlink(legacy.path(), &alias)?;
+    assert!(Database::migrate(alias.join(""), &dest, TimestampPrecision::Nanoseconds).is_err());
+    assert!(!dest.exists());
     Ok(())
 }
 
@@ -313,6 +504,44 @@ fn previous_release_preserves_sharded_deletions() -> Result<()> {
     db.insert("counter", -4, 12u64)?;
     assert_eq!(db.query("counter").collect()?, [DataPoint::new(0, 1u64)]);
     db.close()
+}
+
+#[test]
+fn migration_rejects_orphaned_legacy_deletion_shards() -> Result<()> {
+    let source = fixture("deleted");
+    for lane in ["lane_numeric", "lane_blob"] {
+        fs::remove_file(source.path().join(lane).join("tombstones.json"))?;
+    }
+    let before = files(source.path());
+    let out = tempfile::tempdir()?;
+    let dest = out.path().join("converted");
+    let err = Database::migrate(source.path(), &dest, TimestampPrecision::Nanoseconds)
+        .expect_err("an incomplete backup must not be published");
+    assert!(
+        matches!(err, TsinkError::DataCorruption(ref message) if message.contains("tombstones.json")),
+        "{err:?}"
+    );
+    assert_eq!(files(source.path()), before);
+    assert_eq!(fs::read_dir(out.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn migration_rejects_missing_segments_listed_in_a_legacy_catalog() -> Result<()> {
+    let source = fixture("clean");
+    fs::remove_dir_all(source.path().join("lane_numeric/segments"))?;
+    let before = files(source.path());
+    let out = tempfile::tempdir()?;
+    let dest = out.path().join("converted");
+    let err = Database::migrate(source.path(), &dest, TimestampPrecision::Nanoseconds)
+        .expect_err("an incomplete backup must not be published");
+    assert!(
+        matches!(err, TsinkError::DataCorruption(ref message) if message.contains("seg-0000000000000001")),
+        "{err:?}"
+    );
+    assert_eq!(files(source.path()), before);
+    assert_eq!(fs::read_dir(out.path())?.count(), 0);
+    Ok(())
 }
 
 #[test]

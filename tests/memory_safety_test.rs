@@ -19,6 +19,8 @@ fn test_memory_mapped_bounds_checking() {
 
     let segments_root = temp_dir
         .path()
+        .canonicalize()
+        .unwrap()
         .join("lane_numeric")
         .join("segments")
         .join("L0");

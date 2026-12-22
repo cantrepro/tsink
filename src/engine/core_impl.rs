@@ -372,6 +372,12 @@ impl ChunkStorage {
         if chunk_ref.max_ts <= floor_exclusive || chunk_ref.min_ts > ceiling_inclusive {
             return Ok(None);
         }
+        if chunk_ref.min_ts == chunk_ref.max_ts {
+            // Single-timestamp chunks have no deferred search index.
+            let deleted = tombstone_ranges
+                .is_some_and(|ranges| tombstone::timestamp_is_tombstoned(chunk_ref.max_ts, ranges));
+            return Ok((!deleted).then_some(chunk_ref.max_ts));
+        }
 
         let Some(tombstone_ranges) = tombstone_ranges else {
             if chunk_ref.max_ts <= ceiling_inclusive {

@@ -1,3 +1,4 @@
+use crate::engine::series::PostingList;
 use roaring::RoaringTreemap;
 use std::collections::BTreeMap;
 
@@ -6,7 +7,7 @@ pub(crate) struct SegmentPostingsIndex {
     pub(crate) series_postings: RoaringTreemap,
     pub(crate) metric_postings: BTreeMap<String, RoaringTreemap>,
     pub(crate) label_name_postings: BTreeMap<String, RoaringTreemap>,
-    pub(crate) label_postings: BTreeMap<(String, String), RoaringTreemap>,
+    pub(in crate::engine) label_postings: BTreeMap<(String, String), PostingList>,
 }
 
 impl SegmentPostingsIndex {
@@ -38,10 +39,10 @@ impl SegmentPostingsIndex {
         }
         for ((label_name, label_value), series_ids) in &self.label_postings {
             bytes = bytes
-                .saturating_add(std::mem::size_of::<((String, String), RoaringTreemap)>())
+                .saturating_add(std::mem::size_of::<(String, String)>())
                 .saturating_add(label_name.capacity())
                 .saturating_add(label_value.capacity())
-                .saturating_add(Self::bitmap_memory_usage_bytes(series_ids));
+                .saturating_add(series_ids.estimated_bytes());
         }
         bytes
     }
@@ -69,9 +70,10 @@ impl SegmentPostingsIndex {
         &self,
         label_name: &str,
         label_value: &str,
-    ) -> Option<&RoaringTreemap> {
+    ) -> Option<RoaringTreemap> {
         self.label_postings
             .get(&(label_name.to_string(), label_value.to_string()))
+            .map(|list| list.bitmap().into_owned())
     }
 
     pub(crate) fn for_each_metric_postings(&self, mut visitor: impl FnMut(&str, &RoaringTreemap)) {
@@ -80,10 +82,10 @@ impl SegmentPostingsIndex {
         }
     }
 
-    pub(crate) fn for_each_postings_for_label_name(
+    pub(in crate::engine) fn for_each_postings_for_label_name(
         &self,
         label_name: &str,
-        mut visitor: impl FnMut(&str, &RoaringTreemap),
+        mut visitor: impl FnMut(&str, &PostingList),
     ) {
         let start = (label_name.to_string(), String::new());
         for ((candidate_name, label_value), series_ids) in self.label_postings.range(start..) {

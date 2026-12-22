@@ -170,6 +170,37 @@ fn reduced_hot_chunk_state_fits_previous_spill_budget() {
 }
 
 #[test]
+fn sparse_series_can_share_a_budget_smaller_than_their_combined_chunk_limits() {
+    let budget = 4 * 1024 * 1024;
+    let db = Config::new()
+        .with_memory_budget(budget)
+        .with_chunk_points(usize::from(u16::MAX))
+        .with_write_timeout(Duration::ZERO)
+        .build()
+        .unwrap();
+    let rows: Vec<_> = (0..128)
+        .map(|id| {
+            Row::with_labels(
+                "load",
+                vec![Label::new("host", id.to_string())],
+                DataPoint::new(0, 0.25),
+            )
+        })
+        .collect();
+    db.insert_rows(&rows).unwrap();
+    assert_engine_memory_usage_reconciled(&db);
+    assert!(db.memory_used() < budget);
+    assert_eq!(db.list_metrics().unwrap().len(), rows.len());
+    for row in rows {
+        assert_eq!(
+            db.select(row.metric(), row.labels(), 0, 1).unwrap(),
+            [row.data_point().clone()]
+        );
+    }
+    db.close().unwrap();
+}
+
+#[test]
 fn memory_budget_stats_reflect_builder_configuration() {
     let storage = Config::new().with_memory_budget(1234).build().unwrap();
     let snapshot = storage.observability_snapshot();

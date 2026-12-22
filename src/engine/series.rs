@@ -17,6 +17,7 @@ pub(super) use value_family::{
 };
 mod persistence;
 mod postings;
+pub(super) use postings::PostingList;
 #[cfg(test)]
 mod tests;
 mod value_family;
@@ -130,7 +131,7 @@ struct MetricPostingsShard {
 #[derive(Debug, Default)]
 struct LabelPostingsShard {
     label_name_states: HashMap<DictionaryId, LabelNamePostingsState>,
-    postings: BTreeMap<LabelPairId, RoaringTreemap>,
+    postings: BTreeMap<LabelPairId, PostingList>,
     estimated_postings_bytes: usize,
 }
 

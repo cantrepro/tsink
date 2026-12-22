@@ -58,6 +58,35 @@ fn shared_handles_distinguish_exact_series_and_selection() -> Result<()> {
 }
 
 #[test]
+fn first_batch_with_permuted_labels_reserves_one_identity() -> Result<()> {
+    for config in [Config::new(), Config::new().with_memory_budget(4 << 20)] {
+        let root = tempdir()?;
+        let config = config.with_cardinality_limit(1);
+        let db = config.clone().open(root.path())?;
+        let labels = [Label::new("host", "edge"), Label::new("rack", "1")];
+        let mut reversed = labels.clone();
+        reversed.reverse();
+        let points = [DataPoint::new(1, 22_i64), DataPoint::new(2, 24_i64)];
+        db.insert_batch(&[
+            Row::with_labels("temp", reversed.to_vec(), points[1].clone()),
+            Row::with_labels("temp", labels.to_vec(), points[0].clone()),
+        ])?;
+        assert_eq!(db.stats().series, 1);
+        assert_eq!(db.query("temp").labels(&labels).collect()?, points);
+        assert!(matches!(
+            db.insert("temp", 3, 26_i64),
+            Err(TsinkError::CardinalityLimitExceeded { .. })
+        ));
+        db.close()?;
+        let db = config.open(root.path())?;
+        assert_eq!(db.stats().series, 1);
+        assert_eq!(db.query("temp").labels(&reversed).collect()?, points);
+        db.close()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn validation_failure_rejects_the_whole_batch() -> Result<()> {
     let db = Database::in_memory()?;
     let invalid = Row::with_labels(
@@ -103,6 +132,52 @@ fn explicit_sync_flush_and_restore_in_all_durability_modes() -> Result<()> {
         reopened.close()?;
     }
     Ok(())
+}
+
+#[test]
+fn wal_limit_allows_an_exact_fit_and_a_smaller_retry_after_rejection() -> Result<()> {
+    let root = tempdir()?;
+    let path = root.path().join("db");
+    let batch = [
+        Row::new("events", DataPoint::new(1, 11_u64)),
+        Row::new("payload", DataPoint::new(1, vec![9_u8; 4096])),
+    ];
+    let open = |limit| {
+        Config::new()
+            .with_wal_size_limit(limit)
+            .with_write_timeout(Duration::from_millis(100))
+            .open(&path)
+    };
+    let db = open(1)?;
+    let required = match db.insert_batch(&batch).unwrap_err() {
+        TsinkError::WalSizeLimitExceeded { limit: 1, required } => required,
+        other => panic!("unexpected error {other:?}"),
+    };
+    assert!(required > 4096);
+    assert_eq!(db.stats().wal_bytes, 0);
+    assert!(db.series(&SeriesSelection::new())?.is_empty());
+    db.close()?;
+
+    let db = open(usize::try_from(required).unwrap() - 1)?;
+    assert!(matches!(
+        db.insert_batch(&batch),
+        Err(TsinkError::WalSizeLimitExceeded { required: n, .. }) if n == required
+    ));
+    db.insert_batch(&batch[..1])?;
+    assert!(db.query("payload").collect()?.is_empty());
+    db.close()?;
+
+    let db = open(usize::try_from(required).unwrap())?;
+    db.insert_batch(&batch)?;
+    db.close()?;
+    let db = Database::open(&path)?;
+    for row in batch {
+        assert_eq!(
+            db.query(row.metric()).collect()?,
+            [row.data_point().clone()]
+        );
+    }
+    db.close()
 }
 
 #[test]

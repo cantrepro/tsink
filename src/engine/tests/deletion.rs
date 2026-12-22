@@ -979,7 +979,7 @@ fn mixed_lane_delete_remains_atomic_after_marker_sync_failure() {
             Row::new("status", DataPoint::new(2, "b")),
         ])
         .unwrap();
-    let lane = dir.path().join(NUMERIC_LANE_ROOT);
+    let lane = dir.path().canonicalize().unwrap().join(NUMERIC_LANE_ROOT);
     let shards = lane.join("tombstones.bin.store/shards");
     crate::engine::fs_utils::create_dir_all_synced(&shards).unwrap();
     let selection = SeriesSelection::new().with_range(1..2);

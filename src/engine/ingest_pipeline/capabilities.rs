@@ -78,7 +78,9 @@ impl<'a> WriteSeriesValidationContext<'a> {
             return;
         }
 
-        self.with_registry(|registry| registry.rollback_created_series(created_series));
+        self.registry
+            .write()
+            .rollback_created_series(created_series);
     }
 
     pub(super) fn reserve_series_value_families(

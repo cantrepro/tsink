@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::engine::fs_utils::{
-    copy_dir_contents, copy_dir_if_exists, create_dir_all_synced, create_stage_dir,
+    absolute_root, copy_dir_contents, copy_dir_if_exists, create_dir_all_synced, create_stage_dir,
     path_exists_no_follow, remove_path_if_exists_and_sync_parent, rename_new_path, sync_dir,
     sync_parent_dir,
 };
@@ -27,42 +27,26 @@ fn require_new(path: &Path) -> Result<()> {
 }
 
 fn checked_destination(source: &Path, destination: &Path) -> Result<PathBuf> {
-    require_new(destination)?;
+    let target = absolute_root(destination)?;
+    require_new(&target)?;
+    directory::check_new_root(&target)?;
+    // A legacy source has no identity file for check_new_root to find.
     let source = source.canonicalize()?;
-    let target = std::path::absolute(destination)?;
+    if target.starts_with(&source) {
+        return Err(TsinkError::InvalidConfiguration(format!(
+            "destination is inside the source: {}",
+            target.display()
+        )));
+    }
     let parent = target
         .parent()
         .ok_or_else(|| TsinkError::InvalidConfiguration("destination has no parent".into()))?;
-    let mut existing = parent;
-    while !existing.try_exists()? {
-        if existing.file_name().is_none() {
-            return Err(TsinkError::InvalidConfiguration(
-                "ambiguous destination path".into(),
-            ));
-        }
-        existing = existing
-            .parent()
-            .ok_or_else(|| TsinkError::InvalidConfiguration("no existing parent".into()))?;
-    }
-    // Check the nearest existing ancestor before creating even an empty
-    // directory. A link in a path prefix may point back into the source.
-    let reject_nested = |base: &Path| -> Result<()> {
-        let real = base.canonicalize()?;
-        if real.starts_with(&source)
-            || real
-                .ancestors()
-                .any(|dir| dir.join(directory::IDENTITY).is_file())
-        {
-            return Err(TsinkError::InvalidConfiguration(format!(
-                "destination is inside a database: {}",
-                target.display()
-            )));
-        }
-        Ok(())
-    };
-    reject_nested(existing)?;
     create_dir_all_synced(parent)?;
-    reject_nested(parent)?;
+    if parent.canonicalize()? != parent {
+        return Err(TsinkError::InvalidConfiguration(
+            "destination parent changed during creation".into(),
+        ));
+    }
     Ok(target)
 }
 
@@ -177,6 +161,8 @@ pub(crate) fn migrate(
     destination: &Path,
     precision: TimestampPrecision,
 ) -> Result<()> {
+    let source = absolute_root(source)?;
+    let source = source.as_path();
     if !fs::symlink_metadata(source)?.is_dir() {
         return Err(TsinkError::InvalidConfiguration(format!(
             "expected a legacy directory at {}",
@@ -200,6 +186,7 @@ pub(crate) fn migrate(
             source.display()
         )));
     }
+    check_legacy_catalog(source)?;
     let stage = Stage::create(source, destination, "upgrade")?;
     copy_dir_contents(source, &stage.root)?;
     compare_legacy_files(source, &stage.root)?;
@@ -223,6 +210,61 @@ pub(crate) fn migrate(
     directory::write_identity(&stage.root, precision, false)?;
     validate_copy(&stage.root, precision)?;
     stage.publish()
+}
+
+// The optional 0.10 catalog can lag new segments. If a listed segment
+// is absent, only the old writer or a known-good backup can distinguish
+// intentional retirement from an incomplete copy.
+fn check_legacy_catalog(source: &Path) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Catalog {
+        version: u32,
+        segments: Vec<Entry>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        lane: String,
+        level: u8,
+        segment_id: u64,
+    }
+
+    let path = source.join("series_index.catalog.json");
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let bytes = crate::engine::binio::read_metadata(fs::File::open(&path)?, &path)?;
+    let catalog: Catalog = serde_json::from_slice(&bytes).map_err(|err| {
+        TsinkError::DataCorruption(format!("invalid legacy catalog {} ({err})", path.display()))
+    })?;
+    if !matches!(catalog.version, 1 | 2) {
+        return Err(TsinkError::UnsupportedFormat(format!(
+            "legacy catalog version {}",
+            catalog.version
+        )));
+    }
+    for entry in catalog.segments {
+        let lane = match entry.lane.as_str() {
+            "numeric" => NUMERIC_LANE_ROOT,
+            "blob" => BLOB_LANE_ROOT,
+            _ => {
+                return Err(TsinkError::UnsupportedFormat(
+                    "unknown legacy catalog lane".into(),
+                ))
+            }
+        };
+        let segment = crate::engine::segment::SegmentLayout::new(
+            source.join(lane),
+            entry.level,
+            entry.segment_id,
+        );
+        if !segment.root.try_exists()? {
+            return Err(TsinkError::DataCorruption(format!(
+                "legacy catalog references missing segment {}",
+                segment.root.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Check a byte-identical backup before updating any historical headers.
@@ -275,6 +317,8 @@ fn compare_legacy_files(source: &Path, destination: &Path) -> Result<()> {
 }
 
 pub(super) fn restore(source: &Path, destination: &Path) -> Result<()> {
+    let source = absolute_root(source)?;
+    let source = source.as_path();
     if !fs::symlink_metadata(source)?.is_dir() {
         return Err(TsinkError::InvalidConfiguration(format!(
             "expected a snapshot directory at {}",

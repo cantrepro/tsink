@@ -540,7 +540,7 @@ fn legacy_marker_paths_cannot_remove_other_files() {
         fs::write(dir.join("replace-01.json"),
             serde_json::to_vec(&serde_json::json!({"version":1,"source_segments":[candidate],"output_segments":["other"]})).unwrap()
         ).unwrap();
-        assert!(super::finalize_pending_compaction_replacements(base).is_err());
+        assert!(super::pending_replacement_markers(base).is_err());
         assert_eq!(fs::read(other.join("manifest.bin")).unwrap(), b"unrelated");
     }
 }

@@ -1,0 +1,18 @@
+[package]
+name = "tsink-sqlite-comparison"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "compare"
+path = "compare.rs"
+
+[dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
+tempfile = "3.26"
+tsink = { path = "../.." }
+
+[profile.release]
+lto = true
+codegen-units = 1

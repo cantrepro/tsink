@@ -992,6 +992,39 @@ fn open_without_workers(root: &Path, now: i64) -> Arc<ChunkStorage> {
 }
 
 #[test]
+fn hidden_points_do_not_move_the_cutoff_for_other_rows_in_the_batch() {
+    let temp = TempDir::new().unwrap();
+    let db = open_without_workers(temp.path(), 100);
+    db.insert_rows(&[Row::new("hidden", DataPoint::new(100, true))])
+        .unwrap();
+    db.delete_series(&SeriesSelection::new().with_metric("hidden"))
+        .unwrap();
+
+    let boundary = Row::new("sample", DataPoint::new(90, 42_i64));
+    assert!(matches!(
+        db.insert_rows(&[
+            boundary.clone(),
+            Row::new("live", DataPoint::new(105, true))
+        ]),
+        Err(TsinkError::OutOfRetention { timestamp: 90 })
+    ));
+    db.insert_rows(&[boundary, Row::new("hidden", DataPoint::new(105, true))])
+        .unwrap();
+    assert_eq!(db.active_retention_cutoff(), Some(90));
+    db.stop_workers_and_release().unwrap();
+    drop(db);
+
+    let db = open_without_workers(temp.path(), 100);
+    assert_eq!(db.active_retention_cutoff(), Some(90));
+    assert_eq!(
+        db.select("sample", &[], 0, 200).unwrap(),
+        [DataPoint::new(90, 42_i64)]
+    );
+    assert!(db.select("hidden", &[], 0, 200).unwrap().is_empty());
+    db.close().unwrap();
+}
+
+#[test]
 fn retention_retries_inventory_and_catalog_sync_without_losing_outputs() {
     use crate::engine::fs_utils::fail_directory_sync_once;
     use crate::engine::segment::list_segment_dirs;

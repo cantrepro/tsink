@@ -2,8 +2,6 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use roaring::RoaringTreemap;
-
 use crate::engine::binio::{
     append_i64, append_u16, append_u32, append_u64, append_u8, checksum32,
     decode_optional_zstd_framed_file, encode_optional_zstd_framed_file, parse_dictionary,
@@ -14,7 +12,9 @@ use crate::engine::chunk::{Chunk, TimestampCodecId, ValueCodecId, ValueLane};
 use crate::engine::durability::WalHighWatermark;
 use crate::engine::encoder::MAX_CHUNK_BYTES;
 use crate::engine::index::{ChunkIndex, ChunkIndexEntry};
-use crate::engine::series::{LabelPairId, SeriesId, SeriesRegistry, SeriesValueFamily};
+use crate::engine::series::{
+    LabelPairId, PostingList, SeriesId, SeriesRegistry, SeriesValueFamily,
+};
 use crate::{Label, Result, TsinkError};
 
 use super::postings::SegmentPostingsIndex;
@@ -521,8 +521,8 @@ type PostingKey = (u8, u32, u32);
 
 fn posting_lists<'a>(
     entries: impl Iterator<Item = (SeriesId, u32, &'a [LabelPairId])>,
-) -> BTreeMap<PostingKey, RoaringTreemap> {
-    let mut lists = BTreeMap::<PostingKey, RoaringTreemap>::new();
+) -> BTreeMap<PostingKey, PostingList> {
+    let mut lists = BTreeMap::<PostingKey, PostingList>::new();
     for (id, metric_id, pairs) in entries {
         lists
             .entry((POSTINGS_KIND_METRIC, metric_id, 0))
@@ -545,7 +545,7 @@ fn posting_lists<'a>(
 fn append_postings_entry(
     bytes: &mut Vec<u8>,
     (kind, primary_id, secondary_id): PostingKey,
-    ids: &RoaringTreemap,
+    ids: &PostingList,
 ) -> Result<()> {
     let invalid = || TsinkError::DataCorruption("posting list exceeds format limit".into());
     append_u8(bytes, kind);
@@ -554,6 +554,7 @@ fn append_postings_entry(
     append_u32(bytes, primary_id);
     append_u32(bytes, secondary_id);
     append_u32(bytes, u32::try_from(ids.len()).map_err(|_| invalid())?);
+    let ids = ids.bitmap();
     append_u32(
         bytes,
         u32::try_from(ids.serialized_size()).map_err(|_| invalid())?,
@@ -1015,12 +1016,12 @@ pub(super) fn parse_postings_file(
             POSTINGS_KIND_METRIC => {
                 postings
                     .metric_postings
-                    .insert(lookup(&parsed.metrics, primary)?, ids);
+                    .insert(lookup(&parsed.metrics, primary)?, ids.into_bitmap());
             }
             POSTINGS_KIND_LABEL_NAME => {
                 postings
                     .label_name_postings
-                    .insert(lookup(&parsed.label_names, primary)?, ids);
+                    .insert(lookup(&parsed.label_names, primary)?, ids.into_bitmap());
             }
             POSTINGS_KIND_LABEL_PAIR => {
                 postings.label_postings.insert(
@@ -1367,7 +1368,9 @@ pub(super) fn hash64(bytes: &[u8]) -> u64 {
     xxhash_rust::xxh64::xxh64(bytes, 0)
 }
 
-fn encode_chunk_payload_for_storage(payload: &[u8]) -> Result<(u8, Cow<'_, [u8]>)> {
+pub(in crate::engine) fn encode_chunk_payload_for_storage(
+    payload: &[u8],
+) -> Result<(u8, Cow<'_, [u8]>)> {
     if payload.len() > MAX_CHUNK_BYTES {
         return Err(TsinkError::Codec(
             "chunk exceeds segment payload limit".into(),
@@ -1378,18 +1381,16 @@ fn encode_chunk_payload_for_storage(payload: &[u8]) -> Result<(u8, Cow<'_, [u8]>
             TsinkError::Compression(format!("zstd compress chunk payload failed: {err}"))
         })?;
 
-    let original_len = u32::try_from(payload.len())
-        .map_err(|_| TsinkError::InvalidConfiguration("chunk payload too large".to_string()))?;
-    let mut wrapped = Vec::with_capacity(
-        CHUNK_PAYLOAD_ZSTD_ORIGINAL_LEN_PREFIX_BYTES.saturating_add(compressed.len()),
-    );
-    append_u32(&mut wrapped, original_len);
-    wrapped.extend_from_slice(&compressed);
-
-    if wrapped.len() >= payload.len() {
-        return Ok((0u8, Cow::Borrowed(payload)));
+    let stored_len = CHUNK_PAYLOAD_ZSTD_ORIGINAL_LEN_PREFIX_BYTES.saturating_add(compressed.len());
+    if stored_len >= payload.len() {
+        return Ok((0, Cow::Borrowed(payload)));
     }
 
+    let original_len = u32::try_from(payload.len())
+        .map_err(|_| TsinkError::InvalidConfiguration("chunk payload too large".to_string()))?;
+    let mut wrapped = Vec::with_capacity(stored_len);
+    append_u32(&mut wrapped, original_len);
+    wrapped.extend_from_slice(&compressed);
     Ok((CHUNK_FLAG_PAYLOAD_ZSTD, Cow::Owned(wrapped)))
 }
 

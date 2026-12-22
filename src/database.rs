@@ -54,6 +54,9 @@ impl Database {
     /// Open or create an exclusive local database with synchronized writes.
     ///
     /// Use [`Config::open`] to change timestamp precision, retention or durability.
+    /// Opening can fail if another handle owns the directory, its format or
+    /// timestamp precision is incompatible, or recovery detects damaged files.
+    /// Never modify the files behind a running database or a live iterator.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Config::default().open(path)
     }
@@ -85,8 +88,14 @@ impl Database {
         )])
     }
 
-    /// Write rows together in one logical log entry. Validation applies to the
-    /// entire batch. A storage error can leave the outcome of a write uncertain.
+    /// Insert a batch as a unit. When logging is enabled, the batch forms
+    /// one logical log entry. Validation errors reject the entire batch.
+    ///
+    /// A [`CommitUncertain`](crate::TsinkError::CommitUncertain) error means the
+    /// batch is visible but synchronization failed after publication. Check
+    /// the storage device and call [`sync`](Self::sync) before relying on it.
+    /// Repeating identical samples does not duplicate points in query results.
+    /// Different values at the same timestamp remain distinct.
     ///
     /// ```
     /// # fn main() -> tsink::Result<()> {
@@ -155,6 +164,19 @@ impl Database {
     /// Read up to `limit` rows, by input series then timestamp. The continuation
     /// offset is valid for the same selection and range. Independent calls see
     /// new writes and deletions. Use a snapshot for repeatable pagination.
+    ///
+    /// ```
+    /// # fn main() -> tsink::Result<()> {
+    /// use tsink::{Database, SeriesSelection};
+    /// let db = Database::in_memory()?;
+    /// db.insert("speed", 1, 15.0)?;
+    /// db.insert("speed", 2, 18.0)?;
+    /// let series = db.series(&SeriesSelection::new().with_metric("speed"))?;
+    /// let first = db.scan(&series, 1..3, 0, 1)?;
+    /// let next = db.scan(&series, 1..3, first.next_row_offset.unwrap(), 1)?;
+    /// assert_eq!(next.rows[0].data_point().timestamp, 2);
+    /// # db.close() }
+    /// ```
     pub fn scan(
         &self,
         series: &[MetricSeries],
@@ -173,9 +195,20 @@ impl Database {
         )
     }
 
-    /// Hide matching points with persistent deletion ranges. An unrestricted
-    /// selection covers every series. Deletions also hide later writes into a
-    /// deleted range of the same series.
+    /// Hide matching points with deletion ranges, persisted on disk for local
+    /// databases. An unrestricted selection covers every visible series.
+    /// Deletions also hide later writes into a deleted range of the same series.
+    ///
+    /// ```
+    /// # fn main() -> tsink::Result<()> {
+    /// use tsink::{Database, SeriesSelection};
+    /// let db = Database::in_memory()?;
+    /// db.insert("speed", 5, 12.0)?;
+    /// let bad = SeriesSelection::new().with_metric("speed").with_range(5..6);
+    /// assert_eq!(db.delete(&bad)?.tombstones_applied, 1);
+    /// assert!(db.query("speed").latest()?.is_none());
+    /// # db.close() }
+    /// ```
     pub fn delete(&self, selection: &SeriesSelection) -> Result<DeleteSeriesResult> {
         self.handle.storage.delete_series(selection)
     }
@@ -188,16 +221,53 @@ impl Database {
 
     /// Synchronize the log and its commit marker. Without a log, flush the
     /// segments. An in-memory database has no persistent state.
+    ///
+    /// ```
+    /// # fn main() -> tsink::Result<()> {
+    /// use std::time::Duration;
+    /// use tsink::{Config, Durability};
+    /// let directory = tempfile::tempdir()?;
+    /// let db = Config::new()
+    ///     .with_durability(Durability::Periodic(Duration::from_secs(5)))
+    ///     .open(directory.path())?;
+    /// db.insert("pulses", 1, 30_u64)?;
+    /// db.sync()?;  // Wait for the log before reporting success to the caller.
+    /// db.flush()?; // Also publish the points in immutable segments.
+    /// db.close()
+    /// # }
+    /// ```
     pub fn sync(&self) -> Result<()> {
         self.handle.storage.sync()
     }
 
     /// Capture a self-contained persistent database in a new directory.
+    ///
+    /// This pauses writers while it synchronizes and copies the database. The
+    /// destination must not exist and must be outside the live database.
+    ///
+    /// ```
+    /// # fn main() -> tsink::Result<()> {
+    /// use tsink::Database;
+    /// let root = tempfile::tempdir()?;
+    /// let db = Database::open(root.path().join("live"))?;
+    /// db.insert("rain", 12, 0.5)?;
+    /// let backup = root.path().join("backup");
+    /// db.snapshot(&backup)?;
+    /// db.close()?;
+    /// let copy = root.path().join("copy");
+    /// Database::restore(&backup, &copy)?;
+    /// let restored = Database::open(copy)?;
+    /// assert_eq!(restored.query("rain").latest()?.unwrap().timestamp, 12);
+    /// restored.close()
+    /// # }
+    /// ```
     pub fn snapshot(&self, destination: impl AsRef<Path>) -> Result<()> {
         self.handle.storage.snapshot(destination.as_ref())
     }
 
     /// Copy a local snapshot into a new database directory.
+    /// The source must be closed. An existing destination is never replaced.
+    /// See [`snapshot`](Self::snapshot) for a complete example.
     pub fn restore(snapshot: impl AsRef<Path>, destination: impl AsRef<Path>) -> Result<()> {
         crate::engine::restore_storage_from_snapshot(snapshot.as_ref(), destination.as_ref())
     }
@@ -207,6 +277,17 @@ impl Database {
     /// Stop the old application and keep the source as a backup. Supply its
     /// timestamp precision explicitly because old files do not record this
     /// setting. The original directory is never upgraded in place.
+    ///
+    /// ```no_run
+    /// # fn main() -> tsink::Result<()> {
+    /// use tsink::{Config, Database, TimestampPrecision};
+    /// let unit = TimestampPrecision::Milliseconds;
+    /// Database::migrate("metrics-legacy", "metrics-new", unit)?;
+    /// let db = Config::new().with_timestamp_precision(unit).open("metrics-new")?;
+    /// println!("Migrated {} series", db.stats().series);
+    /// db.close()
+    /// # }
+    /// ```
     pub fn migrate(
         source: impl AsRef<Path>,
         destination: impl AsRef<Path>,
@@ -335,7 +416,8 @@ impl Query<'_> {
         }
     }
 
-    /// Read the last point in the range, if any.
+    /// Read the last point in the range, if any. Ties follow the same
+    /// deterministic value order as [`collect`](Self::collect).
     pub fn latest(self) -> Result<Option<DataPoint>> {
         self.aggregate(Aggregation::Last)
     }
@@ -349,6 +431,18 @@ impl Query<'_> {
     /// Reduce each non-empty window to a point at its start. The interval is
     /// positive and measured in timestamp units. Windows start at the query's
     /// lower bound. The final window can be shorter.
+    ///
+    /// ```
+    /// # fn main() -> tsink::Result<()> {
+    /// use tsink::{Aggregation, Database, DataPoint};
+    /// let db = Database::in_memory()?;
+    /// db.insert("watts", 5, 10.0)?;
+    /// db.insert("watts", 8, 16.0)?;
+    /// db.insert("watts", 25, 8.0)?;
+    /// let windows = db.query("watts").range(5..30).downsample(10, Aggregation::Mean)?;
+    /// assert_eq!(windows, [DataPoint::new(5, 13.0), DataPoint::new(25, 8.0)]);
+    /// # db.close() }
+    /// ```
     pub fn downsample(mut self, interval: i64, aggregation: Aggregation) -> Result<Vec<DataPoint>> {
         self.options = self.options.with_downsample(interval, aggregation);
         self.collect()
