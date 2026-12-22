@@ -50,9 +50,11 @@ pub(super) fn decode_series_definition(payload: &[u8]) -> Result<SeriesDefinitio
     if matches!(series_id, 0 | u64::MAX) {
         return Err(TsinkError::DataCorruption("reserved WAL series id".into()));
     }
+    let mut key = &payload[pos..];
+    let available = key.len() as u64;
     let crate::engine::series::SeriesKey { metric, labels } =
-        crate::engine::series::read_key(payload, &mut pos)?;
-    if pos != payload.len() {
+        crate::engine::series::read_key(&mut key, available)?;
+    if !key.is_empty() {
         return Err(TsinkError::DataCorruption(
             "series-definition payload has trailing bytes".to_string(),
         ));

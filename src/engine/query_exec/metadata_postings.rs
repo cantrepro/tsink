@@ -67,18 +67,13 @@ impl MetadataPostingsProvider for SeriesRegistry {
     fn for_each_postings_for_label_name(
         &self,
         label_name: &str,
-        mut visit: impl FnMut(&str, &PostingList),
+        visit: impl FnMut(&str, &PostingList),
     ) {
         let Some(label_name_id) = self.label_name_id(label_name) else {
             return;
         };
 
-        self.for_each_postings_for_label_name_id(label_name_id, |value_id, series_ids| {
-            let Some(label_value) = self.label_value_by_id(value_id) else {
-                return;
-            };
-            visit(&label_value, series_ids);
-        });
+        self.for_each_postings_for_label_name_id(label_name_id, visit);
     }
 }
 
@@ -258,16 +253,15 @@ impl MetadataPostingsProvider for HybridMetadataPostings<'_> {
         let Some(label_name_id) = self.registry.label_name_id(label_name) else {
             return;
         };
-        self.registry
-            .for_each_postings_for_label_name_id(label_name_id, |value_id, series_ids| {
-                let Some(label_value) = self.registry.label_value_by_id(value_id) else {
-                    return;
-                };
+        self.registry.for_each_postings_for_label_name_id(
+            label_name_id,
+            |label_value, series_ids| {
                 let delta_series_ids = series_ids.intersection(&self.delta_series_ids);
                 if !delta_series_ids.is_empty() {
-                    visit(&label_value, &delta_series_ids);
+                    visit(label_value, &delta_series_ids);
                 }
-            });
+            },
+        );
     }
 }
 

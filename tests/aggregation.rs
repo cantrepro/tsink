@@ -175,3 +175,79 @@ fn variance_retains_small_differences_between_large_counters() -> Result<()> {
     assert!((variance - 0.25).abs() < 1e-14, "{variance}");
     db.close()
 }
+
+#[test]
+fn means_retain_the_small_remainder_after_cancellation() -> Result<()> {
+    let db = Database::in_memory()?;
+    let n = 1_i64 << 53;
+    for (ts, x) in [(1, n), (2, 1 - n), (11, 1 - n), (12, n)] {
+        db.insert("signed", ts, x)?;
+        db.insert("float", ts, x as f64)?;
+    }
+    for name in ["signed", "float"] {
+        let query = db.query(name);
+        for start in [0, 10] {
+            assert_eq!(
+                query.clone().range(start..start + 10).aggregate(Mean)?,
+                Some(DataPoint::new(start + 2, 0.5))
+            );
+        }
+        assert_eq!(
+            query.range(0..20).downsample(10, Mean)?,
+            [DataPoint::new(0, 0.5), DataPoint::new(10, 0.5)]
+        );
+    }
+    for (ts, value) in [n, 1, -n].into_iter().enumerate() {
+        db.insert("third", ts as i64, value)?;
+    }
+    assert_eq!(
+        db.query("third").aggregate(Mean)?.unwrap().value,
+        Value::F64(1.0 / 3.0)
+    );
+    // A single floating-point compensation term loses the -3 when both
+    // the running sum and the compensation undergo cancellation.
+    for (i, x) in [f64::MAX, 1e32, -3.0, -f64::MAX, -1e32]
+        .into_iter()
+        .enumerate()
+    {
+        db.insert("scales", i as i64, x)?;
+    }
+    assert_eq!(
+        db.query("scales").aggregate(Mean)?.unwrap().value,
+        Value::F64(-0.6)
+    );
+    db.close()
+}
+
+#[test]
+fn mean_stays_finite_when_the_sum_does_not_fit() -> Result<()> {
+    let db = Database::in_memory()?;
+    for i in 0..128 {
+        db.insert("large", i, f64::MAX)?;
+        db.insert("small", i, f64::from_bits(1))?;
+        db.insert("unsigned", i, 1_u64 << 63)?;
+        db.insert("signed", i, (1_i64 << 53) - 1)?;
+    }
+    for (name, expected) in [
+        ("large", f64::MAX),
+        ("small", f64::from_bits(1)),
+        ("unsigned", (1_u64 << 63) as f64),
+        ("signed", ((1_i64 << 53) - 1) as f64),
+    ] {
+        // An odd count exposes rounding the total before dividing it.
+        for len in [5, 128] {
+            assert_eq!(
+                db.query(name).range(0..len).aggregate(Mean)?.unwrap().value,
+                Value::F64(expected)
+            );
+        }
+    }
+    db.insert("tiny", 1, f64::MAX)?;
+    db.insert("tiny", 2, -f64::MAX)?;
+    db.insert("tiny", 3, f64::from_bits(2))?;
+    assert_eq!(
+        db.query("tiny").aggregate(Mean)?.unwrap().value,
+        Value::F64(f64::from_bits(1))
+    );
+    db.close()
+}

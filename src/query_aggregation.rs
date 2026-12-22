@@ -1,5 +1,9 @@
 //! Streaming reductions over a single series.
+mod mean;
+
 use crate::{Aggregation, DataPoint, Result, TsinkError, Value};
+use mean::MeanSum;
+
 fn aggregation_name(aggregation: Aggregation) -> &'static str {
     match aggregation {
         Aggregation::Sum => "sum",
@@ -118,6 +122,7 @@ fn spread(lo: Value, hi: Value) -> Result<Value> {
 enum State {
     Count,
     Sum(Option<Total>),
+    Mean(MeanSum),
     Pick(Option<DataPoint>),
     Range(Option<(Value, Value)>),
     Moments { mean: f64, residual: f64, m2: f64 },
@@ -141,7 +146,8 @@ impl Reducer {
             First | Last | Min | Max => State::Pick(None),
             Sum => State::Sum(None),
             Range => State::Range(None),
-            Mean | Variance | StdDev => State::Moments {
+            Mean => State::Mean(MeanSum::default()),
+            Variance | StdDev => State::Moments {
                 mean: 0.0,
                 residual: 0.0,
                 m2: 0.0,
@@ -168,6 +174,7 @@ impl Reducer {
         match &mut self.state {
             State::Count => {}
             State::Sum(sum) => Total::add(sum, point.value)?,
+            State::Mean(sum) => sum.add(number(&point.value)?, self.count),
             State::Pick(best) => {
                 let replace = match (op, best.as_ref()) {
                     (_, None) | (Last, _) => true,
@@ -246,8 +253,8 @@ impl Reducer {
             State::Sum(Some(total)) => total.finish()?,
             State::Range(Some((lo, hi))) => spread(lo, hi)?,
             State::Sum(None) | State::Range(None) => return Ok(None),
-            State::Moments { mean, m2, .. } => Value::F64(match self.op {
-                Aggregation::Mean => mean,
+            State::Mean(sum) => Value::F64(sum.finish(self.count)),
+            State::Moments { m2, .. } => Value::F64(match self.op {
                 Aggregation::StdDev => (m2 / self.count as f64).sqrt(),
                 _ => m2 / self.count as f64,
             }),

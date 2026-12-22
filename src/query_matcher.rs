@@ -1,6 +1,6 @@
 use regex::Regex;
-use regex_syntax::hir::{literal::Extractor, Hir};
-use regex_syntax::Parser as RegexParser;
+use regex_syntax::ast::parse::Parser;
+use regex_syntax::hir::{literal::Extractor, translate::Translator, Hir};
 
 use crate::storage::{SeriesMatcher, SeriesMatcherOp};
 use crate::{Label, Result, TsinkError};
@@ -87,10 +87,21 @@ pub(crate) fn compile_series_matchers(
                 };
                 // Parse in isolation first so unmatched parentheses cannot
                 // escape the grouping around the anchored expression.
-                let hir = RegexParser::new()
-                    .parse(&matcher.value)
+                let parsed = Parser::new()
+                    .parse_with_comments(&matcher.value)
                     .map_err(|e| invalid(e.to_string()))?;
-                let regex = Regex::new(&format!(r"\A(?:{})\z", matcher.value))
+                let hir = Translator::new()
+                    .translate(&matcher.value, &parsed.ast)
+                    .map_err(|e| invalid(e.to_string()))?;
+                // A trailing verbose-mode comment would swallow the closing
+                // group and anchor. Only trim a comment identified by the parser.
+                let pattern = match parsed.comments.last() {
+                    Some(c) if c.span.end.offset == matcher.value.len() => {
+                        &matcher.value[..c.span.start.offset]
+                    }
+                    _ => &matcher.value,
+                };
+                let regex = Regex::new(&format!(r"\A(?:{pattern})\z"))
                     .map_err(|e| invalid(e.to_string()))?;
                 let literals = finite_values(&hir, &regex);
                 (Some(regex), literals)

@@ -111,6 +111,9 @@ windows. Offset and limit apply to the reduced results.
 - `Min` and `Max` retain the winning sample. `Sum` and `Range` preserve
   integer types and report overflow. Float-valued reductions require a
   lossless conversion of integer inputs.
+- For finite samples, `Mean` accumulates the exact sum and rounds once
+  after division. Large values of opposite signs can cancel without
+  erasing a smaller reading in the same window.
 - Variance and standard deviation use the population divisor. Exact median
   buffers the window.
 

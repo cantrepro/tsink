@@ -114,6 +114,16 @@ numbers. Referenced `TSINKTS3` shards live under
 generation before the manifest is replaced. Keys, family information and
 half-open deletion ranges allow filtering to survive physical reclamation.
 
+Series ID modulo 256 selects the shard. Its 24-byte header contains the
+magic, slot (u16), a zero u16, generation (u64) and series count (u32).
+Records follow in increasing ID order. Each holds the ID (u64), range
+count (u32), value family (u16), series key and ordered pairs of i64
+endpoints. A trailing CRC32 covers the header and records. The 64 MiB
+write budget bounds each key and ID. Readers and writers stream the
+shard, which can be larger than one write. Earlier v1 development builds
+that capped each shard at 64 MiB cannot open a database or restore a
+snapshot containing a larger shard.
+
 Registry checkpoints and incremental files use `RIDX` version 3 with a
 CRC32 checksum up to and including 512 MiB before compression. Larger
 indexes use `RIDX` version 4. Readers must support version 4 to open

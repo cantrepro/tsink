@@ -593,6 +593,47 @@ fn an_incomplete_deletion_store_cannot_resurrect_hidden_samples() -> Result<()> 
 }
 
 #[test]
+fn invalid_deletion_records_leave_the_committed_store_untouched() -> Result<()> {
+    let dir = TempDir::new()?;
+    let root = dir.path();
+    let db = Database::open(root)?;
+    db.insert("counter", 1, 42)?;
+    db.delete(&SeriesSelection::new().with_range(0..2))?;
+    db.close()?;
+
+    let shards = root.join("lane_numeric/tombstones.bin.store/shards");
+    let file = fs::read_dir(shards)?.next().unwrap()?.path();
+    let original = fs::read(&file)?;
+    let body = &original[..original.len() - 4];
+    let mut bad_count = body.to_vec();
+    // The range count follows the 24-byte header and 8-byte series ID.
+    bad_count[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
+    let mut trailing = body.to_vec();
+    trailing.push(1);
+    let mut reversed = body.to_vec();
+    reversed[body.len() - 8..].copy_from_slice(&(-1_i64).to_le_bytes());
+    for mut bytes in [
+        bad_count,
+        trailing,
+        reversed,
+        body[..body.len() - 1].to_vec(),
+    ] {
+        bytes.extend_from_slice(&crc32fast::hash(&bytes).to_le_bytes());
+        fs::write(&file, bytes)?;
+        let before = files(root);
+        assert!(matches!(
+            Database::open(root),
+            Err(TsinkError::DataCorruption(_))
+        ));
+        assert_eq!(files(root), before);
+    }
+    fs::write(file, original)?;
+    let db = Database::open(root)?;
+    assert!(db.query("counter").latest()?.is_none());
+    db.close()
+}
+
+#[test]
 fn failed_restore_never_changes_its_source_or_publishes_a_partial_copy() -> Result<()> {
     for missing in [false, true] {
         let source = closed_database()?;
@@ -708,6 +749,62 @@ fn truncated_chunk_files_are_rejected_before_mapping() -> Result<()> {
     let db = Database::open(&root)?;
     check_samples(&db)?;
     db.close()
+}
+
+#[test]
+#[ignore = "exercises full-size 64 MiB series keys and deletion shards"]
+fn deletion_shards_can_exceed_the_write_budget() -> Result<()> {
+    // A one-byte metric and its record fields cost 13 bytes. Each label
+    // including its four-byte name and two lengths costs 16 KiB, less
+    // those first 13 bytes on the first label.
+    for count in [4096, 2048] {
+        let dir = TempDir::new()?;
+        let root = dir.path().join("db");
+        let labels = (0..count)
+            .map(|i| {
+                let len = 16 * 1024 - 8 - if i == 0 { 13 } else { 0 };
+                Label::new(format!("{i:04}"), "x".repeat(len))
+            })
+            .collect::<Vec<_>>();
+        let db = Database::open(&root)?;
+        db.insert_labeled("a", &labels, 1, 42)?;
+        if count == 2048 {
+            // Series IDs 1 and 257 occupy the same deletion shard. Delete
+            // the two 32 MiB keys separately to exercise the merge path.
+            let rows = (0..255)
+                .map(|i| Row::new(format!("other-{i}"), DataPoint::new(1, 0)))
+                .collect::<Vec<_>>();
+            db.insert_batch(&rows)?;
+            db.insert_labeled("b", &labels, 1, "event")?;
+        }
+        db.flush()?;
+        db.close()?;
+        drop(db);
+
+        let db = Database::open(&root)?;
+        let delete = |metric| db.delete(&SeriesSelection::new().with_metric(metric));
+        assert_eq!(delete("a")?.tombstones_applied, 1);
+        if count == 2048 {
+            assert_eq!(delete("b")?.tombstones_applied, 1);
+        }
+        let backup = dir.path().join("backup");
+        db.snapshot(&backup)?;
+        db.close()?;
+        drop(db);
+        let restored = dir.path().join("restored");
+        Database::restore(&backup, &restored)?;
+        for path in [root, restored] {
+            let db = Database::open(path)?;
+            db.insert_labeled("a", &labels, 1, 43)?;
+            assert!(db.query("a").labels(&labels).latest()?.is_none());
+            if count == 2048 {
+                assert!(db.query("b").labels(&labels).latest()?.is_none());
+                assert_eq!(db.query("other-0").latest()?, Some(DataPoint::new(1, 0)));
+            }
+            db.close()?;
+        }
+    }
+    Ok(())
 }
 
 #[test]

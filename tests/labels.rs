@@ -149,3 +149,39 @@ fn invalid_labels_are_rejected_on_writes_and_reads() -> Result<()> {
     assert_eq!(db.stats().series, 0);
     db.close()
 }
+
+#[test]
+fn full_match_preserves_a_trailing_verbose_mode_comment() -> Result<()> {
+    use tsink::SeriesMatcher;
+
+    let db = Database::in_memory()?;
+    for room in ["west", "northwest", "westward", "west\n", "west#1"] {
+        db.insert_labeled("temperature", &[Label::new("room", room)], 1, 1)?;
+    }
+    let select = |matcher| db.series(&SeriesSelection::new().with_matcher(matcher));
+    let expected = select(SeriesMatcher::equal("room", "west"))?;
+    assert_eq!(expected.len(), 1);
+    for pattern in [
+        "(?x) west # comment",
+        "(?x) west # comment\n",
+        "(?x) we # first\n st # last",
+        "west",
+    ] {
+        assert_eq!(
+            select(SeriesMatcher::regex_match("room", pattern))?,
+            expected
+        );
+        assert_eq!(
+            select(SeriesMatcher::regex_no_match("room", pattern))?.len(),
+            4
+        );
+    }
+    let literal = select(SeriesMatcher::equal("room", "west#1"))?;
+    for pattern in ["west#1", r"(?x) west \#1 # comment", "(?x:west)#1"] {
+        assert_eq!(
+            select(SeriesMatcher::regex_match("room", pattern))?,
+            literal
+        );
+    }
+    db.close()
+}

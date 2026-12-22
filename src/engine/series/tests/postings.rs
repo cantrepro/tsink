@@ -223,3 +223,36 @@ fn active_missing_label_caches_do_not_block_unrelated_new_series_registration() 
     assert!(result.unwrap().created);
     writer.join().unwrap();
 }
+
+#[test]
+fn label_scans_lock_values_before_postings_like_exact_lookups() {
+    let registry = Arc::new(SeriesRegistry::new());
+    registry
+        .resolve_or_insert("cpu", &[Label::new("host", "a")])
+        .unwrap();
+    let name = registry.label_name_id("host").unwrap();
+    let slot = SeriesRegistry::label_postings_shard_idx(name);
+    let postings = registry.label_postings_shards[slot].write();
+    let reader = Arc::clone(&registry);
+    let scan = thread::spawn(move || {
+        let mut count = 0;
+        reader.for_each_postings_for_label_name_id(name, |_, list| count += list.len());
+        count
+    });
+
+    // A scanner blocked on the postings must already hold the dictionary.
+    // Release the shard even on failure so the reader can always finish.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let dictionary_held = loop {
+        if registry.label_value_dict.try_write().is_none() {
+            break true;
+        }
+        if std::time::Instant::now() >= deadline {
+            break false;
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
+    drop(postings);
+    assert_eq!(scan.join().unwrap(), 1);
+    assert!(dictionary_held, "scan took the postings lock first");
+}

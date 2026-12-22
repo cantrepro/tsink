@@ -246,13 +246,6 @@ impl SeriesRegistry {
         self.label_name_dict.read().get_id(label_name)
     }
 
-    pub fn label_value_by_id(&self, value_id: DictionaryId) -> Option<String> {
-        self.label_value_dict
-            .read()
-            .get_value(value_id)
-            .map(str::to_string)
-    }
-
     #[cfg(test)]
     pub fn metric_dictionary_len(&self) -> usize {
         self.metric_dict.read().len()

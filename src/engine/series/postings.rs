@@ -155,19 +155,24 @@ impl SeriesRegistry {
     pub(in crate::engine) fn for_each_postings_for_label_name_id(
         &self,
         name_id: DictionaryId,
-        mut visit: impl FnMut(DictionaryId, &PostingList),
+        mut visit: impl FnMut(&str, &PostingList),
     ) {
         let start = LabelPairId {
             name_id,
             value_id: DictionaryId::MIN,
         };
+        // Exact lookups also take the dictionary before the shard. Acquiring
+        // them in opposite orders can deadlock readers when writers queue.
+        let values = self.label_value_dict.read();
         let shard = self.label_postings_shards[Self::label_postings_shard_idx(name_id)].read();
         for (pair, ids) in shard
             .postings
             .range(start..)
             .take_while(move |(pair, _)| pair.name_id == name_id)
         {
-            visit(pair.value_id, ids);
+            if let Some(value) = values.get_value(pair.value_id) {
+                visit(value, ids);
+            }
         }
     }
 

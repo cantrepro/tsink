@@ -74,6 +74,14 @@ The full-size registry regression uses several GiB of RAM. It writes
 cargo test --locked --release --test recovery registry_crosses_metadata_limit -- --ignored
 ```
 
+The full-size deletion test uses a 64 MiB key and then two 32 MiB keys
+in the same shard. It verifies that the deletion ranges still hide later
+writes after reopening the database and restoring its snapshot.
+
+```sh
+cargo test --locked --release --test recovery deletion_shards_can_exceed_the_write_budget -- --ignored
+```
+
 The crash test starts a writer in a child process. The parent kills it at
 boundaries in log publication and rotation, flush, compaction,
 retention, deletion and backup. A separate acknowledgement file records

@@ -43,6 +43,14 @@ pub(crate) fn checksum32(bytes: &[u8]) -> u32 {
     crc32fast::hash(bytes)
 }
 
+/// A short field in stored data is corruption. Preserve other I/O errors.
+pub(in crate::engine) fn read_exact(input: &mut impl Read, bytes: &mut [u8]) -> Result<()> {
+    input.read_exact(bytes).map_err(|err| match err.kind() {
+        std::io::ErrorKind::UnexpectedEof => TsinkError::DataCorruption("truncated field".into()),
+        _ => err.into(),
+    })
+}
+
 pub(crate) fn append_u8(out: &mut Vec<u8>, value: u8) {
     out.push(value);
 }
