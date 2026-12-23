@@ -1,8 +1,7 @@
 use super::super::super::{Result, WriteCommitContext};
 use super::apply::WriteApplier;
-use super::phases::{
-    AppliedWrite, CommittedWrite, PreparedWrite, StagePreparedWriteError, StagedWrite,
-};
+use super::phases::{AppliedWrite, PreparedWrite, StagePreparedWriteError, StagedWrite};
+use crate::WriteAcknowledgement;
 
 pub(super) struct WriteCommitter<'a> {
     engine: WriteCommitContext<'a>,
@@ -15,10 +14,10 @@ impl<'a> WriteCommitter<'a> {
 
     pub(super) fn stage_prepared_write(
         &self,
-        mut prepared: PreparedWrite,
+        prepared: PreparedWrite,
     ) -> std::result::Result<StagedWrite<'a>, StagePreparedWriteError> {
         let staged_wal = match self.engine.stage.stage_wal_write(
-            &mut prepared.resolved.pending_points,
+            &prepared.resolved.pending_points,
             prepared.prepared_wal.as_ref(),
         ) {
             Ok(staged_wal) => staged_wal,
@@ -47,12 +46,31 @@ impl<'a> WriteCommitter<'a> {
         }
     }
 
-    pub(super) fn publish_applied_write(&self, mut applied: AppliedWrite<'a>) -> CommittedWrite {
-        CommittedWrite {
-            acknowledgement: self
-                .engine
-                .wal_completion
-                .publish_wal_write(applied.prepared_wal.as_ref(), applied.staged_wal.take()),
+    pub(super) fn publish_applied_write(
+        &self,
+        applier: &WriteApplier<'a>,
+        mut applied: AppliedWrite<'a>,
+    ) -> Result<WriteAcknowledgement> {
+        let result = self
+            .engine
+            .wal_completion
+            .publish_wal_write(&mut applied.staged.staged_wal);
+        match result {
+            Ok(acknowledgement) => {
+                #[cfg(test)]
+                crate::engine::interruption::hit("wal.before_install");
+                applier.install(applied);
+                #[cfg(test)]
+                crate::engine::interruption::hit("wal.installed");
+                Ok(acknowledgement)
+            }
+            Err(err @ crate::TsinkError::CommitUncertain { .. }) => {
+                // The new marker is visible. Complete the in-memory handoff,
+                // but never report a durable acknowledgement.
+                applier.install(applied);
+                Err(err)
+            }
+            Err(err) => Err(applier.rollback_staged_write(applied.staged, err)),
         }
     }
 }
@@ -64,8 +82,8 @@ mod tests {
     use super::*;
     use crate::engine::storage_engine::{ChunkStorage, WAL_DIR_NAME};
     use crate::engine::wal::FramedWal;
-    use crate::wal::WalSyncMode;
-    use crate::{DataPoint, Label, Row, Storage, WriteAcknowledgement};
+    use crate::engine::wal::WalSyncMode;
+    use crate::{DataPoint, Label, Row};
     use tempfile::TempDir;
 
     #[test]
@@ -111,7 +129,7 @@ mod tests {
         };
         assert_eq!(
             storage.select(metric, &labels, 0, 10).unwrap(),
-            vec![DataPoint::new(1, 1.0)]
+            Vec::<DataPoint>::new()
         );
         assert!(
             storage
@@ -136,9 +154,13 @@ mod tests {
             "the stage phase should persist WAL bytes before publish"
         );
 
-        let committed = committer.publish_applied_write(applied);
+        let committed = committer.publish_applied_write(&applier, applied).unwrap();
+        assert_eq!(
+            storage.select(metric, &labels, 0, 10).unwrap(),
+            vec![DataPoint::new(1, 1.0)]
+        );
         assert!(matches!(
-            committed.acknowledgement,
+            committed,
             WriteAcknowledgement::Durable | WriteAcknowledgement::Appended
         ));
         assert_eq!(

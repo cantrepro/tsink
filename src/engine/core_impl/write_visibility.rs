@@ -93,8 +93,9 @@ impl<'a> VisibilityCacheReadContext<'a> {
 #[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct SeriesTimestampWriteContext<'a> {
     pub(in crate::engine::storage_engine) clock: ClockContext<'a>,
+    #[cfg(test)]
     pub(in crate::engine::storage_engine) retention_metrics:
-        &'a super::super::metrics::RetentionObservabilityCounters,
+        &'a super::super::test_metrics::RetentionCounters,
     pub(in crate::engine::storage_engine) tombstones:
         &'a RwLock<HashMap<SeriesId, Vec<crate::engine::tombstone::TombstoneRange>>>,
     pub(in crate::engine::storage_engine) series_visibility_summaries:
@@ -106,11 +107,10 @@ pub(in crate::engine::storage_engine) struct SeriesTimestampWriteContext<'a> {
     pub(in crate::engine::storage_engine) recency_state_lock: &'a Mutex<()>,
     pub(in crate::engine::storage_engine) max_observed_timestamp: &'a AtomicI64,
     pub(in crate::engine::storage_engine) max_bounded_observed_timestamp: &'a AtomicI64,
+    pub(in crate::engine::storage_engine) next_skew_timestamp: &'a AtomicI64,
     pub(in crate::engine::storage_engine) live_series_pruning_generation: &'a AtomicU64,
     pub(in crate::engine::storage_engine) accounting_enabled: bool,
     pub(in crate::engine::storage_engine) metadata_used_bytes: &'a AtomicU64,
-    pub(in crate::engine::storage_engine) shared_used_bytes: &'a AtomicU64,
-    pub(in crate::engine::storage_engine) used_bytes: &'a AtomicU64,
 }
 
 impl<'a> SeriesTimestampWriteContext<'a> {
@@ -140,23 +140,7 @@ impl<'a> SeriesTimestampWriteContext<'a> {
             cache,
             bounded_cache,
         );
-        if after >= before {
-            add_included_memory_component_bytes(
-                true,
-                self.metadata_used_bytes,
-                self.shared_used_bytes,
-                self.used_bytes,
-                after.saturating_sub(before),
-            );
-        } else {
-            sub_included_memory_component_bytes(
-                true,
-                self.metadata_used_bytes,
-                self.shared_used_bytes,
-                self.used_bytes,
-                before.saturating_sub(after),
-            );
-        }
+        MemoryDeltaBytes::between(before, after).apply(self.metadata_used_bytes);
         result
     }
 
@@ -188,47 +172,22 @@ impl<'a> SeriesTimestampWriteContext<'a> {
             return;
         }
 
-        let previous_floor = summary.exhaustive_floor_inclusive;
-        let previous_truncated = summary.truncated_before_floor;
         summary.ranges.extend(new_ranges);
         Self::normalize_series_visibility_ranges(&mut summary.ranges);
         if summary.ranges.len() > SERIES_VISIBILITY_SUMMARY_MAX_RANGES {
-            let drop_count = summary
-                .ranges
-                .len()
-                .saturating_sub(SERIES_VISIBILITY_SUMMARY_MAX_RANGES);
+            let drop_count = summary.ranges.len() - SERIES_VISIBILITY_SUMMARY_MAX_RANGES;
             summary.ranges.drain(..drop_count);
+            // Backfill can merge retained ranges and make room for older ones.
+            // Only a full rebuild can recover ranges discarded by an earlier trim.
+            let first_retained = summary.ranges.first().map(|range| range.min_ts);
+            summary.exhaustive_floor_inclusive = if summary.truncated_before_floor {
+                summary.exhaustive_floor_inclusive.max(first_retained)
+            } else {
+                first_retained
+            };
             summary.truncated_before_floor = true;
+        } else if !summary.truncated_before_floor {
             summary.exhaustive_floor_inclusive = summary.ranges.first().map(|range| range.min_ts);
-            return;
-        }
-
-        summary.truncated_before_floor = previous_truncated;
-        summary.exhaustive_floor_inclusive = if previous_truncated {
-            previous_floor.or_else(|| summary.ranges.first().map(|range| range.min_ts))
-        } else {
-            summary.ranges.first().map(|range| range.min_ts)
-        };
-    }
-
-    fn record_future_skew_point(self, ts: i64) {
-        self.retention_metrics
-            .future_skew_points_total
-            .fetch_add(1, Ordering::Relaxed);
-
-        let mut current = self
-            .retention_metrics
-            .future_skew_max_timestamp
-            .load(Ordering::Acquire);
-        while ts > current {
-            match self
-                .retention_metrics
-                .future_skew_max_timestamp
-                .compare_exchange_weak(current, ts, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => break,
-                Err(actual) => current = actual,
-            }
         }
     }
 
@@ -293,8 +252,12 @@ impl<'a> SeriesTimestampWriteContext<'a> {
 
     pub(in crate::engine::storage_engine) fn record_ingested_timestamp(self, ts: i64) {
         update_atomic_max_timestamp(self.max_observed_timestamp, ts);
+        #[cfg(test)]
         if ts > self.clock.current_future_skew_cutoff() {
-            self.record_future_skew_point(ts);
+            self.retention_metrics
+                .future_skew_points_total
+                .fetch_add(1, Ordering::Relaxed);
+            update_atomic_max_timestamp(&self.retention_metrics.future_skew_max_timestamp, ts);
         }
     }
 
@@ -307,6 +270,7 @@ impl<'a> SeriesTimestampWriteContext<'a> {
         let mut bounded_timestamps = HashMap::<SeriesId, i64>::new();
         let mut summary_ranges = HashMap::<SeriesId, Vec<SeriesVisibilityRangeSummary>>::new();
         let bounded_cutoff = self.clock.current_future_skew_cutoff();
+        let mut next_skew = i64::MAX;
 
         for (series_id, timestamp) in series_timestamps {
             if !ChunkStorage::timestamp_survives_tombstones(
@@ -329,10 +293,16 @@ impl<'a> SeriesTimestampWriteContext<'a> {
             if timestamp <= bounded_cutoff {
                 let entry = bounded_timestamps.entry(series_id).or_insert(timestamp);
                 *entry = (*entry).max(timestamp);
+            } else {
+                next_skew = next_skew.min(timestamp);
             }
         }
 
         drop(tombstones);
+        if next_skew != i64::MAX {
+            self.next_skew_timestamp
+                .fetch_min(next_skew, Ordering::Release);
+        }
         self.merge_series_visible_timestamp_cache_updates(
             visible_timestamps,
             bounded_timestamps,
@@ -347,8 +317,6 @@ pub(in crate::engine::storage_engine) struct MaterializedSeriesWriteContext<'a> 
     pub(in crate::engine::storage_engine) materialized_series: &'a RwLock<BTreeSet<SeriesId>>,
     pub(in crate::engine::storage_engine) live_series_pruning_generation: &'a AtomicU64,
     pub(in crate::engine::storage_engine) metadata_used_bytes: &'a AtomicU64,
-    pub(in crate::engine::storage_engine) shared_used_bytes: &'a AtomicU64,
-    pub(in crate::engine::storage_engine) used_bytes: &'a AtomicU64,
 }
 
 impl<'a> MaterializedSeriesWriteContext<'a> {
@@ -368,8 +336,6 @@ impl<'a> MaterializedSeriesWriteContext<'a> {
         let inserted_series_ids = with_included_memory_delta(
             self.accounting_enabled,
             self.metadata_used_bytes,
-            self.shared_used_bytes,
-            self.used_bytes,
             &mut materialized_series,
             |materialized_series| {
                 ChunkStorage::btree_set_series_id_memory_usage_bytes(materialized_series)
@@ -407,8 +373,6 @@ impl<'a> MaterializedSeriesWriteContext<'a> {
         with_included_memory_delta(
             self.accounting_enabled,
             self.metadata_used_bytes,
-            self.shared_used_bytes,
-            self.used_bytes,
             &mut materialized_series,
             |materialized_series| {
                 ChunkStorage::btree_set_series_id_memory_usage_bytes(materialized_series)

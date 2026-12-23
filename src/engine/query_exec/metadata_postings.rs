@@ -1,6 +1,7 @@
 #[cfg(test)]
 use std::sync::Arc;
 
+use crate::engine::series::PostingList;
 use roaring::RoaringTreemap;
 
 #[cfg(test)]
@@ -12,8 +13,6 @@ use super::{PersistedIndexState, SeriesRegistry};
 pub(super) trait MetadataPostingsProvider {
     fn all_series_postings(&self) -> RoaringTreemap;
     fn series_count(&self) -> usize;
-    fn metric_postings_count(&self) -> usize;
-    fn for_each_metric_postings(&self, visit: impl FnMut(&str, &RoaringTreemap));
     fn series_id_postings_for_metric(&self, metric: &str) -> Option<RoaringTreemap>;
     fn series_id_postings_for_label_name(&self, label_name: &str) -> Option<RoaringTreemap>;
     fn missing_label_postings_for_name(&self, label_name: &str) -> Option<RoaringTreemap>;
@@ -21,18 +20,8 @@ pub(super) trait MetadataPostingsProvider {
     fn for_each_postings_for_label_name(
         &self,
         label_name: &str,
-        visit: impl FnMut(&str, &RoaringTreemap),
+        visit: impl FnMut(&str, &PostingList),
     );
-
-    fn metric_postings_where(&self, mut predicate: impl FnMut(&str) -> bool) -> RoaringTreemap {
-        let mut matched = RoaringTreemap::new();
-        self.for_each_metric_postings(|metric, series_ids| {
-            if predicate(metric) {
-                matched |= series_ids;
-            }
-        });
-        matched
-    }
 
     fn label_postings_where_for_name(
         &self,
@@ -42,7 +31,7 @@ pub(super) trait MetadataPostingsProvider {
         let mut matched = RoaringTreemap::new();
         self.for_each_postings_for_label_name(label_name, |label_value, series_ids| {
             if predicate(label_value) {
-                matched |= series_ids;
+                series_ids.union_into(&mut matched);
             }
         });
         matched
@@ -56,14 +45,6 @@ impl MetadataPostingsProvider for SeriesRegistry {
 
     fn series_count(&self) -> usize {
         self.series_count()
-    }
-
-    fn metric_postings_count(&self) -> usize {
-        self.metric_postings_count()
-    }
-
-    fn for_each_metric_postings(&self, visit: impl FnMut(&str, &RoaringTreemap)) {
-        SeriesRegistry::for_each_metric_postings(self, visit);
     }
 
     fn series_id_postings_for_metric(&self, metric: &str) -> Option<RoaringTreemap> {
@@ -86,18 +67,13 @@ impl MetadataPostingsProvider for SeriesRegistry {
     fn for_each_postings_for_label_name(
         &self,
         label_name: &str,
-        mut visit: impl FnMut(&str, &RoaringTreemap),
+        visit: impl FnMut(&str, &PostingList),
     ) {
         let Some(label_name_id) = self.label_name_id(label_name) else {
             return;
         };
 
-        self.for_each_postings_for_label_name_id(label_name_id, |value_id, series_ids| {
-            let Some(label_value) = self.label_value_by_id(value_id) else {
-                return;
-            };
-            visit(&label_value, series_ids);
-        });
+        self.for_each_postings_for_label_name_id(label_name_id, visit);
     }
 }
 
@@ -112,14 +88,6 @@ impl MetadataPostingsProvider for PersistedMetadataPostings<'_> {
 
     fn series_count(&self) -> usize {
         self.index.chunk_refs.len()
-    }
-
-    fn metric_postings_count(&self) -> usize {
-        self.index.merged_postings.metric_postings.len()
-    }
-
-    fn for_each_metric_postings(&self, visit: impl FnMut(&str, &RoaringTreemap)) {
-        self.index.merged_postings.for_each_metric_postings(visit);
     }
 
     fn series_id_postings_for_metric(&self, metric: &str) -> Option<RoaringTreemap> {
@@ -148,13 +116,12 @@ impl MetadataPostingsProvider for PersistedMetadataPostings<'_> {
         self.index
             .merged_postings
             .postings_for_label(label_name, label_value)
-            .cloned()
     }
 
     fn for_each_postings_for_label_name(
         &self,
         label_name: &str,
-        mut visit: impl FnMut(&str, &RoaringTreemap),
+        mut visit: impl FnMut(&str, &PostingList),
     ) {
         self.index.merged_postings.for_each_postings_for_label_name(
             label_name,
@@ -236,43 +203,6 @@ impl MetadataPostingsProvider for HybridMetadataPostings<'_> {
         self.registry.series_count()
     }
 
-    fn metric_postings_count(&self) -> usize {
-        if self.delta_series_ids.is_empty() {
-            return self.persisted.index.merged_postings.metric_postings.len();
-        }
-
-        let mut metrics = self
-            .persisted
-            .index
-            .merged_postings
-            .metric_postings
-            .keys()
-            .cloned()
-            .collect::<std::collections::BTreeSet<_>>();
-        self.registry
-            .for_each_metric_postings(|metric, series_ids| {
-                if !(series_ids & &self.delta_series_ids).is_empty() {
-                    metrics.insert(metric.to_string());
-                }
-            });
-        metrics.len()
-    }
-
-    fn for_each_metric_postings(&self, mut visit: impl FnMut(&str, &RoaringTreemap)) {
-        self.persisted
-            .index
-            .merged_postings
-            .for_each_metric_postings(|metric, series_ids| visit(metric, series_ids));
-        self.registry
-            .for_each_metric_postings(|metric, series_ids| {
-                let mut delta_series_ids = series_ids.clone();
-                delta_series_ids &= &self.delta_series_ids;
-                if !delta_series_ids.is_empty() {
-                    visit(metric, &delta_series_ids);
-                }
-            });
-    }
-
     fn series_id_postings_for_metric(&self, metric: &str) -> Option<RoaringTreemap> {
         Self::union_postings(
             self.persisted.series_id_postings_for_metric(metric),
@@ -312,7 +242,7 @@ impl MetadataPostingsProvider for HybridMetadataPostings<'_> {
     fn for_each_postings_for_label_name(
         &self,
         label_name: &str,
-        mut visit: impl FnMut(&str, &RoaringTreemap),
+        mut visit: impl FnMut(&str, &PostingList),
     ) {
         self.persisted
             .index
@@ -323,17 +253,15 @@ impl MetadataPostingsProvider for HybridMetadataPostings<'_> {
         let Some(label_name_id) = self.registry.label_name_id(label_name) else {
             return;
         };
-        self.registry
-            .for_each_postings_for_label_name_id(label_name_id, |value_id, series_ids| {
-                let Some(label_value) = self.registry.label_value_by_id(value_id) else {
-                    return;
-                };
-                let mut delta_series_ids = series_ids.clone();
-                delta_series_ids &= &self.delta_series_ids;
+        self.registry.for_each_postings_for_label_name_id(
+            label_name_id,
+            |label_value, series_ids| {
+                let delta_series_ids = series_ids.intersection(&self.delta_series_ids);
                 if !delta_series_ids.is_empty() {
-                    visit(&label_value, &delta_series_ids);
+                    visit(label_value, &delta_series_ids);
                 }
-            });
+            },
+        );
     }
 }
 
@@ -405,22 +333,6 @@ impl MetadataPostingsProvider for RuntimeMetadataPostingsProvider<'_> {
         }
     }
 
-    fn metric_postings_count(&self) -> usize {
-        match &self.source {
-            RuntimeMetadataPostingsSource::Registry(registry) => registry.metric_postings_count(),
-            RuntimeMetadataPostingsSource::Hybrid(hybrid) => hybrid.metric_postings_count(),
-        }
-    }
-
-    fn for_each_metric_postings(&self, visit: impl FnMut(&str, &RoaringTreemap)) {
-        match &self.source {
-            RuntimeMetadataPostingsSource::Registry(registry) => {
-                registry.for_each_metric_postings(visit)
-            }
-            RuntimeMetadataPostingsSource::Hybrid(hybrid) => hybrid.for_each_metric_postings(visit),
-        }
-    }
-
     fn series_id_postings_for_metric(&self, metric: &str) -> Option<RoaringTreemap> {
         match &self.source {
             RuntimeMetadataPostingsSource::Registry(registry) => {
@@ -468,7 +380,7 @@ impl MetadataPostingsProvider for RuntimeMetadataPostingsProvider<'_> {
     fn for_each_postings_for_label_name(
         &self,
         label_name: &str,
-        visit: impl FnMut(&str, &RoaringTreemap),
+        visit: impl FnMut(&str, &PostingList),
     ) {
         match &self.source {
             RuntimeMetadataPostingsSource::Registry(registry) => {
@@ -508,8 +420,8 @@ mod tests {
             .unwrap();
 
         let mut persisted_index = PersistedIndexState::default();
-        let mut merged_postings = SegmentPostingsIndex::default();
-        merged_postings.series_postings = bitmap(&[persisted.series_id]);
+        let mut merged_postings =
+            SegmentPostingsIndex::from_series_postings(bitmap(&[persisted.series_id]));
         merged_postings
             .metric_postings
             .insert("cpu".to_string(), bitmap(&[persisted.series_id]));
@@ -518,7 +430,7 @@ mod tests {
             .insert("host".to_string(), bitmap(&[persisted.series_id]));
         merged_postings.label_postings.insert(
             ("host".to_string(), "persisted".to_string()),
-            bitmap(&[persisted.series_id]),
+            PostingList::Single(persisted.series_id),
         );
         persisted_index.merged_postings = merged_postings;
         persisted_index.runtime_metadata_delta_series_ids = bitmap(&[runtime.series_id]);

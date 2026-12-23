@@ -7,86 +7,6 @@ use super::super::MemoryDeltaBytes;
 use super::super::*;
 
 impl ChunkStorage {
-    pub(in super::super) fn memory_budget_value(&self) -> usize {
-        self.memory_accounting_context().budget_value()
-    }
-
-    pub(in super::super) fn memory_used_value(&self) -> usize {
-        self.memory_accounting_context().used_value()
-    }
-
-    pub(in super::super) fn add_included_memory_component_bytes(
-        &self,
-        component: &AtomicU64,
-        bytes: usize,
-    ) {
-        if !self.memory.accounting_enabled || bytes == 0 {
-            return;
-        }
-
-        let increment = saturating_u64_from_usize(bytes);
-        component.fetch_add(increment, Ordering::AcqRel);
-        self.memory
-            .shared_used_bytes
-            .fetch_add(increment, Ordering::AcqRel);
-        self.memory
-            .used_bytes
-            .fetch_add(increment, Ordering::AcqRel);
-    }
-
-    pub(in super::super) fn sub_included_memory_component_bytes(
-        &self,
-        component: &AtomicU64,
-        bytes: usize,
-    ) {
-        if !self.memory.accounting_enabled || bytes == 0 {
-            return;
-        }
-
-        let decrement = saturating_u64_from_usize(bytes);
-        component.fetch_sub(decrement, Ordering::AcqRel);
-        self.memory
-            .shared_used_bytes
-            .fetch_sub(decrement, Ordering::AcqRel);
-        self.memory
-            .used_bytes
-            .fetch_sub(decrement, Ordering::AcqRel);
-    }
-
-    pub(in super::super) fn account_included_memory_component_delta_bytes(
-        &self,
-        component: &AtomicU64,
-        before: usize,
-        after: usize,
-    ) {
-        self.account_included_memory_component_delta(
-            component,
-            MemoryDeltaBytes::between(before, after),
-        );
-    }
-
-    pub(in super::super) fn account_included_memory_component_delta(
-        &self,
-        component: &AtomicU64,
-        delta: MemoryDeltaBytes,
-    ) {
-        if !self.memory.accounting_enabled {
-            return;
-        }
-
-        if delta.added_bytes >= delta.removed_bytes {
-            self.add_included_memory_component_bytes(
-                component,
-                delta.added_bytes.saturating_sub(delta.removed_bytes),
-            );
-        } else {
-            self.sub_included_memory_component_bytes(
-                component,
-                delta.removed_bytes.saturating_sub(delta.added_bytes),
-            );
-        }
-    }
-
     pub(in super::super) fn with_included_memory_delta<T, R, Measure, Mutate>(
         &self,
         component: &AtomicU64,
@@ -105,7 +25,7 @@ impl ChunkStorage {
         let before = measure(state);
         let result = mutate(state);
         let after = measure(state);
-        self.account_included_memory_component_delta_bytes(component, before, after);
+        MemoryDeltaBytes::between(before, after).apply(component);
         result
     }
 
@@ -129,156 +49,35 @@ impl ChunkStorage {
         let result = mutate(summaries, cache, bounded_cache);
         let after =
             Self::series_visibility_state_memory_usage_bytes(summaries, cache, bounded_cache);
-        self.account_included_memory_component_delta_bytes(
-            &self.memory.metadata_used_bytes,
-            before,
-            after,
-        );
+        MemoryDeltaBytes::between(before, after).apply(&self.memory.metadata_used_bytes);
         result
     }
 
-    pub(in super::super) fn add_memory_usage_bytes(&self, shard_idx: usize, bytes: usize) {
-        if !self.memory.accounting_enabled || bytes == 0 {
-            return;
-        }
-
-        let increment = saturating_u64_from_usize(bytes);
-        self.memory.used_bytes_by_shard[shard_idx].fetch_add(increment, Ordering::AcqRel);
-        self.memory
-            .used_bytes
-            .fetch_add(increment, Ordering::AcqRel);
-    }
-
-    pub(in super::super) fn sub_memory_usage_bytes(&self, shard_idx: usize, bytes: usize) {
-        if !self.memory.accounting_enabled || bytes == 0 {
-            return;
-        }
-
-        let decrement = saturating_u64_from_usize(bytes);
-        self.memory.used_bytes_by_shard[shard_idx].fetch_sub(decrement, Ordering::AcqRel);
-        self.memory
-            .used_bytes
-            .fetch_sub(decrement, Ordering::AcqRel);
-    }
-
-    pub(in super::super) fn account_memory_delta(&self, shard_idx: usize, delta: MemoryDeltaBytes) {
-        if !self.memory.accounting_enabled {
-            return;
-        }
-        if delta.added_bytes >= delta.removed_bytes {
-            self.add_memory_usage_bytes(
-                shard_idx,
-                delta.added_bytes.saturating_sub(delta.removed_bytes),
-            );
-        } else {
-            self.sub_memory_usage_bytes(
-                shard_idx,
-                delta.removed_bytes.saturating_sub(delta.added_bytes),
-            );
-        }
-    }
-
-    #[allow(dead_code)]
-    pub(in super::super) fn account_memory_delta_bytes(
-        &self,
-        shard_idx: usize,
-        before: usize,
-        after: usize,
-    ) {
-        self.account_memory_delta(shard_idx, MemoryDeltaBytes::between(before, after));
-    }
-
-    pub(in super::super) fn refresh_memory_usage(&self) -> usize {
-        self.memory_accounting_context().refresh_memory_usage()
-    }
-
-    pub(in super::super) fn memory_observability_snapshot(
-        &self,
-    ) -> crate::MemoryObservabilitySnapshot {
-        let memory_accounting = self.memory_accounting_context();
-        if !self.memory.accounting_enabled {
-            memory_accounting.refresh_memory_usage();
-        }
-
-        crate::MemoryObservabilitySnapshot {
-            budgeted_bytes: memory_accounting.used_value(),
-            excluded_bytes: 0,
-            active_and_sealed_bytes: memory_accounting.active_and_sealed_used_value(),
-            registry_bytes: context::MemoryAccountingContext::component_value(
-                &self.memory.registry_used_bytes,
-            ),
-            metadata_cache_bytes: context::MemoryAccountingContext::component_value(
-                &self.memory.metadata_used_bytes,
-            ),
-            persisted_index_bytes: context::MemoryAccountingContext::component_value(
-                &self.memory.persisted_index_used_bytes,
-            ),
-            persisted_mmap_bytes: context::MemoryAccountingContext::component_value(
-                &self.memory.persisted_mmap_used_bytes,
-            ),
-            tombstone_bytes: context::MemoryAccountingContext::component_value(
-                &self.memory.tombstone_used_bytes,
-            ),
-            excluded_persisted_mmap_bytes: 0,
-        }
-    }
-
     pub(in super::super) fn active_state_memory_usage_bytes(state: &ActiveSeriesState) -> usize {
-        std::mem::size_of::<ActiveSeriesState>()
-            .saturating_add(
-                state
-                    .partition_head_count()
-                    .saturating_mul(
-                        std::mem::size_of::<super::super::state::ActivePartitionHead>(),
-                    ),
-            )
-            .saturating_add(state.partition_heads.values().fold(0usize, |acc, head| {
-                acc.saturating_add(
-                    head.builder
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<ChunkPoint>()),
-                )
-                .saturating_add(
-                    head.builder
-                        .point_block_capacity()
-                        .saturating_mul(std::mem::size_of::<Arc<Vec<ChunkPoint>>>()),
-                )
-                .saturating_add(
-                    head.builder
-                        .frozen_point_block_count()
-                        .saturating_mul(std::mem::size_of::<Vec<ChunkPoint>>()),
-                )
-                .saturating_add(head.builder_value_heap_bytes)
-            }))
+        Self::active_state_bytes_with(state, |head| head.builder_value_heap_bytes)
     }
 
     fn active_state_memory_usage_bytes_reconciled(state: &ActiveSeriesState) -> usize {
-        let mut bytes = std::mem::size_of::<ActiveSeriesState>().saturating_add(
-            state
-                .partition_head_count()
-                .saturating_mul(std::mem::size_of::<super::super::state::ActivePartitionHead>()),
-        );
-        for head in state.partition_heads.values() {
-            bytes = bytes.saturating_add(
-                head.builder
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<ChunkPoint>()),
-            );
-            bytes = bytes.saturating_add(
-                head.builder
-                    .point_block_capacity()
-                    .saturating_mul(std::mem::size_of::<Arc<Vec<ChunkPoint>>>()),
-            );
-            bytes = bytes.saturating_add(
-                head.builder
-                    .frozen_point_block_count()
-                    .saturating_mul(std::mem::size_of::<Vec<ChunkPoint>>()),
-            );
-            for point in head.builder.iter_points() {
-                bytes = bytes.saturating_add(value_heap_bytes(&point.value));
-            }
-        }
-        bytes
+        Self::active_state_bytes_with(state, |head| {
+            head.builder.iter_points().fold(0usize, |bytes, point| {
+                bytes.saturating_add(value_heap_bytes(&point.value))
+            })
+        })
+    }
+
+    fn active_state_bytes_with(
+        state: &ActiveSeriesState,
+        value_bytes: impl Fn(&state::ActivePartitionHead) -> usize,
+    ) -> usize {
+        state.partition_heads.values().fold(
+            std::mem::size_of::<ActiveSeriesState>(),
+            |bytes, head| {
+                bytes
+                    .saturating_add(state::ActivePartitionHead::ENTRY_BYTES)
+                    .saturating_add(head.builder.allocated_bytes())
+                    .saturating_add(value_bytes(head))
+            },
+        )
     }
 
     pub(in super::super) fn chunk_memory_usage_bytes(chunk: &Chunk) -> usize {
@@ -332,16 +131,6 @@ impl ChunkStorage {
         bytes
     }
 
-    fn metadata_shard_index_memory_usage_bytes(index: &MetadataShardIndex) -> usize {
-        index
-            .series_ids_by_shard
-            .read()
-            .iter()
-            .fold(0usize, |acc, bucket| {
-                acc.saturating_add(Self::btree_set_series_id_memory_usage_bytes(bucket))
-            })
-    }
-
     fn persisted_segment_state_memory_usage_bytes(
         root: &std::path::Path,
         state: &super::super::state::PersistedSegmentState,
@@ -365,10 +154,6 @@ impl ChunkStorage {
                 }
             }
         }
-        bytes = bytes.saturating_add(Self::hash_map_memory_usage_bytes::<
-            SeriesId,
-            super::super::state::PersistedSeriesTimeRangeSummary,
-        >(&state.series_time_summaries));
         bytes = bytes.saturating_add(Self::hash_map_memory_usage_bytes::<
             SeriesId,
             Vec<PersistedChunkRef>,
@@ -395,10 +180,6 @@ impl ChunkStorage {
         .saturating_add(
             Self::hash_map_memory_usage_bytes::<usize, Arc<PlatformMmap>>(&index.segment_maps),
         )
-        .saturating_add(Self::hash_map_memory_usage_bytes::<
-            usize,
-            super::super::tiering::PersistedSegmentTier,
-        >(&index.segment_tiers))
         .saturating_add(index.merged_postings.memory_usage_bytes())
         .saturating_add(Self::bitmap_memory_usage_bytes(
             &index.runtime_metadata_delta_series_ids,
@@ -440,7 +221,7 @@ impl ChunkStorage {
             return;
         }
 
-        for (shard_idx, shard) in self.chunks.active_builders.iter().enumerate() {
+        for shard in &self.chunks.active_builders {
             let mut active = shard.write();
             let mut removed_bytes = 0usize;
             active.retain(|_, state| {
@@ -451,7 +232,8 @@ impl ChunkStorage {
                 }
                 keep
             });
-            self.account_memory_delta(shard_idx, MemoryDeltaBytes::from_totals(0, removed_bytes));
+            self.memory
+                .account_chunks(MemoryDeltaBytes::from_totals(0, removed_bytes));
         }
     }
 

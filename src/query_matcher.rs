@@ -1,8 +1,9 @@
 use regex::Regex;
-use regex_syntax::hir::{Hir, HirKind};
-use regex_syntax::Parser as RegexParser;
+use regex_syntax::ast::parse::Parser;
+use regex_syntax::hir::{literal::Extractor, translate::Translator, Hir};
 
 use crate::storage::{SeriesMatcher, SeriesMatcherOp};
+use crate::validation::{validate_label_name, validate_label_value};
 use crate::{Label, Result, TsinkError};
 
 const MATCHER_LITERAL_SET_LIMIT: usize = 64;
@@ -33,102 +34,37 @@ impl CompiledSeriesMatcher {
         }
     }
 
-    pub(crate) fn matches(&self, metric: &str, labels: &[Label]) -> bool {
-        let actual = if self.name == "__name__" {
-            Some(metric)
-        } else {
-            labels
-                .iter()
-                .find(|label| label.name == self.name)
-                .map(|label| label.value.as_str())
-        };
+    pub(crate) fn matches(&self, labels: &[Label]) -> bool {
+        let actual = labels
+            .iter()
+            .find(|label| label.name == self.name)
+            .map(|label| label.value.as_str());
 
         self.matches_value(actual.unwrap_or(""))
     }
 }
 
-fn literal_cross_product(
-    prefixes: Vec<String>,
-    suffixes: &[String],
-    limit: usize,
-) -> Option<Vec<String>> {
-    if prefixes.is_empty() || suffixes.is_empty() {
-        return Some(Vec::new());
-    }
-    if prefixes.len().saturating_mul(suffixes.len()) > limit {
+// Literal extraction is only a planning optimization. Bound both the
+// number and length of expanded alternatives. Look assertions may be
+// ignored by the extractor, so verify each candidate against the regex.
+fn finite_values(hir: &Hir, regex: &Regex) -> Option<Vec<String>> {
+    let literals = Extractor::new()
+        .limit_total(MATCHER_LITERAL_SET_LIMIT)
+        .limit_literal_len(1024)
+        .extract(hir);
+    if !literals.is_exact() {
         return None;
     }
-
-    let mut combined = Vec::with_capacity(prefixes.len().saturating_mul(suffixes.len()));
-    for prefix in prefixes {
-        for suffix in suffixes {
-            let mut value = prefix.clone();
-            value.push_str(suffix);
-            combined.push(value);
+    let mut values = Vec::new();
+    for literal in literals.literals()? {
+        let text = std::str::from_utf8(literal.as_bytes()).ok()?;
+        if regex.is_match(text) {
+            values.push(text.to_owned());
         }
     }
-    Some(combined)
-}
-
-fn finite_literal_values_from_hir(hir: &Hir, limit: usize) -> Option<Vec<String>> {
-    match hir.kind() {
-        HirKind::Empty => Some(vec![String::new()]),
-        HirKind::Literal(literal) => Some(vec![String::from_utf8(literal.0.to_vec()).ok()?]),
-        HirKind::Class(_) | HirKind::Look(_) => None,
-        HirKind::Capture(capture) => finite_literal_values_from_hir(&capture.sub, limit),
-        HirKind::Concat(parts) => {
-            let mut combined = vec![String::new()];
-            for part in parts {
-                let values = finite_literal_values_from_hir(part, limit)?;
-                combined = literal_cross_product(combined, &values, limit)?;
-            }
-            Some(combined)
-        }
-        HirKind::Alternation(parts) => {
-            let mut combined = Vec::new();
-            for part in parts {
-                let values = finite_literal_values_from_hir(part, limit)?;
-                if combined.len().saturating_add(values.len()) > limit {
-                    return None;
-                }
-                combined.extend(values);
-            }
-            combined.sort();
-            combined.dedup();
-            (combined.len() <= limit).then_some(combined)
-        }
-        HirKind::Repetition(repetition) => {
-            let max = repetition.max?;
-            if max > 8 {
-                return None;
-            }
-
-            let repeated_values = finite_literal_values_from_hir(&repetition.sub, limit)?;
-            let mut combined = Vec::new();
-            for repeat_count in repetition.min..=max {
-                let mut repeated = vec![String::new()];
-                for _ in 0..repeat_count {
-                    repeated = literal_cross_product(repeated, &repeated_values, limit)?;
-                }
-                if combined.len().saturating_add(repeated.len()) > limit {
-                    return None;
-                }
-                combined.extend(repeated);
-            }
-            combined.sort();
-            combined.dedup();
-            (combined.len() <= limit).then_some(combined)
-        }
-    }
-}
-
-fn extract_finite_literal_values(pattern: &str) -> Option<Vec<String>> {
-    let mut parser = RegexParser::new();
-    let hir = parser.parse(pattern).ok()?;
-    let mut values = finite_literal_values_from_hir(&hir, MATCHER_LITERAL_SET_LIMIT)?;
-    values.sort();
+    values.sort_unstable();
     values.dedup();
-    (!values.is_empty() && values.len() <= MATCHER_LITERAL_SET_LIMIT).then_some(values)
+    Some(values)
 }
 
 pub(crate) fn compile_series_matchers(
@@ -136,23 +72,43 @@ pub(crate) fn compile_series_matchers(
 ) -> Result<Vec<CompiledSeriesMatcher>> {
     let mut compiled = Vec::with_capacity(matchers.len());
     for matcher in matchers {
-        if matcher.name.is_empty() {
-            return Err(TsinkError::InvalidLabel(
-                "series matcher label name cannot be empty".to_string(),
-            ));
-        }
+        // An impossible key would behave as a missing label on every series,
+        // including when this selection is used for deletion.
+        validate_label_name(&matcher.name)?;
 
-        let regex = match matcher.op {
+        let (regex, finite_literal_values) = match matcher.op {
             SeriesMatcherOp::RegexMatch | SeriesMatcherOp::RegexNoMatch => {
-                let anchored = format!("^(?:{})$", matcher.value);
-                Some(Regex::new(&anchored).map_err(|err| {
+                let invalid = |reason: String| {
                     TsinkError::InvalidConfiguration(format!(
-                        "invalid matcher regex '{}': {err}",
+                        "invalid matcher regex '{}': {reason}",
                         matcher.value
                     ))
-                })?)
+                };
+                // Parse in isolation first so unmatched parentheses cannot
+                // escape the grouping around the anchored expression.
+                let parsed = Parser::new()
+                    .parse_with_comments(&matcher.value)
+                    .map_err(|e| invalid(e.to_string()))?;
+                let hir = Translator::new()
+                    .translate(&matcher.value, &parsed.ast)
+                    .map_err(|e| invalid(e.to_string()))?;
+                // A trailing verbose-mode comment would swallow the closing
+                // group and anchor. Only trim a comment identified by the parser.
+                let pattern = match parsed.comments.last() {
+                    Some(c) if c.span.end.offset == matcher.value.len() => {
+                        &matcher.value[..c.span.start.offset]
+                    }
+                    _ => &matcher.value,
+                };
+                let regex = Regex::new(&format!(r"\A(?:{pattern})\z"))
+                    .map_err(|e| invalid(e.to_string()))?;
+                let literals = finite_values(&hir, &regex);
+                (Some(regex), literals)
             }
-            SeriesMatcherOp::Equal | SeriesMatcherOp::NotEqual => None,
+            SeriesMatcherOp::Equal | SeriesMatcherOp::NotEqual => {
+                validate_label_value(&matcher.value)?;
+                (None, None)
+            }
         };
 
         let matches_empty = match matcher.op {
@@ -163,13 +119,6 @@ pub(crate) fn compile_series_matchers(
                 !regex.as_ref().is_some_and(|regex| regex.is_match(""))
             }
         };
-        let finite_literal_values = matches!(
-            matcher.op,
-            SeriesMatcherOp::RegexMatch | SeriesMatcherOp::RegexNoMatch
-        )
-        .then(|| extract_finite_literal_values(&matcher.value))
-        .flatten();
-
         compiled.push(CompiledSeriesMatcher {
             name: matcher.name.clone(),
             op: matcher.op,

@@ -1,221 +1,153 @@
-<p align="center">
-  <img src="https://raw.githubusercontent.com/h2337/tsink/refs/heads/master/logo.svg" width="220" height="100" alt="tsink logo"><br>
-  A lightweight time-series database written in Rust.<br>
-  Embed it, run it as a server, or scale it as a cluster.
-</p>
+<h1 align="center">
+  <img src="logo.svg" width="220" height="100" alt="tsink">
+</h1>
 
-<p align="center">
-  <a href="https://crates.io/crates/tsink"><img src="https://img.shields.io/crates/v/tsink.svg" alt="crates.io"></a>
-  <a href="https://docs.rs/tsink/latest/tsink"><img src="https://img.shields.io/docsrs/tsink.svg" alt="docs.rs"></a>
-  <a href="https://pypi.org/project/tsink"><img src="https://img.shields.io/pypi/v/tsink.svg" alt="pypi.org"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
-</p>
+tsink is an embedded time-series database for Rust. Store sensor readings,
+metrics or market data in memory or in a local directory, then query them
+by name, labels and time. The API is synchronous and runs in your process.
 
----
+**Upgrading from 0.10.2?** Version 1.0 requires a fresh database directory.
+[Export and import your samples](docs/recovery.md#upgrade-from-0102)
+before switching the application over.
 
-## Why tsink?
+## Get started
 
-- **Three deployment modes** — embed the library directly in your Rust or Python application, run a standalone server binary, or form a replicated cluster. Same engine everywhere.
-- **Robust engine** — segmented WAL with crash-safe sync, LSM-style leveled compaction, adaptive delta/XOR/zstd encoding, mmap zero-copy reads, and configurable memory backpressure.
-- **Tiered storage** — hot, warm, and cold tiers with automatic lifecycle management and optional object-store backing.
-- **Drop-in protocol support** — accepts Prometheus remote write/read, InfluxDB line protocol, OTLP, StatsD, and Graphite out of the box.
-- **Built-in PromQL** — query your data with a native PromQL parser and evaluator. No external query layer needed.
-- **Secure by default** — TLS (rustls, no OpenSSL), RBAC with OIDC, multi-tenant isolation, and mTLS between cluster nodes.
-- **Zero external dependencies at runtime** — single static binary for the server; `protoc` is vendored at build time.
+Add tsink to your application's `Cargo.toml`. Building requires Rust 1.90
+or newer and a C compiler for Zstandard.
 
----
+```toml
+[dependencies]
+tsink = "1.0.0"
+```
 
-## Deployment modes
+Enable the optional `serde` feature to serialize samples, labels, series
+and selections in your application. It has no effect on the database
+format.
 
-### Embedded library
+```toml
+tsink = { version = "1.0.0", features = ["serde"] }
+```
 
-Add `tsink` as a dependency and get a full time-series engine in-process — WAL durability, compaction, retention, and queries included.
+To build against a local checkout, use `tsink = { path = "../tsink" }`.
+Try this example with `cargo run --example basic` in the repository.
 
 ```rust
-use tsink::{DataPoint, Row, StorageBuilder, TimestampPrecision};
+use tsink::{DataPoint, Database, Result};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = StorageBuilder::new()
-        .with_data_path("./tsink-data")
-        .with_timestamp_precision(TimestampPrecision::Milliseconds)
-        .build()?;
+fn main() -> Result<()> {
+    let db = Database::in_memory()?;
+    db.insert("voltage", 10, 3.3)?;
+    db.insert("voltage", 20, 3.2)?;
 
-    storage.insert_rows(&[
-        Row::new("cpu_usage", DataPoint::new(1_700_000_000_000_i64, 42.0)),
+    let samples = db.query("voltage").range(10..20).collect()?;
+    assert_eq!(samples, [DataPoint::new(10, 3.3)]);
+    db.close()
+}
+```
+
+To keep the samples across restarts, use `Database::open("./metrics")?`.
+It creates or reopens a dedicated directory, recovers committed writes
+and synchronizes each new batch by default.
+
+Timestamps are signed integers in nanoseconds by default. A range includes
+its start and excludes its end, so adjacent queries share no samples.
+Reads return points in timestamp order. An exact retry appears once.
+Different values at the same timestamp are retained in a stable order.
+
+## Batch and summarize readings
+
+A series is a metric name plus a complete set of labels. Each series has
+one value family, such as floating-point readings or unsigned counters.
+A batch can write to several series together.
+
+```rust
+use tsink::{Aggregation, DataPoint, Database, Label, Result, Row};
+
+fn main() -> Result<()> {
+    let db = Database::in_memory()?;
+    let lab = vec![Label::new("room", "lab")];
+    db.insert_batch(&[
+        Row::with_labels("temperature", lab.clone(), DataPoint::new(2, 20.0)),
+        Row::with_labels("temperature", lab.clone(), DataPoint::new(8, 22.0)),
+        Row::with_labels("temperature", lab.clone(), DataPoint::new(15, 24.0)),
     ])?;
 
-    let points = storage.select("cpu_usage", &[], 1_700_000_000_000, 1_700_000_000_001)?;
-    println!("{points:?}");
+    let readings = db.query("temperature").labels(&lab).range(0..20);
+    let means = readings.downsample(10, Aggregation::Mean)?;
+    assert_eq!(means, [DataPoint::new(0, 21.0), DataPoint::new(10, 24.0)]);
+    db.close()
+}
+```
 
-    storage.close()?;
+`downsample` returns one point at the start of each nonempty window.
+Use `aggregate` for a single result or `iter` to stream a stable view of
+the series. A query without labels reads only the unlabeled series.
+Use `read_metric` for all rooms, or `series` with label matchers followed
+by `read_many` for a subset. The [query guide](docs/queries.md) explains
+how to choose a read. See the [monitoring](examples/monitoring.rs) and
+[market data](examples/market_data.rs) examples.
+
+## Keep a week of data and verify a backup
+
+Use Unix timestamps when enabling retention. Reopen with the same timestamp
+unit and reapply your retention policy. This example uses the `tempfile`
+development dependency to keep the three directories separate.
+
+```rust
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tsink::{Config, DataPoint, Database, Durability, TimestampPrecision};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let config = Config::new()
+        .with_timestamp_precision(TimestampPrecision::Seconds)
+        .with_retention(Duration::from_secs(7 * 86_400))
+        .with_durability(Durability::Sync);
+    let db = config.clone().open(root.path().join("live"))?;
+    let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+    db.insert("packets", now, 42_u64)?;
+
+    let backup = root.path().join("backup");
+    db.snapshot(&backup)?;
+    db.close()?;
+
+    let restored = root.path().join("restored");
+    Database::restore(&backup, &restored)?;
+    let copy = config.open(restored)?;
+    assert_eq!(copy.query("packets").latest()?, Some(DataPoint::new(now, 42_u64)));
+    copy.close()?;
     Ok(())
 }
 ```
 
-UniFFI bindings expose the core API as a native Python module:
+## Operating a local database
 
-```python
-from tsink import TsinkStorageBuilder, DataPoint, Row, Value
+- **Ownership.** Give each database its own local directory. [Clone the
+  handle](examples/concurrent.rs) to share it across threads. Calling
+  `close` on any clone shuts down all of them and reports shutdown errors.
+- **Durability.** `Sync` waits for the write-ahead log. `Periodic` can
+  lose recently acknowledged batches on a crash. `NoWal` leaves buffered
+  writes at risk until a successful flush, sync or close. Read the
+  [durability guarantees](docs/durability.md) and [recovery guide](docs/recovery.md).
+- **Visibility.** Separate reads can observe intervening writes. Use a
+  [snapshot](examples/backup.rs) for a consistent copy across series.
+  Deleting a range also hides later writes in that range for the matched series.
+- **Resources.** [Configure](docs/configuration.md) retention, writer limits,
+  series count and memory budgets for your workload. Use `db.stats()` to
+  track usage.
 
-builder = TsinkStorageBuilder()
-builder.with_data_path("./tsink-data")
-db = builder.build()
+In a [Linux benchmark](docs/performance.md) with a warm cache, reading
+one million stored floating-point samples into a reused vector took about
+40 ms. Fetching just the latest point took 19 µs. The guide includes the
+dataset, commands and measurements for synchronized writes and disk use.
 
-db.insert_rows([
-    Row(
-        metric="cpu_usage",
-        labels=[],
-        data_point=DataPoint(timestamp=1_700_000_000_000, value=Value.F64(v=42.0)),
-    )
-])
-print(db.select("cpu_usage", [], 0, 2_000_000_000_000))
-```
+CI targets Linux, macOS and Windows. Directory synchronization is available
+on Unix. Validate power-loss behavior on your filesystem before relying on it.
 
-### Server mode
+## Explore the project
 
-A single binary that speaks every major metrics protocol.
+Run `cargo doc --no-deps --open` for the API reference. The
+[architecture](docs/architecture.md), [storage format](docs/storage-format.md)
+and [testing guide](docs/testing.md) cover the engine and its invariants.
 
-```bash
-cargo run -p tsink-server --bin tsink-server --release -- \
-  --listen 127.0.0.1:9201 \
-  --data-path ./var/tsink
-```
-
-Write data with any client you already have:
-
-```bash
-# Prometheus text exposition
-curl -X POST http://127.0.0.1:9201/api/v1/import/prometheus \
-  -H 'Content-Type: text/plain' \
-  -d 'http_requests_total{method="GET"} 1027 1700000000000'
-
-# PromQL query
-curl 'http://127.0.0.1:9201/api/v1/query?query=http_requests_total'
-```
-
-### Cluster mode
-
-Enable clustering with a flag and scale horizontally. tsink handles shard routing, replication, consistency, hinted handoff, repair, and rebalance automatically.
-
-```bash
-tsink-server \
-  --listen 0.0.0.0:9201 \
-  --data-path ./var/tsink \
-  --cluster-enabled \
-  --cluster-node-id node-1 \
-  --cluster-bind 0.0.0.0:9211 \
-  --cluster-replication-factor 3 \
-  --cluster-seeds node-2:9212,node-3:9213
-```
-
----
-
-## Storage engine
-
-| Capability | Details |
-|---|---|
-| **Durability** | Segmented WAL with configurable sync — per-append (crash-safe) or periodic (throughput-optimized). Strict or salvage replay on recovery. |
-| **Compaction** | LSM-style leveled compaction (L0 → L1 → L2) with tombstone-aware merging and atomic segment replacement. |
-| **Tiered storage** | Automatic hot → warm → cold lifecycle with configurable retention windows. Object-store backing for warm/cold tiers. |
-| **Encoding** | Adaptive timestamp codecs (fixed-step, delta-varint, delta-of-delta), Gorilla XOR float compression, and zstd for persisted segments. |
-| **Data types** | float64, bytes, and native Prometheus histograms. |
-| **Memory control** | Configurable memory budget with admission-based backpressure. Cardinality limits on unique series. |
-| **Reads** | mmap-based zero-copy segment reads. Downsampling, aggregation, and regex-capable label matchers built in. |
-
----
-
-## Ingestion protocols
-
-| Protocol | Endpoint | Notes |
-|---|---|---|
-| Prometheus Remote Write | `POST /api/v1/write` | Snappy-framed protobuf |
-| Prometheus Remote Read | `POST /api/v1/read` | |
-| Prometheus Text Exposition | `POST /api/v1/import/prometheus` | Bulk import |
-| InfluxDB Line Protocol | `POST /write`, `POST /api/v2/write` | v1 and v2 compatible |
-| OTLP HTTP | `POST /v1/metrics` | Protobuf; gauges, sums, histograms, summaries |
-| StatsD | UDP (`--statsd-listen`) | Counter, gauge, timer, set |
-| Graphite | TCP (`--graphite-listen`) | Plaintext protocol |
-
----
-
-## Clustering & replication
-
-- **Consistent hash-ring sharding** with configurable shard count
-- **Tunable replication factor** and consistency levels (One / Quorum / All) for writes and reads
-- **Node roles** — dedicated Storage, Query, or Hybrid nodes
-- **Hinted handoff** — queues writes for temporarily unavailable replicas
-- **Digest-based repair** — fingerprint exchange detects and resolves inconsistencies
-- **Online rebalance** — pause, resume, and monitor shard migration
-- **Distributed query fan-out** — concurrent shard-aware reads with merge limits
-- **Cluster-wide snapshots** — coordinated data + control-plane backup and restore
-- **Internal mTLS** — dedicated CA for peer-to-peer traffic
-
----
-
-## Security & multi-tenancy
-
-- **TLS** — rustls-based with hot-reloadable certificates
-- **Authentication** — bearer tokens (file or exec-based loading), OIDC JWT validation (RS256, HS256)
-- **RBAC** — roles, service accounts with rotation, and live audit logging
-- **Multi-tenant isolation** — per-tenant policies for write rate, query concurrency, admission budgets, and retention
-- **Secret rotation** — runtime rotation of auth tokens, TLS certs, and mTLS materials with overlap grace periods
-
----
-
-## Operations
-
-- **`/healthz`** and **`/ready`** — Kubernetes-compatible probes
-- **`/metrics`** — Prometheus-format self-instrumentation
-- **Recording & alerting rules** — built-in rules engine with configurable evaluation intervals
-- **Rollup policies** — persistent downsampled materialization with automated scheduling
-- **Migration tooling** — backfill, verify, and cutover from Prometheus, VictoriaMetrics, InfluxDB, OTLP, StatsD, and Graphite
-- **Support bundles** — bounded JSON diagnostic snapshots per tenant
-
----
-
-## Documentation
-
-### Getting started
-
-- [Embedded library guide](docs/embedded-library.md) — using tsink as a Rust dependency, `StorageBuilder` configuration, sync and async APIs, snapshots
-- [Python bindings guide](docs/python-bindings.md) — UniFFI setup, `TsinkStorageBuilder`, type mappings, error handling
-- [Server deployment](docs/server-deployment.md) — running the single-node server binary, CLI flags, environment variables
-- [Cluster setup](docs/cluster-setup.md) — multi-node deployment, peer discovery, shard count, replication factor, consistency levels, node roles
-
-### Architecture & design
-
-- [Architecture overview](docs/architecture.md) — high-level system design, component interactions, data flow
-- [Storage engine internals](docs/storage-engine.md) — WAL, segments, LSM-style compaction, encoding codecs, mmap reads, write buffer
-- [PromQL implementation](docs/promql.md) — lexer, parser, evaluator, supported functions, aggregations, subqueries
-- [Clustering internals](docs/clustering-internals.md) — consistent hash ring, replication protocol, hinted handoff, digest repair, rebalance, distributed queries
-
-### API & protocol reference
-
-- [HTTP API reference](docs/http-api.md) — all endpoints, request/response formats, authentication headers, error codes
-- [PromQL reference](docs/promql-reference.md) — function catalogue, operators, vector matching, type coercion rules
-- [Ingestion protocols](docs/ingestion-protocols.md) — Prometheus remote write, InfluxDB line protocol, OTLP, StatsD, Graphite wire formats and endpoints
-- [Configuration reference](docs/configuration.md) — complete list of server, engine, cluster, and security options with defaults
-
-### Features
-
-- [Tiered storage](docs/tiered-storage.md) — hot/warm/cold lifecycle, retention windows, object-store backing
-- [Compaction](docs/compaction.md) — L0/L1/L2 levels, merge strategies, tombstone handling, tuning
-- [Rollups & downsampling](docs/rollups.md) — rollup policies, materialization scheduling, query integration
-- [Data types & native histograms](docs/data-types.md) — float64, bytes, native histograms, timestamp precision modes
-- [Exemplars](docs/exemplars.md) — exemplar storage, querying, cardinality limits
-
-### Security & operations
-
-- [Security model](docs/security.md) — TLS/mTLS setup, RBAC roles, OIDC authentication, audit logging
-- [Multi-tenancy](docs/multi-tenancy.md) — tenant isolation, per-tenant quotas, admission budgets, usage accounting
-- [Secret rotation](docs/secret-rotation.md) — rotating auth tokens, TLS certificates, mTLS materials, grace periods
-- [Monitoring & observability](docs/monitoring.md) — `/metrics` endpoint, self-instrumentation, health probes, support bundles
-- [Recording & alerting rules](docs/rules.md) — rule definitions, evaluation intervals, recording rule output
-- [Performance tuning](docs/performance-tuning.md) — memory budgets, compaction tuning, write pipelining, cgroup-aware scheduling
-- [Migration guide](docs/migration.md) — migrating from Prometheus, VictoriaMetrics, InfluxDB; backfill, verify, cutover
-
----
-
-## License
-
-MIT — see [LICENSE](LICENSE).
+[MIT license](LICENSE)

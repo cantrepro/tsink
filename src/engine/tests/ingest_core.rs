@@ -482,7 +482,6 @@ fn too_late_write_overflow_rejects_entire_batch_before_materializing_series() {
         ChunkStorageOptions {
             partition_window: 10,
             max_active_partition_heads_per_series: 2,
-            metadata_shard_count: Some(8),
             ..ChunkStorageOptions::default()
         },
     );
@@ -524,23 +523,13 @@ fn too_late_write_overflow_rejects_entire_batch_before_materializing_series() {
     assert!(pending_series_ids(&storage).is_empty());
     assert!(storage.materialized_series_snapshot().is_empty());
     assert!(runtime_metadata_delta_series_ids(&storage).is_empty());
-    let metadata_shard_buckets = storage
-        .catalog
-        .metadata_shard_index
-        .as_ref()
-        .unwrap()
-        .series_ids_by_shard
-        .read();
-    assert!(metadata_shard_buckets
-        .iter()
-        .all(|bucket| bucket.is_empty()));
 }
 
 #[test]
 fn wal_stage_failure_rolls_back_new_series_visibility_and_metadata_publication() {
     use crate::engine::storage_engine::WAL_DIR_NAME;
     use crate::engine::wal::FramedWal;
-    use crate::wal::WalSyncMode;
+    use crate::engine::wal::WalSyncMode;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
@@ -555,7 +544,6 @@ fn wal_stage_failure_rolls_back_new_series_visibility_and_metadata_publication()
         ChunkStorageOptions {
             retention_enforced: false,
             background_threads_enabled: false,
-            metadata_shard_count: Some(8),
             ..ChunkStorageOptions::default()
         },
     )
@@ -613,17 +601,6 @@ fn wal_stage_failure_rolls_back_new_series_visibility_and_metadata_publication()
     assert!(runtime_metadata_delta_series_ids(&storage).is_empty());
     assert!(storage.list_metrics().unwrap().is_empty());
 
-    let metadata_shard_buckets = storage
-        .catalog
-        .metadata_shard_index
-        .as_ref()
-        .unwrap()
-        .series_ids_by_shard
-        .read();
-    assert!(metadata_shard_buckets
-        .iter()
-        .all(|bucket| bucket.is_empty()));
-
     storage
         .persisted
         .wal
@@ -634,11 +611,9 @@ fn wal_stage_failure_rolls_back_new_series_visibility_and_metadata_publication()
 
 #[test]
 fn first_write_populates_pending_series_and_live_metadata_indexes() {
-    let shard_count = 8;
     let storage = new_ingest_test_storage_with_options(
         8,
         ChunkStorageOptions {
-            metadata_shard_count: Some(shard_count),
             ..ChunkStorageOptions::default()
         },
     );
@@ -665,11 +640,8 @@ fn first_write_populates_pending_series_and_live_metadata_indexes() {
     assert_eq!(storage.materialized_series_snapshot(), vec![series_id]);
     assert_eq!(runtime_metadata_delta_series_ids(&storage), vec![series_id]);
 
-    let metadata_index = storage.catalog.metadata_shard_index.as_ref().unwrap();
-    let target_shard = metadata_index.shard_for_series(metric, &labels);
-    let shard_scope = crate::storage::MetadataShardScope::new(shard_count, vec![target_shard]);
     assert_eq!(
-        storage.list_metrics_in_shards(&shard_scope).unwrap(),
+        storage.list_metrics().unwrap(),
         vec![MetricSeries {
             name: metric.to_string(),
             labels: labels.clone(),
@@ -677,21 +649,12 @@ fn first_write_populates_pending_series_and_live_metadata_indexes() {
     );
     assert_eq!(
         storage
-            .select_series_in_shards(&SeriesSelection::new().with_metric(metric), &shard_scope)
+            .select_series(&SeriesSelection::new().with_metric(metric))
             .unwrap(),
         vec![MetricSeries {
             name: metric.to_string(),
             labels: labels.clone(),
         }]
-    );
-
-    let metadata_shard_buckets = metadata_index.series_ids_by_shard.read();
-    assert_eq!(
-        metadata_shard_buckets[target_shard as usize]
-            .iter()
-            .copied()
-            .collect::<Vec<_>>(),
-        vec![series_id]
     );
 }
 
@@ -967,7 +930,6 @@ fn select_sorts_manual_unsorted_chunk_without_payload() {
                 },
             ],
             encoded_payload: Vec::new(),
-            wal_highwater: WalHighWatermark::default(),
         },
     );
 
@@ -1034,7 +996,7 @@ fn rejects_lane_mismatch_for_same_series() {
 }
 
 #[test]
-fn legacy_append_point_to_series_respects_chunk_cap() {
+fn insert_into_existing_series_respects_chunk_cap() {
     let storage = new_ingest_test_storage(2);
     let labels = vec![Label::new("host", "a")];
     let series_id = storage
@@ -1046,13 +1008,25 @@ fn legacy_append_point_to_series_respects_chunk_cap() {
         .series_id;
 
     storage
-        .append_point_to_series(series_id, ValueLane::Numeric, 1, Value::F64(1.0))
+        .insert_rows(&[Row::with_labels(
+            "cpu",
+            labels.clone(),
+            DataPoint::new(1, 1.0),
+        )])
         .unwrap();
     storage
-        .append_point_to_series(series_id, ValueLane::Numeric, 2, Value::F64(2.0))
+        .insert_rows(&[Row::with_labels(
+            "cpu",
+            labels.clone(),
+            DataPoint::new(2, 2.0),
+        )])
         .unwrap();
     storage
-        .append_point_to_series(series_id, ValueLane::Numeric, 3, Value::F64(3.0))
+        .insert_rows(&[Row::with_labels(
+            "cpu",
+            labels.clone(),
+            DataPoint::new(3, 3.0),
+        )])
         .unwrap();
 
     let sealed = storage.chunks.sealed_chunks[ChunkStorage::series_shard_idx(series_id)].read();
@@ -1066,7 +1040,7 @@ fn legacy_append_point_to_series_respects_chunk_cap() {
 }
 
 #[test]
-fn legacy_append_point_to_series_respects_partition_window_and_head_limit() {
+fn insert_into_existing_series_respects_partition_window_and_head_limit() {
     let storage = new_ingest_test_storage_with_options(
         8,
         ChunkStorageOptions {
@@ -1086,7 +1060,11 @@ fn legacy_append_point_to_series_respects_partition_window_and_head_limit() {
 
     for (ts, value) in [(21, 21.0), (22, 22.0), (1, 1.0), (11, 11.0)] {
         storage
-            .append_point_to_series(series_id, ValueLane::Numeric, ts, Value::F64(value))
+            .insert_rows(&[Row::with_labels(
+                "latency",
+                labels.clone(),
+                DataPoint::new(ts, value),
+            )])
             .unwrap();
     }
 
@@ -1118,7 +1096,7 @@ fn legacy_append_point_to_series_respects_partition_window_and_head_limit() {
 }
 
 #[test]
-fn legacy_append_point_to_series_rolls_back_family_assignment_on_apply_error() {
+fn insert_into_existing_series_rolls_back_family_assignment_on_apply_error() {
     let storage = new_ingest_test_storage(4);
     let labels = vec![Label::new("host", "a")];
     let series_id = storage
@@ -1135,7 +1113,11 @@ fn legacy_append_point_to_series_rolls_back_family_assignment_on_apply_error() {
     );
 
     let err = storage
-        .append_point_to_series(series_id, ValueLane::Numeric, 1, Value::F64(1.0))
+        .insert_rows(&[Row::with_labels(
+            "events",
+            labels.clone(),
+            DataPoint::new(1, 1.0),
+        )])
         .unwrap_err();
 
     assert!(matches!(err, TsinkError::ValueTypeMismatch { .. }));

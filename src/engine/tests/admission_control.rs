@@ -28,7 +28,7 @@ fn memory_required_for_rejected_write(storage: &ChunkStorage, rows: &[Row]) -> u
 
 #[test]
 fn timestamp_precision_changes_retention_unit_conversion() {
-    let seconds_storage = StorageBuilder::new()
+    let seconds_storage = Config::new()
         .with_retention(Duration::from_secs(1))
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_current_time_override_for_tests(0)
@@ -43,7 +43,7 @@ fn timestamp_precision_changes_retention_unit_conversion() {
     let seconds_points = seconds_storage.select("seconds", &[], 0, 10).unwrap();
     assert_eq!(seconds_points, vec![DataPoint::new(2, 2.0)]);
 
-    let millis_storage = StorageBuilder::new()
+    let millis_storage = Config::new()
         .with_retention(Duration::from_secs(1))
         .with_timestamp_precision(TimestampPrecision::Milliseconds)
         .with_current_time_override_for_tests(0)
@@ -72,7 +72,6 @@ fn write_limiter_respects_configured_timeout() {
             retention_window: i64::MAX,
             future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -85,10 +84,6 @@ fn write_limiter_respects_configured_timeout() {
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: true,
             background_fail_fast: false,
-            metadata_shard_count: None,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             #[cfg(test)]
             current_time_override: None,
         },
@@ -123,7 +118,6 @@ fn wal_pressure_with_busy_writer_permit_returns_limit_error_not_timeout() {
             retention_window: i64::MAX,
             future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -136,10 +130,6 @@ fn wal_pressure_with_busy_writer_permit_returns_limit_error_not_timeout() {
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: true,
             background_fail_fast: false,
-            metadata_shard_count: None,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             #[cfg(test)]
             current_time_override: None,
         },
@@ -154,13 +144,54 @@ fn wal_pressure_with_busy_writer_permit_returns_limit_error_not_timeout() {
         )])
         .unwrap_err();
     assert!(matches!(err, TsinkError::WalSizeLimitExceeded { .. }));
+    // An empty log cannot hold this batch. Verify rejection without relying
+    // on timing or on the scheduler running a background flush.
+    let counters = storage.observability_snapshot().flush;
+    assert_eq!(counters.admission_backpressure_delays_total, 0);
+    assert_eq!(counters.admission_pressure_relief_requests_total, 0);
+    assert_eq!(
+        storage.persisted.wal.as_ref().unwrap().total_size_bytes(),
+        0
+    );
+    assert_eq!(storage.catalog.registry.read().series_count(), 0);
+}
+
+#[test]
+fn batch_larger_than_memory_budget_never_waits_for_a_flush() {
+    const BUDGET: usize = 128 * 1024;
+    let dir = TempDir::new().unwrap();
+    let storage = Config::new()
+        .with_data_path(dir.path())
+        .with_memory_budget(BUDGET)
+        .with_write_timeout(Duration::from_millis(100))
+        .build()
+        .unwrap();
+    let oversized = Row::new("packet", DataPoint::new(1, vec![42_u8; 2 * BUDGET]));
+    assert!(matches!(
+        storage.insert_rows(&[oversized]),
+        Err(TsinkError::MemoryBudgetExceeded { budget: BUDGET, required }) if required >= 2 * BUDGET
+    ));
+    let counters = storage.observability_snapshot().flush;
+    assert_eq!(counters.admission_backpressure_delays_total, 0);
+    assert_eq!(counters.admission_pressure_relief_requests_total, 0);
+    assert_eq!(storage.stats().wal_bytes, 0);
+    assert_eq!(storage.stats().series, 0);
+
+    let retry = DataPoint::new(1, 7_i64);
+    storage
+        .insert_rows(&[Row::new("packet", retry.clone())])
+        .unwrap();
+    storage.close().unwrap();
+    let reopened = Config::new().with_data_path(dir.path()).build().unwrap();
+    assert_eq!(reopened.select("packet", &[], 0, 2).unwrap(), [retry]);
+    reopened.close().unwrap();
 }
 
 #[test]
 fn close_cancels_writer_waiting_for_admission_pressure() {
     let temp_dir = TempDir::new().unwrap();
     let wal = FramedWal::open(temp_dir.path().join(WAL_DIR_NAME), WalSyncMode::PerAppend).unwrap();
-    let storage = Arc::new(
+    let mut storage = Arc::new(
         ChunkStorage::new_with_data_path_and_options(
             8,
             Some(wal),
@@ -172,7 +203,6 @@ fn close_cancels_writer_waiting_for_admission_pressure() {
                 retention_window: i64::MAX,
                 future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
                 retention_enforced: false,
-                runtime_mode: StorageRuntimeMode::ReadWrite,
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -180,21 +210,31 @@ fn close_cancels_writer_waiting_for_admission_pressure() {
                 write_timeout: Duration::from_secs(2),
                 memory_budget_bytes: u64::MAX,
                 cardinality_limit: usize::MAX,
-                wal_size_limit_bytes: 1,
+                wal_size_limit_bytes: u64::MAX,
                 admission_poll_interval: Duration::from_millis(5),
                 compaction_interval: DEFAULT_COMPACTION_INTERVAL,
                 background_threads_enabled: false,
                 background_fail_fast: false,
-                metadata_shard_count: None,
-                remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-                remote_segment_refresh_interval: Duration::from_secs(5),
-                tiered_storage: None,
                 #[cfg(test)]
                 current_time_override: None,
             },
         )
         .unwrap(),
     );
+
+    // Fill the log so the next batch could fit after a flush. The disabled
+    // workers keep that writer waiting until close cancels admission.
+    storage
+        .insert_rows(&[Row::new(
+            "existing_close_admission_pressure_metric",
+            DataPoint::new(0, 1.0),
+        )])
+        .unwrap();
+    let occupied = storage.persisted.wal.as_ref().unwrap().total_size_bytes();
+    Arc::get_mut(&mut storage)
+        .unwrap()
+        .runtime
+        .wal_size_limit_bytes = occupied;
 
     let writer_storage = Arc::clone(&storage);
     let writer = std::thread::spawn(move || {
@@ -243,7 +283,6 @@ fn memory_pressure_relief_completes_with_busy_writer_permit() {
             retention_window: i64::MAX,
             future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -256,10 +295,6 @@ fn memory_pressure_relief_completes_with_busy_writer_permit() {
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: true,
             background_fail_fast: false,
-            metadata_shard_count: None,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             #[cfg(test)]
             current_time_override: None,
         },
@@ -308,7 +343,6 @@ fn memory_admission_backpressure_uses_background_flush_without_sealing_current_h
                 retention_window: i64::MAX,
                 future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
                 retention_enforced: false,
-                runtime_mode: StorageRuntimeMode::ReadWrite,
                 partition_window: 10,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -321,10 +355,6 @@ fn memory_admission_backpressure_uses_background_flush_without_sealing_current_h
                 compaction_interval: DEFAULT_COMPACTION_INTERVAL,
                 background_threads_enabled: false,
                 background_fail_fast: false,
-                metadata_shard_count: None,
-                remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-                remote_segment_refresh_interval: Duration::from_secs(5),
-                tiered_storage: None,
                 #[cfg(test)]
                 current_time_override: None,
             },
@@ -360,7 +390,7 @@ fn memory_admission_backpressure_uses_background_flush_without_sealing_current_h
         .budget_bytes
         .store(u64::MAX, std::sync::atomic::Ordering::Release);
     calibration.flush_background_eligible_active().unwrap();
-    calibration.persist_segment_with_outcome().unwrap();
+    calibration.persist_segment().unwrap();
     let post_relief_required =
         memory_required_for_rejected_write(&calibration, std::slice::from_ref(&fourth_row));
     assert!(
@@ -487,7 +517,6 @@ fn wal_admission_backpressure_rejects_without_flushing_current_head() {
             retention_window: i64::MAX,
             future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -500,10 +529,6 @@ fn wal_admission_backpressure_rejects_without_flushing_current_head() {
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: false,
             background_fail_fast: false,
-            metadata_shard_count: None,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             #[cfg(test)]
             current_time_override: None,
         },
@@ -525,13 +550,7 @@ fn wal_admission_backpressure_rejects_without_flushing_current_head() {
         .unwrap()
         .series_id;
     let before = storage.observability_snapshot();
-    let wal_size_limit = storage
-        .persisted
-        .wal
-        .as_ref()
-        .unwrap()
-        .total_size_bytes()
-        .unwrap();
+    let wal_size_limit = storage.persisted.wal.as_ref().unwrap().total_size_bytes();
     storage.runtime.wal_size_limit_bytes = wal_size_limit;
 
     let err = storage
@@ -585,7 +604,7 @@ fn wal_size_limit_rejects_writes_against_many_segment_wals() {
     let temp_dir = TempDir::new().unwrap();
     let wal_dir = temp_dir.path().join(WAL_DIR_NAME);
     let template_definition = SeriesDefinitionFrame {
-        series_id: 0,
+        series_id: 1,
         metric: "cpu_0000".to_string(),
         labels: vec![Label::new("host", "a")],
     };
@@ -595,7 +614,7 @@ fn wal_size_limit_rejects_writes_against_many_segment_wals() {
         FramedWal::open_with_options(&wal_dir, WalSyncMode::PerAppend, 128, segment_max_bytes)
             .unwrap();
 
-    for series_id in 0..64 {
+    for series_id in 1..=64 {
         wal.append_series_definition(&SeriesDefinitionFrame {
             series_id,
             metric: format!("cpu_{series_id:04}"),
@@ -604,8 +623,8 @@ fn wal_size_limit_rejects_writes_against_many_segment_wals() {
         .unwrap();
     }
 
-    let wal_size_limit = wal.total_size_bytes().unwrap();
-    let wal_segment_count = wal.segment_count().unwrap();
+    let wal_size_limit = wal.total_size_bytes();
+    let wal_segment_count = wal.segment_count();
     assert!(wal_segment_count >= 32);
 
     let storage = ChunkStorage::new_with_data_path_and_options(
@@ -619,7 +638,6 @@ fn wal_size_limit_rejects_writes_against_many_segment_wals() {
             retention_window: i64::MAX,
             future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -632,19 +650,15 @@ fn wal_size_limit_rejects_writes_against_many_segment_wals() {
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: false,
             background_fail_fast: false,
-            metadata_shard_count: None,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             #[cfg(test)]
             current_time_override: None,
         },
     )
     .unwrap();
 
-    let snapshot = storage.observability_snapshot();
-    assert_eq!(snapshot.wal.size_bytes, wal_size_limit);
-    assert_eq!(snapshot.wal.segment_count, wal_segment_count);
+    let wal = storage.persisted.wal.as_ref().unwrap();
+    assert_eq!(wal.total_size_bytes(), wal_size_limit);
+    assert_eq!(wal.segment_count(), wal_segment_count);
 
     let err = storage
         .insert_rows(&[Row::new(
@@ -677,7 +691,6 @@ fn close_blocks_until_in_flight_writer_releases_permit() {
                 retention_window: i64::MAX,
                 future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
                 retention_enforced: false,
-                runtime_mode: StorageRuntimeMode::ReadWrite,
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -690,10 +703,6 @@ fn close_blocks_until_in_flight_writer_releases_permit() {
                 compaction_interval: DEFAULT_COMPACTION_INTERVAL,
                 background_threads_enabled: true,
                 background_fail_fast: false,
-                metadata_shard_count: None,
-                remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-                remote_segment_refresh_interval: Duration::from_secs(5),
-                tiered_storage: None,
                 #[cfg(test)]
                 current_time_override: None,
             },
@@ -737,4 +746,29 @@ fn close_blocks_until_in_flight_writer_releases_permit() {
 
     writer.join().unwrap();
     closer.join().unwrap();
+}
+
+#[test]
+fn wal_pressure_can_flush_the_current_head_without_waiting_for_the_timer() -> crate::Result<()> {
+    let dir = TempDir::new()?;
+    let storage = super::super::bootstrap::open(
+        Config::new()
+            .with_data_path(dir.path())
+            .with_wal_size_limit(6000)
+            .with_write_timeout(Duration::from_secs(2)),
+        false,
+    )?;
+    storage.start_background_flush_thread(Duration::from_secs(60))?;
+    let db = crate::Database::from_storage(Arc::clone(&storage));
+    let row = |t: u8| DataPoint::new(i64::from(t), vec![t; 4096]);
+    db.insert_batch(&[Row::new("payload", row(1))])?;
+    assert_eq!(db.stats().segments, 0);
+    // The two batches cannot coexist in the WAL. Persisting older
+    // partitions alone would leave the first batch blocking the second.
+    db.insert_batch(&[Row::new("payload", row(2))])?;
+    assert_eq!(db.stats().segments, 1);
+    db.close()?;
+    let reopened = crate::Database::open(dir.path())?;
+    assert_eq!(reopened.query("payload").collect()?, [row(1), row(2)]);
+    reopened.close()
 }

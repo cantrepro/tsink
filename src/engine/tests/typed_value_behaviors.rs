@@ -1,0 +1,222 @@
+use crate::{Aggregation, Config, DataPoint, QueryOptions, Row, TsinkError, Value};
+use tempfile::TempDir;
+
+#[test]
+fn rejects_mixed_numeric_types_within_series() {
+    let temp_dir = TempDir::new().unwrap();
+    let storage = Config::new()
+        .with_data_path(temp_dir.path())
+        .build()
+        .unwrap();
+
+    let err = storage
+        .insert_rows(&[
+            Row::new("mixed_metric", DataPoint::new(1, 1.0f64)),
+            Row::new("mixed_metric", DataPoint::new(2, 2i64)),
+        ])
+        .unwrap_err();
+    assert!(matches!(err, TsinkError::ValueTypeMismatch { .. }));
+}
+
+#[test]
+fn typed_values_roundtrip_after_persistence() {
+    let temp_dir = TempDir::new().unwrap();
+    {
+        let storage = Config::new()
+            .with_data_path(temp_dir.path())
+            .build()
+            .unwrap();
+        storage
+            .insert_rows(&[
+                Row::new("f64", DataPoint::new(1, 1.25f64)),
+                Row::new("i64", DataPoint::new(1, -10i64)),
+                Row::new("u64", DataPoint::new(1, 10u64)),
+                Row::new("bool", DataPoint::new(1, true)),
+                Row::new("bytes", DataPoint::new(1, Value::Bytes(vec![7, 8]))),
+                Row::new("string", DataPoint::new(1, "hello")),
+            ])
+            .unwrap();
+        storage.close().unwrap();
+    }
+
+    let storage = Config::new()
+        .with_data_path(temp_dir.path())
+        .build()
+        .unwrap();
+
+    assert_eq!(
+        storage.select("f64", &[], 0, 10).unwrap()[0].value,
+        Value::F64(1.25)
+    );
+    assert_eq!(
+        storage.select("i64", &[], 0, 10).unwrap()[0].value,
+        Value::I64(-10)
+    );
+    assert_eq!(
+        storage.select("u64", &[], 0, 10).unwrap()[0].value,
+        Value::U64(10)
+    );
+    assert_eq!(
+        storage.select("bool", &[], 0, 10).unwrap()[0].value,
+        Value::Bool(true)
+    );
+    assert_eq!(
+        storage.select("bytes", &[], 0, 10).unwrap()[0].value,
+        Value::Bytes(vec![7, 8])
+    );
+    assert_eq!(
+        storage.select("string", &[], 0, 10).unwrap()[0].value,
+        Value::String("hello".to_string())
+    );
+}
+
+#[test]
+fn blob_family_survives_restart_but_rejects_numbers() {
+    let temp_dir = TempDir::new().unwrap();
+    {
+        let storage = Config::new()
+            .with_data_path(temp_dir.path())
+            .build()
+            .unwrap();
+        storage
+            .insert_rows(&[Row::new(
+                "blob_family_restart",
+                DataPoint::new(1, Value::Bytes(vec![7, 8])),
+            )])
+            .unwrap();
+        storage.close().unwrap();
+    }
+
+    let storage = Config::new()
+        .with_data_path(temp_dir.path())
+        .build()
+        .unwrap();
+    storage
+        .insert_rows(&[Row::new("blob_family_restart", DataPoint::new(2, "hello"))])
+        .unwrap();
+
+    let err = storage
+        .insert_rows(&[Row::new("blob_family_restart", DataPoint::new(3, 3_i64))])
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        TsinkError::ValueTypeMismatch { expected, actual }
+            if expected == "blob" && actual == "numeric"
+    ));
+
+    let points = storage.select("blob_family_restart", &[], 0, 10).unwrap();
+    assert_eq!(points.len(), 2);
+    assert_eq!(points[0].value, Value::Bytes(vec![7, 8]));
+    assert_eq!(points[1].value, Value::String("hello".to_string()));
+
+    storage.close().unwrap();
+}
+
+#[test]
+fn typed_aggregations_cover_integer_bool_and_string_rules() {
+    let temp_dir = TempDir::new().unwrap();
+    let storage = Config::new()
+        .with_data_path(temp_dir.path())
+        .build()
+        .unwrap();
+
+    storage
+        .insert_rows(&[
+            Row::new("ints", DataPoint::new(1, -1i64)),
+            Row::new("ints", DataPoint::new(2, 3i64)),
+            Row::new("unsigned", DataPoint::new(1, 2u64)),
+            Row::new("unsigned", DataPoint::new(2, 4u64)),
+            Row::new("bools", DataPoint::new(1, true)),
+            Row::new("bools", DataPoint::new(2, false)),
+            Row::new("strings", DataPoint::new(1, "beta")),
+            Row::new("strings", DataPoint::new(2, "alpha")),
+        ])
+        .unwrap();
+
+    let sum_i64 = storage
+        .select_with_options(
+            "ints",
+            QueryOptions::new(0, 10).with_aggregation(Aggregation::Sum),
+        )
+        .unwrap();
+    assert_eq!(sum_i64[0].value, Value::I64(2));
+
+    let avg_i64 = storage
+        .select_with_options(
+            "ints",
+            QueryOptions::new(0, 10).with_aggregation(Aggregation::Mean),
+        )
+        .unwrap();
+    assert_eq!(avg_i64[0].value, Value::F64(1.0));
+
+    let sum_u64 = storage
+        .select_with_options(
+            "unsigned",
+            QueryOptions::new(0, 10).with_aggregation(Aggregation::Sum),
+        )
+        .unwrap();
+    assert_eq!(sum_u64[0].value, Value::U64(6));
+
+    let min_bool = storage
+        .select_with_options(
+            "bools",
+            QueryOptions::new(0, 10).with_aggregation(Aggregation::Min),
+        )
+        .unwrap();
+    let max_bool = storage
+        .select_with_options(
+            "bools",
+            QueryOptions::new(0, 10).with_aggregation(Aggregation::Max),
+        )
+        .unwrap();
+    assert_eq!(min_bool[0].value, Value::Bool(false));
+    assert_eq!(max_bool[0].value, Value::Bool(true));
+
+    let min_str = storage
+        .select_with_options(
+            "strings",
+            QueryOptions::new(0, 10).with_aggregation(Aggregation::Min),
+        )
+        .unwrap();
+    let max_str = storage
+        .select_with_options(
+            "strings",
+            QueryOptions::new(0, 10).with_aggregation(Aggregation::Max),
+        )
+        .unwrap();
+    assert_eq!(min_str[0].value, Value::String("alpha".to_string()));
+    assert_eq!(max_str[0].value, Value::String("beta".to_string()));
+}
+
+#[test]
+fn unsupported_and_mixed_type_aggregations_return_errors() {
+    let temp_dir = TempDir::new().unwrap();
+    let storage = Config::new()
+        .with_data_path(temp_dir.path())
+        .build()
+        .unwrap();
+
+    storage
+        .insert_rows(&[
+            Row::new("str_metric", DataPoint::new(1, "a")),
+            Row::new("str_metric", DataPoint::new(2, "b")),
+            Row::new("mixed_metric", DataPoint::new(1, 1i64)),
+        ])
+        .unwrap();
+
+    let unsupported = storage
+        .select_with_options(
+            "str_metric",
+            QueryOptions::new(0, 10).with_aggregation(Aggregation::Sum),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        unsupported,
+        TsinkError::UnsupportedAggregation { .. }
+    ));
+
+    let mismatch = storage
+        .insert_rows(&[Row::new("mixed_metric", DataPoint::new(2, "x"))])
+        .unwrap_err();
+    assert!(matches!(mismatch, TsinkError::ValueTypeMismatch { .. }));
+}

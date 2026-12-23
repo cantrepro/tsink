@@ -1,8 +1,6 @@
 use std::sync::Arc;
 
-use crate::{value::Value, Result};
-
-use crate::engine::durability::WalHighWatermark;
+use crate::{value::Value, Result, TsinkError};
 
 use super::encoder::Encoder;
 use super::series::SeriesId;
@@ -19,19 +17,65 @@ pub enum ValueLane {
 #[repr(u8)]
 pub enum TimestampCodecId {
     FixedStepRle = 1,
-    DeltaOfDeltaBitpack = 2,
+    DeltaOfDeltaVarint = 2,
     DeltaVarint = 3,
+    RawI64 = 4,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ValueCodecId {
     GorillaXorF64 = 1,
-    ZigZagDeltaBitpackI64 = 2,
-    DeltaBitpackU64 = 3,
+    DeltaVarintI64 = 2,
+    DeltaVarintU64 = 3,
     ConstantRle = 4,
     BoolBitpack = 5,
-    BytesDeltaBlock = 6,
+    LengthPrefixed = 6,
+    RawI64 = 7,
+}
+
+impl TryFrom<u8> for ValueLane {
+    type Error = crate::TsinkError;
+    fn try_from(raw: u8) -> Result<Self> {
+        match raw {
+            0 => Ok(ValueLane::Numeric),
+            1 => Ok(ValueLane::Blob),
+            _ => Err(TsinkError::DataCorruption(format!(
+                "invalid value lane {raw}"
+            ))),
+        }
+    }
+}
+impl TryFrom<u8> for TimestampCodecId {
+    type Error = crate::TsinkError;
+    fn try_from(raw: u8) -> Result<Self> {
+        match raw {
+            1 => Ok(TimestampCodecId::FixedStepRle),
+            2 => Ok(TimestampCodecId::DeltaOfDeltaVarint),
+            3 => Ok(TimestampCodecId::DeltaVarint),
+            4 => Ok(TimestampCodecId::RawI64),
+            _ => Err(TsinkError::DataCorruption(format!(
+                "invalid timestamp codec id {raw}"
+            ))),
+        }
+    }
+}
+impl TryFrom<u8> for ValueCodecId {
+    type Error = crate::TsinkError;
+    fn try_from(raw: u8) -> Result<Self> {
+        match raw {
+            1 => Ok(ValueCodecId::GorillaXorF64),
+            2 => Ok(ValueCodecId::DeltaVarintI64),
+            3 => Ok(ValueCodecId::DeltaVarintU64),
+            4 => Ok(ValueCodecId::ConstantRle),
+            5 => Ok(ValueCodecId::BoolBitpack),
+            6 => Ok(ValueCodecId::LengthPrefixed),
+            7 => Ok(ValueCodecId::RawI64),
+            _ => Err(TsinkError::DataCorruption(format!(
+                "invalid value codec id {raw}"
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -52,14 +96,13 @@ pub struct ChunkPoint {
     pub value: Value,
 }
 
-const ACTIVE_POINT_SNAPSHOT_BLOCK_POINTS: usize = 64;
+pub(in crate::engine) const ACTIVE_POINT_SNAPSHOT_BLOCK_POINTS: usize = 64;
 
 #[derive(Debug)]
 pub struct Chunk {
     pub header: ChunkHeader,
     pub points: Vec<ChunkPoint>,
     pub encoded_payload: Vec<u8>,
-    pub wal_highwater: WalHighWatermark,
 }
 
 impl Clone for Chunk {
@@ -71,7 +114,6 @@ impl Clone for Chunk {
             header: self.header.clone(),
             points: self.points.clone(),
             encoded_payload: self.encoded_payload.clone(),
-            wal_highwater: self.wal_highwater,
         }
     }
 }
@@ -124,7 +166,7 @@ impl Chunk {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ChunkBuilder {
     series_id: SeriesId,
     lane: ValueLane,
@@ -133,6 +175,7 @@ pub struct ChunkBuilder {
     frozen_point_blocks: Vec<FrozenPointBlock>,
     tail_points: Vec<ChunkPoint>,
     point_count: usize,
+    variable_bytes: usize,
     is_sorted_by_ts: bool,
     last_ts: Option<i64>,
 }
@@ -168,10 +211,6 @@ impl FrozenPointBlock {
 
     fn capacity(&self) -> usize {
         self.points.capacity()
-    }
-
-    fn first_point(&self) -> Option<&ChunkPoint> {
-        self.points.first()
     }
 
     fn overlaps_range(&self, start: i64, end: i64) -> bool {
@@ -212,7 +251,6 @@ impl ChunkBuilderSnapshotBlock {
         self.as_slice().get(idx)
     }
 
-    #[cfg(test)]
     fn into_points(self) -> Vec<ChunkPoint> {
         match self {
             Self::Shared(points) => match Arc::try_unwrap(points) {
@@ -228,7 +266,6 @@ impl ChunkBuilderSnapshotBlock {
 pub(crate) struct ChunkBuilderSnapshot {
     point_blocks: Vec<ChunkBuilderSnapshotBlock>,
     #[cfg(test)]
-    #[allow(dead_code)]
     point_count: usize,
 }
 
@@ -259,7 +296,6 @@ impl ChunkBuilderSnapshot {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) fn len(&self) -> usize {
         self.point_count
     }
@@ -278,8 +314,6 @@ impl ChunkBuilderSnapshot {
         }
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) fn into_points(self) -> Vec<ChunkPoint> {
         let point_count = self
             .point_blocks
@@ -327,8 +361,11 @@ impl ChunkBuilder {
             max_points,
             point_block_max_points,
             frozen_point_blocks: Vec::new(),
-            tail_points: Vec::with_capacity(point_block_max_points),
+            // Most high-cardinality series start with just a few samples.
+            // Grow the first block on demand and preallocate only after it fills.
+            tail_points: Vec::new(),
             point_count: 0,
+            variable_bytes: 0,
             is_sorted_by_ts: true,
             last_ts: None,
         }
@@ -341,6 +378,9 @@ impl ChunkBuilder {
             }
         }
         self.last_ts = Some(ts);
+        self.variable_bytes = self
+            .variable_bytes
+            .saturating_add(super::encoder::variable_bytes(&value));
         self.tail_points.push(ChunkPoint { ts, value });
         self.point_count = self.point_count.saturating_add(1);
         self.freeze_full_tail_if_needed();
@@ -348,8 +388,10 @@ impl ChunkBuilder {
 
     pub fn is_full(&self) -> bool {
         self.point_count >= self.max_points
+            || self.variable_bytes >= super::encoder::ROLL_VARIABLE_BYTES
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.point_count
     }
@@ -362,19 +404,21 @@ impl ChunkBuilder {
             })
     }
 
-    pub(crate) fn point_block_capacity(&self) -> usize {
-        self.frozen_point_blocks.capacity()
-    }
-
-    pub(crate) fn frozen_point_block_count(&self) -> usize {
-        self.frozen_point_blocks.len()
-    }
-
-    pub fn first_point(&self) -> Option<&ChunkPoint> {
-        self.frozen_point_blocks
-            .first()
-            .and_then(FrozenPointBlock::first_point)
-            .or_else(|| self.tail_points.first())
+    /// Vector storage, including frozen block bounds and shared Vec headers.
+    /// Callers track variable-size values separately.
+    pub(in crate::engine) fn allocated_bytes(&self) -> usize {
+        self.capacity()
+            .saturating_mul(std::mem::size_of::<ChunkPoint>())
+            .saturating_add(
+                self.frozen_point_blocks
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<FrozenPointBlock>()),
+            )
+            .saturating_add(
+                self.frozen_point_blocks
+                    .len()
+                    .saturating_mul(std::mem::size_of::<Vec<ChunkPoint>>()),
+            )
     }
 
     pub fn is_empty(&self) -> bool {
@@ -431,6 +475,32 @@ impl ChunkBuilder {
         snapshot
     }
 
+    /// Rebuild only heads that lost samples. Captured snapshots may still
+    /// share frozen blocks, so never mutate their contents in place.
+    pub(in crate::engine) fn expire_before(&mut self, cutoff: i64) -> bool {
+        if self
+            .frozen_point_blocks
+            .iter()
+            .all(|block| block.min_ts >= cutoff)
+            && self.tail_points.iter().all(|point| point.ts >= cutoff)
+        {
+            return false;
+        }
+        let mut kept = Self::new(self.series_id, self.lane, self.max_points);
+        let frozen = self
+            .frozen_point_blocks
+            .drain(..)
+            .filter(|block| block.max_ts >= cutoff)
+            .flat_map(FrozenPointBlock::into_points);
+        for point in frozen.chain(self.tail_points.drain(..)) {
+            if point.ts >= cutoff {
+                kept.append(point.ts, point.value);
+            }
+        }
+        *self = kept;
+        true
+    }
+
     pub fn finalize(self, ts_codec: TimestampCodecId, value_codec: ValueCodecId) -> Option<Chunk> {
         if self.point_count == 0 {
             return None;
@@ -456,7 +526,6 @@ impl ChunkBuilder {
             },
             points,
             encoded_payload: Vec::new(),
-            wal_highwater: WalHighWatermark::default(),
         })
     }
 
@@ -465,13 +534,16 @@ impl ChunkBuilder {
             return;
         }
 
-        let mut frozen = Vec::with_capacity(self.point_block_max_points);
-        std::mem::swap(&mut frozen, &mut self.tail_points);
+        let remaining = self.max_points.saturating_sub(self.point_count);
+        let next = Vec::with_capacity(remaining.min(self.point_block_max_points));
+        let frozen = std::mem::replace(&mut self.tail_points, next);
         self.frozen_point_blocks.push(FrozenPointBlock::new(frozen));
-        self.tail_points = Vec::with_capacity(self.point_block_max_points);
     }
 
     fn into_points(self) -> Vec<ChunkPoint> {
+        if self.frozen_point_blocks.is_empty() {
+            return self.tail_points;
+        }
         let mut points = Vec::with_capacity(self.point_count);
         for block in self.frozen_point_blocks {
             points.extend(block.into_points());
@@ -485,6 +557,25 @@ impl ChunkBuilder {
 mod tests {
     use super::{ChunkBuilder, ValueLane};
     use crate::value::Value;
+
+    #[test]
+    fn sparse_tail_grows_on_demand_and_still_shares_finished_blocks() {
+        let mut builder = ChunkBuilder::new(1, ValueLane::Numeric, 2048);
+        assert_eq!(builder.capacity(), 0);
+        builder.append(0, Value::I64(0));
+        assert!(builder.capacity() <= 4);
+        for ts in 1..64 {
+            builder.append(ts, Value::I64(ts));
+        }
+        assert_eq!(builder.frozen_point_blocks.len(), 1);
+        let before = builder.snapshot_in_range(0, 128);
+        for ts in 64..128 {
+            builder.append(ts, Value::I64(ts));
+        }
+        assert_eq!(builder.frozen_point_blocks.len(), 2);
+        assert!(before.into_points().iter().map(|p| p.ts).eq(0..64));
+        assert!(builder.iter_points().map(|p| p.ts).eq(0..128));
+    }
 
     #[test]
     fn builder_tracks_monotonic_timestamps() {

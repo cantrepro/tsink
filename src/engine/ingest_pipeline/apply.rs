@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use super::super::super::{
-    Result, SamplesBatchFrame, SeriesId, SeriesValueFamily, TsinkError, Value, ValueLane,
+    Result, SamplesBatchFrame, SeriesId, SeriesValueFamily, TsinkError, ValueLane,
     WriteApplyContext, WriteSeriesValidationContext,
 };
 use super::super::lane_name;
@@ -18,20 +18,9 @@ impl<'a> WriteApplier<'a> {
         Self { engine }
     }
 
-    pub(super) fn append_point_to_series(
-        &self,
-        series_id: SeriesId,
-        lane: ValueLane,
-        ts: i64,
-        value: Value,
-    ) -> Result<()> {
-        self.engine
-            .append_legacy_point_to_series(series_id, lane, ts, value)
-    }
-
     pub(super) fn rollback_prepared_write(&self, prepared: PreparedWrite) {
         self.engine
-            .registry
+            .series_validation
             .rollback_created_series(&prepared.resolved.created_series);
     }
 
@@ -61,7 +50,7 @@ impl<'a> WriteApplier<'a> {
             err
         };
         self.engine
-            .registry
+            .series_validation
             .rollback_series_value_family_reservations(&assigned_series_families);
         self.engine
             .shard_mutation
@@ -92,39 +81,42 @@ impl<'a> WriteApplier<'a> {
 
         staged.assigned_series_families = match self
             .engine
-            .registry
+            .series_validation
             .reserve_series_value_families(&staged.prepared.pending_series_families)
         {
             Ok(assigned_series_families) => assigned_series_families,
             Err(err) => return Err(Box::new((staged, err))),
         };
 
-        if let Err(err) = self.engine.shard_mutation.ingest_pending_points(
+        let mutation = self.engine.shard_mutation;
+        let stable = mutation.chunks.batch_gate.read();
+        let points = std::mem::take(&mut staged.prepared.resolved.pending_points);
+        let changes = match mutation.prepare_changes(points, false) {
+            Ok(changes) => changes,
+            Err(err) => return Err(Box::new((staged, err))),
+        };
+        Ok(AppliedWrite {
+            staged,
+            changes,
+            _stable: stable,
+        })
+    }
+
+    pub(super) fn install(&self, applied: AppliedWrite<'a>) {
+        let created = &applied.staged.prepared.resolved.created_series;
+        if !created.is_empty() {
+            self.engine.series_validation.with_registry(|registry| {
+                registry.commit_created_series(created);
+            });
+        }
+        self.engine.shard_mutation.install_changes(
             self.engine.memory,
             self.engine.publication,
-            std::mem::take(&mut staged.prepared.resolved.pending_points),
-        ) {
-            return Err(Box::new((staged, err)));
-        }
-
-        self.engine.publication.mark_series_pending(
-            staged
-                .prepared
-                .resolved
-                .created_series
-                .iter()
-                .map(|resolution| resolution.series_id),
+            applied.changes,
         );
-
-        let StagedWrite {
-            prepared,
-            staged_wal,
-            ..
-        } = staged;
-        Ok(AppliedWrite {
-            prepared_wal: prepared.prepared_wal,
-            staged_wal,
-        })
+        self.engine
+            .publication
+            .mark_series_pending(created.iter().map(|resolution| resolution.series_id));
     }
 
     pub(super) fn apply_staged_write_or_rollback(
@@ -272,17 +264,20 @@ impl<'a> WriteApplier<'a> {
     ) -> Result<Vec<SamplesBatchFrame>> {
         let mut batches = Vec::with_capacity(grouped.len());
         for (series_id, (lane, indexes)) in grouped {
-            let mut point_refs = Vec::with_capacity(indexes.len());
-            for idx in indexes {
-                let point = &points[*idx];
-                point_refs.push((point.ts, &point.value));
+            for group in indexes.chunks(usize::from(u16::MAX)) {
+                let point_refs = group
+                    .iter()
+                    .map(|&idx| {
+                        let point = &points[idx];
+                        (point.ts, &point.value)
+                    })
+                    .collect::<Vec<_>>();
+                batches.push(SamplesBatchFrame::from_points(
+                    *series_id,
+                    *lane,
+                    &point_refs,
+                )?);
             }
-
-            batches.push(SamplesBatchFrame::from_timestamp_value_refs(
-                *series_id,
-                *lane,
-                &point_refs,
-            )?);
         }
 
         Ok(batches)
@@ -317,7 +312,7 @@ impl<'a> WriteApplier<'a> {
         // state without re-running admission-control or retention rejections from live ingest.
         let assigned_series_families = match self
             .engine
-            .registry
+            .series_validation
             .reserve_series_value_families(&pending_series_families)
         {
             Ok(assigned_series_families) => assigned_series_families,
@@ -329,18 +324,21 @@ impl<'a> WriteApplier<'a> {
             }
         };
 
-        if let Err(err) = self.engine.shard_mutation.ingest_pending_points(
-            self.engine.memory,
-            self.engine.publication,
-            pending_points,
-        ) {
-            self.engine
-                .registry
-                .rollback_series_value_family_reservations(&assigned_series_families);
-            self.engine
-                .shard_mutation
-                .rollback_empty_series_lane_reservations(self.engine.memory, &reserved_series);
-            return Err(err);
+        let mutation = self.engine.shard_mutation;
+        let _stable = mutation.chunks.batch_gate.read();
+        match mutation.prepare_changes(pending_points, true) {
+            Ok(changes) => {
+                mutation.install_changes(self.engine.memory, self.engine.publication, changes)
+            }
+            Err(err) => {
+                self.engine
+                    .series_validation
+                    .rollback_series_value_family_reservations(&assigned_series_families);
+                self.engine
+                    .shard_mutation
+                    .rollback_empty_series_lane_reservations(self.engine.memory, &reserved_series);
+                return Err(err);
+            }
         }
 
         Ok(())
@@ -354,9 +352,9 @@ mod tests {
     use super::super::resolve::WriteResolver;
     use super::*;
     use crate::engine::storage_engine::{ChunkStorage, ChunkStorageOptions, WAL_DIR_NAME};
+    use crate::engine::wal::WalSyncMode;
     use crate::engine::wal::{FramedWal, ReplayFrame};
-    use crate::wal::WalSyncMode;
-    use crate::{DataPoint, Label, Row, Storage};
+    use crate::{DataPoint, Label, Row};
     use tempfile::TempDir;
 
     fn assert_engine_memory_usage_reconciled(storage: &ChunkStorage) {
@@ -369,30 +367,7 @@ mod tests {
         let reconciled = storage.memory_observability_snapshot();
 
         assert_eq!(incremental.budgeted_bytes, reconciled_total);
-        assert_eq!(incremental.budgeted_bytes, reconciled.budgeted_bytes);
-        assert_eq!(incremental.excluded_bytes, reconciled.excluded_bytes);
-        assert_eq!(
-            incremental.active_and_sealed_bytes,
-            reconciled.active_and_sealed_bytes
-        );
-        assert_eq!(incremental.registry_bytes, reconciled.registry_bytes);
-        assert_eq!(
-            incremental.metadata_cache_bytes,
-            reconciled.metadata_cache_bytes
-        );
-        assert_eq!(
-            incremental.persisted_index_bytes,
-            reconciled.persisted_index_bytes
-        );
-        assert_eq!(
-            incremental.persisted_mmap_bytes,
-            reconciled.persisted_mmap_bytes
-        );
-        assert_eq!(incremental.tombstone_bytes, reconciled.tombstone_bytes);
-        assert_eq!(
-            incremental.excluded_persisted_mmap_bytes,
-            reconciled.excluded_persisted_mmap_bytes
-        );
+        assert_eq!(incremental, reconciled);
     }
 
     #[test]

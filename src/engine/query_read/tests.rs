@@ -5,9 +5,6 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 
-use super::analysis::{analyze_series_read_sources, SeriesReadAnalysis};
-use super::merge::{pop_next_point_from_sources, QueryMergeCursor, QueryMergeSourceRef};
-use super::pagination::{RawSeriesPagination, SortedSeriesDedupeMode, SortedSeriesPageCollector};
 use super::*;
 use crate::engine::chunk::ChunkHeader;
 
@@ -24,7 +21,6 @@ fn test_options(current_time_override: Option<i64>) -> ChunkStorageOptions {
         retention_window: i64::MAX,
         future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
         retention_enforced: false,
-        runtime_mode: StorageRuntimeMode::ReadWrite,
         partition_window: i64::MAX,
         max_active_partition_heads_per_series:
             crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -37,10 +33,6 @@ fn test_options(current_time_override: Option<i64>) -> ChunkStorageOptions {
         compaction_interval: DEFAULT_COMPACTION_INTERVAL,
         background_threads_enabled: false,
         background_fail_fast: false,
-        metadata_shard_count: None,
-        remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-        remote_segment_refresh_interval: Duration::from_secs(5),
-        tiered_storage: None,
         #[cfg(test)]
         current_time_override,
     }
@@ -88,85 +80,52 @@ fn unsorted_chunk(series_id: SeriesId, points: &[(i64, f64)]) -> Arc<Chunk> {
             point_count: u16::try_from(points.len()).unwrap_or(u16::MAX),
             min_ts,
             max_ts,
-            ts_codec: crate::engine::chunk::TimestampCodecId::DeltaOfDeltaBitpack,
+            ts_codec: crate::engine::chunk::TimestampCodecId::DeltaOfDeltaVarint,
             value_codec: crate::engine::chunk::ValueCodecId::GorillaXorF64,
         },
         points: chunk_points,
         encoded_payload: Vec::new(),
-        wal_highwater: WalHighWatermark::default(),
     })
 }
 
-struct FakeMergeCursor {
-    points: Vec<DataPoint>,
-    next_idx: usize,
-}
-
-impl FakeMergeCursor {
-    fn new(points: Vec<DataPoint>) -> Self {
-        Self {
-            points,
-            next_idx: 0,
-        }
-    }
-}
-
-impl QueryMergeCursor for FakeMergeCursor {
-    fn peek_timestamp(&mut self) -> Result<Option<i64>> {
-        Ok(self.points.get(self.next_idx).map(|point| point.timestamp))
-    }
-
-    fn pop_point(&mut self) -> Result<Option<DataPoint>> {
-        let point = self.points.get(self.next_idx).cloned();
-        if point.is_some() {
-            self.next_idx = self.next_idx.saturating_add(1);
-        }
-        Ok(point)
-    }
+#[test]
+fn unsorted_sealed_data_is_ordered_and_filtered() {
+    let storage = live_storage(4);
+    let mut snapshot = storage.snapshot_series_read_sources(7, 0, 10).unwrap();
+    snapshot
+        .sealed_chunks
+        .push(unsorted_chunk(7, &[(2, 2.0), (1, 1.0)]));
+    let mut cursor = SeriesCursor::new(snapshot, 0, 10);
+    assert_eq!(cursor.next_visible().unwrap(), Some(DataPoint::new(1, 1.0)));
+    assert_eq!(cursor.next_visible().unwrap(), Some(DataPoint::new(2, 2.0)));
+    assert_eq!(cursor.next_visible().unwrap(), None);
 }
 
 #[test]
-fn analyze_series_read_sources_routes_unsorted_sealed_data_to_append_sort() {
-    let analysis = analyze_series_read_sources(
-        &[],
-        &[unsorted_chunk(7, &[(2, 2.0), (1, 1.0)])],
-        &ActiveSeriesSnapshot::default(),
-        0,
-        10,
-    );
-
-    assert_eq!(
-        analysis,
-        SeriesReadAnalysis {
-            estimated_points: 2,
-            has_overlap: false,
-            requires_output_validation: true,
-            requires_timestamp_dedupe: false,
-            requires_exact_dedupe: false,
-            persisted_source_sorted: true,
-            sealed_source_sorted: true,
-        }
-    );
-    assert!(!analysis.can_use_merge_path());
-}
-
-#[test]
-fn pop_next_point_from_sources_preserves_source_precedence_on_timestamp_ties() {
-    let mut persisted =
-        FakeMergeCursor::new(vec![DataPoint::new(1, 10.0), DataPoint::new(5, 50.0)]);
-    let mut sealed = FakeMergeCursor::new(vec![DataPoint::new(1, 20.0), DataPoint::new(4, 40.0)]);
-    let mut active = FakeMergeCursor::new(vec![DataPoint::new(1, 30.0), DataPoint::new(3, 30.5)]);
-
-    let mut sources = [
-        QueryMergeSourceRef::new(&mut persisted),
-        QueryMergeSourceRef::new(&mut sealed),
-        QueryMergeSourceRef::new(&mut active),
-    ];
-    let mut merged = Vec::new();
-    while let Some(point) = pop_next_point_from_sources(&mut sources).unwrap() {
-        merged.push(point);
-    }
-
+fn overlapping_runs_and_active_points_use_the_same_order() {
+    let storage = live_storage(4);
+    storage
+        .insert_rows(&[
+            Row::new("counter", DataPoint::new(1, 30.0)),
+            Row::new("counter", DataPoint::new(3, 30.5)),
+        ])
+        .unwrap();
+    let id = storage
+        .catalog
+        .registry
+        .read()
+        .resolve_existing("counter", &[])
+        .unwrap()
+        .series_id;
+    let mut snapshot = storage.snapshot_series_read_sources(id, 0, 10).unwrap();
+    snapshot
+        .sealed_chunks
+        .push(unsorted_chunk(id, &[(1, 20.0), (4, 40.0)]));
+    snapshot
+        .sealed_chunks
+        .push(unsorted_chunk(id, &[(1, 10.0), (5, 50.0)]));
+    let mut cursor = SeriesCursor::new(snapshot, 0, 10);
+    let merged: Vec<_> = std::iter::from_fn(|| cursor.next_visible().unwrap()).collect();
     assert_eq!(
         merged,
         vec![
@@ -175,30 +134,36 @@ fn pop_next_point_from_sources_preserves_source_precedence_on_timestamp_ties() {
             DataPoint::new(1, 30.0),
             DataPoint::new(3, 30.5),
             DataPoint::new(4, 40.0),
-            DataPoint::new(5, 50.0),
+            DataPoint::new(5, 50.0)
         ]
     );
 }
 
 #[test]
-fn sorted_series_page_collector_applies_pagination_after_filters_and_dedupe() {
-    let tombstones = [tombstone::TombstoneRange { start: 12, end: 13 }];
-    let mut collector = SortedSeriesPageCollector::new(
-        Some(11),
-        Some(&tombstones),
-        SortedSeriesDedupeMode::Timestamp,
-        RawSeriesPagination::new(1, Some(1)),
-    );
-
-    assert!(!collector.push(DataPoint::new(10, 10.0)));
-    assert!(!collector.push(DataPoint::new(11, 11.0)));
-    assert!(!collector.push(DataPoint::new(11, 11.5)));
-    assert!(!collector.push(DataPoint::new(12, 12.0)));
-    assert!(!collector.push(DataPoint::new(13, 13.0)));
-    collector.finish();
-
-    assert_eq!(collector.final_rows_seen(), 2);
-    assert_eq!(collector.into_points(), vec![DataPoint::new(13, 13.0)]);
+fn pagination_follows_retention_tombstones_and_exact_deduplication() {
+    let storage = live_storage(4);
+    let mut snapshot = storage.snapshot_series_read_sources(7, 0, 20).unwrap();
+    snapshot.sealed_chunks.push(unsorted_chunk(
+        7,
+        &[
+            (10, 10.0),
+            (11, 11.0),
+            (11, 11.5),
+            (11, 11.0),
+            (12, 12.0),
+            (13, 13.0),
+        ],
+    ));
+    snapshot.cutoff = Some(11);
+    snapshot
+        .tombstones
+        .push(tombstone::TombstoneRange { start: 12, end: 13 });
+    let mut cursor = SeriesCursor::new(snapshot, 0, 20);
+    let page: Vec<_> = std::iter::from_fn(|| cursor.next_visible().unwrap())
+        .skip(1)
+        .take(2)
+        .collect();
+    assert_eq!(page, [DataPoint::new(11, 11.5), DataPoint::new(13, 13.0)]);
 }
 
 #[test]
@@ -253,19 +218,24 @@ fn snapshot_in_memory_series_sources_release_shard_locks_without_select_wrapper(
     let (snapshot_ready_tx, snapshot_ready_rx) = mpsc::channel();
     let (snapshot_release_tx, snapshot_release_rx) = mpsc::channel();
     let snapshot_thread = thread::spawn(move || {
-        let (snapshot, stats) =
-            snapshot_storage.snapshot_in_memory_series_sources(query_series_id, 0, 256);
+        let snapshot = snapshot_storage.snapshot_in_memory_series_sources(query_series_id, 0, 256);
         snapshot_ready_tx
-            .send((snapshot.active_point_count(), stats.snapshot_count()))
+            .send(snapshot.active_point_count())
             .unwrap();
         snapshot_release_rx.recv().unwrap();
     });
 
-    let (point_count, snapshots) = snapshot_ready_rx
+    let point_count = snapshot_ready_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("snapshot did not complete");
     assert_eq!(point_count, 192);
-    assert_eq!(snapshots, 1);
+    assert_eq!(
+        storage
+            .observability_snapshot()
+            .query
+            .merge_path_shard_snapshots_total,
+        1
+    );
 
     let writer_storage = Arc::clone(&storage);
     let (writer_tx, writer_rx) = mpsc::channel();
@@ -294,7 +264,7 @@ fn snapshot_in_memory_series_sources_release_shard_locks_without_select_wrapper(
 }
 
 #[test]
-fn merge_and_append_sort_paths_match_for_persisted_and_active_exact_duplicates() {
+fn iterated_and_full_reads_match_for_persisted_and_active_exact_duplicates() {
     let temp_dir = TempDir::new().unwrap();
     let storage = persistent_numeric_storage(temp_dir.path(), 4);
     let labels = vec![Label::new("host", "equivalent")];
@@ -306,7 +276,7 @@ fn merge_and_append_sort_paths_match_for_persisted_and_active_exact_duplicates()
         ])
         .unwrap();
     storage.flush_all_active().unwrap();
-    assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+    assert!(storage.persist_segment().unwrap());
 
     storage
         .insert_rows(&[
@@ -322,32 +292,14 @@ fn merge_and_append_sort_paths_match_for_persisted_and_active_exact_duplicates()
         .resolve_existing("cpu", &labels)
         .unwrap()
         .series_id;
-    let plan = TieredQueryPlan::from_cutoffs(0, 10, None, None);
 
-    let (merge_snapshot, _) = storage
-        .snapshot_series_read_sources(series_id, 0, 10, plan)
+    let merge_points = storage.collect_points_for_series(series_id, 0, 10).unwrap();
+    let iterated = storage
+        .query_iter("cpu", crate::QueryOptions::new(0, 10).with_labels(labels))
+        .unwrap()
+        .collect::<Result<Vec<_>>>()
         .unwrap();
-    assert!(merge_snapshot.analysis.can_use_merge_path());
-    let mut merge_points = Vec::new();
-    storage
-        .execute_series_read_merge_path(series_id, 0, 10, merge_snapshot, &mut merge_points)
-        .unwrap();
-
-    let (append_snapshot, _) = storage
-        .snapshot_series_read_sources(series_id, 0, 10, plan)
-        .unwrap();
-    let mut append_sort_points = Vec::new();
-    storage
-        .execute_series_read_append_sort_path(
-            series_id,
-            0,
-            10,
-            append_snapshot,
-            &mut append_sort_points,
-        )
-        .unwrap();
-
-    assert_eq!(merge_points, append_sort_points);
+    assert_eq!(iterated, merge_points);
     assert_eq!(
         merge_points,
         vec![

@@ -1,81 +1,8 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::Path;
 
 use super::*;
-use crate::label::stable_series_identity_hash;
-use crate::storage::{
-    metric_series_matches_shard_scope, MetadataShardScope, QueryOptions, QueryRowsScanOptions,
-    ShardWindowScanOptions,
-};
-
-fn labels_for_shard(metric: &str, shard_count: u32, target_shard: u32, prefix: &str) -> Vec<Label> {
-    (0..4096u32)
-        .map(|idx| vec![Label::new("host", format!("{prefix}-{idx}"))])
-        .find(|labels| {
-            (stable_series_identity_hash(metric, labels) % u64::from(shard_count)) as u32
-                == target_shard
-        })
-        .unwrap()
-}
-
-fn labels_not_in_shard(
-    metric: &str,
-    shard_count: u32,
-    excluded_shard: u32,
-    prefix: &str,
-) -> Vec<Label> {
-    (0..4096u32)
-        .map(|idx| vec![Label::new("host", format!("{prefix}-{idx}"))])
-        .find(|labels| {
-            (stable_series_identity_hash(metric, labels) % u64::from(shard_count)) as u32
-                != excluded_shard
-        })
-        .unwrap()
-}
-
-fn labels_for_shard_with_job(
-    metric: &str,
-    shard_count: u32,
-    target_shard: u32,
-    prefix: &str,
-    job: Option<&str>,
-) -> Vec<Label> {
-    (0..4096u32)
-        .map(|idx| {
-            let mut labels = vec![Label::new("host", format!("{prefix}-{idx}"))];
-            if let Some(job) = job {
-                labels.push(Label::new("job", job));
-            }
-            labels
-        })
-        .find(|labels| {
-            (stable_series_identity_hash(metric, labels) % u64::from(shard_count)) as u32
-                == target_shard
-        })
-        .unwrap()
-}
-
-fn labels_not_in_shard_with_job(
-    metric: &str,
-    shard_count: u32,
-    excluded_shard: u32,
-    prefix: &str,
-    job: Option<&str>,
-) -> Vec<Label> {
-    (0..4096u32)
-        .map(|idx| {
-            let mut labels = vec![Label::new("host", format!("{prefix}-{idx}"))];
-            if let Some(job) = job {
-                labels.push(Label::new("job", job));
-            }
-            labels
-        })
-        .find(|labels| {
-            (stable_series_identity_hash(metric, labels) % u64::from(shard_count)) as u32
-                != excluded_shard
-        })
-        .unwrap()
-}
+use crate::storage::QueryOptions;
 
 fn runtime_metadata_delta_series_ids(storage: &ChunkStorage) -> Vec<u64> {
     storage
@@ -87,27 +14,12 @@ fn runtime_metadata_delta_series_ids(storage: &ChunkStorage) -> Vec<u64> {
         .collect()
 }
 
-fn persistent_numeric_storage_with_metadata_shards(
-    root: &Path,
-    timestamp_precision: TimestampPrecision,
-    chunk_point_cap: usize,
-    metadata_shard_count: u32,
-) -> ChunkStorage {
-    super::persistent_numeric_storage_with_metadata_shards(
-        root,
-        timestamp_precision,
-        chunk_point_cap,
-        metadata_shard_count,
-    )
-}
-
 fn live_numeric_storage(
     root: &Path,
     timestamp_precision: TimestampPrecision,
     chunk_point_cap: usize,
     current_time_override: i64,
     retention: Duration,
-    metadata_shard_count: Option<u32>,
 ) -> ChunkStorage {
     super::live_numeric_storage_with_config(
         root,
@@ -115,7 +27,6 @@ fn live_numeric_storage(
         chunk_point_cap,
         current_time_override,
         retention,
-        metadata_shard_count,
     )
 }
 
@@ -151,80 +62,6 @@ fn summary_needs_exact_scan(
     summary
         .exhaustive_floor_inclusive
         .is_none_or(|floor| start < floor)
-}
-
-fn legacy_postings_contributors_memory_usage_bytes<K>(
-    contributors: &BTreeMap<K, Vec<usize>>,
-    key_bytes: impl Fn(&K) -> usize,
-) -> usize {
-    let mut bytes = 0usize;
-    for (key, slots) in contributors {
-        bytes = bytes
-            .saturating_add(std::mem::size_of::<(K, Vec<usize>)>())
-            .saturating_add(key_bytes(key))
-            .saturating_add(
-                slots
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<usize>()),
-            );
-    }
-    bytes
-}
-
-fn legacy_removed_persisted_metadata_bytes(
-    loaded: &crate::engine::segment::LoadedSegmentIndexes,
-) -> usize {
-    let mut bytes = loaded.indexed_segments.iter().fold(0usize, |acc, segment| {
-        acc.saturating_add(segment.postings.memory_usage_bytes())
-    });
-
-    let mut segment_roots_by_slot = HashMap::new();
-    let mut merged_metric_segments = BTreeMap::<String, Vec<usize>>::new();
-    let mut merged_label_name_segments = BTreeMap::<String, Vec<usize>>::new();
-    let mut merged_label_segments = BTreeMap::<(String, String), Vec<usize>>::new();
-    for (slot, segment) in loaded.indexed_segments.iter().enumerate() {
-        segment_roots_by_slot.insert(slot, segment.root.clone());
-        for metric in segment.postings.metric_postings.keys() {
-            merged_metric_segments
-                .entry(metric.clone())
-                .or_default()
-                .push(slot);
-        }
-        for label_name in segment.postings.label_name_postings.keys() {
-            merged_label_name_segments
-                .entry(label_name.clone())
-                .or_default()
-                .push(slot);
-        }
-        for label in segment.postings.label_postings.keys() {
-            merged_label_segments
-                .entry(label.clone())
-                .or_default()
-                .push(slot);
-        }
-    }
-
-    bytes = bytes.saturating_add(ChunkStorage::hash_map_memory_usage_bytes::<
-        usize,
-        std::path::PathBuf,
-    >(&segment_roots_by_slot));
-    for root in segment_roots_by_slot.values() {
-        bytes = bytes.saturating_add(root.as_os_str().len());
-    }
-
-    bytes = bytes.saturating_add(legacy_postings_contributors_memory_usage_bytes(
-        &merged_metric_segments,
-        |metric| metric.capacity(),
-    ));
-    bytes = bytes.saturating_add(legacy_postings_contributors_memory_usage_bytes(
-        &merged_label_name_segments,
-        |label_name| label_name.capacity(),
-    ));
-    bytes = bytes.saturating_add(legacy_postings_contributors_memory_usage_bytes(
-        &merged_label_segments,
-        |(label_name, label_value)| label_name.capacity().saturating_add(label_value.capacity()),
-    ));
-    bytes
 }
 
 #[test]
@@ -312,7 +149,6 @@ fn select_series_racing_revival_write_does_not_prune_materialized_series() {
         8,
         20,
         Duration::from_secs(5),
-        None,
     ));
     let metric = "select_series_revival_race";
     let labels = vec![Label::new("host", "a")];
@@ -902,7 +738,7 @@ fn select_series_broad_empty_matching_regex_avoids_all_series_seed() {
 }
 
 #[test]
-fn select_series_metric_negative_regex_stays_on_indexed_metadata_path() {
+fn select_series_literal_name_label_negative_regex_stays_on_indexed_metadata_path() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -911,22 +747,22 @@ fn select_series_metric_negative_regex_stays_on_indexed_metadata_path() {
         .insert_rows(&[
             Row::with_labels(
                 "cpu",
-                vec![Label::new("instance", "instance-0000")],
+                vec![Label::new("__name__", "instance-0000")],
                 DataPoint::new(1_000, 1.0),
             ),
             Row::with_labels(
                 "mem",
-                vec![Label::new("instance", "instance-0001")],
+                vec![Label::new("__name__", "instance-0001")],
                 DataPoint::new(1_001, 2.0),
             ),
             Row::with_labels(
                 "disk",
-                vec![Label::new("instance", "instance-0002")],
+                vec![Label::new("__name__", "instance-0002")],
                 DataPoint::new(1_002, 3.0),
             ),
             Row::with_labels(
                 "io",
-                vec![Label::new("instance", "instance-0003")],
+                vec![Label::new("__name__", "instance-0003")],
                 DataPoint::new(1_003, 4.0),
             ),
         ])
@@ -942,8 +778,10 @@ fn select_series_metric_negative_regex_stays_on_indexed_metadata_path() {
 
     let selected = storage
         .select_series(
-            &SeriesSelection::new()
-                .with_matcher(SeriesMatcher::regex_no_match("__name__", "cpu|mem")),
+            &SeriesSelection::new().with_matcher(SeriesMatcher::regex_no_match(
+                "__name__",
+                "instance-0000|instance-0001",
+            )),
         )
         .unwrap();
 
@@ -957,7 +795,7 @@ fn select_series_metric_negative_regex_stays_on_indexed_metadata_path() {
     assert_eq!(
         all_series_seeds.load(Ordering::SeqCst),
         0,
-        "metric negative-regex selectors should stay on indexed metadata paths",
+        "label negative-regex selectors should stay on indexed metadata paths",
     );
 
     storage.clear_metadata_all_series_seed_hook();
@@ -2057,7 +1895,6 @@ fn runtime_segment_adoption_uses_merged_persisted_postings_for_metadata_selectio
             retention_window: i64::MAX,
             future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
             retention_enforced: true,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -2070,10 +1907,6 @@ fn runtime_segment_adoption_uses_merged_persisted_postings_for_metadata_selectio
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: false,
             background_fail_fast: false,
-            metadata_shard_count: None,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             #[cfg(test)]
             current_time_override: None,
         },
@@ -2134,13 +1967,13 @@ fn runtime_segment_adoption_uses_merged_persisted_postings_for_metadata_selectio
 }
 
 #[test]
-fn reopened_large_history_metadata_snapshots_drop_legacy_duplicate_postings_bytes() {
+fn reopened_segments_share_one_label_index_across_live_writes() {
     let temp_dir = TempDir::new().unwrap();
     let series_count = 2_048usize;
-    let segment_count = 4usize;
+    let flush_count = 4usize;
 
     let storage = persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Seconds, 1);
-    for segment_idx in 0..segment_count {
+    for flush_idx in 0..flush_count {
         let rows = (0..series_count)
             .map(|idx| {
                 Row::with_labels(
@@ -2151,8 +1984,8 @@ fn reopened_large_history_metadata_snapshots_drop_legacy_duplicate_postings_byte
                         Label::new("tenant", format!("tenant-{:02}", idx % 8)),
                     ],
                     DataPoint::new(
-                        10_000 * segment_idx as i64 + idx as i64,
-                        (segment_idx * series_count + idx) as f64,
+                        10_000 * flush_idx as i64 + idx as i64,
+                        (flush_idx * series_count + idx) as f64,
                     ),
                 )
             })
@@ -2165,17 +1998,19 @@ fn reopened_large_history_metadata_snapshots_drop_legacy_duplicate_postings_byte
     }
     storage.close().unwrap();
 
-    let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
-    let loaded = load_segment_indexes(&lane_path).unwrap();
-    assert!(
-        loaded.indexed_segments.len() >= segment_count,
-        "expected multiple persisted segments for the duplicated-postings regression",
-    );
-    let legacy_removed_bytes = legacy_removed_persisted_metadata_bytes(&loaded);
-
     let reopened =
         reopen_persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Seconds, 1);
-    let startup_snapshot = reopened.memory_observability_snapshot();
+    let index_bytes = || {
+        let index = reopened.persisted.persisted_index.read();
+        // Each flush may split the series across several segments.
+        assert!(index.segments_by_root.len() >= flush_count);
+        let postings = &index.merged_postings;
+        assert_eq!(postings.series_postings.len(), series_count as u64);
+        // All segments cover the same instances, jobs and tenants.
+        assert_eq!(postings.label_postings.len(), series_count + 64 + 8);
+        postings.memory_usage_bytes()
+    };
+    let startup_bytes = index_bytes();
 
     reopened
         .insert_rows(&[
@@ -2206,29 +2041,8 @@ fn reopened_large_history_metadata_snapshots_drop_legacy_duplicate_postings_byte
         1,
         "steady-state query should still see the live missing-label series",
     );
-    let steady_state_snapshot = reopened.memory_observability_snapshot();
-
-    let legacy_startup_bytes = startup_snapshot
-        .persisted_index_bytes
-        .saturating_add(legacy_removed_bytes);
-    let legacy_steady_state_bytes = steady_state_snapshot
-        .persisted_index_bytes
-        .saturating_add(legacy_removed_bytes);
-
-    assert!(
-        legacy_removed_bytes >= 512 * 1024,
-        "expected the removed duplicate runtime metadata to be material, observed only {legacy_removed_bytes} bytes",
-    );
-    assert!(
-        startup_snapshot.persisted_index_bytes * 4 <= legacy_startup_bytes * 3,
-        "startup persisted-index memory should drop materially after removing duplicated segment postings (actual={}, legacy={legacy_startup_bytes})",
-        startup_snapshot.persisted_index_bytes,
-    );
-    assert!(
-        steady_state_snapshot.persisted_index_bytes * 4 <= legacy_steady_state_bytes * 3,
-        "steady-state persisted-index memory should stay materially below the legacy duplicated footprint (actual={}, legacy={legacy_steady_state_bytes})",
-        steady_state_snapshot.persisted_index_bytes,
-    );
+    assert_eq!(index_bytes(), startup_bytes);
+    assert_eq!(runtime_metadata_delta_series_ids(&reopened).len(), 2);
 
     reopened.close().unwrap();
 }
@@ -2306,7 +2120,6 @@ fn persisted_merged_postings_update_across_segment_removal_and_re_adoption() {
             retention_window: i64::MAX,
             future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
             retention_enforced: true,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -2319,10 +2132,6 @@ fn persisted_merged_postings_update_across_segment_removal_and_re_adoption() {
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: false,
             background_fail_fast: false,
-            metadata_shard_count: None,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             #[cfg(test)]
             current_time_override: None,
         },
@@ -2458,7 +2267,7 @@ fn persisted_merged_postings_update_across_segment_removal_and_re_adoption() {
 fn select_series_time_range_uses_chunk_indexes() {
     let temp_dir = TempDir::new().unwrap();
     let now = 1_000;
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_current_time_override_for_tests(now)
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
@@ -2482,7 +2291,7 @@ fn select_series_time_range_uses_chunk_indexes() {
         .unwrap();
     storage.close().unwrap();
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_current_time_override_for_tests(now)
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
@@ -2494,7 +2303,7 @@ fn select_series_time_range_uses_chunk_indexes() {
         .select_series(
             &SeriesSelection::new()
                 .with_metric("cpu")
-                .with_time_range(100, 300),
+                .with_range(100..300),
         )
         .unwrap();
     assert_eq!(selected.len(), 1);
@@ -2548,11 +2357,7 @@ fn select_series_time_range_uses_visibility_summary_when_visible_cache_entries_a
 
     assert_eq!(
         storage
-            .select_series(
-                &SeriesSelection::new()
-                    .with_metric("cpu")
-                    .with_time_range(2, 3),
-            )
+            .select_series(&SeriesSelection::new().with_metric("cpu").with_range(2..3),)
             .unwrap(),
         vec![MetricSeries {
             name: "cpu".to_string(),
@@ -2594,7 +2399,7 @@ fn select_series_time_range_uses_visible_timestamp_cache_before_persisted_decode
             ])
             .unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
     }
 
     let reopened =
@@ -2605,7 +2410,7 @@ fn select_series_time_range_uses_visible_timestamp_cache_before_persisted_decode
             &SeriesSelection::new()
                 .with_metric("cpu")
                 .with_matcher(SeriesMatcher::equal("host", "a"))
-                .with_time_range(500, 501),
+                .with_range(500..501),
         )
         .unwrap();
 
@@ -2630,7 +2435,7 @@ fn select_series_time_range_uses_visible_timestamp_cache_before_persisted_decode
         .select_series(
             &SeriesSelection::new()
                 .with_metric("cpu")
-                .with_time_range(200, 300),
+                .with_range(200..300),
         )
         .unwrap()
         .is_empty());
@@ -2654,7 +2459,6 @@ fn select_series_time_range_sees_encoded_only_sealed_chunks_before_persistence()
         4,
         100,
         Duration::from_secs(14 * 24 * 3600),
-        None,
     );
 
     storage
@@ -2681,11 +2485,7 @@ fn select_series_time_range_sees_encoded_only_sealed_chunks_before_persistence()
 
     assert_eq!(
         storage
-            .select_series(
-                &SeriesSelection::new()
-                    .with_metric("cpu")
-                    .with_time_range(15, 25),
-            )
+            .select_series(&SeriesSelection::new().with_metric("cpu").with_range(15..25),)
             .unwrap(),
         vec![MetricSeries {
             name: "cpu".to_string(),
@@ -2697,19 +2497,16 @@ fn select_series_time_range_sees_encoded_only_sealed_chunks_before_persistence()
 }
 
 #[test]
-fn select_series_in_shards_time_range_sees_encoded_only_sealed_chunks_before_persistence() {
+fn select_series_time_range_filters_multiple_encoded_series() {
     let temp_dir = TempDir::new().unwrap();
-    let shard_count = 8;
-    let target_shard = 3;
-    let target_labels = labels_for_shard("cpu", shard_count, target_shard, "sealed-target");
-    let other_labels = labels_not_in_shard("cpu", shard_count, target_shard, "sealed-other");
+    let target_labels = vec![Label::new("host", "sealed-target")];
+    let other_labels = vec![Label::new("host", "sealed-other")];
     let storage = live_numeric_storage(
         temp_dir.path(),
         TimestampPrecision::Seconds,
         4,
         100,
         Duration::from_secs(14 * 24 * 3600),
-        Some(shard_count),
     );
 
     storage
@@ -2735,12 +2532,9 @@ fn select_series_in_shards_time_range_sees_encoded_only_sealed_chunks_before_per
     assert!(!chunks[0].encoded_payload.is_empty());
     drop(sealed);
 
-    let selection = SeriesSelection::new()
-        .with_metric("cpu")
-        .with_time_range(15, 25);
-    let scope = MetadataShardScope::new(shard_count, vec![target_shard]);
+    let selection = SeriesSelection::new().with_metric("cpu").with_range(15..25);
     assert_eq!(
-        storage.select_series_in_shards(&selection, &scope).unwrap(),
+        storage.select_series(&selection).unwrap(),
         vec![MetricSeries {
             name: "cpu".to_string(),
             labels: target_labels,
@@ -2761,7 +2555,6 @@ fn select_series_time_range_keeps_mixed_active_and_sealed_series_visible_across_
         2,
         36,
         Duration::from_secs(5),
-        None,
     );
 
     storage
@@ -2792,25 +2585,17 @@ fn select_series_time_range_keeps_mixed_active_and_sealed_series_visible_across_
             &SeriesSelection::new()
                 .with_metric("cpu")
                 .with_matcher(SeriesMatcher::equal("host", "mixed"))
-                .with_time_range(39, 40),
+                .with_range(39..40),
         )
         .unwrap();
 
     assert!(storage
-        .select_series(
-            &SeriesSelection::new()
-                .with_metric("cpu")
-                .with_time_range(0, 35),
-        )
+        .select_series(&SeriesSelection::new().with_metric("cpu").with_range(0..35),)
         .unwrap()
         .is_empty());
     assert_eq!(
         storage
-            .select_series(
-                &SeriesSelection::new()
-                    .with_metric("cpu")
-                    .with_time_range(35, 40),
-            )
+            .select_series(&SeriesSelection::new().with_metric("cpu").with_range(35..40),)
             .unwrap(),
         vec![MetricSeries {
             name: "cpu".to_string(),
@@ -2818,11 +2603,7 @@ fn select_series_time_range_keeps_mixed_active_and_sealed_series_visible_across_
         }],
     );
     assert!(storage
-        .select_series(
-            &SeriesSelection::new()
-                .with_metric("cpu")
-                .with_time_range(38, 40),
-        )
+        .select_series(&SeriesSelection::new().with_metric("cpu").with_range(38..40),)
         .unwrap()
         .is_empty());
 
@@ -2844,7 +2625,7 @@ fn select_series_time_range_respects_tombstones_exactly_for_persisted_series() {
             ])
             .unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
     }
 
     let reopened =
@@ -2855,25 +2636,17 @@ fn select_series_time_range_respects_tombstones_exactly_for_persisted_series() {
             &SeriesSelection::new()
                 .with_metric("cpu")
                 .with_matcher(SeriesMatcher::equal("host", "a"))
-                .with_time_range(3, 4),
+                .with_range(3..4),
         )
         .unwrap();
 
     assert!(reopened
-        .select_series(
-            &SeriesSelection::new()
-                .with_metric("cpu")
-                .with_time_range(2, 4),
-        )
+        .select_series(&SeriesSelection::new().with_metric("cpu").with_range(2..4),)
         .unwrap()
         .is_empty());
     assert_eq!(
         reopened
-            .select_series(
-                &SeriesSelection::new()
-                    .with_metric("cpu")
-                    .with_time_range(0, 2),
-            )
+            .select_series(&SeriesSelection::new().with_metric("cpu").with_range(0..2),)
             .unwrap(),
         vec![MetricSeries {
             name: "cpu".to_string(),
@@ -2892,7 +2665,7 @@ fn select_series_time_range_respects_retention_cutoff_exactly() {
     let temp_dir = TempDir::new().unwrap();
 
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_current_time_override_for_tests(ingest_now)
             .with_data_path(temp_dir.path())
             .with_timestamp_precision(TimestampPrecision::Seconds)
@@ -2916,7 +2689,7 @@ fn select_series_time_range_respects_retention_cutoff_exactly() {
             .unwrap();
     }
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_current_time_override_for_tests(query_now)
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
@@ -2925,20 +2698,12 @@ fn select_series_time_range_respects_retention_cutoff_exactly() {
         .unwrap();
 
     assert!(storage
-        .select_series(
-            &SeriesSelection::new()
-                .with_metric("cpu")
-                .with_time_range(0, 20),
-        )
+        .select_series(&SeriesSelection::new().with_metric("cpu").with_range(0..20),)
         .unwrap()
         .is_empty());
     assert_eq!(
         storage
-            .select_series(
-                &SeriesSelection::new()
-                    .with_metric("cpu")
-                    .with_time_range(35, 45),
-            )
+            .select_series(&SeriesSelection::new().with_metric("cpu").with_range(35..45),)
             .unwrap(),
         vec![MetricSeries {
             name: "cpu".to_string(),
@@ -2974,7 +2739,7 @@ fn select_series_time_range_stays_decode_free_across_many_series_and_segments() 
                 .collect::<Vec<_>>();
             storage.insert_rows(&rows).unwrap();
             storage.flush_all_active().unwrap();
-            assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+            assert!(storage.persist_segment().unwrap());
         }
 
         storage.close().unwrap();
@@ -2995,7 +2760,7 @@ fn select_series_time_range_stays_decode_free_across_many_series_and_segments() 
         .select_series(
             &SeriesSelection::new()
                 .with_metric("cpu")
-                .with_time_range(10_000, 20_000),
+                .with_range(10_000..20_000),
         )
         .unwrap()
         .is_empty());
@@ -3007,6 +2772,54 @@ fn select_series_time_range_stays_decode_free_across_many_series_and_segments() 
 
     reopened.clear_query_persisted_chunk_decode_hook();
     let _ = reopened.close();
+}
+
+#[test]
+fn one_timestamp_needs_no_search_index_even_with_distinct_values_and_deletions() {
+    use crate::engine::tombstone::TombstoneRange;
+
+    let temp_dir = TempDir::new().unwrap();
+    let storage = persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Seconds, 8);
+    storage
+        .insert_rows(&[
+            Row::new("cpu", DataPoint::new(10, 1.0)),
+            Row::new("cpu", DataPoint::new(10, 2.0)),
+        ])
+        .unwrap();
+    storage.close().unwrap();
+
+    let reopened =
+        reopen_persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Seconds, 8);
+    {
+        let index = reopened.persisted.persisted_index.read();
+        let refs = index.chunk_refs.values().next().unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].point_count, 2);
+        assert!(index.chunk_timestamp_indexes.is_empty());
+        let latest = |floor, ceiling, tombstones: &[TombstoneRange]| {
+            reopened
+                .latest_visible_timestamp_in_persisted_chunk(
+                    &index,
+                    &refs[0],
+                    Some(tombstones),
+                    floor,
+                    ceiling,
+                )
+                .unwrap()
+        };
+        assert_eq!(latest(9, 10, &[]), Some(10));
+        assert_eq!(latest(10, 11, &[]), None);
+        assert_eq!(latest(8, 9, &[]), None);
+        assert_eq!(
+            latest(9, 10, &[TombstoneRange { start: 9, end: 10 }]),
+            Some(10)
+        );
+        assert_eq!(
+            latest(9, 10, &[TombstoneRange { start: 10, end: 11 }]),
+            None
+        );
+    }
+    reopened.close().unwrap();
 }
 
 #[test]
@@ -3027,7 +2840,7 @@ fn select_series_time_range_uses_timestamp_search_index_for_partial_persisted_ov
             ])
             .unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
         storage.close().unwrap();
     }
 
@@ -3043,11 +2856,7 @@ fn select_series_time_range_uses_timestamp_search_index_for_partial_persisted_ov
     });
 
     assert!(reopened
-        .select_series(
-            &SeriesSelection::new()
-                .with_metric("cpu")
-                .with_time_range(50, 90),
-        )
+        .select_series(&SeriesSelection::new().with_metric("cpu").with_range(50..90),)
         .unwrap()
         .is_empty());
     assert_eq!(
@@ -3055,7 +2864,7 @@ fn select_series_time_range_uses_timestamp_search_index_for_partial_persisted_ov
             .select_series(
                 &SeriesSelection::new()
                     .with_metric("cpu")
-                    .with_time_range(90, 101),
+                    .with_range(90..101),
             )
             .unwrap(),
         vec![MetricSeries {
@@ -3093,7 +2902,6 @@ fn reconcile_live_metadata_indexes_uses_timestamp_search_index_for_bounded_overl
                 retention_window: i64::MAX,
                 future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
                 retention_enforced: true,
-                runtime_mode: StorageRuntimeMode::ReadWrite,
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -3106,10 +2914,6 @@ fn reconcile_live_metadata_indexes_uses_timestamp_search_index_for_bounded_overl
                 compaction_interval: DEFAULT_COMPACTION_INTERVAL,
                 background_threads_enabled: false,
                 background_fail_fast: false,
-                metadata_shard_count: None,
-                remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-                remote_segment_refresh_interval: Duration::from_secs(5),
-                tiered_storage: None,
                 #[cfg(test)]
                 current_time_override: Some(now),
             },
@@ -3127,7 +2931,7 @@ fn reconcile_live_metadata_indexes_uses_timestamp_search_index_for_bounded_overl
             ])
             .unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
         storage.close().unwrap();
     }
 
@@ -3185,7 +2989,7 @@ fn reconcile_live_metadata_indexes_uses_chunk_bounds_without_persisted_decode() 
                 )])
                 .unwrap();
             storage.flush_all_active().unwrap();
-            assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+            assert!(storage.persist_segment().unwrap());
         }
 
         storage.close().unwrap();
@@ -3249,7 +3053,7 @@ fn select_series_time_range_segment_prune_keeps_overlap_bitmap_bounded_to_candid
         .collect::<Vec<_>>();
     storage.insert_rows(&rows).unwrap();
     storage.flush_all_active().unwrap();
-    assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+    assert!(storage.persist_segment().unwrap());
 
     for segment_offset in 0..recent_segments {
         let ts = 1_000 + (segment_offset as i64 * 10);
@@ -3272,7 +3076,7 @@ fn select_series_time_range_segment_prune_keeps_overlap_bitmap_bounded_to_candid
             .collect::<Vec<_>>();
         storage.insert_rows(&rows).unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
     }
 
     let segment_prunes = Arc::new(AtomicUsize::new(0));
@@ -3302,7 +3106,7 @@ fn select_series_time_range_segment_prune_keeps_overlap_bitmap_bounded_to_candid
             &SeriesSelection::new()
                 .with_metric("cpu")
                 .with_matcher(SeriesMatcher::equal("tenant", "tenant-target"))
-                .with_time_range(0, 20),
+                .with_range(0..20),
         )
         .unwrap()
         .into_iter()
@@ -3364,7 +3168,7 @@ fn select_series_time_range_segment_prunes_persisted_exact_scans_at_high_cardina
             .collect::<Vec<_>>();
         storage.insert_rows(&old_rows).unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
 
         for segment_offset in 0..recent_segments {
             let ts = 1_000 + (segment_offset as i64 * 10);
@@ -3379,7 +3183,7 @@ fn select_series_time_range_segment_prunes_persisted_exact_scans_at_high_cardina
                 .collect::<Vec<_>>();
             storage.insert_rows(&rows).unwrap();
             storage.flush_all_active().unwrap();
-            assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+            assert!(storage.persist_segment().unwrap());
         }
 
         storage.close().unwrap();
@@ -3404,11 +3208,7 @@ fn select_series_time_range_segment_prunes_persisted_exact_scans_at_high_cardina
     });
 
     let mut selected_hosts = reopened
-        .select_series(
-            &SeriesSelection::new()
-                .with_metric("cpu")
-                .with_time_range(0, 20),
-        )
+        .select_series(&SeriesSelection::new().with_metric("cpu").with_range(0..20))
         .unwrap()
         .into_iter()
         .map(|series| {
@@ -3480,7 +3280,7 @@ fn select_series_time_range_segment_series_summaries_prune_truncated_old_history
             .collect::<Vec<_>>();
         storage.insert_rows(&mixed_rows).unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
 
         for segment_offset in 0..recent_segments {
             let ts = 2_000 + (segment_offset as i64 * 10);
@@ -3495,7 +3295,7 @@ fn select_series_time_range_segment_series_summaries_prune_truncated_old_history
                 .collect::<Vec<_>>();
             storage.insert_rows(&rows).unwrap();
             storage.flush_all_active().unwrap();
-            assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+            assert!(storage.persist_segment().unwrap());
         }
 
         storage.close().unwrap();
@@ -3520,11 +3320,7 @@ fn select_series_time_range_segment_series_summaries_prune_truncated_old_history
     });
 
     let mut selected_hosts = reopened
-        .select_series(
-            &SeriesSelection::new()
-                .with_metric("cpu")
-                .with_time_range(0, 20),
-        )
+        .select_series(&SeriesSelection::new().with_metric("cpu").with_range(0..20))
         .unwrap()
         .into_iter()
         .map(|series| {
@@ -3590,7 +3386,7 @@ fn select_series_time_range_segment_prune_preserves_tombstone_exactness() {
             )])
             .unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
 
         for segment_offset in 0..recent_segments {
             storage
@@ -3604,7 +3400,7 @@ fn select_series_time_range_segment_prune_preserves_tombstone_exactness() {
                 )])
                 .unwrap();
             storage.flush_all_active().unwrap();
-            assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+            assert!(storage.persist_segment().unwrap());
         }
 
         storage.close().unwrap();
@@ -3617,7 +3413,7 @@ fn select_series_time_range_segment_prune_preserves_tombstone_exactness() {
             &SeriesSelection::new()
                 .with_metric("cpu")
                 .with_matcher(SeriesMatcher::equal("host", "tombstoned"))
-                .with_time_range(0, 20),
+                .with_range(0..20),
         )
         .unwrap();
 
@@ -3637,11 +3433,7 @@ fn select_series_time_range_segment_prune_preserves_tombstone_exactness() {
     });
 
     assert!(reopened
-        .select_series(
-            &SeriesSelection::new()
-                .with_metric("cpu")
-                .with_time_range(0, 20),
-        )
+        .select_series(&SeriesSelection::new().with_metric("cpu").with_range(0..20),)
         .unwrap()
         .is_empty());
     assert!(
@@ -3679,7 +3471,6 @@ fn select_series_time_range_segment_prune_respects_retention_cutoff() {
             1,
             query_now,
             retention,
-            None,
         );
 
         let retained_rows = (0..matching_series)
@@ -3693,7 +3484,7 @@ fn select_series_time_range_segment_prune_respects_retention_cutoff() {
             .collect::<Vec<_>>();
         storage.insert_rows(&retained_rows).unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
 
         for segment_offset in 0..40usize {
             let ts = 1_015 + (segment_offset as i64 * 10);
@@ -3708,7 +3499,7 @@ fn select_series_time_range_segment_prune_respects_retention_cutoff() {
                 .collect::<Vec<_>>();
             storage.insert_rows(&rows).unwrap();
             storage.flush_all_active().unwrap();
-            assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+            assert!(storage.persist_segment().unwrap());
         }
 
         storage.close().unwrap();
@@ -3720,7 +3511,6 @@ fn select_series_time_range_segment_prune_respects_retention_cutoff() {
         1,
         query_now,
         retention,
-        None,
     );
     reopened.load_tombstones_index().unwrap();
     reopened
@@ -3750,7 +3540,7 @@ fn select_series_time_range_segment_prune_respects_retention_cutoff() {
         .select_series(
             &SeriesSelection::new()
                 .with_metric("cpu")
-                .with_time_range(0, 1_005),
+                .with_range(0..1_005),
         )
         .unwrap()
         .into_iter()
@@ -3838,7 +3628,7 @@ fn select_series_time_range_bucket_prunes_truncated_gap_history_at_high_cardinal
 
             storage.insert_rows(&rows).unwrap();
             storage.flush_all_active().unwrap();
-            assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+            assert!(storage.persist_segment().unwrap());
         }
 
         storage.close().unwrap();
@@ -3866,7 +3656,7 @@ fn select_series_time_range_bucket_prunes_truncated_gap_history_at_high_cardinal
         .select_series(
             &SeriesSelection::new()
                 .with_metric("cpu")
-                .with_time_range(500, 520),
+                .with_range(500..520),
         )
         .unwrap()
         .into_iter()
@@ -3927,513 +3717,10 @@ fn select_series_rejects_invalid_regex() {
 }
 
 #[test]
-fn shard_scoped_metadata_apis_match_full_metadata_filtering() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
+fn retention_sweep_reconciles_live_metadata_indexes() {
     let temp_dir = TempDir::new().unwrap();
-    let shard_count = 8;
-    let target_shard = 3;
-
-    let target_labels = labels_for_shard("cpu", shard_count, target_shard, "target");
-    let late_target_labels = labels_for_shard("cpu", shard_count, target_shard, "late");
-    let other_labels = labels_not_in_shard("cpu", shard_count, target_shard, "other");
-
-    let storage = persistent_numeric_storage_with_metadata_shards(
-        temp_dir.path(),
-        TimestampPrecision::Seconds,
-        2,
-        shard_count,
-    );
-
-    storage
-        .insert_rows(&[
-            Row::with_labels("cpu", target_labels.clone(), DataPoint::new(10, 1.0)),
-            Row::with_labels("cpu", late_target_labels.clone(), DataPoint::new(200, 4.0)),
-            Row::with_labels("cpu", other_labels.clone(), DataPoint::new(20, 2.0)),
-            Row::with_labels("memory", target_labels.clone(), DataPoint::new(30, 3.0)),
-        ])
-        .unwrap();
-
-    let fallback_scans = Arc::new(AtomicUsize::new(0));
-    storage.set_shard_metadata_fallback_scan_hook({
-        let fallback_scans = Arc::clone(&fallback_scans);
-        move || {
-            fallback_scans.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-
-    let scope = MetadataShardScope::new(shard_count, vec![target_shard]);
-
-    let expected_metrics = storage
-        .list_metrics()
-        .unwrap()
-        .into_iter()
-        .filter(|series| metric_series_matches_shard_scope(series, &scope))
-        .collect::<Vec<_>>();
-    let scoped_metrics = storage.list_metrics_in_shards(&scope).unwrap();
-    assert_eq!(scoped_metrics, expected_metrics);
-
-    let selection = SeriesSelection::new().with_metric("cpu");
-    let expected_series = storage
-        .select_series(&selection)
-        .unwrap()
-        .into_iter()
-        .filter(|series| metric_series_matches_shard_scope(series, &scope))
-        .collect::<Vec<_>>();
-    let scoped_series = storage.select_series_in_shards(&selection, &scope).unwrap();
-    assert_eq!(scoped_series, expected_series);
-
-    let time_filtered_selection = SeriesSelection::new()
-        .with_metric("cpu")
-        .with_time_range(0, 100);
-    let expected_time_filtered_series = storage
-        .select_series(&time_filtered_selection)
-        .unwrap()
-        .into_iter()
-        .filter(|series| metric_series_matches_shard_scope(series, &scope))
-        .collect::<Vec<_>>();
-    let scoped_time_filtered_series = storage
-        .select_series_in_shards(&time_filtered_selection, &scope)
-        .unwrap();
-    assert_eq!(scoped_time_filtered_series, expected_time_filtered_series);
-
-    assert_eq!(
-        fallback_scans.load(Ordering::SeqCst),
-        0,
-        "exact indexed shard scopes should not fall back to a full metadata scan",
-    );
-
-    storage.clear_shard_metadata_fallback_scan_hook();
-}
-
-#[test]
-fn shard_scoped_broad_matchers_match_full_metadata_filtering_without_fallback_scan() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    let temp_dir = TempDir::new().unwrap();
-    let shard_count = 8;
-    let target_shard = 3;
-
-    let target_job_08 = labels_for_shard_with_job(
-        "cpu",
-        shard_count,
-        target_shard,
-        "target-job-08",
-        Some("job-08"),
-    );
-    let target_job_09 = labels_for_shard_with_job(
-        "cpu",
-        shard_count,
-        target_shard,
-        "target-job-09",
-        Some("job-09"),
-    );
-    let target_job_03 = labels_for_shard_with_job(
-        "cpu",
-        shard_count,
-        target_shard,
-        "target-job-03",
-        Some("job-03"),
-    );
-    let target_missing =
-        labels_for_shard_with_job("cpu", shard_count, target_shard, "target-missing", None);
-    let other_job_08 = labels_not_in_shard_with_job(
-        "cpu",
-        shard_count,
-        target_shard,
-        "other-job-08",
-        Some("job-08"),
-    );
-    let other_missing =
-        labels_not_in_shard_with_job("cpu", shard_count, target_shard, "other-missing", None);
-
-    let storage = persistent_numeric_storage_with_metadata_shards(
-        temp_dir.path(),
-        TimestampPrecision::Seconds,
-        2,
-        shard_count,
-    );
-
-    storage
-        .insert_rows(&[
-            Row::with_labels("cpu", target_job_08, DataPoint::new(10, 1.0)),
-            Row::with_labels("cpu", target_job_09, DataPoint::new(11, 2.0)),
-            Row::with_labels("cpu", target_job_03, DataPoint::new(12, 3.0)),
-            Row::with_labels("cpu", target_missing, DataPoint::new(13, 4.0)),
-            Row::with_labels("cpu", other_job_08, DataPoint::new(14, 5.0)),
-            Row::with_labels("cpu", other_missing, DataPoint::new(15, 6.0)),
-        ])
-        .unwrap();
-
-    let fallback_scans = Arc::new(AtomicUsize::new(0));
-    storage.set_shard_metadata_fallback_scan_hook({
-        let fallback_scans = Arc::clone(&fallback_scans);
-        move || {
-            fallback_scans.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-
-    let scope = MetadataShardScope::new(shard_count, vec![target_shard]);
-    let regex_selection = SeriesSelection::new()
-        .with_metric("cpu")
-        .with_matcher(SeriesMatcher::regex_match("job", "job-(08|09)"));
-    let empty_regex_selection = SeriesSelection::new()
-        .with_metric("cpu")
-        .with_matcher(SeriesMatcher::regex_match("job", ".*"));
-    let negative_selection = SeriesSelection::new()
-        .with_metric("cpu")
-        .with_matcher(SeriesMatcher::regex_no_match("job", "job-(03|04)"));
-
-    let expected_regex = storage
-        .select_series(&regex_selection)
-        .unwrap()
-        .into_iter()
-        .filter(|series| metric_series_matches_shard_scope(series, &scope))
-        .collect::<Vec<_>>();
-    let expected_empty_regex = storage
-        .select_series(&empty_regex_selection)
-        .unwrap()
-        .into_iter()
-        .filter(|series| metric_series_matches_shard_scope(series, &scope))
-        .collect::<Vec<_>>();
-    let expected_negative = storage
-        .select_series(&negative_selection)
-        .unwrap()
-        .into_iter()
-        .filter(|series| metric_series_matches_shard_scope(series, &scope))
-        .collect::<Vec<_>>();
-
-    assert_eq!(
-        storage
-            .select_series_in_shards(&regex_selection, &scope)
-            .unwrap(),
-        expected_regex,
-    );
-    assert_eq!(
-        storage
-            .select_series_in_shards(&empty_regex_selection, &scope)
-            .unwrap(),
-        expected_empty_regex,
-    );
-    assert_eq!(
-        storage
-            .select_series_in_shards(&negative_selection, &scope)
-            .unwrap(),
-        expected_negative,
-    );
-    assert_eq!(
-        fallback_scans.load(Ordering::SeqCst),
-        0,
-        "broad shard-scoped selectors should remain on indexed metadata paths",
-    );
-
-    storage.clear_shard_metadata_fallback_scan_hook();
-}
-
-#[test]
-fn shard_scoped_candidate_planning_prunes_deleted_scope_series_before_bounded_regex_scan() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    let shard_count = 8;
-    let target_shard = 3;
-    let storage = ChunkStorage::new_with_data_path_and_options(
-        2,
-        None,
-        None,
-        None,
-        1,
-        ChunkStorageOptions {
-            retention_enforced: false,
-            background_threads_enabled: false,
-            metadata_shard_count: Some(shard_count),
-            ..ChunkStorageOptions::default()
-        },
-    )
-    .unwrap();
-    let retained_labels =
-        labels_for_shard_with_job("cpu", shard_count, target_shard, "kept", Some("job-live"));
-    let excluded_labels = labels_for_shard_with_job(
-        "cpu",
-        shard_count,
-        target_shard,
-        "excluded",
-        Some("job-1000"),
-    );
-    let deleted_labels = labels_for_shard_with_job(
-        "cpu",
-        shard_count,
-        target_shard,
-        "deleted",
-        Some("job-live"),
-    );
-    let off_scope_labels =
-        labels_not_in_shard_with_job("cpu", shard_count, target_shard, "other", Some("job-live"));
-    let scope = MetadataShardScope::new(shard_count, vec![target_shard]);
-
-    storage
-        .insert_rows(&[
-            Row::with_labels("cpu", retained_labels.clone(), DataPoint::new(1_000, 1.0)),
-            Row::with_labels("cpu", excluded_labels.clone(), DataPoint::new(1_001, 2.0)),
-            Row::with_labels("cpu", deleted_labels.clone(), DataPoint::new(1_002, 3.0)),
-            Row::with_labels("cpu", off_scope_labels, DataPoint::new(1_003, 4.0)),
-        ])
-        .unwrap();
-    storage
-        .delete_series(&SeriesSelection::new().with_metric("cpu").with_matcher(
-            SeriesMatcher::equal("host", deleted_labels[0].value.clone()),
-        ))
-        .unwrap();
-
-    let direct_candidate_scans = Arc::new(AtomicUsize::new(0));
-    let all_series_seeds = Arc::new(AtomicUsize::new(0));
-    let live_series_snapshots = Arc::new(AtomicUsize::new(0));
-    storage.set_metadata_direct_candidate_scan_hook({
-        let direct_candidate_scans = Arc::clone(&direct_candidate_scans);
-        move || {
-            direct_candidate_scans.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    storage.set_metadata_all_series_seed_hook({
-        let all_series_seeds = Arc::clone(&all_series_seeds);
-        move || {
-            all_series_seeds.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    storage.set_metadata_live_series_snapshot_hook({
-        let live_series_snapshots = Arc::clone(&live_series_snapshots);
-        move || {
-            live_series_snapshots.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-
-    let selected = storage
-        .select_series_in_shards(
-            &SeriesSelection::new()
-                .with_metric("cpu")
-                .with_matcher(SeriesMatcher::regex_no_match("job", "job-1[0-9][0-9][0-9]")),
-            &scope,
-        )
-        .unwrap();
-
-    assert_eq!(
-        selected,
-        vec![MetricSeries {
-            name: "cpu".to_string(),
-            labels: retained_labels,
-        }]
-    );
-    assert!(
-        direct_candidate_scans.load(Ordering::SeqCst) > 0,
-        "shard-scoped broad selectors should still use bounded candidate scans",
-    );
-    assert_eq!(
-        all_series_seeds.load(Ordering::SeqCst),
-        0,
-        "deleted shard-scoped series should be pruned from the scope instead of forcing a global metadata seed",
-    );
-    assert_eq!(
-        live_series_snapshots.load(Ordering::SeqCst),
-        0,
-        "deleted shard-scoped series should not force a full live-series snapshot",
-    );
-
-    storage.clear_metadata_direct_candidate_scan_hook();
-    storage.clear_metadata_all_series_seed_hook();
-    storage.clear_metadata_live_series_snapshot_hook();
-}
-
-#[test]
-fn empty_indexed_shard_scope_returns_empty_without_fallback_scan() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    let temp_dir = TempDir::new().unwrap();
-    let shard_count = 8;
-    let target_shard = 3;
-    let other_labels = labels_not_in_shard("cpu", shard_count, target_shard, "other");
-
-    let storage = persistent_numeric_storage_with_metadata_shards(
-        temp_dir.path(),
-        TimestampPrecision::Seconds,
-        2,
-        shard_count,
-    );
-
-    storage
-        .insert_rows(&[
-            Row::with_labels("cpu", other_labels.clone(), DataPoint::new(10, 1.0)),
-            Row::with_labels("memory", other_labels, DataPoint::new(20, 2.0)),
-        ])
-        .unwrap();
-
-    let fallback_scans = Arc::new(AtomicUsize::new(0));
-    storage.set_shard_metadata_fallback_scan_hook({
-        let fallback_scans = Arc::clone(&fallback_scans);
-        move || {
-            fallback_scans.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-
-    let scope = MetadataShardScope::new(shard_count, vec![target_shard]);
-    assert!(storage.list_metrics_in_shards(&scope).unwrap().is_empty());
-    assert!(storage
-        .select_series_in_shards(&SeriesSelection::new().with_metric("cpu"), &scope)
-        .unwrap()
-        .is_empty());
-    assert_eq!(
-        fallback_scans.load(Ordering::SeqCst),
-        0,
-        "empty indexed shard scopes should short-circuit instead of scanning all metadata",
-    );
-
-    storage.clear_shard_metadata_fallback_scan_hook();
-}
-
-#[test]
-fn mismatched_shard_count_scopes_return_unsupported_without_fallback_scan() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    let temp_dir = TempDir::new().unwrap();
-    let indexed_shard_count = 8;
-    let requested_shard_count = 16;
-    let target_shard = 5;
-    let target_labels = labels_for_shard("cpu", requested_shard_count, target_shard, "target");
-
-    let storage = persistent_numeric_storage_with_metadata_shards(
-        temp_dir.path(),
-        TimestampPrecision::Seconds,
-        2,
-        indexed_shard_count,
-    );
-
-    storage
-        .insert_rows(&[Row::with_labels(
-            "cpu",
-            target_labels.clone(),
-            DataPoint::new(10, 1.0),
-        )])
-        .unwrap();
-
-    let fallback_scans = Arc::new(AtomicUsize::new(0));
-    storage.set_shard_metadata_fallback_scan_hook({
-        let fallback_scans = Arc::clone(&fallback_scans);
-        move || {
-            fallback_scans.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-
-    let scope = MetadataShardScope::new(requested_shard_count, vec![target_shard]);
-    let list_err = storage.list_metrics_in_shards(&scope).unwrap_err();
-    assert!(matches!(
-        list_err,
-        TsinkError::UnsupportedOperation {
-            operation: "list_metrics_in_shards",
-            ..
-        }
-    ));
-    assert!(list_err
-        .to_string()
-        .contains("requested shard_count 16 to match indexed shard_count 8"));
-
-    let select_err = storage
-        .select_series_in_shards(&SeriesSelection::new().with_metric("cpu"), &scope)
-        .unwrap_err();
-    assert!(matches!(
-        select_err,
-        TsinkError::UnsupportedOperation {
-            operation: "select_series_in_shards",
-            ..
-        }
-    ));
-    assert!(select_err
-        .to_string()
-        .contains("requested shard_count 16 to match indexed shard_count 8"));
-
-    assert_eq!(
-        fallback_scans.load(Ordering::SeqCst),
-        0,
-        "mismatched shard geometry should return an explicit bounded error instead of scanning all metadata",
-    );
-
-    storage.clear_shard_metadata_fallback_scan_hook();
-}
-
-#[test]
-fn disabled_shard_index_returns_unsupported_without_fallback_scan() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    let temp_dir = TempDir::new().unwrap();
-    let shard_count = 8;
-    let target_shard = 3;
-    let target_labels = labels_for_shard("cpu", shard_count, target_shard, "target");
-
-    let storage = persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Seconds, 2);
-    storage
-        .insert_rows(&[Row::with_labels(
-            "cpu",
-            target_labels,
-            DataPoint::new(10, 1.0),
-        )])
-        .unwrap();
-
-    let fallback_scans = Arc::new(AtomicUsize::new(0));
-    storage.set_shard_metadata_fallback_scan_hook({
-        let fallback_scans = Arc::clone(&fallback_scans);
-        move || {
-            fallback_scans.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-
-    let scope = MetadataShardScope::new(shard_count, vec![target_shard]);
-
-    let list_err = storage.list_metrics_in_shards(&scope).unwrap_err();
-    assert!(matches!(
-        list_err,
-        TsinkError::UnsupportedOperation {
-            operation: "list_metrics_in_shards",
-            ..
-        }
-    ));
-    assert!(list_err
-        .to_string()
-        .contains("metadata shard indexing to be enabled"));
-
-    let select_err = storage
-        .select_series_in_shards(&SeriesSelection::new().with_metric("cpu"), &scope)
-        .unwrap_err();
-    assert!(matches!(
-        select_err,
-        TsinkError::UnsupportedOperation {
-            operation: "select_series_in_shards",
-            ..
-        }
-    ));
-    assert!(select_err
-        .to_string()
-        .contains("metadata shard indexing to be enabled"));
-
-    assert_eq!(
-        fallback_scans.load(Ordering::SeqCst),
-        0,
-        "disabled shard indexing should return an explicit bounded error instead of scanning all metadata",
-    );
-
-    storage.clear_shard_metadata_fallback_scan_hook();
-}
-
-#[test]
-fn retention_sweep_reconciles_live_metadata_indexes_and_shard_scoped_reads() {
-    let temp_dir = TempDir::new().unwrap();
-    let shard_count = 8;
-    let target_shard = 3;
-    let expired_labels = labels_for_shard("cpu", shard_count, target_shard, "expired");
-    let live_labels = labels_not_in_shard("cpu", shard_count, target_shard, "live");
-    let scope = MetadataShardScope::new(shard_count, vec![target_shard]);
+    let expired_labels = vec![Label::new("host", "expired")];
+    let live_labels = vec![Label::new("host", "live")];
 
     let storage = ChunkStorage::new_with_data_path_and_options(
         1,
@@ -4446,7 +3733,6 @@ fn retention_sweep_reconciles_live_metadata_indexes_and_shard_scoped_reads() {
             retention_window: 5,
             future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
             retention_enforced: true,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -4459,10 +3745,6 @@ fn retention_sweep_reconciles_live_metadata_indexes_and_shard_scoped_reads() {
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: false,
             background_fail_fast: false,
-            metadata_shard_count: Some(shard_count),
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             #[cfg(test)]
             current_time_override: Some(10),
         },
@@ -4477,8 +3759,7 @@ fn retention_sweep_reconciles_live_metadata_indexes_and_shard_scoped_reads() {
         )])
         .unwrap();
     storage.flush_all_active().unwrap();
-    let expired_persist = storage.persist_segment_with_outcome().unwrap();
-    assert!(expired_persist.persisted);
+    assert!(storage.persist_segment().unwrap());
 
     storage.set_current_time_override(40);
     storage
@@ -4490,8 +3771,7 @@ fn retention_sweep_reconciles_live_metadata_indexes_and_shard_scoped_reads() {
         .unwrap();
 
     storage.flush_all_active().unwrap();
-    let persist_outcome = storage.persist_segment_with_outcome().unwrap();
-    assert!(persist_outcome.persisted);
+    assert!(storage.persist_segment().unwrap());
 
     assert_eq!(storage.materialized_series_snapshot().len(), 2);
     assert_eq!(storage.sweep_expired_persisted_segments().unwrap(), 1);
@@ -4513,287 +3793,6 @@ fn retention_sweep_reconciles_live_metadata_indexes_and_shard_scoped_reads() {
             labels: live_labels,
         }]
     );
-    assert!(storage.list_metrics_in_shards(&scope).unwrap().is_empty());
-    assert!(storage
-        .select_series_in_shards(&SeriesSelection::new().with_metric("cpu"), &scope)
-        .unwrap()
-        .is_empty());
-}
-
-#[test]
-fn compute_shard_window_digest_scopes_to_target_shard_and_time_window() {
-    let temp_dir = TempDir::new().unwrap();
-    let shard_count = 8;
-    let target_shard = 3;
-    let target_labels = labels_for_shard("cpu", shard_count, target_shard, "target-a");
-    let target_labels_outside_window =
-        labels_for_shard("cpu", shard_count, target_shard, "target-b");
-    let other_labels = labels_not_in_shard("cpu", shard_count, target_shard, "other");
-
-    let storage = StorageBuilder::new()
-        .with_data_path(temp_dir.path())
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_metadata_shard_count(shard_count)
-        .with_current_time_override_for_tests(300)
-        .build()
-        .unwrap();
-
-    storage
-        .insert_rows(&[
-            Row::with_labels("cpu", target_labels.clone(), DataPoint::new(10, 1.0)),
-            Row::with_labels("cpu", target_labels.clone(), DataPoint::new(20, 2.0)),
-            Row::with_labels(
-                "cpu",
-                target_labels_outside_window.clone(),
-                DataPoint::new(200, 3.0),
-            ),
-            Row::with_labels("cpu", other_labels.clone(), DataPoint::new(15, 4.0)),
-        ])
-        .unwrap();
-
-    let digest_a = storage
-        .compute_shard_window_digest(target_shard, shard_count, 0, 100)
-        .unwrap();
-    let digest_b = storage
-        .compute_shard_window_digest(target_shard, shard_count, 0, 100)
-        .unwrap();
-
-    assert_eq!(digest_a, digest_b);
-    assert_eq!(digest_a.series_count, 1);
-    assert_eq!(digest_a.point_count, 2);
-}
-
-#[test]
-fn shard_window_public_reads_record_query_observability_for_persisted_reads() {
-    let temp_dir = TempDir::new().unwrap();
-    let shard_count = 8;
-    let target_shard = 3;
-    let target_a = labels_for_shard("cpu", shard_count, target_shard, "target-a");
-    let target_b = labels_for_shard("cpu", shard_count, target_shard, "target-b");
-    let other = labels_not_in_shard("cpu", shard_count, target_shard, "other");
-    let storage = persistent_numeric_storage_with_metadata_shards(
-        temp_dir.path(),
-        TimestampPrecision::Seconds,
-        1,
-        shard_count,
-    );
-
-    for (labels, timestamp, value) in [
-        (target_a.clone(), 10, 1.0),
-        (target_b.clone(), 20, 2.0),
-        (other, 15, 3.0),
-    ] {
-        storage
-            .insert_rows(&[Row::with_labels(
-                "cpu",
-                labels,
-                DataPoint::new(timestamp, value),
-            )])
-            .unwrap();
-        storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
-    }
-
-    let before_digest = storage.observability_snapshot();
-    let digest = storage
-        .compute_shard_window_digest(target_shard, shard_count, 0, 100)
-        .unwrap();
-    let after_digest = storage.observability_snapshot();
-
-    assert_eq!(digest.series_count, 2);
-    assert_eq!(digest.point_count, 2);
-    assert_eq!(
-        after_digest.query.hot_only_query_plans_total,
-        before_digest.query.hot_only_query_plans_total + 1,
-    );
-    assert_eq!(
-        after_digest.query.hot_tier_persisted_chunks_read_total,
-        before_digest.query.hot_tier_persisted_chunks_read_total + 2,
-    );
-    assert_eq!(
-        after_digest.query.warm_tier_persisted_chunks_read_total,
-        before_digest.query.warm_tier_persisted_chunks_read_total,
-    );
-    assert_eq!(
-        after_digest.query.cold_tier_persisted_chunks_read_total,
-        before_digest.query.cold_tier_persisted_chunks_read_total,
-    );
-
-    let before_scan = after_digest;
-    let page = storage
-        .scan_shard_window_rows(
-            target_shard,
-            shard_count,
-            0,
-            100,
-            ShardWindowScanOptions::default(),
-        )
-        .unwrap();
-    let after_scan = storage.observability_snapshot();
-
-    assert_eq!(page.series_scanned, 2);
-    assert_eq!(page.rows_scanned, 2);
-    assert!(!page.truncated);
-    assert_eq!(page.rows.len(), 2);
-    assert!(page
-        .rows
-        .iter()
-        .any(|row| row.labels() == target_a.as_slice()));
-    assert!(page
-        .rows
-        .iter()
-        .any(|row| row.labels() == target_b.as_slice()));
-    assert_eq!(
-        after_scan.query.hot_only_query_plans_total,
-        before_scan.query.hot_only_query_plans_total + 1,
-    );
-    assert_eq!(
-        after_scan.query.hot_tier_persisted_chunks_read_total,
-        before_scan.query.hot_tier_persisted_chunks_read_total + 2,
-    );
-    assert_eq!(
-        after_scan.query.warm_tier_persisted_chunks_read_total,
-        before_scan.query.warm_tier_persisted_chunks_read_total,
-    );
-    assert_eq!(
-        after_scan.query.cold_tier_persisted_chunks_read_total,
-        before_scan.query.cold_tier_persisted_chunks_read_total,
-    );
-
-    let _ = storage.close();
-}
-
-#[test]
-fn scan_shard_window_rows_paginates_deterministically_with_row_offset() {
-    let temp_dir = TempDir::new().unwrap();
-    let shard_count = 8;
-    let target_shard = 3;
-    let series_a = labels_for_shard("cpu", shard_count, target_shard, "a");
-    let series_b = labels_for_shard("cpu", shard_count, target_shard, "b");
-
-    let storage = StorageBuilder::new()
-        .with_data_path(temp_dir.path())
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_metadata_shard_count(shard_count)
-        .with_current_time_override_for_tests(300)
-        .build()
-        .unwrap();
-
-    storage
-        .insert_rows(&[
-            Row::with_labels("cpu", series_a.clone(), DataPoint::new(20, 1.0)),
-            Row::with_labels("cpu", series_b.clone(), DataPoint::new(10, 2.0)),
-            Row::with_labels("cpu", series_b.clone(), DataPoint::new(30, 3.0)),
-        ])
-        .unwrap();
-
-    let first_page = storage
-        .scan_shard_window_rows(
-            target_shard,
-            shard_count,
-            0,
-            100,
-            ShardWindowScanOptions {
-                max_rows: Some(2),
-                ..ShardWindowScanOptions::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(first_page.series_scanned, 2);
-    assert_eq!(first_page.rows_scanned, 2);
-    assert!(first_page.truncated);
-    let next_offset = first_page.next_row_offset.unwrap();
-    assert_eq!(first_page.rows.len(), 2);
-    assert_eq!(first_page.rows[0].metric(), "cpu");
-    assert_eq!(first_page.rows[0].labels(), series_a.as_slice());
-    assert_eq!(first_page.rows[0].data_point(), &DataPoint::new(20, 1.0));
-    assert_eq!(first_page.rows[1].labels(), series_b.as_slice());
-    assert_eq!(first_page.rows[1].data_point(), &DataPoint::new(10, 2.0));
-
-    let second_page = storage
-        .scan_shard_window_rows(
-            target_shard,
-            shard_count,
-            0,
-            100,
-            ShardWindowScanOptions {
-                row_offset: Some(next_offset),
-                ..ShardWindowScanOptions::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(second_page.series_scanned, 1);
-    assert_eq!(second_page.rows_scanned, 1);
-    assert!(!second_page.truncated);
-    assert_eq!(second_page.next_row_offset, None);
-    assert_eq!(second_page.rows.len(), 1);
-    assert_eq!(second_page.rows[0].labels(), series_b.as_slice());
-    assert_eq!(second_page.rows[0].data_point(), &DataPoint::new(30, 3.0));
-}
-
-#[test]
-fn shard_window_reads_are_stable_for_delimiter_collision_series_across_insert_orders() {
-    let left_labels = vec![Label::new("job", "api,zone=west|prod\u{1f}blue")];
-    let right_labels = vec![
-        Label::new("job", "api"),
-        Label::new("zone", "west|prod\u{1f}blue"),
-    ];
-
-    let build_storage = |path| {
-        StorageBuilder::new()
-            .with_data_path(path)
-            .with_timestamp_precision(TimestampPrecision::Seconds)
-            .with_metadata_shard_count(1)
-            .with_current_time_override_for_tests(300)
-            .build()
-            .unwrap()
-    };
-
-    let temp_dir_a = TempDir::new().unwrap();
-    let temp_dir_b = TempDir::new().unwrap();
-    let storage_a = build_storage(temp_dir_a.path());
-    let storage_b = build_storage(temp_dir_b.path());
-
-    storage_a
-        .insert_rows(&[
-            Row::with_labels("cpu", left_labels.clone(), DataPoint::new(10, 1.0)),
-            Row::with_labels("cpu", right_labels.clone(), DataPoint::new(20, 2.0)),
-        ])
-        .unwrap();
-    storage_b
-        .insert_rows(&[
-            Row::with_labels("cpu", right_labels.clone(), DataPoint::new(20, 2.0)),
-            Row::with_labels("cpu", left_labels.clone(), DataPoint::new(10, 1.0)),
-        ])
-        .unwrap();
-
-    let digest_a = storage_a.compute_shard_window_digest(0, 1, 0, 100).unwrap();
-    let digest_b = storage_b.compute_shard_window_digest(0, 1, 0, 100).unwrap();
-    assert_eq!(digest_a, digest_b);
-
-    let page_a = storage_a
-        .scan_shard_window_rows(0, 1, 0, 100, ShardWindowScanOptions::default())
-        .unwrap();
-    let page_b = storage_b
-        .scan_shard_window_rows(0, 1, 0, 100, ShardWindowScanOptions::default())
-        .unwrap();
-
-    let snapshot = |page: &crate::ShardWindowRowsPage| {
-        page.rows
-            .iter()
-            .map(|row| {
-                (
-                    row.metric().to_string(),
-                    row.labels().to_vec(),
-                    row.data_point().clone(),
-                )
-            })
-            .collect::<Vec<_>>()
-    };
-
-    assert_eq!(page_a.series_scanned, 2);
-    assert_eq!(page_b.series_scanned, 2);
-    assert_eq!(snapshot(&page_a), snapshot(&page_b));
 }
 
 #[test]
@@ -4855,7 +3854,9 @@ fn select_many_returns_points_in_request_order() {
 }
 
 #[test]
-fn select_into_and_select_many_record_query_observability_for_persisted_reads() {
+fn exact_and_batched_reads_decode_only_matching_persisted_chunks() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let temp_dir = TempDir::new().unwrap();
     let storage = persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Seconds, 1);
     let series_a = MetricSeries {
@@ -4880,46 +3881,23 @@ fn select_into_and_select_many_record_query_observability_for_persisted_reads() 
             )])
             .unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
     }
 
-    let before_select_into = storage.observability_snapshot();
+    let decodes = Arc::new(AtomicUsize::new(0));
+    storage.set_query_persisted_chunk_decode_hook({
+        let decodes = Arc::clone(&decodes);
+        move || {
+            decodes.fetch_add(1, Ordering::Relaxed);
+        }
+    });
     let mut out = vec![DataPoint::new(-1, -1.0)];
     storage
         .select_into("cpu", &series_a.labels, 0, 100, &mut out)
         .unwrap();
-    let after_select_into = storage.observability_snapshot();
-
     assert_eq!(out, vec![DataPoint::new(10, 1.0)]);
-    assert_eq!(
-        after_select_into.query.hot_only_query_plans_total,
-        before_select_into.query.hot_only_query_plans_total + 1,
-    );
-    assert_eq!(
-        after_select_into.query.hot_tier_persisted_chunks_read_total,
-        before_select_into
-            .query
-            .hot_tier_persisted_chunks_read_total
-            + 1,
-    );
-    assert_eq!(
-        after_select_into
-            .query
-            .warm_tier_persisted_chunks_read_total,
-        before_select_into
-            .query
-            .warm_tier_persisted_chunks_read_total,
-    );
-    assert_eq!(
-        after_select_into
-            .query
-            .cold_tier_persisted_chunks_read_total,
-        before_select_into
-            .query
-            .cold_tier_persisted_chunks_read_total,
-    );
+    assert_eq!(decodes.swap(0, Ordering::Relaxed), 1);
 
-    let before_select_many = after_select_into;
     let selected = storage
         .select_many(
             &[series_b.clone(), missing.clone(), series_a.clone()],
@@ -4927,7 +3905,6 @@ fn select_into_and_select_many_record_query_observability_for_persisted_reads() 
             100,
         )
         .unwrap();
-    let after_select_many = storage.observability_snapshot();
 
     assert_eq!(
         selected,
@@ -4946,39 +3923,13 @@ fn select_into_and_select_many_record_query_observability_for_persisted_reads() 
             },
         ]
     );
-    assert_eq!(
-        after_select_many.query.hot_only_query_plans_total,
-        before_select_many.query.hot_only_query_plans_total + 1,
-    );
-    assert_eq!(
-        after_select_many.query.hot_tier_persisted_chunks_read_total,
-        before_select_many
-            .query
-            .hot_tier_persisted_chunks_read_total
-            + 2,
-    );
-    assert_eq!(
-        after_select_many
-            .query
-            .warm_tier_persisted_chunks_read_total,
-        before_select_many
-            .query
-            .warm_tier_persisted_chunks_read_total,
-    );
-    assert_eq!(
-        after_select_many
-            .query
-            .cold_tier_persisted_chunks_read_total,
-        before_select_many
-            .query
-            .cold_tier_persisted_chunks_read_total,
-    );
-
-    let _ = storage.close();
+    assert_eq!(decodes.load(Ordering::Relaxed), 2);
+    storage.clear_query_persisted_chunk_decode_hook();
+    storage.close().unwrap();
 }
 
 #[test]
-fn select_with_options_zero_limit_records_query_plan_once() {
+fn zero_limit_skips_the_series_snapshot() {
     let storage = ChunkStorage::new(2, None);
     let labels = vec![Label::new("host", "zero-limit")];
     storage
@@ -5002,24 +3953,8 @@ fn select_with_options_zero_limit_records_query_plan_once() {
 
     assert!(selected.is_empty());
     assert_eq!(
-        after.query.select_with_options_calls_total,
-        before.query.select_with_options_calls_total + 1,
-    );
-    assert_eq!(
-        after.query.select_with_options_points_returned_total,
-        before.query.select_with_options_points_returned_total,
-    );
-    assert_eq!(
-        after.query.hot_only_query_plans_total,
-        before.query.hot_only_query_plans_total + 1,
-    );
-    assert_eq!(
-        after.query.warm_tier_query_plans_total,
-        before.query.warm_tier_query_plans_total,
-    );
-    assert_eq!(
-        after.query.cold_tier_query_plans_total,
-        before.query.cold_tier_query_plans_total,
+        after.query.merge_path_shard_snapshots_total,
+        before.query.merge_path_shard_snapshots_total,
     );
 }
 
@@ -5040,7 +3975,7 @@ fn select_with_options_pagination_stops_before_decoding_full_persisted_history()
             )])
             .unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
     }
 
     assert_eq!(
@@ -5059,7 +3994,6 @@ fn select_with_options_pagination_stops_before_decoding_full_persisted_history()
         }
     });
 
-    let before = storage.observability_snapshot();
     let selected = storage
         .select_with_options(
             "cpu",
@@ -5068,7 +4002,6 @@ fn select_with_options_pagination_stops_before_decoding_full_persisted_history()
                 .with_pagination(10, Some(5)),
         )
         .unwrap();
-    let after = storage.observability_snapshot();
     assert_eq!(
         selected,
         (10..15)
@@ -5079,145 +4012,162 @@ fn select_with_options_pagination_stops_before_decoding_full_persisted_history()
         persisted_decodes.load(Ordering::SeqCst) < total_points,
         "paginated select should stop before decoding every persisted chunk",
     );
-    assert_eq!(
-        after.query.select_with_options_calls_total,
-        before.query.select_with_options_calls_total + 1,
-    );
-    assert_eq!(
-        after.query.select_with_options_points_returned_total,
-        before.query.select_with_options_points_returned_total + 5,
-    );
-    assert_eq!(
-        after.query.hot_only_query_plans_total,
-        before.query.hot_only_query_plans_total + 1,
-    );
-    assert_eq!(
-        after.query.warm_tier_query_plans_total,
-        before.query.warm_tier_query_plans_total,
-    );
-    assert_eq!(
-        after.query.cold_tier_query_plans_total,
-        before.query.cold_tier_query_plans_total,
-    );
 
-    storage.clear_query_persisted_chunk_decode_hook();
-    let _ = storage.close();
-}
-
-#[test]
-fn scan_metric_rows_paginates_without_materializing_every_metric_series() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    let temp_dir = TempDir::new().unwrap();
-    let total_series = 12usize;
-    let storage = persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Seconds, 1);
-    for series_idx in 0..total_series {
-        storage
-            .insert_rows(&[Row::with_labels(
+    for (aggregation, ts) in [
+        (crate::Aggregation::First, 0),
+        (crate::Aggregation::Last, 63),
+    ] {
+        persisted_decodes.store(0, Ordering::SeqCst);
+        let selected = storage
+            .select_with_options(
                 "cpu",
-                vec![Label::new("host", format!("host-{series_idx:04}"))],
-                DataPoint::new(10, series_idx as f64),
-            )])
+                QueryOptions::new(0, 1000)
+                    .with_labels(vec![Label::new("host", "paged")])
+                    .with_aggregation(aggregation),
+            )
             .unwrap();
-        storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert_eq!(selected, [DataPoint::new(ts, ts as f64)]);
+        assert_eq!(persisted_decodes.load(Ordering::SeqCst), 1);
     }
 
-    let persisted_decodes = Arc::new(AtomicUsize::new(0));
-    storage.set_query_persisted_chunk_decode_hook({
-        let persisted_decodes = Arc::clone(&persisted_decodes);
-        move || {
-            persisted_decodes.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-
-    let page = storage
-        .scan_metric_rows(
+    persisted_decodes.store(0, Ordering::SeqCst);
+    let first_window = storage
+        .select_with_options(
             "cpu",
-            0,
-            100,
-            QueryRowsScanOptions {
-                max_rows: Some(3),
-                ..QueryRowsScanOptions::default()
-            },
+            QueryOptions::new(0, 1000)
+                .with_labels(vec![Label::new("host", "paged")])
+                .with_downsample(4, crate::Aggregation::Sum)
+                .with_pagination(0, Some(1)),
         )
         .unwrap();
-    assert_eq!(page.rows_scanned, 3);
-    assert!(page.truncated);
-    assert_eq!(page.next_row_offset, Some(3));
-    assert_eq!(page.rows.len(), 3);
-    assert_eq!(page.rows[0].labels(), &[Label::new("host", "host-0000")]);
-    assert_eq!(page.rows[1].labels(), &[Label::new("host", "host-0001")]);
-    assert_eq!(page.rows[2].labels(), &[Label::new("host", "host-0002")]);
-    assert!(
-        persisted_decodes.load(Ordering::SeqCst) < total_series,
-        "paged metric scans should stop before decoding every persisted series",
-    );
+    assert_eq!(first_window, [DataPoint::new(0, 6.0)]);
+    assert!(persisted_decodes.load(Ordering::SeqCst) <= 5);
 
     storage.clear_query_persisted_chunk_decode_hook();
     let _ = storage.close();
 }
 
 #[test]
-fn scan_series_rows_paginates_in_request_order_without_full_selection_materialization() {
+fn taking_successive_batches_from_an_iterator_decodes_each_chunk_once() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    let temp_dir = TempDir::new().unwrap();
-    let total_series = 8usize;
-    let requested = [5usize, 2, 7, 1, 6];
-    let storage = persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Seconds, 1);
-    for series_idx in 0..total_series {
-        storage
-            .insert_rows(&[Row::with_labels(
-                "cpu",
-                vec![Label::new("host", format!("host-{series_idx:04}"))],
-                DataPoint::new(10, series_idx as f64),
-            )])
-            .unwrap();
-        storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
-    }
+    let dir = TempDir::new().unwrap();
+    let storage = persistent_numeric_storage(dir.path(), TimestampPrecision::Seconds, 1);
+    let rows = (0..12)
+        .map(|n| Row::new("cpu", DataPoint::new(n, n)))
+        .collect::<Vec<_>>();
+    storage.insert_rows(&rows).unwrap();
+    storage.flush_all_active().unwrap();
+    assert!(storage.persist_segment().unwrap());
 
-    let persisted_decodes = Arc::new(AtomicUsize::new(0));
+    let decodes = Arc::new(AtomicUsize::new(0));
     storage.set_query_persisted_chunk_decode_hook({
-        let persisted_decodes = Arc::clone(&persisted_decodes);
+        let decodes = Arc::clone(&decodes);
         move || {
-            persisted_decodes.fetch_add(1, Ordering::SeqCst);
+            decodes.fetch_add(1, Ordering::SeqCst);
         }
     });
-
-    let request = requested
-        .iter()
-        .map(|series_idx| MetricSeries {
-            name: "cpu".to_string(),
-            labels: vec![Label::new("host", format!("host-{series_idx:04}"))],
-        })
-        .collect::<Vec<_>>();
-    let page = storage
-        .scan_series_rows(
-            &request,
-            0,
-            100,
-            QueryRowsScanOptions {
-                max_rows: Some(2),
-                ..QueryRowsScanOptions::default()
-            },
-        )
-        .unwrap();
-
-    assert_eq!(page.rows_scanned, 2);
-    assert!(page.truncated);
-    assert_eq!(page.next_row_offset, Some(2));
-    assert_eq!(page.rows.len(), 2);
-    assert_eq!(page.rows[0].labels(), &[Label::new("host", "host-0005")]);
-    assert_eq!(page.rows[1].labels(), &[Label::new("host", "host-0002")]);
-    assert!(
-        persisted_decodes.load(Ordering::SeqCst) < request.len(),
-        "paged series scans should stop before decoding the full selection",
-    );
-
+    let mut points = storage.query_iter("cpu", QueryOptions::new(0, 12)).unwrap();
+    for batch in rows.chunks(3) {
+        let got = points
+            .by_ref()
+            .take(3)
+            .collect::<crate::Result<Vec<_>>>()
+            .unwrap();
+        assert!(got.iter().eq(batch.iter().map(Row::data_point)));
+        assert_eq!(
+            decodes.load(Ordering::SeqCst),
+            got.last().unwrap().timestamp as usize + 1
+        );
+    }
+    assert!(points.next().is_none());
     storage.clear_query_persisted_chunk_decode_hook();
-    let _ = storage.close();
+    storage.close().unwrap();
+}
+
+#[test]
+fn deleting_the_retention_anchor_restores_discovery() -> crate::Result<()> {
+    let db = builder_at_time(100)
+        .with_timestamp_precision(TimestampPrecision::Seconds)
+        .with_retention(Duration::from_secs(10))
+        .in_memory()?;
+    let all = SeriesSelection::new();
+    let anchor = SeriesSelection::new().with_metric("ahead");
+    db.insert("current", 100, 1)?;
+    let expected = db.series(&all)?;
+    assert_eq!(expected.len(), 1);
+
+    db.insert("ahead", 120, 2)?;
+    assert_eq!(db.stats().retention_cutoff, Some(110));
+    assert_eq!(db.series(&all)?, db.series(&anchor)?);
+    assert_eq!(db.delete(&anchor)?.matched_series, 1);
+    assert_eq!(db.stats().retention_cutoff, Some(90));
+    assert_eq!(db.query("current").latest()?, Some(DataPoint::new(100, 1)));
+    let preview = db.series(&all)?;
+    assert_eq!(preview, expected);
+    assert_eq!(db.delete(&all)?.matched_series, preview.len() as u64);
+    db.close()
+}
+
+#[test]
+fn time_range_selection_survives_compaction_at_the_index_read_boundary() -> crate::Result<()> {
+    let dir = TempDir::new()?;
+    let storage = super::super::bootstrap::open(Config::new().with_data_path(dir.path()), false)?;
+    let db = crate::Database::from_storage(Arc::clone(&storage));
+    for timestamps in [[1, 4, 8], [2, 6, 10]] {
+        db.insert_batch(&timestamps.map(|t| Row::new("x", DataPoint::new(t, t))))?;
+        db.flush()?;
+    }
+    // Both chunks span this range. Only the first has a matching timestamp.
+    let selection = SeriesSelection::new().with_range(4..5);
+    let expected = db.series(&selection)?;
+    assert_eq!(expected.len(), 1);
+    let weak = Arc::downgrade(&storage);
+    storage.set_metadata_time_range_segment_prune_hook(move || {
+        let storage = weak.upgrade().unwrap();
+        storage.compact_until_settled().unwrap();
+        storage
+            .sync_persisted_segments_from_disk_if_dirty()
+            .unwrap();
+    });
+    let selected = db.series(&selection);
+    storage.clear_metadata_time_range_segment_prune_hook();
+    assert!(db.stats().compactions > 0);
+    assert_eq!(db.series(&selection)?, expected);
+    assert_eq!(selected?, expected);
+    db.close()
+}
+
+#[test]
+fn backfill_after_truncation_preserves_range_selection_and_deletion() -> crate::Result<()> {
+    use crate::Database;
+
+    let dir = TempDir::new()?;
+    let row = |ts| Row::new("temp", DataPoint::new(ts, ts));
+    let key = SeriesSelection::new()
+        .with_metric("temp")
+        .with_range(10..11);
+    for db in [Database::in_memory()?, Database::open(dir.path())?] {
+        // The first trim evicts 10 from the summary, leaving 12 as its floor.
+        db.insert_batch(&(10_i64..=74).step_by(2).map(row).collect::<Vec<_>>())?;
+        assert_eq!(db.series(&key)?.len(), 1);
+
+        // Join 12 and 14, then trim again. The first retained range starts
+        // at 5, but absence from the summary still says nothing about 10.
+        db.insert_batch(&[row(13), row(1), row(5)])?;
+        assert_eq!(
+            db.query("temp").range(10..11).collect()?,
+            [DataPoint::new(10, 10_i64)]
+        );
+        assert_eq!(db.series(&key)?.len(), 1);
+        assert_eq!(db.delete(&key)?.tombstones_applied, 1);
+        assert!(db.query("temp").range(10..11).collect()?.is_empty());
+        db.close()?;
+    }
+
+    let reopened = Database::open(dir.path())?;
+    assert!(reopened.series(&key)?.is_empty());
+    assert!(reopened.query("temp").range(10..11).collect()?.is_empty());
+    reopened.close()
 }

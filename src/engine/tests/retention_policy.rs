@@ -1,4 +1,3 @@
-use super::super::tiering::SEGMENT_CATALOG_FILE_NAME;
 use super::*;
 
 fn current_unix_seconds() -> i64 {
@@ -6,20 +5,6 @@ fn current_unix_seconds() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64
-}
-
-fn wait_for_condition<F>(timeout: Duration, poll_interval: Duration, condition: F) -> bool
-where
-    F: Fn() -> bool,
-{
-    let deadline = std::time::Instant::now() + timeout;
-    while std::time::Instant::now() < deadline {
-        if condition() {
-            return true;
-        }
-        std::thread::sleep(poll_interval);
-    }
-    condition()
 }
 
 fn chunk_storage_at_time(now: i64, retention_window: i64) -> ChunkStorage {
@@ -34,7 +19,6 @@ fn chunk_storage_at_time(now: i64, retention_window: i64) -> ChunkStorage {
             retention_window,
             future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
             retention_enforced: true,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -47,10 +31,6 @@ fn chunk_storage_at_time(now: i64, retention_window: i64) -> ChunkStorage {
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: false,
             background_fail_fast: false,
-            metadata_shard_count: None,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             #[cfg(test)]
             current_time_override: Some(now),
         },
@@ -88,10 +68,10 @@ fn wal_size_limit_rejects_writes_that_cannot_fit_new_frames() {
 #[test]
 fn chunk_storage_default_retention_enforcement_matches_builder_default() {
     let chunk_defaults = ChunkStorageOptions::default();
-    let builder_default = StorageBuilder::new();
+    let builder_default = Config::new();
     assert_eq!(
         chunk_defaults.retention_enforced,
-        builder_default.retention_enforced()
+        builder_default.retention.is_some()
     );
 }
 
@@ -143,10 +123,10 @@ fn default_builder_accepts_historical_backfill_points() {
 }
 
 #[test]
-fn enabling_default_retention_rejects_out_of_window_writes() {
+fn enabling_two_week_retention_rejects_out_of_window_writes() {
     let retention_secs = Duration::from_secs(14 * 24 * 3600).as_secs() as i64;
     let storage = builder_at_time(retention_secs + 1)
-        .with_retention_enforced(true)
+        .with_retention(Duration::from_secs(retention_secs as u64))
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .build()
         .unwrap();
@@ -191,9 +171,7 @@ fn explicitly_setting_default_retention_rejects_out_of_window_writes() {
 
 #[test]
 fn disabling_retention_enforcement_never_expires_or_rejects_points() {
-    let storage = StorageBuilder::new()
-        .with_retention(Duration::from_secs(1))
-        .with_retention_enforced(false)
+    let storage = Config::new()
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .build()
         .unwrap();
@@ -222,6 +200,7 @@ fn disabling_retention_enforcement_never_expires_or_rejects_points() {
 #[test]
 fn retention_sweeper_deletes_expired_persisted_segments_across_levels() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
     let labels = vec![Label::new("host", "a")];
     let registry = SeriesRegistry::new();
@@ -262,7 +241,7 @@ fn retention_sweeper_deletes_expired_persisted_segments_across_levels() {
 
     let storage = builder_at_time(110)
         .with_data_path(temp_dir.path())
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .with_retention(Duration::from_secs(10))
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .build()
@@ -333,7 +312,6 @@ fn retention_sweep_reload_failure_keeps_existing_persisted_data_visible() {
             retention_window: 10,
             future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: true,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -346,10 +324,6 @@ fn retention_sweep_reload_failure_keeps_existing_persisted_data_visible() {
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: false,
             background_fail_fast: false,
-            metadata_shard_count: None,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             #[cfg(test)]
             current_time_override: Some(110),
         },
@@ -397,6 +371,7 @@ fn retention_sweep_reload_failure_keeps_existing_persisted_data_visible() {
 #[test]
 fn retention_sweeper_is_disabled_when_retention_enforcement_is_off() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
     let labels = vec![Label::new("host", "a")];
     let registry = SeriesRegistry::new();
@@ -418,11 +393,9 @@ fn retention_sweeper_is_disabled_when_retention_enforcement_is_off() {
         .write_segment(&registry, &chunks)
         .unwrap();
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
-        .with_wal_enabled(false)
-        .with_retention(Duration::from_secs(1))
-        .with_retention_enforced(false)
+        .with_durability(crate::Durability::NoWal)
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .build()
         .unwrap();
@@ -442,6 +415,7 @@ fn retention_sweeper_is_disabled_when_retention_enforcement_is_off() {
 #[test]
 fn retention_sweeper_rewrites_mixed_age_segments_and_persists_pruned_state_across_restart() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
     let labels = vec![Label::new("host", "a")];
     let registry = SeriesRegistry::new();
@@ -463,7 +437,7 @@ fn retention_sweeper_rewrites_mixed_age_segments_and_persists_pruned_state_acros
         .with_data_path(temp_dir.path())
         .with_retention(Duration::from_secs(10))
         .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .build()
         .unwrap();
 
@@ -489,7 +463,7 @@ fn retention_sweeper_rewrites_mixed_age_segments_and_persists_pruned_state_acros
         .with_data_path(temp_dir.path())
         .with_retention(Duration::from_secs(10))
         .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .build()
         .unwrap();
 
@@ -524,7 +498,7 @@ fn retention_pruned_restart_does_not_reuse_tombstoned_series_ids() {
             .with_data_path(data_path)
             .with_retention(Duration::from_secs(5))
             .with_timestamp_precision(TimestampPrecision::Seconds)
-            .with_wal_enabled(false)
+            .with_durability(crate::Durability::NoWal)
             .build()
             .unwrap();
 
@@ -550,7 +524,7 @@ fn retention_pruned_restart_does_not_reuse_tombstoned_series_ids() {
             .with_data_path(data_path)
             .with_retention(Duration::from_secs(5))
             .with_timestamp_precision(TimestampPrecision::Seconds)
-            .with_wal_enabled(false)
+            .with_durability(crate::Durability::NoWal)
             .build()
             .unwrap();
 
@@ -565,7 +539,7 @@ fn retention_pruned_restart_does_not_reuse_tombstoned_series_ids() {
         .with_data_path(data_path)
         .with_retention(Duration::from_secs(5))
         .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .build()
         .unwrap();
     reopened
@@ -588,6 +562,7 @@ fn retention_pruned_restart_does_not_reuse_tombstoned_series_ids() {
 #[test]
 fn retention_sweeper_uses_repaired_recency_after_deleting_anchor() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let storage = ChunkStorage::new_with_data_path_and_options(
         1,
         None,
@@ -599,7 +574,6 @@ fn retention_sweeper_uses_repaired_recency_after_deleting_anchor() {
             retention_window: 15,
             future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
             retention_enforced: true,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -612,10 +586,6 @@ fn retention_sweeper_uses_repaired_recency_after_deleting_anchor() {
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: false,
             background_fail_fast: false,
-            metadata_shard_count: None,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             #[cfg(test)]
             current_time_override: None,
         },
@@ -643,7 +613,7 @@ fn retention_sweeper_uses_repaired_recency_after_deleting_anchor() {
             )])
             .unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
     }
     storage.set_current_time_override(anchor);
 
@@ -723,7 +693,7 @@ fn retention_sweeper_uses_repaired_recency_after_deleting_anchor() {
         .with_data_path(temp_dir.path())
         .with_retention(Duration::from_secs(15))
         .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .build()
         .unwrap();
 
@@ -761,207 +731,6 @@ fn retention_sweeper_uses_repaired_recency_after_deleting_anchor() {
         )
         .unwrap()
         .is_empty());
-    reopened.close().unwrap();
-}
-
-#[test]
-fn tiered_retention_uses_repaired_recency_after_deleting_anchor() {
-    let data_dir = TempDir::new().unwrap();
-    let object_store_dir = TempDir::new().unwrap();
-    let storage = ChunkStorage::new_with_data_path_and_options(
-        1,
-        None,
-        Some(data_dir.path().join(NUMERIC_LANE_ROOT)),
-        None,
-        1,
-        ChunkStorageOptions {
-            timestamp_precision: TimestampPrecision::Seconds,
-            retention_window: 30,
-            future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
-            retention_enforced: true,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
-            partition_window: i64::MAX,
-            max_active_partition_heads_per_series:
-                crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
-            max_writers: 2,
-            write_timeout: Duration::from_secs(1),
-            memory_budget_bytes: u64::MAX,
-            cardinality_limit: usize::MAX,
-            wal_size_limit_bytes: u64::MAX,
-            admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,
-            compaction_interval: DEFAULT_COMPACTION_INTERVAL,
-            background_threads_enabled: false,
-            background_fail_fast: false,
-            metadata_shard_count: None,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: Some(super::super::config::TieredStorageConfig {
-                object_store_root: object_store_dir.path().to_path_buf(),
-                segment_catalog_path: Some(data_dir.path().join(SEGMENT_CATALOG_FILE_NAME)),
-                mirror_hot_segments: false,
-                hot_retention_window: 10,
-                warm_retention_window: 20,
-            }),
-            #[cfg(test)]
-            current_time_override: None,
-        },
-    )
-    .unwrap();
-    let now = current_unix_seconds();
-    storage.set_current_time_override(now);
-    let warm_candidate = now - 12;
-    let fallback = now - 5;
-    let anchor = now;
-    let warm_labels = vec![Label::new("host", "warm-candidate")];
-    let fallback_labels = vec![Label::new("host", "fallback")];
-    let anchor_labels = vec![Label::new("host", "anchor")];
-
-    for (labels, timestamp, value) in [
-        (warm_labels.clone(), warm_candidate, 1.0),
-        (fallback_labels.clone(), fallback, 2.0),
-        (anchor_labels.clone(), anchor, 3.0),
-    ] {
-        storage
-            .insert_rows(&[Row::with_labels(
-                "tier_repair_metric",
-                labels,
-                DataPoint::new(timestamp, value),
-            )])
-            .unwrap();
-        storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
-    }
-
-    storage
-        .delete_series(
-            &SeriesSelection::new()
-                .with_metric("tier_repair_metric")
-                .with_matcher(SeriesMatcher::equal("host", "anchor")),
-        )
-        .unwrap();
-
-    assert_eq!(
-        storage
-            .observability_snapshot()
-            .retention
-            .recency_reference_timestamp,
-        Some(anchor)
-    );
-    assert_eq!(storage.sweep_expired_persisted_segments().unwrap(), 0);
-
-    let hot_lane = data_dir.path().join(NUMERIC_LANE_ROOT);
-    let hot_l0 = load_segments_for_level(&hot_lane, 0).unwrap();
-    assert_eq!(hot_l0.len(), 2);
-    let warm_lane = object_store_dir.path().join("warm").join(NUMERIC_LANE_ROOT);
-    let warm_l0 = load_segments_for_level(&warm_lane, 0).unwrap();
-    assert_eq!(warm_l0.len(), 1);
-    assert_eq!(warm_l0[0].manifest.segment_id, 1);
-    let cold_lane = object_store_dir.path().join("cold").join(NUMERIC_LANE_ROOT);
-    assert!(load_segments_for_level(&cold_lane, 0).unwrap().is_empty());
-
-    storage.close().unwrap();
-}
-
-#[test]
-fn retention_sweeper_prunes_expired_points_before_tiering_to_cold_storage() {
-    let data_dir = TempDir::new().unwrap();
-    let object_store_dir = TempDir::new().unwrap();
-    let lane_path = data_dir.path().join(NUMERIC_LANE_ROOT);
-    let labels = vec![Label::new("host", "a")];
-    let registry = SeriesRegistry::new();
-    let series_id = registry
-        .resolve_or_insert("retention_tier_prune_metric", &labels)
-        .unwrap()
-        .series_id;
-
-    write_numeric_segment(
-        &lane_path,
-        &registry,
-        series_id,
-        2,
-        1,
-        &[(1, 1.0), (2, 2.0), (60, 60.0), (61, 61.0)],
-    );
-    write_numeric_segment(
-        &lane_path,
-        &registry,
-        series_id,
-        2,
-        2,
-        &[(120, 120.0), (121, 121.0)],
-    );
-
-    let storage = builder_at_time(131)
-        .with_data_path(data_dir.path())
-        .with_object_store_path(object_store_dir.path())
-        .with_tiered_retention_policy(Duration::from_secs(10), Duration::from_secs(50))
-        .with_retention(Duration::from_secs(100))
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
-        .build()
-        .unwrap();
-
-    assert_eq!(
-        storage
-            .select("retention_tier_prune_metric", &labels, 0, 200)
-            .unwrap(),
-        vec![
-            DataPoint::new(60, 60.0),
-            DataPoint::new(61, 61.0),
-            DataPoint::new(120, 120.0),
-            DataPoint::new(121, 121.0),
-        ]
-    );
-    let snapshot = storage.observability_snapshot();
-    assert_eq!(snapshot.flush.tier_moves_total, 1);
-    assert_eq!(snapshot.flush.expired_segments_total, 0);
-
-    let local_l2 = load_segments_for_level(&lane_path, 2).unwrap();
-    assert_eq!(local_l2.len(), 1);
-    assert_eq!(
-        persisted_timestamps_for_series(&local_l2, series_id),
-        vec![120, 121]
-    );
-
-    let cold_lane = object_store_dir.path().join("cold").join(NUMERIC_LANE_ROOT);
-    let cold_l2 = load_segments_for_level(&cold_lane, 2).unwrap();
-    assert_eq!(cold_l2.len(), 1);
-    assert_eq!(cold_l2[0].manifest.min_ts, Some(60));
-    assert_eq!(cold_l2[0].manifest.max_ts, Some(61));
-    assert_eq!(
-        persisted_timestamps_for_series(&cold_l2, series_id),
-        vec![60, 61]
-    );
-
-    storage.close().unwrap();
-
-    let reopened = builder_at_time(131)
-        .with_data_path(data_dir.path())
-        .with_object_store_path(object_store_dir.path())
-        .with_tiered_retention_policy(Duration::from_secs(10), Duration::from_secs(50))
-        .with_retention(Duration::from_secs(100))
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
-        .build()
-        .unwrap();
-
-    assert_eq!(
-        reopened
-            .select("retention_tier_prune_metric", &labels, 0, 200)
-            .unwrap(),
-        vec![
-            DataPoint::new(60, 60.0),
-            DataPoint::new(61, 61.0),
-            DataPoint::new(120, 120.0),
-            DataPoint::new(121, 121.0),
-        ]
-    );
-    let cold_l2 = load_segments_for_level(&cold_lane, 2).unwrap();
-    assert_eq!(
-        persisted_timestamps_for_series(&cold_l2, series_id),
-        vec![60, 61]
-    );
-
     reopened.close().unwrap();
 }
 
@@ -1069,14 +838,14 @@ fn future_only_writes_still_enforce_retention_against_wall_clock() {
 }
 
 #[test]
-fn future_skew_does_not_expire_or_cold_move_retained_segments() {
+fn future_skew_does_not_expire_retained_segments() {
     let data_dir = TempDir::new().unwrap();
-    let object_store_dir = TempDir::new().unwrap();
+    super::identify_fixture(data_dir.path(), TimestampPrecision::Seconds);
     let lane_path = data_dir.path().join(NUMERIC_LANE_ROOT);
     let labels = vec![Label::new("host", "a")];
     let registry = SeriesRegistry::new();
     let series_id = registry
-        .resolve_or_insert("future_skew_tiered_metric", &labels)
+        .resolve_or_insert("future_skew_persisted_metric", &labels)
         .unwrap()
         .series_id;
     let now = current_unix_seconds();
@@ -1111,24 +880,22 @@ fn future_skew_does_not_expire_or_cold_move_retained_segments() {
 
     let storage = builder_at_time(now)
         .with_data_path(data_dir.path())
-        .with_object_store_path(object_store_dir.path())
-        .with_tiered_retention_policy(Duration::from_secs(3600), Duration::from_secs(12 * 3600))
         .with_retention(Duration::from_secs(7 * 24 * 3600))
         .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .build()
         .unwrap();
 
     let snapshot = storage.observability_snapshot();
-    assert_eq!(snapshot.flush.tier_moves_total, 1);
     assert_eq!(snapshot.flush.expired_segments_total, 0);
-    assert_eq!(snapshot.flush.hot_segments_visible, 2);
-    assert_eq!(snapshot.flush.warm_segments_visible, 1);
-    assert_eq!(snapshot.flush.cold_segments_visible, 0);
+    assert_eq!(snapshot.flush.segments_visible, 3);
     assert_eq!(snapshot.retention.recency_reference_timestamp, Some(now),);
 
     let local_l2 = load_segments_for_level(&lane_path, 2).unwrap();
-    assert_eq!(local_l2.len(), 2);
+    assert_eq!(local_l2.len(), 3);
+    assert!(local_l2
+        .iter()
+        .any(|segment| segment.manifest.segment_id == 1));
     assert!(local_l2
         .iter()
         .any(|segment| segment.manifest.segment_id == 2));
@@ -1136,24 +903,10 @@ fn future_skew_does_not_expire_or_cold_move_retained_segments() {
         .iter()
         .any(|segment| segment.manifest.segment_id == 3));
 
-    let warm_l2 = load_segments_for_level(
-        object_store_dir.path().join("warm").join(NUMERIC_LANE_ROOT),
-        2,
-    )
-    .unwrap();
-    assert_eq!(warm_l2.len(), 1);
-    assert_eq!(warm_l2[0].manifest.segment_id, 1);
-    assert!(load_segments_for_level(
-        object_store_dir.path().join("cold").join(NUMERIC_LANE_ROOT),
-        2
-    )
-    .unwrap()
-    .is_empty());
-
     assert_eq!(
         storage
             .select(
-                "future_skew_tiered_metric",
+                "future_skew_persisted_metric",
                 &labels,
                 now - 10_000,
                 future_timestamp(now) + 2
@@ -1174,915 +927,6 @@ fn future_skew_does_not_expire_or_cold_move_retained_segments() {
 
 fn future_timestamp(now: i64) -> i64 {
     now + 30 * 24 * 3600
-}
-
-#[test]
-fn tiered_retention_moves_segments_to_warm_and_cold_storage_and_survives_restart() {
-    let data_dir = TempDir::new().unwrap();
-    let object_store_dir = TempDir::new().unwrap();
-    let lane_path = data_dir.path().join(NUMERIC_LANE_ROOT);
-    let labels = vec![Label::new("host", "a")];
-    let registry = SeriesRegistry::new();
-    let series_id = registry
-        .resolve_or_insert("tiered_retention_metric", &labels)
-        .unwrap()
-        .series_id;
-
-    write_numeric_segment(
-        &lane_path,
-        &registry,
-        series_id,
-        2,
-        1,
-        &[(1, 1.0), (2, 2.0)],
-    );
-    write_numeric_segment(
-        &lane_path,
-        &registry,
-        series_id,
-        2,
-        2,
-        &[(60, 60.0), (61, 61.0)],
-    );
-    write_numeric_segment(
-        &lane_path,
-        &registry,
-        series_id,
-        2,
-        3,
-        &[(95, 95.0), (96, 96.0)],
-    );
-
-    let storage = builder_at_time(100)
-        .with_data_path(data_dir.path())
-        .with_object_store_path(object_store_dir.path())
-        .with_tiered_retention_policy(Duration::from_secs(10), Duration::from_secs(50))
-        .with_retention(Duration::from_secs(100))
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
-        .build()
-        .unwrap();
-
-    let snapshot = storage.observability_snapshot();
-    assert_eq!(snapshot.flush.tier_moves_total, 2);
-    assert_eq!(snapshot.flush.hot_segments_visible, 1);
-    assert_eq!(snapshot.flush.warm_segments_visible, 1);
-    assert_eq!(snapshot.flush.cold_segments_visible, 1);
-    assert!(data_dir.path().join(SEGMENT_CATALOG_FILE_NAME).exists());
-
-    let local_l2 = load_segments_for_level(&lane_path, 2).unwrap();
-    assert_eq!(local_l2.len(), 1);
-    assert_eq!(local_l2[0].manifest.segment_id, 3);
-
-    let warm_l2 = load_segments_for_level(
-        object_store_dir.path().join("warm").join(NUMERIC_LANE_ROOT),
-        2,
-    )
-    .unwrap();
-    assert_eq!(warm_l2.len(), 1);
-    assert_eq!(warm_l2[0].manifest.segment_id, 2);
-
-    let cold_l2 = load_segments_for_level(
-        object_store_dir.path().join("cold").join(NUMERIC_LANE_ROOT),
-        2,
-    )
-    .unwrap();
-    assert_eq!(cold_l2.len(), 1);
-    assert_eq!(cold_l2[0].manifest.segment_id, 1);
-
-    let points = storage
-        .select("tiered_retention_metric", &labels, 0, 200)
-        .unwrap();
-    assert_eq!(
-        points,
-        vec![
-            DataPoint::new(1, 1.0),
-            DataPoint::new(2, 2.0),
-            DataPoint::new(60, 60.0),
-            DataPoint::new(61, 61.0),
-            DataPoint::new(95, 95.0),
-            DataPoint::new(96, 96.0),
-        ]
-    );
-
-    storage.close().unwrap();
-
-    let reopened = builder_at_time(100)
-        .with_data_path(data_dir.path())
-        .with_object_store_path(object_store_dir.path())
-        .with_tiered_retention_policy(Duration::from_secs(10), Duration::from_secs(50))
-        .with_retention(Duration::from_secs(100))
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
-        .build()
-        .unwrap();
-    assert_eq!(
-        reopened
-            .select("tiered_retention_metric", &labels, 0, 200)
-            .unwrap(),
-        points
-    );
-    reopened.close().unwrap();
-}
-
-#[test]
-fn tiered_retention_rejects_preexisting_corrupted_destination_and_keeps_source_segment() {
-    let data_dir = TempDir::new().unwrap();
-    let object_store_dir = TempDir::new().unwrap();
-    let lane_path = data_dir.path().join(NUMERIC_LANE_ROOT);
-    let warm_lane = object_store_dir.path().join("warm").join(NUMERIC_LANE_ROOT);
-    let labels = vec![Label::new("host", "a")];
-    let mismatched_labels = vec![Label::new("host", "b")];
-    let registry = SeriesRegistry::new();
-    let series_id = registry
-        .resolve_or_insert("tiered_retention_corrupt_destination_metric", &labels)
-        .unwrap()
-        .series_id;
-    let mismatched_registry = SeriesRegistry::new();
-    let mismatched_series_id = mismatched_registry
-        .resolve_or_insert(
-            "tiered_retention_corrupt_destination_metric",
-            &mismatched_labels,
-        )
-        .unwrap()
-        .series_id;
-
-    write_numeric_segment(
-        &lane_path,
-        &registry,
-        series_id,
-        2,
-        1,
-        &[(60, 60.0), (61, 61.0)],
-    );
-    write_numeric_segment(
-        &warm_lane,
-        &mismatched_registry,
-        mismatched_series_id,
-        2,
-        1,
-        &[(60, 60.0), (61, 61.0)],
-    );
-
-    let source_root = lane_path
-        .join("segments")
-        .join("L2")
-        .join("seg-0000000000000001");
-    let warm_root = warm_lane
-        .join("segments")
-        .join("L2")
-        .join("seg-0000000000000001");
-    let err = super::super::tiering::move_segment_to_tier(&source_root, &warm_root).unwrap_err();
-    let message = err.to_string();
-    assert!(
-        message.contains("tier move destination"),
-        "unexpected error: {message}"
-    );
-    assert!(
-        message.contains(&warm_root.display().to_string()),
-        "unexpected error: {message}"
-    );
-
-    let local_l2 = load_segments_for_level(&lane_path, 2).unwrap();
-    assert_eq!(local_l2.len(), 1);
-    assert_eq!(local_l2[0].manifest.segment_id, 1);
-    assert!(source_root.exists(), "source segment should remain visible");
-    assert!(
-        warm_root.exists(),
-        "mismatched destination should remain visible"
-    );
-}
-
-#[test]
-fn idle_tiered_retention_advances_across_restarts_without_new_ingest() {
-    let data_dir = TempDir::new().unwrap();
-    let object_store_dir = TempDir::new().unwrap();
-    let lane_path = data_dir.path().join(NUMERIC_LANE_ROOT);
-    let labels = vec![Label::new("host", "idle")];
-    let registry = SeriesRegistry::new();
-    let series_id = registry
-        .resolve_or_insert("idle_tiering_metric", &labels)
-        .unwrap()
-        .series_id;
-
-    write_numeric_segment(
-        &lane_path,
-        &registry,
-        series_id,
-        2,
-        1,
-        &[(95, 95.0), (96, 96.0)],
-    );
-
-    let storage = builder_at_time(100)
-        .with_data_path(data_dir.path())
-        .with_object_store_path(object_store_dir.path())
-        .with_tiered_retention_policy(Duration::from_secs(10), Duration::from_secs(50))
-        .with_retention(Duration::from_secs(100))
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
-        .build()
-        .unwrap();
-    assert_eq!(
-        storage
-            .select("idle_tiering_metric", &labels, 0, 200)
-            .unwrap(),
-        vec![DataPoint::new(95, 95.0), DataPoint::new(96, 96.0)]
-    );
-    let snapshot = storage.observability_snapshot();
-    assert_eq!(snapshot.flush.hot_segments_visible, 1);
-    assert_eq!(snapshot.flush.warm_segments_visible, 0);
-    assert_eq!(snapshot.flush.cold_segments_visible, 0);
-    storage.close().unwrap();
-
-    let reopened_warm = builder_at_time(110)
-        .with_data_path(data_dir.path())
-        .with_object_store_path(object_store_dir.path())
-        .with_tiered_retention_policy(Duration::from_secs(10), Duration::from_secs(50))
-        .with_retention(Duration::from_secs(100))
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
-        .build()
-        .unwrap();
-    assert_eq!(
-        reopened_warm
-            .select("idle_tiering_metric", &labels, 0, 200)
-            .unwrap(),
-        vec![DataPoint::new(95, 95.0), DataPoint::new(96, 96.0)]
-    );
-    let snapshot = reopened_warm.observability_snapshot();
-    assert_eq!(snapshot.flush.hot_segments_visible, 0);
-    assert_eq!(snapshot.flush.warm_segments_visible, 1);
-    assert_eq!(snapshot.flush.cold_segments_visible, 0);
-    reopened_warm.close().unwrap();
-
-    let reopened_cold = builder_at_time(160)
-        .with_data_path(data_dir.path())
-        .with_object_store_path(object_store_dir.path())
-        .with_tiered_retention_policy(Duration::from_secs(10), Duration::from_secs(50))
-        .with_retention(Duration::from_secs(100))
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
-        .build()
-        .unwrap();
-    assert_eq!(
-        reopened_cold
-            .select("idle_tiering_metric", &labels, 0, 200)
-            .unwrap(),
-        vec![DataPoint::new(95, 95.0), DataPoint::new(96, 96.0)]
-    );
-    let snapshot = reopened_cold.observability_snapshot();
-    assert_eq!(snapshot.flush.hot_segments_visible, 0);
-    assert_eq!(snapshot.flush.warm_segments_visible, 0);
-    assert_eq!(snapshot.flush.cold_segments_visible, 1);
-    reopened_cold.close().unwrap();
-
-    let reopened_expired = builder_at_time(200)
-        .with_data_path(data_dir.path())
-        .with_object_store_path(object_store_dir.path())
-        .with_tiered_retention_policy(Duration::from_secs(10), Duration::from_secs(50))
-        .with_retention(Duration::from_secs(100))
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
-        .build()
-        .unwrap();
-    assert!(reopened_expired
-        .select("idle_tiering_metric", &labels, 0, 200)
-        .unwrap()
-        .is_empty());
-    let snapshot = reopened_expired.observability_snapshot();
-    assert_eq!(snapshot.flush.hot_segments_visible, 0);
-    assert_eq!(snapshot.flush.warm_segments_visible, 0);
-    assert_eq!(snapshot.flush.cold_segments_visible, 0);
-    reopened_expired.close().unwrap();
-}
-
-#[test]
-fn tiered_storage_initializes_when_data_path_is_brand_new() {
-    let temp_dir = TempDir::new().unwrap();
-    let data_path = temp_dir.path().join("fresh-data");
-    let object_store_path = temp_dir.path().join("object-store");
-
-    let storage = StorageBuilder::new()
-        .with_data_path(&data_path)
-        .with_object_store_path(&object_store_path)
-        .with_tiered_retention_policy(Duration::from_secs(10), Duration::from_secs(50))
-        .with_retention(Duration::from_secs(100))
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
-        .build()
-        .unwrap();
-
-    assert!(data_path.exists());
-    assert!(data_path.join(SEGMENT_CATALOG_FILE_NAME).exists());
-
-    storage.close().unwrap();
-}
-
-#[test]
-fn tiered_query_planner_routes_recent_queries_without_touching_cold_tiers() {
-    let data_dir = TempDir::new().unwrap();
-    let object_store_dir = TempDir::new().unwrap();
-    let lane_path = data_dir.path().join(NUMERIC_LANE_ROOT);
-    let labels = vec![Label::new("host", "a")];
-    let registry = SeriesRegistry::new();
-    let series_id = registry
-        .resolve_or_insert("tiered_query_metric", &labels)
-        .unwrap()
-        .series_id;
-
-    write_numeric_segment(
-        &lane_path,
-        &registry,
-        series_id,
-        2,
-        1,
-        &[(1, 1.0), (2, 2.0)],
-    );
-    write_numeric_segment(
-        &lane_path,
-        &registry,
-        series_id,
-        2,
-        2,
-        &[(60, 60.0), (61, 61.0)],
-    );
-    write_numeric_segment(
-        &lane_path,
-        &registry,
-        series_id,
-        2,
-        3,
-        &[(95, 95.0), (96, 96.0)],
-    );
-
-    let storage = builder_at_time(100)
-        .with_data_path(data_dir.path())
-        .with_object_store_path(object_store_dir.path())
-        .with_tiered_retention_policy(Duration::from_secs(10), Duration::from_secs(50))
-        .with_retention(Duration::from_secs(100))
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
-        .build()
-        .unwrap();
-
-    assert_eq!(
-        storage
-            .select("tiered_query_metric", &labels, 90, 100)
-            .unwrap(),
-        vec![DataPoint::new(95, 95.0), DataPoint::new(96, 96.0)]
-    );
-    let snapshot = storage.observability_snapshot();
-    assert_eq!(snapshot.query.hot_only_query_plans_total, 1);
-    assert_eq!(snapshot.query.warm_tier_query_plans_total, 0);
-    assert_eq!(snapshot.query.cold_tier_query_plans_total, 0);
-    assert_eq!(snapshot.query.hot_tier_persisted_chunks_read_total, 1);
-    assert_eq!(snapshot.query.warm_tier_persisted_chunks_read_total, 0);
-    assert_eq!(snapshot.query.cold_tier_persisted_chunks_read_total, 0);
-
-    assert_eq!(
-        storage
-            .select("tiered_query_metric", &labels, 50, 100)
-            .unwrap(),
-        vec![
-            DataPoint::new(60, 60.0),
-            DataPoint::new(61, 61.0),
-            DataPoint::new(95, 95.0),
-            DataPoint::new(96, 96.0),
-        ]
-    );
-    let snapshot = storage.observability_snapshot();
-    assert_eq!(snapshot.query.hot_only_query_plans_total, 1);
-    assert_eq!(snapshot.query.warm_tier_query_plans_total, 1);
-    assert_eq!(snapshot.query.cold_tier_query_plans_total, 0);
-    assert_eq!(snapshot.query.hot_tier_persisted_chunks_read_total, 2);
-    assert_eq!(snapshot.query.warm_tier_persisted_chunks_read_total, 1);
-    assert_eq!(snapshot.query.cold_tier_persisted_chunks_read_total, 0);
-    assert!(snapshot.query.warm_tier_fetch_duration_nanos_total > 0);
-
-    assert_eq!(
-        storage
-            .select("tiered_query_metric", &labels, 0, 100)
-            .unwrap(),
-        vec![
-            DataPoint::new(1, 1.0),
-            DataPoint::new(2, 2.0),
-            DataPoint::new(60, 60.0),
-            DataPoint::new(61, 61.0),
-            DataPoint::new(95, 95.0),
-            DataPoint::new(96, 96.0),
-        ]
-    );
-    let snapshot = storage.observability_snapshot();
-    assert_eq!(snapshot.query.hot_only_query_plans_total, 1);
-    assert_eq!(snapshot.query.warm_tier_query_plans_total, 2);
-    assert_eq!(snapshot.query.cold_tier_query_plans_total, 1);
-    assert_eq!(snapshot.query.hot_tier_persisted_chunks_read_total, 3);
-    assert_eq!(snapshot.query.warm_tier_persisted_chunks_read_total, 2);
-    assert_eq!(snapshot.query.cold_tier_persisted_chunks_read_total, 1);
-    assert!(snapshot.query.cold_tier_fetch_duration_nanos_total > 0);
-
-    storage.close().unwrap();
-}
-
-#[test]
-fn snapshot_restore_preserves_tier_catalog_for_offloaded_segments() {
-    let data_dir = TempDir::new().unwrap();
-    let object_store_dir = TempDir::new().unwrap();
-    let lane_path = data_dir.path().join(NUMERIC_LANE_ROOT);
-    let labels = vec![Label::new("host", "a")];
-    let registry = SeriesRegistry::new();
-    let series_id = registry
-        .resolve_or_insert("tiered_snapshot_metric", &labels)
-        .unwrap()
-        .series_id;
-
-    write_numeric_segment(
-        &lane_path,
-        &registry,
-        series_id,
-        2,
-        1,
-        &[(1, 1.0), (2, 2.0)],
-    );
-    write_numeric_segment(
-        &lane_path,
-        &registry,
-        series_id,
-        2,
-        2,
-        &[(95, 95.0), (96, 96.0)],
-    );
-
-    let storage = builder_at_time(100)
-        .with_data_path(data_dir.path())
-        .with_object_store_path(object_store_dir.path())
-        .with_tiered_retention_policy(Duration::from_secs(10), Duration::from_secs(50))
-        .with_retention(Duration::from_secs(100))
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
-        .build()
-        .unwrap();
-
-    let snapshot_dir = TempDir::new().unwrap();
-    let snapshot_path = snapshot_dir.path().join("snapshot");
-    storage.snapshot(&snapshot_path).unwrap();
-    assert!(snapshot_path.join(SEGMENT_CATALOG_FILE_NAME).exists());
-    storage.close().unwrap();
-
-    let restore_dir = TempDir::new().unwrap();
-    let restored_data_path = restore_dir.path().join("restored-data");
-    StorageBuilder::restore_from_snapshot(&snapshot_path, &restored_data_path).unwrap();
-
-    let restored = builder_at_time(100)
-        .with_data_path(&restored_data_path)
-        .with_object_store_path(object_store_dir.path())
-        .with_tiered_retention_policy(Duration::from_secs(10), Duration::from_secs(50))
-        .with_retention(Duration::from_secs(100))
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
-        .build()
-        .unwrap();
-
-    assert_eq!(
-        restored
-            .select("tiered_snapshot_metric", &labels, 0, 200)
-            .unwrap(),
-        vec![
-            DataPoint::new(1, 1.0),
-            DataPoint::new(2, 2.0),
-            DataPoint::new(95, 95.0),
-            DataPoint::new(96, 96.0),
-        ]
-    );
-    restored.close().unwrap();
-}
-
-#[test]
-fn compute_only_storage_reads_remote_hot_warm_and_cold_segments_and_rejects_writes() {
-    let object_store_dir = TempDir::new().unwrap();
-    let labels = vec![Label::new("host", "a")];
-    let registry = SeriesRegistry::new();
-    let series_id = registry
-        .resolve_or_insert("compute_only_metric", &labels)
-        .unwrap()
-        .series_id;
-
-    write_numeric_segment(
-        &object_store_dir.path().join("hot").join(NUMERIC_LANE_ROOT),
-        &registry,
-        series_id,
-        2,
-        3,
-        &[(95, 95.0), (96, 96.0)],
-    );
-    write_numeric_segment(
-        &object_store_dir.path().join("warm").join(NUMERIC_LANE_ROOT),
-        &registry,
-        series_id,
-        2,
-        2,
-        &[(60, 60.0), (61, 61.0)],
-    );
-    write_numeric_segment(
-        &object_store_dir.path().join("cold").join(NUMERIC_LANE_ROOT),
-        &registry,
-        series_id,
-        2,
-        1,
-        &[(1, 1.0), (2, 2.0)],
-    );
-
-    let storage = builder_at_time(100)
-        .with_object_store_path(object_store_dir.path())
-        .with_runtime_mode(StorageRuntimeMode::ComputeOnly)
-        .with_tiered_retention_policy(Duration::from_secs(10), Duration::from_secs(50))
-        .with_retention(Duration::from_secs(100))
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
-        .build()
-        .unwrap();
-
-    assert_eq!(
-        storage
-            .select("compute_only_metric", &labels, 0, 200)
-            .unwrap(),
-        vec![
-            DataPoint::new(1, 1.0),
-            DataPoint::new(2, 2.0),
-            DataPoint::new(60, 60.0),
-            DataPoint::new(61, 61.0),
-            DataPoint::new(95, 95.0),
-            DataPoint::new(96, 96.0),
-        ]
-    );
-
-    let snapshot = storage.observability_snapshot();
-    assert!(snapshot.remote.enabled);
-    assert_eq!(
-        snapshot.remote.runtime_mode,
-        StorageRuntimeMode::ComputeOnly
-    );
-    assert_eq!(
-        snapshot.remote.cache_policy,
-        RemoteSegmentCachePolicy::MetadataOnly
-    );
-    assert!(snapshot.remote.accessible);
-    assert!(snapshot.remote.catalog_refreshes_total >= 1);
-    assert!(snapshot.remote.last_successful_refresh_unix_ms.is_some());
-
-    let err = storage
-        .insert_rows(&[Row::with_labels(
-            "compute_only_metric",
-            labels.clone(),
-            DataPoint::new(100, 100.0),
-        )])
-        .unwrap_err();
-    assert!(matches!(err, TsinkError::InvalidConfiguration(_)));
-
-    storage.close().unwrap();
-}
-
-#[test]
-fn compute_only_storage_refreshes_remote_tombstones_without_segment_inventory_changes() {
-    let object_store_dir = TempDir::new().unwrap();
-    let labels = vec![Label::new("host", "a")];
-    let expected_series = MetricSeries {
-        name: "compute_only_tombstone_refresh_metric".to_string(),
-        labels: labels.clone(),
-    };
-    let registry = SeriesRegistry::new();
-    let series_id = registry
-        .resolve_or_insert("compute_only_tombstone_refresh_metric", &labels)
-        .unwrap()
-        .series_id;
-
-    let hot_lane = object_store_dir.path().join("hot").join(NUMERIC_LANE_ROOT);
-    write_numeric_segment(&hot_lane, &registry, series_id, 0, 1, &[(1, 1.0), (2, 2.0)]);
-
-    let storage = builder_at_time(10)
-        .with_object_store_path(object_store_dir.path())
-        .with_runtime_mode(StorageRuntimeMode::ComputeOnly)
-        .with_remote_segment_refresh_interval(Duration::from_millis(1))
-        .with_tiered_retention_policy(Duration::from_secs(10), Duration::from_secs(50))
-        .with_retention(Duration::from_secs(100))
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
-        .build()
-        .unwrap();
-
-    assert_eq!(
-        storage
-            .select("compute_only_tombstone_refresh_metric", &labels, 0, 10)
-            .unwrap(),
-        vec![DataPoint::new(1, 1.0), DataPoint::new(2, 2.0)]
-    );
-    assert_eq!(
-        storage.list_metrics().unwrap(),
-        vec![expected_series.clone()]
-    );
-
-    let mut tombstones = std::collections::HashMap::new();
-    tombstones.insert(
-        series_id,
-        vec![crate::engine::tombstone::TombstoneRange { start: 0, end: 10 }],
-    );
-    crate::engine::tombstone::persist_tombstones(
-        &hot_lane.join(crate::engine::tombstone::TOMBSTONES_FILE_NAME),
-        &tombstones,
-    )
-    .unwrap();
-
-    let tombstone_refreshed =
-        wait_for_condition(Duration::from_secs(3), Duration::from_millis(25), || {
-            storage
-                .select("compute_only_tombstone_refresh_metric", &labels, 0, 10)
-                .unwrap()
-                .is_empty()
-                && storage.list_metrics().unwrap().is_empty()
-                && storage
-                    .select_series(
-                        &SeriesSelection::new()
-                            .with_metric("compute_only_tombstone_refresh_metric"),
-                    )
-                    .unwrap()
-                    .is_empty()
-        });
-    assert!(
-        tombstone_refreshed,
-        "compute-only storage did not refresh remote tombstones"
-    );
-
-    assert!(storage
-        .select("compute_only_tombstone_refresh_metric", &labels, 0, 10)
-        .unwrap()
-        .is_empty());
-    assert!(storage.list_metrics().unwrap().is_empty());
-    assert!(
-        storage
-            .select_series(
-                &SeriesSelection::new().with_metric("compute_only_tombstone_refresh_metric"),
-            )
-            .unwrap()
-            .is_empty()
-    );
-
-    storage.close().unwrap();
-}
-
-#[test]
-fn compute_only_storage_serves_stale_catalog_during_remote_refresh_backoff_and_recovers() {
-    let object_store_dir = TempDir::new().unwrap();
-    let labels = vec![Label::new("host", "a")];
-    let registry = SeriesRegistry::new();
-    let series_id = registry
-        .resolve_or_insert("compute_only_refresh_stale_metric", &labels)
-        .unwrap()
-        .series_id;
-
-    let hot_lane = object_store_dir.path().join("hot").join(NUMERIC_LANE_ROOT);
-    write_numeric_segment(&hot_lane, &registry, series_id, 0, 1, &[(1, 1.0), (2, 2.0)]);
-
-    let storage = builder_at_time(31)
-        .with_object_store_path(object_store_dir.path())
-        .with_runtime_mode(StorageRuntimeMode::ComputeOnly)
-        .with_remote_segment_refresh_interval(Duration::from_millis(1))
-        .with_background_threads_enabled_for_tests(false)
-        .with_tiered_retention_policy(Duration::from_secs(10), Duration::from_secs(50))
-        .with_retention(Duration::from_secs(100))
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
-        .build()
-        .unwrap();
-
-    assert_eq!(
-        storage
-            .select("compute_only_refresh_stale_metric", &labels, 0, 10)
-            .unwrap(),
-        vec![DataPoint::new(1, 1.0), DataPoint::new(2, 2.0)]
-    );
-
-    let invalid_segment_root = object_store_dir
-        .path()
-        .join("cold")
-        .join(BLOB_LANE_ROOT)
-        .join("segments")
-        .join("L0")
-        .join("seg-00000000000000ff");
-    // A segment-shaped directory without a manifest forces the inventory scan to fail
-    // deterministically, which keeps the visible catalog stale until the retry succeeds.
-    std::fs::create_dir_all(&invalid_segment_root).unwrap();
-
-    let warm_lane = object_store_dir.path().join("warm").join(NUMERIC_LANE_ROOT);
-    write_numeric_segment(
-        &warm_lane,
-        &registry,
-        series_id,
-        0,
-        2,
-        &[(30, 30.0), (31, 31.0)],
-    );
-
-    let expected_stale_points = vec![DataPoint::new(1, 1.0), DataPoint::new(2, 2.0)];
-    assert!(
-        wait_for_condition(Duration::from_secs(1), Duration::from_millis(5), || {
-            storage
-                .sync_persisted_segments_from_disk_if_dirty_for_tests()
-                .unwrap();
-            let selected = storage
-                .select("compute_only_refresh_stale_metric", &labels, 0, 200)
-                .unwrap();
-            let snapshot = storage.observability_snapshot();
-            selected == expected_stale_points
-                && !snapshot.remote.accessible
-                && snapshot.remote.catalog_refresh_errors_total >= 1
-                && snapshot.remote.consecutive_refresh_failures == 1
-                && snapshot.remote.backoff_active
-        }),
-        "timed out waiting for remote refresh backoff while the stale catalog stayed visible"
-    );
-    assert_eq!(
-        storage
-            .select("compute_only_refresh_stale_metric", &labels, 0, 200)
-            .unwrap(),
-        expected_stale_points
-    );
-
-    let outage_snapshot = storage.observability_snapshot();
-    assert!(!outage_snapshot.remote.accessible);
-    assert!(outage_snapshot.remote.catalog_refresh_errors_total >= 1);
-    assert_eq!(outage_snapshot.remote.consecutive_refresh_failures, 1);
-    assert!(outage_snapshot.remote.backoff_active);
-    assert!(outage_snapshot
-        .remote
-        .last_refresh_attempt_unix_ms
-        .is_some());
-    assert!(outage_snapshot.remote.next_refresh_retry_unix_ms.is_some());
-    assert!(outage_snapshot
-        .remote
-        .last_refresh_error
-        .as_deref()
-        .is_some_and(|message| message.contains("remote catalog refresh")));
-    assert!(outage_snapshot.health.degraded);
-
-    let refresh_errors_before_retry = outage_snapshot.remote.catalog_refresh_errors_total;
-    assert_eq!(
-        storage
-            .select("compute_only_refresh_stale_metric", &labels, 0, 200)
-            .unwrap(),
-        vec![DataPoint::new(1, 1.0), DataPoint::new(2, 2.0)]
-    );
-    let repeated_snapshot = storage.observability_snapshot();
-    assert_eq!(
-        repeated_snapshot.remote.catalog_refresh_errors_total,
-        refresh_errors_before_retry
-    );
-    assert_eq!(repeated_snapshot.remote.consecutive_refresh_failures, 1);
-    assert!(repeated_snapshot.remote.backoff_active);
-
-    std::fs::remove_dir_all(&invalid_segment_root).unwrap();
-
-    let expected_recovered_points = vec![
-        DataPoint::new(1, 1.0),
-        DataPoint::new(2, 2.0),
-        DataPoint::new(30, 30.0),
-        DataPoint::new(31, 31.0),
-    ];
-    assert!(
-        wait_for_condition(Duration::from_secs(2), Duration::from_millis(10), || {
-            storage
-                .sync_persisted_segments_from_disk_if_dirty_for_tests()
-                .unwrap();
-            let selected = storage
-                .select("compute_only_refresh_stale_metric", &labels, 0, 200)
-                .unwrap();
-            let snapshot = storage.observability_snapshot();
-            selected == expected_recovered_points
-                && snapshot.remote.accessible
-                && !snapshot.remote.backoff_active
-                && snapshot.remote.consecutive_refresh_failures == 0
-                && snapshot.remote.last_refresh_error.is_none()
-                && !snapshot.health.degraded
-        }),
-        "timed out waiting for remote catalog refresh recovery"
-    );
-    assert_eq!(
-        storage
-            .select("compute_only_refresh_stale_metric", &labels, 0, 200)
-            .unwrap(),
-        expected_recovered_points
-    );
-    let recovered_snapshot = storage.observability_snapshot();
-    assert!(recovered_snapshot.remote.accessible);
-    assert!(!recovered_snapshot.remote.backoff_active);
-    assert_eq!(recovered_snapshot.remote.consecutive_refresh_failures, 0);
-    assert!(recovered_snapshot.remote.last_refresh_error.is_none());
-    assert!(!recovered_snapshot.health.degraded);
-    assert_eq!(
-        storage
-            .select("compute_only_refresh_stale_metric", &labels, 0, 200)
-            .unwrap(),
-        expected_recovered_points
-    );
-
-    storage.close().unwrap();
-}
-
-#[cfg(unix)]
-#[test]
-fn compute_only_storage_suppresses_repeated_refresh_attempts_while_cached_segments_remain_readable()
-{
-    use std::os::unix::fs::PermissionsExt;
-
-    let object_store_dir = TempDir::new().unwrap();
-    let labels = vec![Label::new("host", "a")];
-    let registry = SeriesRegistry::new();
-    let series_id = registry
-        .resolve_or_insert("compute_only_refresh_failure_metric", &labels)
-        .unwrap()
-        .series_id;
-
-    let hot_lane = object_store_dir.path().join("hot").join(NUMERIC_LANE_ROOT);
-    write_numeric_segment(&hot_lane, &registry, series_id, 0, 1, &[(1, 1.0), (2, 2.0)]);
-
-    let storage = builder_at_time(4)
-        .with_object_store_path(object_store_dir.path())
-        .with_runtime_mode(StorageRuntimeMode::ComputeOnly)
-        .with_remote_segment_refresh_interval(Duration::from_millis(1))
-        .with_tiered_retention_policy(Duration::from_secs(10), Duration::from_secs(50))
-        .with_retention(Duration::from_secs(100))
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
-        .build()
-        .unwrap();
-
-    assert_eq!(
-        storage
-            .select("compute_only_refresh_failure_metric", &labels, 0, 10)
-            .unwrap(),
-        vec![DataPoint::new(1, 1.0), DataPoint::new(2, 2.0)]
-    );
-
-    let level_root = hot_lane.join("segments").join("L0");
-    let original_permissions = std::fs::metadata(&level_root).unwrap().permissions();
-    let mut denied_permissions = original_permissions.clone();
-    denied_permissions.set_mode(0o000);
-    std::fs::set_permissions(&level_root, denied_permissions).unwrap();
-
-    std::thread::sleep(Duration::from_millis(5));
-    assert_eq!(
-        storage
-            .select("compute_only_refresh_failure_metric", &labels, 0, 10)
-            .unwrap(),
-        vec![DataPoint::new(1, 1.0), DataPoint::new(2, 2.0)]
-    );
-
-    let outage_snapshot = storage.observability_snapshot();
-    assert!(!outage_snapshot.remote.accessible);
-    assert!(outage_snapshot.remote.catalog_refresh_errors_total >= 1);
-    assert_eq!(outage_snapshot.remote.consecutive_refresh_failures, 1);
-    assert!(outage_snapshot.remote.backoff_active);
-    assert!(outage_snapshot.health.degraded);
-
-    let refresh_errors_before_retry = outage_snapshot.remote.catalog_refresh_errors_total;
-    assert_eq!(
-        storage
-            .select("compute_only_refresh_failure_metric", &labels, 0, 10)
-            .unwrap(),
-        vec![DataPoint::new(1, 1.0), DataPoint::new(2, 2.0)]
-    );
-    let repeated_snapshot = storage.observability_snapshot();
-    assert_eq!(
-        repeated_snapshot.remote.catalog_refresh_errors_total,
-        refresh_errors_before_retry
-    );
-    assert_eq!(repeated_snapshot.remote.consecutive_refresh_failures, 1);
-    assert!(repeated_snapshot.remote.backoff_active);
-
-    std::fs::set_permissions(&level_root, original_permissions).unwrap();
-    write_numeric_segment(&hot_lane, &registry, series_id, 0, 2, &[(3, 3.0), (4, 4.0)]);
-
-    std::thread::sleep(Duration::from_millis(150));
-    assert_eq!(
-        storage
-            .select("compute_only_refresh_failure_metric", &labels, 0, 10)
-            .unwrap(),
-        vec![
-            DataPoint::new(1, 1.0),
-            DataPoint::new(2, 2.0),
-            DataPoint::new(3, 3.0),
-            DataPoint::new(4, 4.0),
-        ]
-    );
-
-    let recovered_snapshot = storage.observability_snapshot();
-    assert!(recovered_snapshot.remote.accessible);
-    assert!(!recovered_snapshot.remote.backoff_active);
-    assert_eq!(recovered_snapshot.remote.consecutive_refresh_failures, 0);
-    assert!(recovered_snapshot.remote.last_refresh_error.is_none());
-    assert!(!recovered_snapshot.health.degraded);
-
-    storage.close().unwrap();
 }
 
 fn write_numeric_segment(
@@ -2134,4 +978,379 @@ fn persisted_timestamps_for_series(
             .collect::<Vec<_>>()
         })
         .collect()
+}
+
+fn open_without_workers(root: &Path, now: i64) -> Arc<ChunkStorage> {
+    super::super::bootstrap::open(
+        builder_at_time(now)
+            .with_timestamp_precision(TimestampPrecision::Seconds)
+            .with_retention(Duration::from_secs(10))
+            .with_data_path(root),
+        false,
+    )
+    .unwrap()
+}
+
+#[test]
+fn hidden_points_do_not_move_the_cutoff_for_other_rows_in_the_batch() {
+    let temp = TempDir::new().unwrap();
+    let db = open_without_workers(temp.path(), 100);
+    db.insert_rows(&[Row::new("hidden", DataPoint::new(100, true))])
+        .unwrap();
+    db.delete_series(&SeriesSelection::new().with_metric("hidden"))
+        .unwrap();
+
+    let boundary = Row::new("sample", DataPoint::new(90, 42_i64));
+    assert!(matches!(
+        db.insert_rows(&[
+            boundary.clone(),
+            Row::new("live", DataPoint::new(105, true))
+        ]),
+        Err(TsinkError::OutOfRetention { timestamp: 90 })
+    ));
+    db.insert_rows(&[boundary, Row::new("hidden", DataPoint::new(105, true))])
+        .unwrap();
+    assert_eq!(db.active_retention_cutoff().unwrap(), Some(90));
+    db.stop_workers_and_release().unwrap();
+    drop(db);
+
+    let db = open_without_workers(temp.path(), 100);
+    assert_eq!(db.active_retention_cutoff().unwrap(), Some(90));
+    assert_eq!(
+        db.select("sample", &[], 0, 200).unwrap(),
+        [DataPoint::new(90, 42_i64)]
+    );
+    assert!(db.select("hidden", &[], 0, 200).unwrap().is_empty());
+    db.close().unwrap();
+}
+
+#[test]
+fn retention_retries_inventory_and_catalog_sync_without_losing_outputs() {
+    use crate::engine::fs_utils::fail_directory_sync_once;
+    use crate::engine::segment::list_segment_dirs;
+    for catalog in [false, true] {
+        let temp = TempDir::new().unwrap();
+        let db = open_without_workers(temp.path(), 100);
+        let lane = temp.path().join(NUMERIC_LANE_ROOT);
+        db.insert_rows(&[95, 100, 105].map(|ts| Row::new("sample", DataPoint::new(ts, ts))))
+            .unwrap();
+        db.flush_pipeline_once().unwrap();
+        let initial = list_segment_dirs(&lane).unwrap();
+        assert_eq!(initial.len(), 1);
+        db.set_current_time_override(110);
+        let target = if catalog {
+            temp.path().to_owned()
+        } else {
+            lane.clone()
+        };
+        let fault = fail_directory_sync_once(target, "injected retention sync");
+        let err = db.sweep_expired_persisted_segments().unwrap_err();
+        drop(fault);
+        assert!(err.to_string().contains("injected retention sync"), "{err}");
+        let during = list_segment_dirs(&lane).unwrap();
+        assert_eq!(
+            during.len(),
+            2,
+            "both generations must survive an uncertain publication"
+        );
+        assert!(initial[0].is_dir());
+        let expected = vec![DataPoint::new(100, 100_i64), DataPoint::new(105, 105_i64)];
+        assert_eq!(db.select("sample", &[], 0, 200).unwrap(), expected);
+        db.sweep_expired_persisted_segments().unwrap();
+        assert_eq!(list_segment_dirs(&lane).unwrap().len(), 1);
+        assert!(!initial[0].exists());
+        assert_eq!(db.select("sample", &[], 0, 200).unwrap(), expected);
+        db.close().unwrap();
+        // With retention off, a forgotten input would resurrect its old point.
+        let db = Config::new()
+            .with_timestamp_precision(TimestampPrecision::Seconds)
+            .open(temp.path())
+            .unwrap();
+        assert_eq!(db.query("sample").collect().unwrap(), expected);
+        db.close().unwrap();
+    }
+}
+
+#[test]
+fn clock_rollback_while_staging_cancels_a_stale_retention_plan() {
+    use std::sync::{mpsc, Mutex};
+    let temp = TempDir::new().unwrap();
+    let db = open_without_workers(temp.path(), 100);
+    db.insert_rows(&[92, 100].map(|ts| Row::new("sample", DataPoint::new(ts, ts))))
+        .unwrap();
+    db.flush_pipeline_once().unwrap();
+    db.insert_rows(&[Row::new("anchor", DataPoint::new(105, true))])
+        .unwrap();
+    assert_eq!(db.active_retention_cutoff().unwrap(), Some(95));
+    // The future sample alone must not cause a physical rewrite.
+    assert_eq!(db.sweep_expired_persisted_segments().unwrap(), 0);
+    db.set_current_time_override(105);
+    let (tx, ready) = mpsc::sync_channel(1);
+    let (resume, rx) = mpsc::sync_channel(1);
+    let rx = Mutex::new(rx);
+    db.set_post_flush_maintenance_stage_hook(move || {
+        tx.send(()).unwrap();
+        rx.lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+    });
+    let worker = Arc::clone(&db);
+    let handle = std::thread::spawn(move || worker.sweep_expired_persisted_segments());
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    db.set_current_time_override(100);
+    db.delete_series(&SeriesSelection::new().with_metric("anchor"))
+        .unwrap();
+    assert_eq!(db.active_retention_cutoff().unwrap(), Some(90));
+    resume.send(()).unwrap();
+    assert_eq!(handle.join().unwrap().unwrap(), 0);
+    db.clear_post_flush_maintenance_stage_hook();
+    let expected = vec![DataPoint::new(92, 92_i64), DataPoint::new(100, 100_i64)];
+    assert_eq!(db.select("sample", &[], 0, 200).unwrap(), expected);
+    db.close().unwrap();
+    let db = open_without_workers(temp.path(), 100);
+    assert_eq!(db.select("sample", &[], 0, 200).unwrap(), expected);
+    db.close().unwrap();
+}
+
+#[test]
+fn a_log_batch_after_retiring_the_final_segment_keeps_its_series_identity() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let db = open_without_workers(dir, 100);
+    db.insert_rows(&[Row::new("sensor", DataPoint::new(100, 10_i64))])
+        .unwrap();
+    db.flush_pipeline_once().unwrap();
+    db.set_current_time_override(120);
+    assert_eq!(db.sweep_expired_persisted_segments().unwrap(), 1);
+    db.insert_rows(&[Row::new("sensor", DataPoint::new(120, 20_i64))])
+        .unwrap();
+    // Stop before flushing. Only the committed WAL and registry remain.
+    db.stop_workers_and_release().unwrap();
+    drop(db);
+    let reopened = open_without_workers(dir, 120);
+    assert_eq!(
+        reopened.select("sensor", &[], 0, 150).unwrap(),
+        [DataPoint::new(120, 20_i64)]
+    );
+    reopened.close().unwrap();
+}
+
+#[test]
+fn a_new_batch_recovers_after_retention_even_without_registry_files() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let db = open_without_workers(dir, 100);
+    let labels = [Label::new("host", "lab")];
+    let row = |t| Row::with_labels("sensor", labels.to_vec(), DataPoint::new(t, t));
+    db.insert_rows(&[row(100)]).unwrap();
+    db.flush_pipeline_once().unwrap();
+    db.set_current_time_override(120);
+    assert_eq!(db.sweep_expired_persisted_segments().unwrap(), 1);
+    db.insert_rows(&[row(120), row(121)]).unwrap();
+    let writes = db
+        .persisted
+        .wal
+        .as_ref()
+        .unwrap()
+        .replay_committed_writes()
+        .unwrap();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].series_definitions.len(), 1);
+    db.stop_workers_and_release().unwrap();
+    drop(db);
+    let checkpoint = dir.join(SERIES_INDEX_FILE_NAME);
+    std::fs::remove_file(&checkpoint).unwrap();
+    std::fs::remove_dir_all(SeriesRegistry::incremental_dir(&checkpoint)).unwrap();
+    let reopened = open_without_workers(dir, 120);
+    assert_eq!(
+        reopened.select("sensor", &labels, 0, 150).unwrap(),
+        [DataPoint::new(120, 120_i64), DataPoint::new(121, 121_i64)]
+    );
+    reopened.close().unwrap();
+}
+
+#[test]
+fn replay_resolves_stored_series_ids_before_registry_pruning() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let db = open_without_workers(dir, 100);
+    db.insert_rows(&[Row::new("sensor", DataPoint::new(100, 10_i64))])
+        .unwrap();
+    db.flush_pipeline_once().unwrap();
+    db.set_current_time_override(120);
+    assert_eq!(db.sweep_expired_persisted_segments().unwrap(), 1);
+    let id = db
+        .catalog
+        .registry
+        .read()
+        .resolve_existing("sensor", &[])
+        .unwrap()
+        .series_id;
+    let sample = SamplesBatchFrame::from_points(
+        id,
+        ValueLane::Numeric,
+        &[ChunkPoint {
+            ts: 120,
+            value: Value::I64(20),
+        }],
+    )
+    .unwrap();
+    db.persisted
+        .wal
+        .as_ref()
+        .unwrap()
+        .append_samples(&[sample])
+        .unwrap();
+    db.stop_workers_and_release().unwrap();
+    drop(db);
+    let reopened = open_without_workers(dir, 120);
+    assert_eq!(
+        reopened.select("sensor", &[], 0, 150).unwrap(),
+        [DataPoint::new(120, 20_i64)]
+    );
+    reopened.close().unwrap();
+}
+
+#[test]
+fn concurrent_write_survives_retention_rewrite_and_log_recovery() {
+    use std::sync::{mpsc, Mutex};
+    let temp = TempDir::new().unwrap();
+    let db = open_without_workers(temp.path(), 100);
+    let rows = |ts: i64| Row::new("sample", DataPoint::new(ts, ts));
+    db.insert_rows(&[95, 100, 105].map(rows)).unwrap();
+    db.flush_pipeline_once().unwrap();
+    let handle = crate::Database::from_storage(db.clone());
+    let old = handle.query("sample").iter().unwrap();
+    db.set_current_time_override(106);
+    let (tx, ready) = mpsc::sync_channel(1);
+    let (resume, rx) = mpsc::sync_channel(1);
+    let rx = Mutex::new(rx);
+    let timeout = Duration::from_secs(10);
+    db.set_post_flush_maintenance_stage_hook(move || {
+        tx.send(()).unwrap();
+        rx.lock()
+            .unwrap()
+            .recv_timeout(timeout)
+            .expect("concurrent insert finished");
+    });
+    let worker = db.clone();
+    let sweep = std::thread::spawn(move || worker.sweep_expired_persisted_segments());
+    ready.recv_timeout(timeout).expect("retention plan staged");
+    handle.insert_batch(&[98, 105, 106].map(rows)).unwrap();
+    let expected = [98, 100, 105, 106].map(|ts| DataPoint::new(ts, ts));
+    assert_eq!(handle.query("sample").collect().unwrap(), expected);
+    resume.send(()).unwrap();
+    sweep.join().unwrap().unwrap();
+    db.clear_post_flush_maintenance_stage_hook();
+    assert_eq!(
+        old.collect::<crate::Result<Vec<_>>>().unwrap(),
+        [95, 100, 105].map(|t| DataPoint::new(t, t))
+    );
+    assert_eq!(handle.query("sample").collect().unwrap(), expected);
+    db.stop_workers_and_release().unwrap();
+    let reopened = open_without_workers(temp.path(), 106);
+    assert_eq!(reopened.select("sample", &[], 0, 200).unwrap(), expected);
+    reopened.close().unwrap();
+}
+
+#[test]
+fn crossing_the_skew_limit_has_the_same_effect_before_and_after_reopen() -> crate::Result<()> {
+    use crate::Database;
+    let temp = TempDir::new()?;
+    let open = |now| {
+        let config = builder_at_time(now)
+            .with_timestamp_precision(TimestampPrecision::Seconds)
+            .with_retention(Duration::from_secs(60))
+            .with_data_path(temp.path());
+        super::super::bootstrap::open(config, false)
+    };
+    let store = open(1000)?;
+    let db = Database::from_storage(store.clone());
+    db.insert("sample", 1000, 1_i64)?;
+    db.insert("future", 1901, 2_i64)?;
+    db.flush()?;
+    assert_eq!(db.stats().retention_cutoff, Some(940));
+    let mut pinned = db.query("sample").iter()?;
+    store.set_current_time_override(1001);
+    let check = |db: &Database| -> crate::Result<()> {
+        // Admission must refresh the reference even before the first read.
+        assert!(matches!(
+            db.insert("backfill", 1000, 3_i64),
+            Err(TsinkError::OutOfRetention { timestamp: 1000 })
+        ));
+        assert_eq!(db.stats().retention_cutoff, Some(1841));
+        assert!(db.query("sample").collect()?.is_empty());
+        let old = SeriesSelection::new()
+            .with_metric("sample")
+            .with_range(1000..1001);
+        assert!(db.series(&old)?.is_empty());
+        assert_eq!(db.delete(&old)?.matched_series, 0);
+        Ok(())
+    };
+    check(&db)?;
+    assert_eq!(
+        pinned.next().transpose()?,
+        Some(DataPoint::new(1000, 1_i64))
+    );
+    db.close()?;
+    let db = Database::from_storage(open(1001)?);
+    check(&db)?;
+    db.delete(&SeriesSelection::new().with_metric("future"))?;
+    assert_eq!(
+        db.query("sample").latest()?,
+        Some(DataPoint::new(1000, 1_i64))
+    );
+    db.close()
+}
+
+#[test]
+fn skew_transitions_respect_clock_rollback_tombstones_and_gaps() -> crate::Result<()> {
+    use crate::Database;
+    // Keep all three timestamps in one partition. Exercise a mutable head,
+    // a sealed chunk and a persisted chunk crossing the skew boundary.
+    for (chunk_points, disk) in [(10, false), (3, false), (3, true)] {
+        let temp = TempDir::new()?;
+        let mut config = builder_at_time(1000)
+            .with_timestamp_precision(TimestampPrecision::Seconds)
+            .with_retention(Duration::from_secs(60))
+            .with_chunk_points(chunk_points);
+        if disk {
+            config = config.with_data_path(temp.path());
+        }
+        let store = super::super::bootstrap::open(config.clone(), false)?;
+        let db = Database::from_storage(store.clone());
+        db.insert("old", 1000, 1_i64)?;
+        db.insert_batch(&[1000, 1901, 1905].map(|ts| Row::new("anchor", DataPoint::new(ts, ts))))?;
+        let (store, db) = if disk {
+            db.close()?;
+            let reopened = super::super::bootstrap::open(config, false)?;
+            (reopened.clone(), Database::from_storage(reopened))
+        } else {
+            (store, db)
+        };
+        store.set_current_time_override(1001);
+        assert!(db.query("old").latest()?.is_none());
+        assert_eq!(db.stats().retention_cutoff, Some(1841));
+        store.set_current_time_override(1000);
+        assert_eq!(db.stats().retention_cutoff, Some(940));
+        assert!(db.query("old").latest()?.is_some());
+        let anchor = SeriesSelection::new().with_metric("anchor");
+        db.delete(&anchor.clone().with_range(1901..1902))?;
+        db.insert("anchor", 1901, 42_i64)?;
+        store.set_current_time_override(1004);
+        assert_eq!(db.stats().retention_cutoff, Some(944));
+        store.set_current_time_override(1005);
+        assert_eq!(
+            db.delete(&SeriesSelection::new().with_metric("old"))?
+                .matched_series,
+            0
+        );
+        assert_eq!(db.stats().retention_cutoff, Some(1845));
+        db.delete(&anchor.with_range(1905..1906))?;
+        assert_eq!(db.stats().retention_cutoff, Some(945));
+        assert!(db.query("old").latest()?.is_some());
+        db.close()?;
+    }
+    Ok(())
 }

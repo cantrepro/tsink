@@ -42,37 +42,69 @@ impl StringDictionary {
         self.estimated_heap_bytes
     }
 
+    fn truncate(&mut self, len: usize) -> usize {
+        let before = self.estimated_heap_bytes;
+        for value in self.by_id.drain(len..) {
+            self.by_value.remove(&value);
+            self.estimated_heap_bytes = self
+                .estimated_heap_bytes
+                .saturating_sub(value.capacity().saturating_mul(2));
+        }
+        before.saturating_sub(self.estimated_heap_bytes)
+    }
+
     pub(super) fn entries(&self) -> impl Iterator<Item = (DictionaryId, &str)> {
         self.by_id
             .iter()
             .enumerate()
             .map(|(idx, value)| (idx as DictionaryId, value.as_str()))
     }
-
-    pub(super) fn from_values(values: Vec<String>, dict_name: &str) -> Result<Self> {
-        if values.len() > DictionaryId::MAX as usize + 1 {
-            return Err(TsinkError::InvalidConfiguration(format!(
-                "{dict_name} dictionary exceeded u32 id space"
-            )));
-        }
-
-        let mut by_value = HashMap::with_capacity(values.len());
-        for (idx, value) in values.iter().enumerate() {
-            by_value.insert(value.clone(), idx as DictionaryId);
-        }
-        let estimated_heap_bytes = values.iter().fold(0usize, |acc, value| {
-            acc.saturating_add(value.capacity().saturating_mul(2))
-        });
-
-        Ok(Self {
-            by_value,
-            by_id: values,
-            estimated_heap_bytes,
-        })
-    }
 }
 
 impl SeriesRegistry {
+    // Registration holds a shared registry guard from interning through indexing.
+    // With exclusive access, postings therefore include every surviving reservation.
+    // Only truncate unused suffixes so those reservations keep their dictionary IDs.
+    pub(super) fn trim_unused_dictionary_tails(&mut self) {
+        let mut metrics = self.metric_dict.get_mut().len();
+        while metrics > 0 {
+            let id = (metrics - 1) as DictionaryId;
+            if self.metric_postings_shards[Self::metric_postings_shard_idx(id)]
+                .get_mut()
+                .metric_postings
+                .contains_key(&id)
+            {
+                break;
+            }
+            metrics -= 1;
+        }
+
+        // Pairs are ordered by (name, value). Inspect only the last value of
+        // each name rather than walking every series or every label value.
+        let mut names = 0;
+        let mut values = 0;
+        for shard in &mut self.label_postings_shards {
+            let shard = shard.get_mut();
+            for &name_id in shard.label_name_states.keys() {
+                names = names.max(name_id as usize + 1);
+                let end = LabelPairId {
+                    name_id,
+                    value_id: DictionaryId::MAX,
+                };
+                if let Some((pair, _)) = shard.postings.range(..=end).next_back() {
+                    values = values.max(pair.value_id as usize + 1);
+                }
+            }
+        }
+        let released = self
+            .metric_dict
+            .get_mut()
+            .truncate(metrics)
+            .saturating_add(self.label_name_dict.get_mut().truncate(names))
+            .saturating_add(self.label_value_dict.get_mut().truncate(values));
+        self.sub_estimated_memory_bytes(released);
+    }
+
     pub(super) fn intern_metric_id(&self, metric: &str) -> Result<DictionaryId> {
         if let Some(existing) = self.metric_dict.read().get_id(metric) {
             return Ok(existing);
@@ -161,11 +193,10 @@ impl SeriesRegistry {
         Ok((id, value.len().saturating_mul(2)))
     }
 
-    pub(crate) fn prime_dictionaries_for_series(&self, series: &[SeriesKey]) -> Result<()> {
-        if series.is_empty() {
-            return Ok(());
-        }
-
+    pub(crate) fn prime_dictionaries_for_series<'a>(
+        &self,
+        series: impl IntoIterator<Item = &'a SeriesKey>,
+    ) -> Result<()> {
         let mut metric_values = HashSet::<&str>::new();
         let mut label_names = HashSet::<&str>::new();
         let mut label_values = HashSet::<&str>::new();
@@ -211,57 +242,21 @@ impl SeriesRegistry {
         Ok(())
     }
 
-    pub fn metric_id(&self, metric: &str) -> Option<DictionaryId> {
-        self.metric_dict.read().get_id(metric)
-    }
-
     pub fn label_name_id(&self, label_name: &str) -> Option<DictionaryId> {
         self.label_name_dict.read().get_id(label_name)
     }
 
-    pub fn label_value_id(&self, label_value: &str) -> Option<DictionaryId> {
-        self.label_value_dict.read().get_id(label_value)
-    }
-
-    pub fn label_value_by_id(&self, value_id: DictionaryId) -> Option<String> {
-        self.label_value_dict
-            .read()
-            .get_value(value_id)
-            .map(str::to_string)
-    }
-
-    pub fn metric_entries(&self) -> Vec<(DictionaryId, String)> {
-        self.metric_dict
-            .read()
-            .entries()
-            .map(|(id, value)| (id, value.to_string()))
-            .collect()
-    }
-
-    pub fn label_name_entries(&self) -> Vec<(DictionaryId, String)> {
-        self.label_name_dict
-            .read()
-            .entries()
-            .map(|(id, value)| (id, value.to_string()))
-            .collect()
-    }
-
-    pub fn label_value_entries(&self) -> Vec<(DictionaryId, String)> {
-        self.label_value_dict
-            .read()
-            .entries()
-            .map(|(id, value)| (id, value.to_string()))
-            .collect()
-    }
-
+    #[cfg(test)]
     pub fn metric_dictionary_len(&self) -> usize {
         self.metric_dict.read().len()
     }
 
+    #[cfg(test)]
     pub fn label_name_dictionary_len(&self) -> usize {
         self.label_name_dict.read().len()
     }
 
+    #[cfg(test)]
     pub fn label_value_dictionary_len(&self) -> usize {
         self.label_value_dict.read().len()
     }
@@ -283,14 +278,6 @@ impl SeriesRegistry {
         }
         labels.sort();
         Some(SeriesKey { metric, labels })
-    }
-
-    pub fn series_metric(&self, series_id: SeriesId) -> Option<String> {
-        let definition = self.get_by_id(series_id)?;
-        self.metric_dict
-            .read()
-            .get_value(definition.metric_id)
-            .map(str::to_string)
     }
 
     pub fn series_label_value_by_name_id(

@@ -1,80 +1,16 @@
-use crate::{DataPoint, Label, Result};
+use crate::{DataPoint, Result};
 
-use super::chunk::Chunk;
+use super::chunk::{Chunk, ChunkHeader};
 use super::encoder::Encoder;
-use super::series::SeriesId;
 
-#[derive(Debug, Clone, Copy)]
-pub struct EncodedChunkDescriptor {
-    pub lane: super::chunk::ValueLane,
-    pub ts_codec: super::chunk::TimestampCodecId,
-    pub value_codec: super::chunk::ValueCodecId,
-    pub point_count: usize,
-}
-
-#[derive(Debug, Clone)]
-pub struct QueryPlan {
-    pub metric: String,
-    pub labels: Vec<Label>,
-    pub start: i64,
-    pub end: i64,
-    pub candidate_series: Vec<SeriesId>,
-}
-
-impl QueryPlan {
-    pub fn new(metric: impl Into<String>, labels: Vec<Label>, start: i64, end: i64) -> Self {
-        Self {
-            metric: metric.into(),
-            labels,
-            start,
-            end,
-            candidate_series: Vec::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct TieredQueryPlan {
-    pub(super) start: i64,
-    pub(super) end: i64,
-    include_warm: bool,
-    include_cold: bool,
-}
-
-impl TieredQueryPlan {
-    pub(super) fn from_cutoffs(
-        start: i64,
-        end: i64,
-        hot_cutoff: Option<i64>,
-        warm_cutoff: Option<i64>,
-    ) -> Self {
-        Self {
-            start,
-            end,
-            include_warm: hot_cutoff.is_some_and(|cutoff| start < cutoff),
-            include_cold: warm_cutoff.is_some_and(|cutoff| start < cutoff),
-        }
-    }
-
-    pub(super) fn is_hot_only(self) -> bool {
-        !self.include_warm && !self.include_cold
-    }
-
-    pub(super) fn includes_warm(self) -> bool {
-        self.include_warm
-    }
-
-    pub(super) fn includes_cold(self) -> bool {
-        self.include_cold
-    }
-}
-
+#[cfg(test)]
 pub struct ChunkSeriesCursor<'a> {
     chunks: &'a [Chunk],
     pos: usize,
     end: usize,
 }
 
+#[cfg(test)]
 impl<'a> ChunkSeriesCursor<'a> {
     pub fn new(chunks: &'a [Chunk], start: i64, end: i64) -> Self {
         if chunks.is_empty() || start >= end {
@@ -96,6 +32,7 @@ impl<'a> ChunkSeriesCursor<'a> {
     }
 }
 
+#[cfg(test)]
 impl<'a> Iterator for ChunkSeriesCursor<'a> {
     type Item = &'a Chunk;
 
@@ -118,12 +55,7 @@ pub fn decode_chunk_points_in_range_into(
 ) -> Result<()> {
     if chunk.points.is_empty() && !chunk.encoded_payload.is_empty() {
         return decode_encoded_chunk_payload_in_range_into(
-            EncodedChunkDescriptor {
-                lane: chunk.header.lane,
-                ts_codec: chunk.header.ts_codec,
-                value_codec: chunk.header.value_codec,
-                point_count: chunk.header.point_count as usize,
-            },
+            &chunk.header,
             &chunk.encoded_payload,
             start,
             end,
@@ -153,31 +85,18 @@ pub fn decode_chunk_points_in_range_into(
 }
 
 pub fn decode_encoded_chunk_payload_in_range_into(
-    descriptor: EncodedChunkDescriptor,
+    header: &ChunkHeader,
     payload: &[u8],
     start: i64,
     end: i64,
     out: &mut Vec<DataPoint>,
 ) -> Result<()> {
-    let decoded = Encoder::decode_chunk_points_from_payload_in_range(
-        descriptor.lane,
-        descriptor.ts_codec,
-        descriptor.value_codec,
-        descriptor.point_count,
-        payload,
-        start,
-        end,
-    )?;
-    out.reserve(decoded.len());
-    for point in decoded {
-        out.push(DataPoint {
-            timestamp: point.ts,
-            value: point.value,
-        });
-    }
+    let decoded = Encoder::decode_sorted(header, payload, start..end)?;
+    out.extend(decoded.map(|point| DataPoint::new(point.ts, point.value)));
     Ok(())
 }
 
+#[cfg(test)]
 pub fn decode_chunk_points_in_range(chunk: &Chunk, start: i64, end: i64) -> Result<Vec<DataPoint>> {
     let mut out = Vec::new();
     decode_chunk_points_in_range_into(chunk, start, end, &mut out)?;
@@ -209,12 +128,11 @@ fn points_are_sorted_by_timestamp(points: &[super::chunk::ChunkPoint]) -> bool {
 mod tests {
     use crate::Value;
 
-    use super::{decode_chunk_points_in_range, ChunkSeriesCursor, TieredQueryPlan};
+    use super::{decode_chunk_points_in_range, ChunkSeriesCursor};
     use crate::engine::chunk::{
         Chunk, ChunkHeader, ChunkPoint, TimestampCodecId, ValueCodecId, ValueLane,
     };
     use crate::engine::encoder::Encoder;
-    use crate::engine::segment::WalHighWatermark;
     use crate::engine::series::SeriesValueFamily;
 
     #[test]
@@ -267,34 +185,18 @@ mod tests {
             },
             points: Vec::new(),
             encoded_payload: encoded.payload,
-            wal_highwater: WalHighWatermark::default(),
         };
 
         let decoded = decode_chunk_points_in_range(&chunk, 2, 4).unwrap();
         assert_eq!(decoded.len(), 2);
         assert_eq!(decoded[0], crate::DataPoint::new(2, 2.0));
         assert_eq!(decoded[1], crate::DataPoint::new(3, 3.0));
-    }
-
-    #[test]
-    fn tiered_query_plan_keeps_recent_queries_on_hot_tier_only() {
-        let plan = TieredQueryPlan::from_cutoffs(91, 100, Some(90), Some(50));
-
-        assert!(plan.is_hot_only());
-        assert!(!plan.includes_warm());
-        assert!(!plan.includes_cold());
-    }
-
-    #[test]
-    fn tiered_query_plan_adds_warm_and_cold_tiers_monotonically() {
-        let warm_plan = TieredQueryPlan::from_cutoffs(70, 100, Some(90), Some(50));
-        assert!(!warm_plan.is_hot_only());
-        assert!(warm_plan.includes_warm());
-        assert!(!warm_plan.includes_cold());
-
-        let cold_plan = TieredQueryPlan::from_cutoffs(20, 100, Some(90), Some(50));
-        assert!(cold_plan.includes_warm());
-        assert!(cold_plan.includes_cold());
+        let mut corrupt = chunk;
+        corrupt.header.min_ts = 0;
+        assert!(decode_chunk_points_in_range(&corrupt, 2, 4).is_err());
+        corrupt.header.min_ts = 1;
+        corrupt.header.value_family = Some(SeriesValueFamily::I64);
+        assert!(decode_chunk_points_in_range(&corrupt, 2, 4).is_err());
     }
 
     fn chunk_with_bounds(series_id: u64, min_ts: i64, max_ts: i64) -> Chunk {
@@ -314,7 +216,6 @@ mod tests {
                 value: Value::F64(1.0),
             }],
             encoded_payload: Vec::new(),
-            wal_highwater: WalHighWatermark::default(),
         }
     }
 }

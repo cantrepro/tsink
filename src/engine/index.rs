@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::chunk::{TimestampCodecId, ValueCodecId, ValueLane};
@@ -38,6 +39,7 @@ impl ChunkIndex {
         });
     }
 
+    #[cfg(test)]
     fn series_bounds(&self, series_id: SeriesId) -> std::ops::Range<usize> {
         let start = self
             .entries
@@ -48,6 +50,7 @@ impl ChunkIndex {
         start..end
     }
 
+    #[cfg(test)]
     pub fn range_for_series(
         &self,
         series_id: SeriesId,
@@ -64,17 +67,15 @@ impl ChunkIndex {
             .filter(|entry| entry.max_ts >= start && entry.min_ts < end)
             .collect()
     }
-
-    pub fn entries_for_series(&self, series_id: SeriesId) -> Vec<&ChunkIndexEntry> {
-        self.entries[self.series_bounds(series_id)].iter().collect()
-    }
 }
 
 #[derive(Debug, Default)]
+#[cfg(test)]
 pub struct PostingsIndex {
     by_label: BTreeMap<String, BTreeMap<String, BTreeSet<SeriesId>>>,
 }
 
+#[cfg(test)]
 impl PostingsIndex {
     pub fn insert(
         &mut self,

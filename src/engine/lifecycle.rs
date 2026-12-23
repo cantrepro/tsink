@@ -13,9 +13,8 @@ mod replay;
 mod shutdown;
 
 use super::{
-    elapsed_nanos_u64, saturating_u64_from_usize, state, ActiveSeriesState, Arc, Chunk,
-    ChunkStorage, Compactor, HashMap, Instant, Label, LifecyclePublicationContext, Ordering, Path,
-    PathBuf, PendingPersistedSegmentDiff, PersistedChunkRef, PersistedIndexState, Result,
-    SegmentWriter, SeriesId, SeriesRegistry, SeriesValueFamily, StorageObservabilityCounters,
+    saturating_u64_from_usize, state, Arc, Chunk, ChunkStorage, Compactor, EngineMetrics, HashMap,
+    Label, LifecyclePublicationContext, Ordering, Path, PathBuf, PendingPersistedSegmentDiff,
+    PersistedChunkRef, PersistedIndexState, Result, SegmentWriter, SeriesId, SeriesRegistry,
     TsinkError, ValueLane, WalHighWatermark, CLOSE_COMPACTION_MAX_PASSES,
 };

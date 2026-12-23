@@ -24,7 +24,6 @@ enum MatcherSeedMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CandidateSeed {
-    Scope,
     Metric,
     Matcher { idx: usize, mode: MatcherSeedMode },
     AllSeries,
@@ -37,8 +36,7 @@ impl CandidateSeed {
                 idx,
                 mode: MatcherSeedMode::Exact,
             } => Some(idx),
-            Self::Scope
-            | Self::Metric
+            Self::Metric
             | Self::AllSeries
             | Self::Matcher {
                 mode: MatcherSeedMode::Coarse,
@@ -77,17 +75,16 @@ impl<'a, P: MetadataPostingsProvider + ?Sized> MetadataCandidatePlanner<'a, P> {
         &self,
         selection: &SeriesSelection,
         compiled_matchers: &[CompiledSeriesMatcher],
-        scope_filter: Option<&RoaringTreemap>,
     ) -> CandidatePlanningResult {
-        let ordered_matchers = self.ordered_compiled_matchers(compiled_matchers);
-        let (mut candidates, candidate_seed) =
-            self.initial_series_candidates(selection, compiled_matchers, scope_filter);
+        let (mut candidates, candidate_seed, ordered_matchers) =
+            self.initial_series_candidates(selection, compiled_matchers);
         #[cfg(test)]
         let used_all_series_seed = matches!(candidate_seed, CandidateSeed::AllSeries);
         let seeded_matcher_idx = candidate_seed.seeded_exact_matcher_idx();
-        self.apply_selection_filters(&mut candidates, selection, scope_filter, candidate_seed);
+        self.apply_selection_filters(&mut candidates, selection, candidate_seed);
 
-        for (idx, matcher) in ordered_matchers {
+        for idx in ordered_matchers {
+            let matcher = &compiled_matchers[idx];
             if seeded_matcher_idx == Some(idx) {
                 continue;
             }
@@ -108,19 +105,12 @@ impl<'a, P: MetadataPostingsProvider + ?Sized> MetadataCandidatePlanner<'a, P> {
         &self,
         candidates: &mut RoaringTreemap,
         selection: &SeriesSelection,
-        scope_filter: Option<&RoaringTreemap>,
         candidate_seed: CandidateSeed,
     ) {
         if let Some(metric) = selection.metric.as_ref() {
             if !matches!(candidate_seed, CandidateSeed::Metric) {
                 let metric_bitmap = self.postings.series_id_postings_for_metric(metric);
                 intersect_candidates(candidates, metric_bitmap.as_ref());
-            }
-        }
-
-        if !matches!(candidate_seed, CandidateSeed::Scope) {
-            if let Some(scope_filter) = scope_filter {
-                intersect_candidates(candidates, Some(scope_filter));
             }
         }
     }
@@ -134,6 +124,7 @@ mod tests {
     use roaring::RoaringTreemap;
 
     use super::*;
+    use crate::engine::series::PostingList;
     use crate::query_matcher::compile_series_matchers;
     use crate::{Label, SeriesMatcher};
 
@@ -197,16 +188,6 @@ mod tests {
             usize::try_from(self.all_series.len()).unwrap_or(usize::MAX)
         }
 
-        fn metric_postings_count(&self) -> usize {
-            self.metric_postings.len()
-        }
-
-        fn for_each_metric_postings(&self, mut visit: impl FnMut(&str, &RoaringTreemap)) {
-            for (metric, series_ids) in &self.metric_postings {
-                visit(metric, series_ids);
-            }
-        }
-
         fn series_id_postings_for_metric(&self, metric: &str) -> Option<RoaringTreemap> {
             self.metric_postings.get(metric).cloned()
         }
@@ -232,11 +213,11 @@ mod tests {
         fn for_each_postings_for_label_name(
             &self,
             label_name: &str,
-            mut visit: impl FnMut(&str, &RoaringTreemap),
+            mut visit: impl FnMut(&str, &PostingList),
         ) {
             for ((candidate_name, label_value), series_ids) in &self.label_postings {
                 if candidate_name == label_name {
-                    visit(label_value, series_ids);
+                    visit(label_value, &PostingList::Bitmap(series_ids.clone()));
                 }
             }
         }
@@ -270,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn planner_prefers_exact_matcher_seed_over_scope_seed() {
+    fn planner_prefers_exact_matcher_seed_over_metric_seed() {
         let (registry, api, batch, other) = registry_with_series();
         let postings = FakeMetadataPostingsProvider::new(bitmap(&[api, batch, other]))
             .with_metric("cpu", &[api, batch, other])
@@ -279,11 +260,12 @@ mod tests {
             .with_label("job", "batch", &[batch])
             .with_label("job", "job-10", &[other]);
         let planner = MetadataCandidatePlanner::new(&postings, &registry, None);
-        let selection = SeriesSelection::new().with_matcher(SeriesMatcher::equal("job", "api"));
+        let selection = SeriesSelection::new()
+            .with_metric("cpu")
+            .with_matcher(SeriesMatcher::equal("job", "api"));
         let compiled = compile_series_matchers(&selection.matchers).unwrap();
-        let scope_filter = bitmap(&[api, batch, other]);
 
-        let result = planner.plan_series_candidates(&selection, &compiled, Some(&scope_filter));
+        let result = planner.plan_series_candidates(&selection, &compiled);
 
         assert!(!result.used_all_series_seed);
         assert_eq!(
@@ -326,12 +308,12 @@ mod tests {
         let direct_scans = Cell::new(0usize);
         let on_direct_scan = || direct_scans.set(direct_scans.get().saturating_add(1));
         let planner = MetadataCandidatePlanner::new(&postings, &registry, Some(&on_direct_scan));
-        let selection =
-            SeriesSelection::new().with_matcher(SeriesMatcher::regex_match("job", "job-08[a-z]*"));
+        let selection = SeriesSelection::new()
+            .with_metric("cpu")
+            .with_matcher(SeriesMatcher::regex_match("job", "job-08[a-z]*"));
         let compiled = compile_series_matchers(&selection.matchers).unwrap();
-        let scope_filter = bitmap(&[api, batch]);
 
-        let result = planner.plan_series_candidates(&selection, &compiled, Some(&scope_filter));
+        let result = planner.plan_series_candidates(&selection, &compiled);
 
         assert_eq!(direct_scans.get(), 1);
         assert_eq!(

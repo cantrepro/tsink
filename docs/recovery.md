@@ -1,0 +1,102 @@
+# Backup and recovery
+
+## Upgrade from 0.10.2
+
+Version 1.0 is an embedded Rust library. It refuses a 0.10.2 database
+with `UnsupportedFormat`. There is no in-place upgrade. Snapshot and
+restore copy a compatible database and cannot convert the old format.
+
+Rebuild any serialized `SeriesSelection` values with the v1 API. The
+`serde` feature rejects unversioned or incomplete selections. In JSON,
+an explicit `null` for `metric` matches every metric and a `null` for
+`range` covers all time. Verify the metric, labels and range before
+applying a deletion.
+
+For the v1 API, select a metric with `SeriesSelection::with_metric`.
+Every matcher name, including `__name__`, refers to a stored label.
+For [batched reads](queries.md#order-and-visibility), keep one
+`Query::iter()` per series and take successive batches from it.
+
+1. Stop writes, close the old database and keep an untouched backup.
+   Use the old library on a separate copy to export the live samples.
+   Preserve metric names, complete label sets, timestamp units, value
+   types and distinct values at the same timestamp.
+2. Decide how to represent any native histograms. For example, encode
+   them as versioned bytes in your application and store them as
+   `Value::Bytes`. Version 1.0 treats those bytes as opaque.
+3. Open a fresh directory with the original timestamp precision and
+   retention disabled. Import with `insert_batch` in bounded batches.
+   Call `close()` and reopen before comparing series, sample counts,
+   time bounds and representative typed values against the export.
+4. Account for deletion ranges separately. An export of visible points
+   omits masks that also hide later writes. If you need those rules,
+   preserve them in the application or reapply them to matching series
+   where possible. Verify backfills before switching over.
+5. Reapply the intended retention, durability and resource limits on
+   each open. Keep the original directory until the migration is verified.
+
+## Make a restorable copy
+
+1. Choose a new directory outside the live database. Reserve space for
+   the copy and the segments that verification or replay may create.
+2. Call `db.snapshot(&backup)`. Writers pause while the engine captures
+   both data lanes, the log if enabled, deletion records and a registry
+   checkpoint. They can resume while tsink validates the staged copy.
+3. Keep the entire completed directory, **including the hidden
+   `.tsink.lock` file**, on independent storage. Never use a live
+   recursive copy as a backup.
+4. Call `Database::restore(&backup, &new_path)`. The source must be closed.
+   The destination must not exist, even as an empty directory. Symlinks,
+   overlapping paths and unsupported entries can fail validation.
+5. Open the restored directory with the original timestamp unit. For a
+   recovery check, start with retention disabled so old samples do not
+   expire during inspection. Compare representative series, time bounds,
+   counts, values and deletions against application records. Close the
+   restored handle and reapply the intended configuration for service.
+
+Run `cargo run --example backup` for a [complete drill](../examples/backup.rs).
+Restore verifies and publishes a private copy. Opening the only backup
+directly can replay logs, rewrite indexes or apply retention to that backup.
+Keep the last known good copy until the replacement has been checked.
+
+## Restart after interruption
+
+Open the original directory using its usual configuration. Check the path
+and mount first. Opening a missing or empty directory creates a database.
+A nonempty directory without a valid identity is refused unless it holds
+only the lock or temporary identity from interrupted initialization.
+Give each database a separate directory outside the others. The root
+cannot be a symlink. Relative paths and links in parent directories are resolved at
+open, so a later working directory change does not redirect an open handle.
+
+If there may be a pending WAL, use `Durability::Sync`. Opening checks the
+directory identity, acquires the process lock, verifies the inventories
+and deletion metadata, then validates the published log prefix and
+reconciles series definitions. A successful recovery can truncate an
+unpublished log tail, finish recorded retirements, discard known temporary
+files and rebuild a secondary index. Complete overlapping segments are
+reconciled. Exact duplicates from replay and compaction are returned once.
+
+A batch can survive a failure before the caller receives its result.
+Reconcile the last in-flight operation using stable series keys,
+timestamps and values. See [durability](durability.md) for retry semantics.
+
+## When opening fails
+
+| Error or symptom | Action |
+| --- | --- |
+| `DatabaseLocked` | Stop or close the owner, or clone its handle in the same process. The file can exist after a normal close. Removing it defeats coordination. |
+| `InvalidConfiguration` | Check precision, limits, retention units and the presence of a pending WAL. |
+| `UnsupportedFormat` | Verify the path and writer version. Preserve all unrecognized files. |
+| `Io`, `IoWithPath`, `MemoryMap` | Check available space, permissions, mounts and device health. Restore service to the storage layer before retrying. |
+| `DataCorruption`, `Wal` or `Codec` | Stop writes. Preserve the entire closed directory, error text and version. Investigate a separate copy, or restore a verified backup to a fresh destination. |
+
+Never delete a commit marker, inventory, manifest, log segment, index or
+lock file to force an open. A missing committed input is evidence of a
+potentially incomplete database. A backup, external source of samples or
+operator investigation is required when primary data cannot be validated.
+
+If a snapshot or restore was interrupted, the destination may already
+have been published. Inspect it first. A private staging directory alone
+does not establish that validation completed. Retry into a fresh path
+using the original source.

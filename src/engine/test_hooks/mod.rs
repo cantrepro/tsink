@@ -30,7 +30,6 @@ pub(super) struct PersistTestHooks {
     pub(super) metadata_time_range_segment_prune_hook: RwLock<Option<Arc<IngestCommitHook>>>,
     pub(super) metadata_time_range_segment_spill_hook: RwLock<Option<Arc<IngestCommitHook>>>,
     pub(super) metadata_time_range_persisted_exact_scan_hook: RwLock<Option<Arc<IngestCommitHook>>>,
-    pub(super) shard_metadata_fallback_scan_hook: RwLock<Option<Arc<IngestCommitHook>>>,
     pub(super) snapshot_pre_wal_copy_hook: RwLock<Option<Arc<IngestCommitHook>>>,
     pub(super) query_merge_in_memory_source_snapshot_hook: RwLock<Option<Arc<IngestCommitHook>>>,
     pub(super) query_append_sort_in_memory_source_snapshot_hook:

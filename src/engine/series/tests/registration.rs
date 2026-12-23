@@ -139,12 +139,15 @@ fn decode_series_key_recovers_metric_and_labels() {
 
 #[test]
 fn retain_series_ids_preserves_series_id_high_watermark() {
-    let registry = SeriesRegistry::new();
+    let mut registry = SeriesRegistry::new();
     registry
         .register_series_with_id(42, "historical", &[Label::new("host", "a")])
         .unwrap();
 
-    registry.retain_series_ids(&BTreeSet::new());
+    assert!(registry.retain_series_ids(&BTreeSet::new()).unwrap());
+    assert!(!registry.retain_series_ids(&BTreeSet::new()).unwrap());
+    assert_eq!(registry.metric_dictionary_len(), 0);
+    assert_eq!(registry.label_value_dictionary_len(), 0);
 
     let next = registry
         .resolve_or_insert("replacement", &[Label::new("host", "b")])
@@ -194,4 +197,49 @@ fn rejects_invalid_input() {
     let oversized = Label::new("k", "x".repeat(crate::label::MAX_LABEL_VALUE_LEN + 1));
     let oversized_err = registry.resolve_or_insert("m", &[oversized]).unwrap_err();
     assert!(matches!(oversized_err, TsinkError::InvalidLabel(_)));
+}
+
+#[test]
+fn conflicting_definitions_in_any_shard_fail_without_recursively_locking() {
+    let registry = SeriesRegistry::new();
+    registry.register_series_with_id(7, "ok", &[]).unwrap();
+    for i in 0..1024 {
+        assert!(matches!(
+            registry.register_series_with_id(7, &format!("different{i}"), &[]),
+            Err(TsinkError::DataCorruption(_))
+        ));
+    }
+    for id in [0, u64::MAX] {
+        assert!(matches!(
+            registry.register_series_with_id(id, "bad", &[]),
+            Err(TsinkError::DataCorruption(_))
+        ));
+    }
+    assert_eq!(registry.series_count(), 1);
+}
+
+#[test]
+fn cardinality_transfers_only_created_slots_and_releases_unused_reservations() {
+    let mut registry = SeriesRegistry::new();
+    registry
+        .register_series_with_id(10, "existing", &[])
+        .unwrap();
+    let created = {
+        let mut reservation = registry.reserve_new_series_capacity(3, 2).unwrap();
+        let new = reservation.resolve("new", &[]).unwrap();
+        assert!(!reservation.resolve("existing", &[]).unwrap().created);
+        // The new series uses one of the two reserved slots, even before
+        // the rest of the batch is resolved.
+        assert!(matches!(
+            registry.reserve_new_series_capacity(3, 1),
+            Err(TsinkError::CardinalityLimitExceeded { current: 3, .. })
+        ));
+        new
+    };
+    let spare = registry.reserve_new_series_capacity(3, 1).unwrap();
+    assert_eq!(registry.series_count(), 2);
+    drop(spare);
+    registry.rollback_created_series(&[created]);
+    assert_eq!(registry.series_count(), 1);
+    registry.reserve_new_series_capacity(3, 2).unwrap();
 }

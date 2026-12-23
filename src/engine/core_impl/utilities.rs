@@ -1,6 +1,5 @@
 use super::*;
 use std::borrow::Cow;
-use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(in crate::engine::storage_engine) struct MemoryDeltaBytes {
@@ -9,6 +8,32 @@ pub(in crate::engine::storage_engine) struct MemoryDeltaBytes {
 }
 
 impl MemoryDeltaBytes {
+    // Counters are estimates read across independently locked components.
+    // Never let an adjustment wrap into a permanent admission failure.
+    pub(in crate::engine::storage_engine) fn apply(self, component: &AtomicU64) {
+        if self.added_bytes == self.removed_bytes {
+            return;
+        }
+        let delta = saturating_u64_from_usize(self.added_bytes.abs_diff(self.removed_bytes));
+        let mut current = component.load(Ordering::Relaxed);
+        loop {
+            let next = if self.added_bytes > self.removed_bytes {
+                current.saturating_add(delta)
+            } else {
+                current.saturating_sub(delta)
+            };
+            match component.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
     pub(in crate::engine::storage_engine) fn from_totals(
         added_bytes: usize,
         removed_bytes: usize,
@@ -58,17 +83,6 @@ pub(in crate::engine::storage_engine) fn saturating_u64_from_usize(value: usize)
     value.min(u64::MAX as usize) as u64
 }
 
-pub(in crate::engine::storage_engine) fn elapsed_nanos_u64(started: Instant) -> u64 {
-    started.elapsed().as_nanos().min(u64::MAX as u128) as u64
-}
-
-pub(in crate::engine::storage_engine) fn current_unix_millis_u64() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
-        .unwrap_or(0)
-}
-
 pub(in crate::engine::storage_engine) fn duration_to_timestamp_units(
     duration: Duration,
     precision: TimestampPrecision,
@@ -101,25 +115,13 @@ pub(in crate::engine::storage_engine) fn value_heap_bytes(value: &Value) -> usiz
     match value {
         Value::Bytes(bytes) => bytes.capacity(),
         Value::String(text) => text.capacity(),
-        Value::Histogram(histogram) => {
-            std::mem::size_of::<crate::NativeHistogram>()
-                + histogram.negative_spans.capacity()
-                    * std::mem::size_of::<crate::HistogramBucketSpan>()
-                + histogram.negative_deltas.capacity() * std::mem::size_of::<i64>()
-                + histogram.negative_counts.capacity() * std::mem::size_of::<f64>()
-                + histogram.positive_spans.capacity()
-                    * std::mem::size_of::<crate::HistogramBucketSpan>()
-                + histogram.positive_deltas.capacity() * std::mem::size_of::<i64>()
-                + histogram.positive_counts.capacity() * std::mem::size_of::<f64>()
-                + histogram.custom_values.capacity() * std::mem::size_of::<f64>()
-        }
         _ => 0,
     }
 }
 
 pub(in crate::engine::storage_engine) fn lane_for_value(value: &Value) -> ValueLane {
     match value {
-        Value::Bytes(_) | Value::String(_) | Value::Histogram(_) => ValueLane::Blob,
+        Value::Bytes(_) | Value::String(_) => ValueLane::Blob,
         _ => ValueLane::Numeric,
     }
 }
@@ -166,6 +168,19 @@ impl ChunkStorage {
 
     pub(in crate::engine::storage_engine) fn release_data_path_process_lock(&self) {
         self.coordination.data_path_process_lock.lock().take();
+    }
+
+    /// Drain before pausing workers. A writer awaiting admission may rely on
+    /// background maintenance to free space and return its permit.
+    pub(in crate::engine::storage_engine) fn drain_writers_and_maintenance(
+        &self,
+    ) -> Result<(MutexGuard<'_, ()>, crate::concurrency::SemaphoreGuard<'_>)> {
+        let writers = self
+            .runtime
+            .write_limiter
+            .acquire_all(self.runtime.write_timeout)?;
+        let maintenance = self.background_maintenance_gate();
+        Ok((maintenance, writers))
     }
 
     pub(in crate::engine::storage_engine) fn background_maintenance_gate(

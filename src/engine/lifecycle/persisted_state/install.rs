@@ -22,46 +22,23 @@ impl ChunkStorage {
         mutate: impl FnOnce(&mut PersistedIndexState) -> R,
     ) -> R {
         let mut persisted_index = publication.persisted_index.write();
-        let before_included = if publication.accounting_enabled {
-            Self::persisted_index_included_memory_usage_bytes(&persisted_index)
-        } else {
-            0
-        };
-        let before_mmap = if publication.accounting_enabled {
-            Self::persisted_index_persisted_mmap_bytes(&persisted_index)
-        } else {
-            0
-        };
         let result = mutate(&mut persisted_index);
-        let account = |component: &std::sync::atomic::AtomicU64, before: usize, after: usize| {
-            if !publication.accounting_enabled || before == after {
-                return;
-            }
-            let delta = saturating_u64_from_usize(before.abs_diff(after));
-            if after >= before {
-                component.fetch_add(delta, Ordering::AcqRel);
-                publication
-                    .shared_used_bytes
-                    .fetch_add(delta, Ordering::AcqRel);
-                publication.used_bytes.fetch_add(delta, Ordering::AcqRel);
-            } else {
-                component.fetch_sub(delta, Ordering::AcqRel);
-                publication
-                    .shared_used_bytes
-                    .fetch_sub(delta, Ordering::AcqRel);
-                publication.used_bytes.fetch_sub(delta, Ordering::AcqRel);
-            }
-        };
-        account(
-            publication.persisted_index_used_bytes,
-            before_included,
-            Self::persisted_index_included_memory_usage_bytes(&persisted_index),
-        );
-        account(
-            publication.persisted_mmap_used_bytes,
-            before_mmap,
-            Self::persisted_index_persisted_mmap_bytes(&persisted_index),
-        );
+        if publication.accounting_enabled {
+            // The index is exclusively locked, including its lazy search
+            // indexes. Read it once after installing the changes.
+            publication.persisted_index_used_bytes.store(
+                saturating_u64_from_usize(Self::persisted_index_included_memory_usage_bytes(
+                    &persisted_index,
+                )),
+                Ordering::Relaxed,
+            );
+            publication.persisted_mmap_used_bytes.store(
+                saturating_u64_from_usize(Self::persisted_index_persisted_mmap_bytes(
+                    &persisted_index,
+                )),
+                Ordering::Relaxed,
+            );
+        }
         result
     }
 
@@ -77,15 +54,12 @@ impl ChunkStorage {
             move |persisted_index| -> Result<PersistedSegmentsStateUpdate> {
                 let mut state_update = PersistedSegmentsStateUpdate::default();
                 for segment in loaded_segments {
-                    let (segment_lane, segment_tier) =
-                        self.persisted_segment_location_for_root(&segment.root)?;
-                    let (segment_series, segment_max_ts, _segment_bounded_max_ts) = self
-                        .insert_indexed_segment_into_state(
-                            segment_lane,
-                            segment_tier,
-                            persisted_index,
-                            segment,
-                        )?;
+                    let segment_lane = self.persisted_segment_location_for_root(&segment.root)?;
+                    let (segment_series, segment_max_ts) = Self::insert_indexed_segment_into_state(
+                        segment_lane,
+                        persisted_index,
+                        segment,
+                    );
                     state_update.affected_series.extend(segment_series);
                     Self::accumulate_max_timestamp(
                         &mut state_update.loaded_max_timestamp,
@@ -157,15 +131,12 @@ impl ChunkStorage {
         let mut persisted_index = PersistedIndexState::default();
         let mut loaded_max_timestamp = None;
         for indexed_segment in indexed_segments {
-            let (segment_lane, segment_tier) =
-                self.persisted_segment_location_for_root(&indexed_segment.root)?;
-            let (_, segment_max_ts, _segment_bounded_max_ts) = self
-                .insert_indexed_segment_into_state(
-                    segment_lane,
-                    segment_tier,
-                    &mut persisted_index,
-                    indexed_segment,
-                )?;
+            let segment_lane = self.persisted_segment_location_for_root(&indexed_segment.root)?;
+            let (_, segment_max_ts) = Self::insert_indexed_segment_into_state(
+                segment_lane,
+                &mut persisted_index,
+                indexed_segment,
+            );
             Self::accumulate_max_timestamp(&mut loaded_max_timestamp, segment_max_ts);
         }
 
@@ -179,10 +150,19 @@ impl ChunkStorage {
         })
     }
 
-    pub(super) fn reconcile_registry_with_persisted_series_ids(&self, series_ids: &[SeriesId]) {
-        let keep = series_ids.iter().copied().collect::<BTreeSet<_>>();
+    // Older log frames may contain a value for a registry ID whose last
+    // segment expired. Only prune unused definitions after log replay.
+    pub(in crate::engine::storage_engine) fn retain_recovered_series(&self) -> Result<bool> {
+        let mut keep = self
+            .visibility
+            .materialized_series
+            .read()
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        keep.extend(self.visibility.tombstones.read().keys().copied());
         self.lifecycle_publication_context()
-            .mutate_registry(|registry| registry.retain_series_ids(&keep));
+            .mutate_registry(|registry| registry.retain_series_ids(&keep))
     }
 
     pub(super) fn install_persisted_index_rebuild(
@@ -214,12 +194,10 @@ impl ChunkStorage {
     }
 
     fn insert_indexed_segment_into_state(
-        &self,
         segment_lane: SegmentLaneFamily,
-        segment_tier: PersistedSegmentTier,
         persisted_index: &mut PersistedIndexState,
         indexed_segment: IndexedSegment,
-    ) -> Result<(Vec<SeriesId>, Option<i64>, Option<i64>)> {
+    ) -> (Vec<SeriesId>, Option<i64>) {
         debug_assert!(
             indexed_segment.manifest.series_count == 0
                 || indexed_segment.postings.series_postings.is_empty()
@@ -229,7 +207,7 @@ impl ChunkStorage {
         );
         let root = indexed_segment.root;
         if persisted_index.segments_by_root.contains_key(&root) {
-            return Ok((Vec::new(), None, None));
+            return (Vec::new(), None);
         }
         let segment_manifest = indexed_segment.manifest;
         let segment_level = segment_manifest.level;
@@ -238,30 +216,18 @@ impl ChunkStorage {
 
         let segment_slot = persisted_index.next_segment_slot;
         let mut refs_by_series = HashMap::<SeriesId, Vec<PersistedChunkRef>>::new();
-        let mut series_time_summaries =
-            HashMap::<SeriesId, state::PersistedSeriesTimeRangeSummary>::new();
         let mut time_bucket_postings = segment_manifest
             .min_ts
             .zip(segment_manifest.max_ts)
             .map(|(min_ts, max_ts)| state::PersistedSegmentTimeBucketIndex::new(min_ts, max_ts));
         let mut affected_series = BTreeSet::new();
         let mut loaded_max_timestamp: Option<i64> = None;
-        let mut loaded_bounded_max_timestamp: Option<i64> = None;
-        let future_skew_cutoff = self.current_future_skew_cutoff();
         let mut next_chunk_sequence = persisted_index.next_chunk_sequence.max(1);
 
         for entry in chunk_entries {
             let sequence = next_chunk_sequence;
             next_chunk_sequence = sequence.saturating_add(1);
             Self::accumulate_max_timestamp(&mut loaded_max_timestamp, Some(entry.max_ts));
-            let bounded_candidate = if entry.max_ts <= future_skew_cutoff {
-                Some(entry.max_ts)
-            } else if entry.min_ts <= future_skew_cutoff {
-                Some(entry.min_ts)
-            } else {
-                None
-            };
-            Self::accumulate_max_timestamp(&mut loaded_bounded_max_timestamp, bounded_candidate);
 
             let chunk_ref = PersistedChunkRef {
                 level: segment_level,
@@ -277,9 +243,11 @@ impl ChunkStorage {
                 segment_slot,
             };
 
+            // A sparse series usually contributes just one chunk. Both indexes
+            // would otherwise reserve several references on the first push.
             refs_by_series
                 .entry(entry.series_id)
-                .or_default()
+                .or_insert_with(|| Vec::with_capacity(1))
                 .push(chunk_ref);
             if let Some(time_bucket_postings) = time_bucket_postings.as_mut() {
                 time_bucket_postings.insert_series_range(
@@ -288,24 +256,18 @@ impl ChunkStorage {
                     entry.max_ts,
                 );
             }
-            series_time_summaries
-                .entry(entry.series_id)
-                .and_modify(|summary| {
-                    summary.min_ts = summary.min_ts.min(entry.min_ts);
-                    summary.max_ts = summary.max_ts.max(entry.max_ts);
-                })
-                .or_insert(state::PersistedSeriesTimeRangeSummary {
-                    min_ts: entry.min_ts,
-                    max_ts: entry.max_ts,
-                });
             persisted_index
                 .chunk_refs
                 .entry(entry.series_id)
-                .or_default()
+                .or_insert_with(|| Vec::with_capacity(1))
                 .push(chunk_ref);
-            persisted_index
-                .chunk_timestamp_indexes
-                .insert(sequence, std::sync::OnceLock::new());
+            // A timestamp search can only be necessary inside a nonempty
+            // interval. A single timestamp is fully described by the bounds.
+            if entry.min_ts < entry.max_ts {
+                persisted_index
+                    .chunk_timestamp_indexes
+                    .insert(sequence, std::sync::OnceLock::new());
+            }
             affected_series.insert(entry.series_id);
         }
 
@@ -314,9 +276,6 @@ impl ChunkStorage {
         persisted_index
             .segment_maps
             .insert(segment_slot, Arc::clone(&chunk_map));
-        persisted_index
-            .segment_tiers
-            .insert(segment_slot, segment_tier);
 
         for refs in refs_by_series.values_mut() {
             Self::sort_persisted_chunk_refs(refs.as_mut_slice());
@@ -332,19 +291,13 @@ impl ChunkStorage {
             state::PersistedSegmentState {
                 segment_slot,
                 lane: segment_lane,
-                tier: segment_tier,
                 manifest: segment_manifest,
                 time_bucket_postings,
-                series_time_summaries,
                 chunk_refs_by_series: refs_by_series,
             },
         );
 
-        Ok((
-            affected_series.into_iter().collect(),
-            loaded_max_timestamp,
-            loaded_bounded_max_timestamp,
-        ))
+        (affected_series.into_iter().collect(), loaded_max_timestamp)
     }
 
     fn remove_segment_root_from_state(
@@ -357,9 +310,6 @@ impl ChunkStorage {
 
         persisted_index
             .segment_maps
-            .remove(&removed_segment.segment_slot);
-        persisted_index
-            .segment_tiers
             .remove(&removed_segment.segment_slot);
         let mut affected_series = BTreeSet::new();
         let mut fully_removed_series = Vec::new();

@@ -1,61 +1,83 @@
-//! Public tsink data model and entrypoints.
+//! Store typed time-series data in memory or in a local directory.
 //!
-//! The stable API is the set of types and builders re-exported from this crate
-//! root, plus the documented `label`, `promql`, `storage`, `value`, and `wal`
-//! modules. Internal engine modules are hidden from generated documentation and
-//! are not part of the 1.0 compatibility contract.
+//! Start with [`Database`]. A metric name and an unordered set of [labels](Label)
+//! identify one series. A [`Query`] reads an exact series. Use [`SeriesSelection`]
+//! to find series by metric, label predicates or time range.
+//!
+//! ```
+//! use tsink::{Aggregation, Database, Label, Result};
+//!
+//! fn main() -> Result<()> {
+//!     let db = Database::in_memory()?;
+//!     let sensor = [Label::new("room", "lab")];
+//!     db.insert_labeled("temperature", &sensor, 10, 21.5)?;
+//!     db.insert_labeled("temperature", &sensor, 11, 22.5)?;
+//!     let q = db.query("temperature").labels(&sensor).range(10..12);
+//!     assert_eq!(q.aggregate(Aggregation::Mean)?.unwrap().value_as_f64(), Some(22.0));
+//!     db.close()
+//! }
+//! ```
+//!
+//! [`Database::open`] uses synchronized writes and nanosecond timestamps.
+//! [`Config`] sets other units, retention, resource limits and [`Durability`].
+//! All operations are synchronous. Share the database by cloning the handle
+//! and call [`Database::close`] to report errors at shutdown.
+//!
+//! Enable the optional `serde` feature for serialization of [`DataPoint`],
+//! [`Value`], [`Label`], series keys, selections and results. The local
+//! storage format is independent of this feature.
 
-pub mod r#async;
-#[allow(dead_code)]
-pub(crate) mod cgroup;
-#[allow(dead_code)]
+#![warn(missing_docs)]
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme {}
+
+#[cfg(doctest)]
+#[doc = include_str!("../docs/queries.md")]
+mod queries {}
+
 pub(crate) mod concurrency;
-#[doc(hidden)]
-pub mod engine;
-pub mod error;
-pub mod label;
-#[allow(dead_code)]
+mod config;
+mod database;
+pub use config::{Config, Durability};
+pub use database::{Database, Query, Stats};
+mod engine;
+mod error;
+mod label;
 pub(crate) mod mmap;
-pub mod promql;
 pub(crate) mod query_aggregation;
 pub(crate) mod query_matcher;
-pub(crate) mod query_selection;
-pub mod storage;
+mod storage;
 pub(crate) mod validation;
-pub mod value;
-pub mod wal;
+mod value;
 
 pub use error::{Result, TsinkError};
 pub use label::Label;
-pub use r#async::{AsyncRuntimeOptions, AsyncStorage, AsyncStorageBuilder};
 pub use storage::{
-    Aggregation, CompactionObservabilitySnapshot, DeleteSeriesResult, DownsampleOptions,
-    FlushObservabilitySnapshot, MemoryObservabilitySnapshot, MetadataShardScope, MetricSeries,
-    QueryObservabilitySnapshot, QueryOptions, QueryRowsPage, QueryRowsScanOptions,
-    RemoteSegmentCachePolicy, RemoteStorageObservabilitySnapshot, RetentionObservabilitySnapshot,
-    RollupObservabilitySnapshot, RollupPolicy, RollupPolicyStatus, SeriesMatcher, SeriesMatcherOp,
-    SeriesPoints, SeriesSelection, ShardWindowDigest, ShardWindowRowsPage, ShardWindowScanOptions,
-    Storage, StorageBuilder, StorageObservabilitySnapshot, StorageRuntimeMode, TimestampPrecision,
-    WalObservabilitySnapshot, WriteAcknowledgement, WriteResult,
-    DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+    Aggregation, DeleteSeriesResult, MetricSeries, SeriesMatcher, SeriesPoints, SeriesSelection,
+    TimestampPrecision,
 };
-pub use value::{
-    Aggregator, BytesAggregation, Codec, CodecAggregator, HistogramBucketSpan, HistogramCount,
-    HistogramResetHint, NativeHistogram, Value,
-};
-pub use wal::{WalReplayMode, WalSyncMode};
+pub use value::Value;
 
-use serde::{Deserialize, Serialize};
+#[cfg(test)]
+pub(crate) use engine::wal::WalSyncMode;
+pub(crate) use storage::{QueryOptions, WriteAcknowledgement};
+
 use std::fmt;
 
 /// One timestamped sample.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DataPoint {
+    /// Typed payload. Each series retains a single value family.
     pub value: Value,
+    /// Signed ticks in the database's [`TimestampPrecision`].
     pub timestamp: i64,
 }
 
 impl DataPoint {
+    /// Pair a timestamp and value. Writes reserve `i64::MIN` and `i64::MAX` for bounds.
     pub fn new(timestamp: i64, value: impl Into<Value>) -> Self {
         Self {
             timestamp,
@@ -63,16 +85,14 @@ impl DataPoint {
         }
     }
 
+    /// Return a float or an exactly representable integer as a float.
     pub fn value_as_f64(&self) -> Option<f64> {
         self.value.as_f64()
     }
 
+    /// Borrow the payload of a [`Value::Bytes`] sample.
     pub fn value_as_bytes(&self) -> Option<&[u8]> {
         self.value.as_bytes()
-    }
-
-    pub fn value_as_histogram(&self) -> Option<&NativeHistogram> {
-        self.value.as_histogram()
     }
 }
 
@@ -85,6 +105,7 @@ pub struct Row {
 }
 
 impl Row {
+    /// Prepare an unlabeled sample for [`Database::insert_batch`].
     pub fn new(metric: impl Into<String>, data_point: DataPoint) -> Self {
         Self {
             metric: metric.into(),
@@ -93,6 +114,7 @@ impl Row {
         }
     }
 
+    /// Prepare a labeled sample. Insertion validates the names and label set.
     pub fn with_labels(
         metric: impl Into<String>,
         labels: Vec<Label>,
@@ -105,26 +127,32 @@ impl Row {
         }
     }
 
+    /// Borrow the metric name supplied by the caller.
     pub fn metric(&self) -> &str {
         &self.metric
     }
 
+    /// Borrow this row's labels in their current order.
     pub fn labels(&self) -> &[Label] {
         &self.labels
     }
 
+    /// Borrow the timestamp and value together.
     pub fn data_point(&self) -> &DataPoint {
         &self.data_point
     }
 
+    /// Change the metric while retaining the labels and sample.
     pub fn set_metric(&mut self, metric: impl Into<String>) {
         self.metric = metric.into();
     }
 
+    /// Replace all labels. An empty vector selects the unlabeled series.
     pub fn set_labels(&mut self, labels: Vec<Label>) {
         self.labels = labels;
     }
 
+    /// Reuse this series identity with a new timestamp and value.
     pub fn set_data_point(&mut self, data_point: DataPoint) {
         self.data_point = data_point;
     }

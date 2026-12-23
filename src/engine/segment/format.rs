@@ -2,17 +2,19 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use roaring::RoaringTreemap;
-
 use crate::engine::binio::{
     append_i64, append_u16, append_u32, append_u64, append_u8, checksum32,
-    decode_optional_zstd_framed_file, encode_optional_zstd_framed_file, read_array, read_bytes,
-    read_i64, read_u16, read_u32, read_u32_at, read_u64, read_u8, read_u8_at, write_u64_at,
+    decode_optional_zstd_framed_file, encode_optional_zstd_framed_file, metadata_write_limit,
+    parse_dictionary, read_array, read_bytes, read_i64, read_u16, read_u32, read_u32_at, read_u64,
+    read_u8, read_u8_at, write_u64_at,
 };
-use crate::engine::chunk::{Chunk, ChunkHeader, TimestampCodecId, ValueCodecId, ValueLane};
+use crate::engine::chunk::{Chunk, TimestampCodecId, ValueCodecId, ValueLane};
 use crate::engine::durability::WalHighWatermark;
+use crate::engine::encoder::MAX_CHUNK_BYTES;
 use crate::engine::index::{ChunkIndex, ChunkIndexEntry};
-use crate::engine::series::{LabelPairId, SeriesId, SeriesRegistry, SeriesValueFamily};
+use crate::engine::series::{
+    LabelPairId, PostingList, SeriesId, SeriesRegistry, SeriesValueFamily,
+};
 use crate::{Label, Result, TsinkError};
 
 use super::postings::SegmentPostingsIndex;
@@ -24,7 +26,7 @@ const CHUNK_INDEX_MAGIC: [u8; 4] = *b"CID2";
 const SERIES_MAGIC: [u8; 4] = *b"SRS2";
 const POSTINGS_MAGIC: [u8; 4] = *b"PST2";
 
-const FORMAT_VERSION: u16 = 2;
+pub(super) const FORMAT_VERSION: u16 = 2;
 pub(super) const FILE_KIND_CHUNKS: u8 = 1;
 pub(super) const FILE_KIND_CHUNK_INDEX: u8 = 2;
 pub(super) const FILE_KIND_SERIES: u8 = 3;
@@ -33,27 +35,23 @@ const POSTINGS_KIND_METRIC: u8 = 1;
 const POSTINGS_KIND_LABEL_NAME: u8 = 2;
 const POSTINGS_KIND_LABEL_PAIR: u8 = 3;
 const SERIES_FLAG_VALUE_FAMILY: u16 = 0b0000_0010;
-const SERIES_FLAG_LEGACY_VALUE_FAMILY: u16 = 0b0000_0001;
 pub(crate) const CHUNK_FLAG_PAYLOAD_ZSTD: u8 = 0b0000_0001;
 const CHUNK_PAYLOAD_ZSTD_ORIGINAL_LEN_PREFIX_BYTES: usize = 4;
 const CHUNK_PAYLOAD_ZSTD_LEVEL_FAST: i32 = 1;
 
 pub(super) const CHUNKS_HEADER_LEN: usize = 16;
 const CHUNK_INDEX_HEADER_LEN: usize = 24;
+const CHUNK_INDEX_ENTRY_LEN: usize = 42;
+const SERIES_RANGE_LEN: usize = 24;
 const SERIES_HEADER_LEN: usize = 28;
 pub(super) const POSTINGS_HEADER_LEN: usize = 16;
-const MANIFEST_HEADER_LEN: usize = 80;
+const MANIFEST_HEADER_LEN: usize = 96;
 const MANIFEST_FILE_ENTRY_LEN: usize = 20;
+pub(super) const MANIFEST_LEN: usize =
+    MANIFEST_HEADER_LEN + MANIFEST_FILE_ENTRY_LEN * MANIFEST_FILE_ENTRY_COUNT + 4;
 pub(super) const MANIFEST_FILE_ENTRY_COUNT: usize = 4;
 
 type BuildChunksAndIndexOutput = (Vec<u8>, ChunkIndex, usize, usize, Option<i64>, Option<i64>);
-type BuildSeriesFileOutput = (Vec<u8>, usize);
-
-#[derive(Debug, Clone)]
-pub(super) struct ChunkRecordMeta {
-    pub(super) len: u32,
-    pub(super) chunk: Chunk,
-}
 
 #[derive(Debug, Clone)]
 pub(super) struct ManifestFileEntry {
@@ -64,6 +62,7 @@ pub(super) struct ManifestFileEntry {
 
 #[derive(Debug, Clone)]
 pub(super) struct ParsedManifest {
+    pub(super) content_hash: u64,
     pub(super) segment_id: u64,
     pub(super) level: u8,
     pub(super) chunk_count: usize,
@@ -76,15 +75,6 @@ pub(super) struct ParsedManifest {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct ParsedSeriesEntry {
-    pub(super) series_id: SeriesId,
-    pub(super) metric_id: u32,
-    pub(super) lane: ValueLane,
-    pub(super) value_family: Option<SeriesValueFamily>,
-    pub(super) label_pairs: Vec<LabelPairId>,
-}
-
-#[derive(Debug, Clone)]
 pub(super) struct SegmentSeriesEntry {
     pub(super) series_id: SeriesId,
     pub(super) lane: ValueLane,
@@ -94,19 +84,33 @@ pub(super) struct SegmentSeriesEntry {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct ParsedSeriesFile {
-    pub(super) metrics: Vec<String>,
-    pub(super) label_names: Vec<String>,
-    pub(super) label_values: Vec<String>,
-    pub(super) entries: Vec<ParsedSeriesEntry>,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct BuiltSegmentSeriesData {
+pub(super) struct SegmentSeriesData {
     pub(super) metrics: Vec<String>,
     pub(super) label_names: Vec<String>,
     pub(super) label_values: Vec<String>,
     pub(super) entries: Vec<SegmentSeriesEntry>,
+}
+
+impl SegmentSeriesData {
+    // Expanded key bytes exclude IDs, lengths, series records and pair
+    // references. A table near the cap can overflow on those fields alone.
+    fn encoded_len(&self) -> usize {
+        let strings = self
+            .metrics
+            .iter()
+            .chain(&self.label_names)
+            .chain(&self.label_values);
+        let size = strings.fold(SERIES_HEADER_LEN, |n, s| n.saturating_add(8 + s.len()));
+        self.entries.iter().fold(size, |n, entry| {
+            n.saturating_add(24 + 8 * entry.label_pairs.len())
+        })
+    }
+}
+
+pub(super) fn chunk_index_len(series: usize, chunks: usize) -> usize {
+    CHUNK_INDEX_HEADER_LEN
+        .saturating_add(series.saturating_mul(SERIES_RANGE_LEN))
+        .saturating_add(chunks.saturating_mul(CHUNK_INDEX_ENTRY_LEN))
 }
 
 pub(super) fn build_chunks_and_index<T>(
@@ -281,13 +285,38 @@ pub(super) fn build_chunk_index_file(index: &mut ChunkIndex) -> Result<Vec<u8>> 
     encode_optional_zstd_framed_file(&bytes)
 }
 
+pub(super) fn expanded_series_overflow() -> TsinkError {
+    TsinkError::InvalidConfiguration("expanded segment series exceed 512 MiB".into())
+}
+
+// None means a smaller set of series is needed. No files have been written.
 pub(super) fn build_segment_series_data<T>(
     registry: &SeriesRegistry,
     chunks_by_series: &HashMap<SeriesId, Vec<T>>,
-) -> Result<BuiltSegmentSeriesData>
+) -> Result<Option<SegmentSeriesData>>
 where
     T: AsRef<Chunk>,
 {
+    let mut series_ids = chunks_by_series
+        .iter()
+        .filter_map(|(series_id, chunks)| (!chunks.is_empty()).then_some(*series_id))
+        .collect::<Vec<_>>();
+    series_ids.sort_unstable();
+
+    let entries = series_ids.into_iter().map(|id| {
+        Ok((
+            id,
+            infer_series_lane(id, chunks_by_series),
+            infer_series_value_family(registry, id, chunks_by_series)?,
+        ))
+    });
+    build_series_from_keys(registry, entries)
+}
+
+pub(super) fn build_series_from_keys(
+    registry: &SeriesRegistry,
+    series: impl IntoIterator<Item = Result<(SeriesId, ValueLane, SeriesValueFamily)>>,
+) -> Result<Option<SegmentSeriesData>> {
     fn intern_dict(
         map: &mut HashMap<String, u32>,
         values: &mut Vec<String>,
@@ -313,14 +342,11 @@ where
     let mut label_name_values = Vec::<String>::new();
     let mut label_value_values = Vec::<String>::new();
     let mut series_entries = Vec::<SegmentSeriesEntry>::new();
+    let mut expanded = 0usize;
 
-    let mut series_ids = chunks_by_series
-        .iter()
-        .filter_map(|(series_id, chunks)| (!chunks.is_empty()).then_some(*series_id))
-        .collect::<Vec<_>>();
-    series_ids.sort_unstable();
+    for item in series {
+        let (series_id, lane, value_family) = item?;
 
-    for series_id in series_ids {
         let Some(series_key) = registry.decode_series_key(series_id) else {
             return Err(TsinkError::DataCorruption(format!(
                 "missing series definition for id {}",
@@ -328,9 +354,14 @@ where
             )));
         };
 
+        expanded = expanded.saturating_add(super::expanded_series_bytes(
+            &series_key.metric,
+            &series_key.labels,
+        ));
+        if expanded > super::expanded_series_limit() {
+            return Ok(None);
+        }
         let metric_id = intern_dict(&mut metric_ids, &mut metric_values, &series_key.metric)?;
-        let lane = infer_series_lane(series_id, chunks_by_series);
-        let value_family = infer_series_value_family(registry, series_id, chunks_by_series)?;
         let mut label_pairs = Vec::with_capacity(series_key.labels.len());
 
         for label in &series_key.labels {
@@ -351,18 +382,20 @@ where
         });
     }
 
-    Ok(BuiltSegmentSeriesData {
+    Ok(Some(SegmentSeriesData {
         metrics: metric_values,
         label_names: label_name_values,
         label_values: label_value_values,
         entries: series_entries,
-    })
+    }))
 }
 
-pub(super) fn build_series_file(
-    series_data: &BuiltSegmentSeriesData,
-) -> Result<BuildSeriesFileOutput> {
-    let mut bytes = Vec::new();
+pub(super) fn build_series_file(series_data: &SegmentSeriesData) -> Result<Option<Vec<u8>>> {
+    let size = series_data.encoded_len();
+    if size > metadata_write_limit() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::with_capacity(size);
     bytes.extend_from_slice(&SERIES_MAGIC);
     append_u16(&mut bytes, FORMAT_VERSION);
     append_u16(&mut bytes, SERIES_FLAG_VALUE_FAMILY);
@@ -407,10 +440,8 @@ pub(super) fn build_series_file(
     }
 
     bytes.extend_from_slice(&pairs_bytes);
-    Ok((
-        encode_optional_zstd_framed_file(&bytes)?,
-        series_data.entries.len(),
-    ))
+    debug_assert_eq!(bytes.len(), size);
+    encode_optional_zstd_framed_file(&bytes).map(Some)
 }
 
 fn write_dict_entry(out: &mut Vec<u8>, id: u32, value: &str) -> Result<()> {
@@ -490,83 +521,80 @@ where
     }
 }
 
+// The wire format is ordered by kind and then dense dictionary IDs.
+// Constructing it from the validated series table also gives us an
+// independent reference against which to check every persisted posting.
+type PostingKey = (u8, u32, u32);
+
+fn posting_lists<'a>(
+    entries: impl Iterator<Item = (SeriesId, u32, &'a [LabelPairId])>,
+) -> BTreeMap<PostingKey, PostingList> {
+    let mut lists = BTreeMap::<PostingKey, PostingList>::new();
+    for (id, metric_id, pairs) in entries {
+        lists
+            .entry((POSTINGS_KIND_METRIC, metric_id, 0))
+            .or_default()
+            .insert(id);
+        for pair in pairs {
+            lists
+                .entry((POSTINGS_KIND_LABEL_NAME, pair.name_id, 0))
+                .or_default()
+                .insert(id);
+            lists
+                .entry((POSTINGS_KIND_LABEL_PAIR, pair.name_id, pair.value_id))
+                .or_default()
+                .insert(id);
+        }
+    }
+    lists
+}
+
 fn append_postings_entry(
     bytes: &mut Vec<u8>,
-    kind: u8,
-    primary_id: u32,
-    secondary_id: u32,
-    series_ids: &RoaringTreemap,
+    (kind, primary_id, secondary_id): PostingKey,
+    ids: &PostingList,
 ) -> Result<()> {
-    let mut payload = Vec::new();
-    series_ids
-        .serialize_into(&mut std::io::Cursor::new(&mut payload))
-        .map_err(|err| TsinkError::Other(format!("failed to encode posting list: {err}")))?;
-
+    let invalid = || TsinkError::DataCorruption("posting list exceeds format limit".into());
     append_u8(bytes, kind);
-    append_u8(bytes, 0u8);
-    append_u16(bytes, 0u16);
+    append_u8(bytes, 0);
+    append_u16(bytes, 0);
     append_u32(bytes, primary_id);
     append_u32(bytes, secondary_id);
-    append_u32(bytes, series_ids.len().min(u64::from(u32::MAX)) as u32);
-    append_u32(bytes, payload.len().min(u32::MAX as usize) as u32);
-    bytes.extend_from_slice(&payload);
+    append_u32(bytes, u32::try_from(ids.len()).map_err(|_| invalid())?);
+    let ids = ids.bitmap();
+    append_u32(
+        bytes,
+        u32::try_from(ids.serialized_size()).map_err(|_| invalid())?,
+    );
+    ids.serialize_into(bytes)?;
     Ok(())
 }
 
-pub(super) fn build_postings_file(series_data: &BuiltSegmentSeriesData) -> Result<Vec<u8>> {
-    let mut metric_postings = BTreeMap::<u32, RoaringTreemap>::new();
-    let mut label_name_postings = BTreeMap::<u32, RoaringTreemap>::new();
-    let mut label_postings = BTreeMap::<LabelPairId, RoaringTreemap>::new();
+pub(super) fn build_postings_file(series_data: &SegmentSeriesData) -> Result<Option<Vec<u8>>> {
+    postings_for(
+        series_data
+            .entries
+            .iter()
+            .map(|s| (s.series_id, s.metric_id, s.label_pairs.as_slice())),
+    )
+}
 
-    for series in &series_data.entries {
-        metric_postings
-            .entry(series.metric_id)
-            .or_default()
-            .insert(series.series_id);
-        for pair in &series.label_pairs {
-            label_name_postings
-                .entry(pair.name_id)
-                .or_default()
-                .insert(series.series_id);
-            label_postings
-                .entry(*pair)
-                .or_default()
-                .insert(series.series_id);
-        }
-    }
-
+pub(super) fn postings_for<'a>(
+    entries: impl Iterator<Item = (SeriesId, u32, &'a [LabelPairId])>,
+) -> Result<Option<Vec<u8>>> {
+    let lists = posting_lists(entries);
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&POSTINGS_MAGIC);
     append_u16(&mut bytes, FORMAT_VERSION);
-    append_u16(&mut bytes, 0u16);
-    append_u64(
-        &mut bytes,
-        (metric_postings.len() + label_name_postings.len() + label_postings.len()) as u64,
-    );
-
-    for (metric_id, series_ids) in metric_postings {
-        append_postings_entry(&mut bytes, POSTINGS_KIND_METRIC, metric_id, 0, &series_ids)?;
+    append_u16(&mut bytes, 0);
+    append_u64(&mut bytes, lists.len() as u64);
+    for (key, ids) in lists {
+        append_postings_entry(&mut bytes, key, &ids)?;
+        if bytes.len() > metadata_write_limit() {
+            return Ok(None);
+        }
     }
-    for (label_name_id, series_ids) in label_name_postings {
-        append_postings_entry(
-            &mut bytes,
-            POSTINGS_KIND_LABEL_NAME,
-            label_name_id,
-            0,
-            &series_ids,
-        )?;
-    }
-    for (pair, series_ids) in label_postings {
-        append_postings_entry(
-            &mut bytes,
-            POSTINGS_KIND_LABEL_PAIR,
-            pair.name_id,
-            pair.value_id,
-            &series_ids,
-        )?;
-    }
-
-    encode_optional_zstd_framed_file(&bytes)
+    encode_optional_zstd_framed_file(&bytes).map(Some)
 }
 
 pub(super) fn build_manifest_file(
@@ -612,8 +640,7 @@ pub(super) fn build_manifest_file(
 }
 
 pub(super) fn parse_manifest(bytes: &[u8]) -> Result<ParsedManifest> {
-    if bytes.len() < MANIFEST_HEADER_LEN + (MANIFEST_FILE_ENTRY_LEN * MANIFEST_FILE_ENTRY_COUNT) + 4
-    {
+    if bytes.len() < 10 {
         return Err(TsinkError::DataCorruption(
             "manifest.bin is too short".to_string(),
         ));
@@ -637,25 +664,47 @@ pub(super) fn parse_manifest(bytes: &[u8]) -> Result<ParsedManifest> {
 
     let version = read_u16(bytes, &mut pos)?;
     if version != FORMAT_VERSION {
-        return Err(TsinkError::DataCorruption(format!(
-            "unsupported manifest version {version}"
+        return Err(TsinkError::UnsupportedFormat(format!(
+            "manifest version {version}"
         )));
     }
 
-    let _flags = read_u16(bytes, &mut pos)?;
+    if bytes.len() != MANIFEST_LEN {
+        return Err(TsinkError::DataCorruption(format!(
+            "invalid manifest size {}",
+            bytes.len()
+        )));
+    }
+    let flags = read_u16(bytes, &mut pos)?;
     let segment_id = read_u64(bytes, &mut pos)?;
     let level = read_u8(bytes, &mut pos)?;
-    let _reserved0 = read_bytes(bytes, &mut pos, 7)?;
+    let reserved0 = read_bytes(bytes, &mut pos, 7)?;
     let min_ts_raw = read_i64(bytes, &mut pos)?;
     let max_ts_raw = read_i64(bytes, &mut pos)?;
     let _created_unix_ns = read_i64(bytes, &mut pos)?;
-    let series_count = read_u64(bytes, &mut pos)? as usize;
-    let chunk_count = read_u64(bytes, &mut pos)? as usize;
-    let point_count = read_u64(bytes, &mut pos)? as usize;
+    let series_count = usize::try_from(read_u64(bytes, &mut pos)?)
+        .map_err(|_| TsinkError::DataCorruption("series_count exceeds platform range".into()))?;
+    let chunk_count = usize::try_from(read_u64(bytes, &mut pos)?)
+        .map_err(|_| TsinkError::DataCorruption("chunk_count exceeds platform range".into()))?;
+    let point_count = usize::try_from(read_u64(bytes, &mut pos)?)
+        .map_err(|_| TsinkError::DataCorruption("point_count exceeds platform range".into()))?;
     let wal_highwater_segment = read_u64(bytes, &mut pos)?;
     let wal_highwater_frame = read_u64(bytes, &mut pos)?;
     let file_entry_count = read_u32(bytes, &mut pos)? as usize;
-    let _reserved1 = read_u32(bytes, &mut pos)?;
+    let reserved1 = read_u32(bytes, &mut pos)?;
+    if flags != 0 || reserved0 != [0; 7] || reserved1 != 0 || level > 2 {
+        return Err(TsinkError::UnsupportedFormat(
+            "unrecognized segment manifest flags or level".into(),
+        ));
+    }
+    if series_count > chunk_count
+        || chunk_count > point_count
+        || (chunk_count > 0 && (series_count == 0 || min_ts_raw > max_ts_raw))
+    {
+        return Err(TsinkError::DataCorruption(
+            "inconsistent manifest counts or time bounds".into(),
+        ));
+    }
 
     if file_entry_count != MANIFEST_FILE_ENTRY_COUNT {
         return Err(TsinkError::DataCorruption(format!(
@@ -665,10 +714,15 @@ pub(super) fn parse_manifest(bytes: &[u8]) -> Result<ParsedManifest> {
     }
 
     let mut files = Vec::with_capacity(MANIFEST_FILE_ENTRY_COUNT);
-    for _ in 0..MANIFEST_FILE_ENTRY_COUNT {
+    for index in 0..MANIFEST_FILE_ENTRY_COUNT {
         let kind = read_u8(bytes, &mut pos)?;
-        let _compression = read_u8(bytes, &mut pos)?;
-        let _reserved = read_u16(bytes, &mut pos)?;
+        let compression = read_u8(bytes, &mut pos)?;
+        let reserved = read_u16(bytes, &mut pos)?;
+        if compression != 0 || reserved != 0 || usize::from(kind) != index + 1 {
+            return Err(TsinkError::DataCorruption(
+                "invalid manifest file entry".into(),
+            ));
+        }
         let file_len = read_u64(bytes, &mut pos)?;
         let hash64 = read_u64(bytes, &mut pos)?;
         files.push(ManifestFileEntry {
@@ -689,6 +743,7 @@ pub(super) fn parse_manifest(bytes: &[u8]) -> Result<ParsedManifest> {
         .map_err(|_| TsinkError::DataCorruption("manifest file entries malformed".to_string()))?;
 
     Ok(ParsedManifest {
+        content_hash: hash64(bytes),
         segment_id,
         level,
         chunk_count,
@@ -714,6 +769,7 @@ pub(super) fn parse_manifest(bytes: &[u8]) -> Result<ParsedManifest> {
 
 pub(super) fn segment_manifest_from_parsed(parsed_manifest: &ParsedManifest) -> SegmentManifest {
     SegmentManifest {
+        content_hash: parsed_manifest.content_hash,
         segment_id: parsed_manifest.segment_id,
         level: parsed_manifest.level,
         chunk_count: parsed_manifest.chunk_count,
@@ -754,7 +810,7 @@ pub(super) fn verify_file_manifest_entry(
     Ok(())
 }
 
-pub(super) fn parse_series_file(bytes: &[u8]) -> Result<ParsedSeriesFile> {
+pub(super) fn parse_series_file(bytes: &[u8]) -> Result<SegmentSeriesData> {
     let bytes =
         decode_optional_zstd_framed_file(bytes, SERIES_MAGIC, FORMAT_VERSION, "series.bin")?;
     if bytes.len() < SERIES_HEADER_LEN {
@@ -763,23 +819,9 @@ pub(super) fn parse_series_file(bytes: &[u8]) -> Result<ParsedSeriesFile> {
         ));
     }
 
-    let mut pos = 0usize;
-    let magic = read_array::<4>(&bytes, &mut pos)?;
-    if magic != SERIES_MAGIC {
-        return Err(TsinkError::DataCorruption(
-            "series.bin magic mismatch".to_string(),
-        ));
-    }
-
-    let version = read_u16(&bytes, &mut pos)?;
-    if version != FORMAT_VERSION {
-        return Err(TsinkError::DataCorruption(format!(
-            "unsupported series.bin version {version}"
-        )));
-    }
-
+    let mut pos = 6;
     let flags = read_u16(&bytes, &mut pos)?;
-    if flags & !(SERIES_FLAG_VALUE_FAMILY | SERIES_FLAG_LEGACY_VALUE_FAMILY) != 0 {
+    if flags != SERIES_FLAG_VALUE_FAMILY {
         return Err(TsinkError::DataCorruption(format!(
             "invalid series.bin flags {flags:#06x}"
         )));
@@ -787,54 +829,82 @@ pub(super) fn parse_series_file(bytes: &[u8]) -> Result<ParsedSeriesFile> {
     let metric_count = read_u32(&bytes, &mut pos)? as usize;
     let label_name_count = read_u32(&bytes, &mut pos)? as usize;
     let label_value_count = read_u32(&bytes, &mut pos)? as usize;
-    let series_count = read_u64(&bytes, &mut pos)? as usize;
+    let series_count = usize::try_from(read_u64(&bytes, &mut pos)?)
+        .map_err(|_| TsinkError::DataCorruption("series_count exceeds platform range".into()))?;
 
-    let metrics = parse_dictionary(&bytes, &mut pos, metric_count)?;
-    let label_names = parse_dictionary(&bytes, &mut pos, label_name_count)?;
-    let label_values = parse_dictionary(&bytes, &mut pos, label_value_count)?;
+    let metrics = parse_dictionary(
+        &bytes,
+        &mut pos,
+        metric_count,
+        1..=crate::label::MAX_METRIC_NAME_LEN,
+    )?;
+    let label_names = parse_dictionary(
+        &bytes,
+        &mut pos,
+        label_name_count,
+        1..=crate::label::MAX_LABEL_NAME_LEN,
+    )?;
+    let label_values = parse_dictionary(
+        &bytes,
+        &mut pos,
+        label_value_count,
+        0..=crate::label::MAX_LABEL_VALUE_LEN,
+    )?;
 
-    let mut entries_stub = Vec::with_capacity(series_count);
+    let invalid = || {
+        TsinkError::DataCorruption(
+            "invalid series table, dictionary reference, or label offset".into(),
+        )
+    };
+    // Stubs precede a single contiguous array of label pairs. Validate
+    // offsets before allocating, without an intermediate table of stubs.
+    if series_count > (bytes.len() - pos) / 24 {
+        return Err(invalid());
+    }
+    let mut pair_pos = pos + series_count * 24;
+    let mut entries = Vec::with_capacity(series_count.min(4096));
+    let mut expanded = 0usize;
+    let mut previous = 0;
     for _ in 0..series_count {
         let series_id = read_u64(&bytes, &mut pos)?;
-        let lane = decode_lane(read_u8(&bytes, &mut pos)?)?;
-        let value_family =
-            if flags & (SERIES_FLAG_VALUE_FAMILY | SERIES_FLAG_LEGACY_VALUE_FAMILY) != 0 {
-                Some(decode_series_value_family(read_u8(&bytes, &mut pos)?)?)
-            } else {
-                let _reserved = read_u8(&bytes, &mut pos)?;
-                None
-            };
-        let label_pair_count = read_u16(&bytes, &mut pos)? as usize;
+        let lane = ValueLane::try_from(read_u8(&bytes, &mut pos)?)?;
+        let value_family = decode_series_value_family(read_u8(&bytes, &mut pos)?)?;
+        if (value_family == SeriesValueFamily::Blob) != (lane == ValueLane::Blob) {
+            return Err(invalid());
+        }
+        let count = read_u16(&bytes, &mut pos)? as usize;
         let metric_id = read_u32(&bytes, &mut pos)?;
-        let pair_offset = read_u64(&bytes, &mut pos)? as usize;
-
-        entries_stub.push((
-            series_id,
-            metric_id,
-            lane,
-            value_family,
-            label_pair_count,
-            pair_offset,
-        ));
-    }
-
-    let mut entries = Vec::with_capacity(entries_stub.len());
-    for (series_id, metric_id, lane, value_family, pair_count, pair_offset) in entries_stub {
-        let mut pair_pos = pair_offset;
-        let mut label_pairs = Vec::with_capacity(pair_count);
-        for _ in 0..pair_count {
+        let offset = read_u64(&bytes, &mut pos)?;
+        if series_id <= previous
+            || series_id == u64::MAX
+            || metric_id as usize >= metric_count
+            || offset != pair_pos as u64
+            || count > (bytes.len() - pair_pos) / 8
+        {
+            return Err(invalid());
+        }
+        expanded = expanded.saturating_add(metrics[metric_id as usize].len());
+        previous = series_id;
+        let mut label_pairs = Vec::with_capacity(count);
+        for _ in 0..count {
             let name_id = read_u32(&bytes, &mut pair_pos)?;
             let value_id = read_u32(&bytes, &mut pair_pos)?;
+            if name_id as usize >= label_name_count || value_id as usize >= label_value_count {
+                return Err(invalid());
+            }
+            expanded = expanded
+                .saturating_add(label_names[name_id as usize].len())
+                .saturating_add(label_values[value_id as usize].len());
             label_pairs.push(LabelPairId { name_id, value_id });
         }
-
-        if pair_pos > bytes.len() {
-            return Err(TsinkError::DataCorruption(
-                "series label pair block exceeds file size".to_string(),
-            ));
+        if expanded > crate::engine::binio::MAX_METADATA_FILE_BYTES {
+            return Err(invalid());
         }
-
-        entries.push(ParsedSeriesEntry {
+        label_pairs.sort_unstable();
+        if label_pairs.windows(2).any(|w| w[0].name_id == w[1].name_id) {
+            return Err(invalid());
+        }
+        entries.push(SegmentSeriesEntry {
             series_id,
             metric_id,
             lane,
@@ -842,8 +912,10 @@ pub(super) fn parse_series_file(bytes: &[u8]) -> Result<ParsedSeriesFile> {
             label_pairs,
         });
     }
-
-    Ok(ParsedSeriesFile {
+    if pair_pos != bytes.len() {
+        return Err(invalid());
+    }
+    Ok(SegmentSeriesData {
         metrics,
         label_names,
         label_values,
@@ -851,26 +923,7 @@ pub(super) fn parse_series_file(bytes: &[u8]) -> Result<ParsedSeriesFile> {
     })
 }
 
-fn parse_dictionary(bytes: &[u8], pos: &mut usize, count: usize) -> Result<Vec<String>> {
-    let mut values = Vec::with_capacity(count);
-    for expected_id in 0..count {
-        let id = read_u32(bytes, pos)? as usize;
-        if id != expected_id {
-            return Err(TsinkError::DataCorruption(format!(
-                "dictionary id {} is not dense at expected {}",
-                id, expected_id
-            )));
-        }
-
-        let len = read_u32(bytes, pos)? as usize;
-        let value = read_bytes(bytes, pos, len)?;
-        values.push(String::from_utf8(value.to_vec())?);
-    }
-
-    Ok(values)
-}
-
-pub(super) fn decode_persisted_series(parsed: &ParsedSeriesFile) -> Result<Vec<PersistedSeries>> {
+pub(super) fn decode_persisted_series(parsed: &SegmentSeriesData) -> Result<Vec<PersistedSeries>> {
     let mut out = Vec::with_capacity(parsed.entries.len());
 
     for entry in &parsed.entries {
@@ -880,8 +933,6 @@ pub(super) fn decode_persisted_series(parsed: &ParsedSeriesFile) -> Result<Vec<P
                 entry.series_id, entry.metric_id
             )));
         };
-
-        let _lane = entry.lane;
 
         let mut labels = Vec::with_capacity(entry.label_pairs.len());
         for pair in &entry.label_pairs {
@@ -914,129 +965,91 @@ pub(super) fn decode_persisted_series(parsed: &ParsedSeriesFile) -> Result<Vec<P
 
 pub(super) fn parse_postings_file(
     bytes: &[u8],
-    parsed_series: &ParsedSeriesFile,
+    parsed: &SegmentSeriesData,
 ) -> Result<SegmentPostingsIndex> {
     let bytes =
         decode_optional_zstd_framed_file(bytes, POSTINGS_MAGIC, FORMAT_VERSION, "postings.bin")?;
+    let invalid =
+        || TsinkError::DataCorruption("postings.bin conflicts with the series table".into());
     if bytes.len() < POSTINGS_HEADER_LEN {
-        return Err(TsinkError::DataCorruption(
-            "postings.bin is too short".to_string(),
+        return Err(invalid());
+    }
+    let mut pos = 6;
+    if read_u16(&bytes, &mut pos)? != 0 {
+        return Err(TsinkError::UnsupportedFormat(
+            "unknown postings.bin flags".into(),
         ));
     }
-
-    let mut pos = 0usize;
-    let magic = read_array::<4>(&bytes, &mut pos)?;
-    if magic != POSTINGS_MAGIC {
-        return Err(TsinkError::DataCorruption(
-            "postings.bin magic mismatch".to_string(),
-        ));
-    }
-
-    let version = read_u16(&bytes, &mut pos)?;
-    if version != FORMAT_VERSION {
-        return Err(TsinkError::DataCorruption(format!(
-            "unsupported postings.bin version {version}"
-        )));
-    }
-
-    let _flags = read_u16(&bytes, &mut pos)?;
-    let postings_count = read_u64(&bytes, &mut pos)? as usize;
-    let mut postings = SegmentPostingsIndex::from_series_postings(
-        parsed_series
+    let count = read_u64(&bytes, &mut pos)?;
+    let lists = posting_lists(
+        parsed
             .entries
             .iter()
-            .map(|entry| entry.series_id)
-            .collect(),
+            .map(|s| (s.series_id, s.metric_id, s.label_pairs.as_slice())),
+    );
+    if count != lists.len() as u64 {
+        return Err(invalid());
+    }
+    let mut postings = SegmentPostingsIndex::from_series_postings(
+        parsed.entries.iter().map(|s| s.series_id).collect(),
     );
 
-    for _ in 0..postings_count {
-        let kind = read_u8(&bytes, &mut pos)?;
-        let _reserved0 = read_u8(&bytes, &mut pos)?;
-        let _reserved1 = read_u16(&bytes, &mut pos)?;
-        let primary_id = read_u32(&bytes, &mut pos)?;
-        let secondary_id = read_u32(&bytes, &mut pos)?;
-        let series_count = read_u32(&bytes, &mut pos)? as usize;
-        let encoded_len = read_u32(&bytes, &mut pos)? as usize;
-        let payload = read_bytes(&bytes, &mut pos, encoded_len)?;
-
-        let bitmap = RoaringTreemap::deserialize_from(&mut std::io::Cursor::new(payload)).map_err(
-            |err| {
-                TsinkError::DataCorruption(format!(
-                    "failed to decode roaring posting payload: {err}"
-                ))
-            },
-        )?;
-        if bitmap.len() != series_count as u64 {
-            return Err(TsinkError::DataCorruption(format!(
-                "posting list cardinality mismatch: expected {series_count}, decoded {}",
-                bitmap.len()
-            )));
+    // Never pass untrusted container counts to the bitmap allocator. The
+    // on-disk lists use canonical sorted insertion and portable serialization.
+    let mut encoded = Vec::new();
+    for (key, ids) in lists {
+        encoded.clear();
+        append_postings_entry(&mut encoded, key, &ids)?;
+        if read_bytes(&bytes, &mut pos, encoded.len())? != encoded {
+            return Err(invalid());
         }
-
+        let (kind, primary, secondary) = key;
+        let lookup = |dict: &[String], id: u32| dict.get(id as usize).cloned().ok_or_else(invalid);
         match kind {
             POSTINGS_KIND_METRIC => {
-                if secondary_id != 0 {
-                    return Err(TsinkError::DataCorruption(
-                        "metric posting entry has unexpected secondary id".to_string(),
-                    ));
-                }
-                let Some(metric) = parsed_series.metrics.get(primary_id as usize) else {
-                    return Err(TsinkError::DataCorruption(format!(
-                        "metric posting id {} not found in dictionary",
-                        primary_id
-                    )));
-                };
-                postings.metric_postings.insert(metric.clone(), bitmap);
+                postings
+                    .metric_postings
+                    .insert(lookup(&parsed.metrics, primary)?, ids.into_bitmap());
             }
             POSTINGS_KIND_LABEL_NAME => {
-                if secondary_id != 0 {
-                    return Err(TsinkError::DataCorruption(
-                        "label-name posting entry has unexpected secondary id".to_string(),
-                    ));
-                }
-                let Some(label_name) = parsed_series.label_names.get(primary_id as usize) else {
-                    return Err(TsinkError::DataCorruption(format!(
-                        "label-name posting id {} not found in dictionary",
-                        primary_id
-                    )));
-                };
                 postings
                     .label_name_postings
-                    .insert(label_name.clone(), bitmap);
+                    .insert(lookup(&parsed.label_names, primary)?, ids.into_bitmap());
             }
             POSTINGS_KIND_LABEL_PAIR => {
-                let Some(label_name) = parsed_series.label_names.get(primary_id as usize) else {
-                    return Err(TsinkError::DataCorruption(format!(
-                        "label-name posting id {} not found in dictionary",
-                        primary_id
-                    )));
-                };
-                let Some(label_value) = parsed_series.label_values.get(secondary_id as usize)
-                else {
-                    return Err(TsinkError::DataCorruption(format!(
-                        "label-value posting id {} not found in dictionary",
-                        secondary_id
-                    )));
-                };
-                postings
-                    .label_postings
-                    .insert((label_name.clone(), label_value.clone()), bitmap);
+                postings.label_postings.insert(
+                    (
+                        lookup(&parsed.label_names, primary)?,
+                        lookup(&parsed.label_values, secondary)?,
+                    ),
+                    ids,
+                );
             }
-            _ => {
-                return Err(TsinkError::DataCorruption(format!(
-                    "unsupported postings entry kind {kind}"
-                )));
-            }
+            _ => return Err(invalid()),
         }
     }
-
     if pos != bytes.len() {
-        return Err(TsinkError::DataCorruption(
-            "postings.bin has trailing bytes".to_string(),
-        ));
+        return Err(invalid());
     }
-
     Ok(postings)
+}
+
+pub(super) fn check_series_index(series: &SegmentSeriesData, index: &ChunkIndex) -> Result<()> {
+    let invalid = || TsinkError::DataCorruption("series table conflicts with chunk index".into());
+    let mut entries = series.entries.iter();
+    for group in index.entries.chunk_by(|a, b| a.series_id == b.series_id) {
+        let series = entries.next().ok_or_else(invalid)?;
+        if group
+            .iter()
+            .any(|e| e.series_id != series.series_id || e.lane != series.lane)
+        {
+            return Err(invalid());
+        }
+    }
+    if entries.next().is_some() {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 pub(super) fn parse_chunk_index_file(bytes: &[u8]) -> Result<ChunkIndex> {
@@ -1052,27 +1065,30 @@ pub(super) fn parse_chunk_index_file(bytes: &[u8]) -> Result<ChunkIndex> {
         ));
     }
 
-    let mut pos = 0usize;
-    let magic = read_array::<4>(&bytes, &mut pos)?;
-    if magic != CHUNK_INDEX_MAGIC {
-        return Err(TsinkError::DataCorruption(
-            "chunk_index.bin magic mismatch".to_string(),
+    let mut pos = 6;
+    if read_u16(&bytes, &mut pos)? != 0 {
+        return Err(TsinkError::UnsupportedFormat(
+            "unknown chunk index flags".into(),
         ));
     }
+    let entry_count = usize::try_from(read_u64(&bytes, &mut pos)?)
+        .map_err(|_| TsinkError::DataCorruption("entry_count exceeds platform range".into()))?;
+    let series_table_count = usize::try_from(read_u64(&bytes, &mut pos)?).map_err(|_| {
+        TsinkError::DataCorruption("series_table_count exceeds platform range".into())
+    })?;
 
-    let version = read_u16(&bytes, &mut pos)?;
-    if version != FORMAT_VERSION {
-        return Err(TsinkError::DataCorruption(format!(
-            "unsupported chunk_index.bin version {version}"
-        )));
+    if entry_count
+        .checked_mul(CHUNK_INDEX_ENTRY_LEN)
+        .and_then(|total| total.checked_add(series_table_count.checked_mul(SERIES_RANGE_LEN)?))
+        != Some(bytes.len() - pos)
+        || series_table_count > entry_count
+    {
+        return Err(TsinkError::DataCorruption(
+            "invalid chunk index table lengths".into(),
+        ));
     }
-
-    let _flags = read_u16(&bytes, &mut pos)?;
-    let entry_count = read_u64(&bytes, &mut pos)? as usize;
-    let series_table_count = read_u64(&bytes, &mut pos)? as usize;
-
     let mut index = ChunkIndex::default();
-
+    let mut previous = None;
     for _ in 0..entry_count {
         let series_id = read_u64(&bytes, &mut pos)?;
         let min_ts = read_i64(&bytes, &mut pos)?;
@@ -1080,10 +1096,25 @@ pub(super) fn parse_chunk_index_file(bytes: &[u8]) -> Result<ChunkIndex> {
         let chunk_offset = read_u64(&bytes, &mut pos)?;
         let chunk_len = read_u32(&bytes, &mut pos)?;
         let point_count = read_u16(&bytes, &mut pos)?;
-        let lane = decode_lane(read_u8(&bytes, &mut pos)?)?;
-        let ts_codec = decode_ts_codec(read_u8(&bytes, &mut pos)?)?;
-        let value_codec = decode_value_codec(read_u8(&bytes, &mut pos)?)?;
+        let lane = ValueLane::try_from(read_u8(&bytes, &mut pos)?)?;
+        let ts_codec = TimestampCodecId::try_from(read_u8(&bytes, &mut pos)?)?;
+        let value_codec = ValueCodecId::try_from(read_u8(&bytes, &mut pos)?)?;
         let level = read_u8(&bytes, &mut pos)?;
+        let key = (series_id, min_ts, max_ts, chunk_offset);
+        if series_id == 0
+            || series_id == u64::MAX
+            || level > 2
+            || point_count == 0
+            || min_ts == i64::MIN
+            || max_ts == i64::MAX
+            || min_ts > max_ts
+            || previous.is_some_and(|p| p >= key)
+        {
+            return Err(TsinkError::DataCorruption(
+                "invalid or unordered chunk index entry".into(),
+            ));
+        }
+        previous = Some(key);
 
         index.add_entry(ChunkIndexEntry {
             series_id,
@@ -1099,25 +1130,39 @@ pub(super) fn parse_chunk_index_file(bytes: &[u8]) -> Result<ChunkIndex> {
         });
     }
 
-    let mut prev_series = 0u64;
-    for idx in 0..series_table_count {
+    let mut start = 0usize;
+    for _ in 0..series_table_count {
         let series_id = read_u64(&bytes, &mut pos)?;
-        let first_entry = read_u64(&bytes, &mut pos)? as usize;
+        let first = read_u64(&bytes, &mut pos)?;
         let count = read_u32(&bytes, &mut pos)? as usize;
-        let _reserved = read_u32(&bytes, &mut pos)?;
-
-        if idx > 0 && series_id < prev_series {
+        let reserved = read_u32(&bytes, &mut pos)?;
+        let end = start
+            .checked_add(count)
+            .filter(|&end| end <= entry_count)
+            .ok_or_else(|| {
+                TsinkError::DataCorruption("chunk series range outside entry table".into())
+            })?;
+        if reserved != 0
+            || count == 0
+            || start as u64 != first
+            || index.entries[start..end]
+                .iter()
+                .any(|e| e.series_id != series_id)
+            || index
+                .entries
+                .get(end)
+                .is_some_and(|e| e.series_id == series_id)
+        {
             return Err(TsinkError::DataCorruption(
-                "chunk index series range table is not sorted".to_string(),
+                "chunk series table disagrees with index entries".into(),
             ));
         }
-        prev_series = series_id;
-
-        if first_entry.saturating_add(count) > entry_count {
-            return Err(TsinkError::DataCorruption(
-                "chunk index series range points outside entry table".to_string(),
-            ));
-        }
+        start = end;
+    }
+    if start != entry_count {
+        return Err(TsinkError::DataCorruption(
+            "incomplete chunk index series table".into(),
+        ));
     }
 
     if pos != bytes.len() {
@@ -1127,114 +1172,6 @@ pub(super) fn parse_chunk_index_file(bytes: &[u8]) -> Result<ChunkIndex> {
     }
 
     Ok(index)
-}
-
-pub(super) fn parse_chunks_file(bytes: &[u8]) -> Result<BTreeMap<u64, ChunkRecordMeta>> {
-    if bytes.len() < CHUNKS_HEADER_LEN {
-        return Err(TsinkError::DataCorruption(
-            "chunks.bin is too short".to_string(),
-        ));
-    }
-
-    let mut pos = 0usize;
-    let magic = read_array::<4>(bytes, &mut pos)?;
-    if magic != CHUNKS_MAGIC {
-        return Err(TsinkError::DataCorruption(
-            "chunks.bin magic mismatch".to_string(),
-        ));
-    }
-
-    let version = read_u16(bytes, &mut pos)?;
-    if version != FORMAT_VERSION {
-        return Err(TsinkError::DataCorruption(format!(
-            "unsupported chunks.bin version {version}"
-        )));
-    }
-
-    let _flags = read_u16(bytes, &mut pos)?;
-    let chunk_count = read_u64(bytes, &mut pos)? as usize;
-
-    let mut records = BTreeMap::new();
-
-    for _ in 0..chunk_count {
-        let record_offset = pos as u64;
-        let record_len = read_u32(bytes, &mut pos)? as usize;
-        let record_end = pos.saturating_add(record_len);
-        if record_end > bytes.len() {
-            return Err(TsinkError::DataCorruption(
-                "chunk record exceeds chunks.bin length".to_string(),
-            ));
-        }
-
-        let header_crc32 = read_u32(bytes, &mut pos)?;
-        let header_start = pos;
-
-        let series_id = read_u64(bytes, &mut pos)?;
-        let lane = decode_lane(read_u8(bytes, &mut pos)?)?;
-        let ts_codec = decode_ts_codec(read_u8(bytes, &mut pos)?)?;
-        let value_codec = decode_value_codec(read_u8(bytes, &mut pos)?)?;
-        let chunk_flags = read_u8(bytes, &mut pos)?;
-        let point_count = read_u16(bytes, &mut pos)?;
-        let min_ts = read_i64(bytes, &mut pos)?;
-        let max_ts = read_i64(bytes, &mut pos)?;
-        let payload_len = read_u32(bytes, &mut pos)? as usize;
-
-        let header_end = pos;
-        if checksum32(&bytes[header_start..header_end]) != header_crc32 {
-            return Err(TsinkError::DataCorruption(
-                "chunk header crc mismatch".to_string(),
-            ));
-        }
-
-        let payload = read_bytes(bytes, &mut pos, payload_len)?;
-        let payload_crc32 = read_u32(bytes, &mut pos)?;
-        if checksum32(payload) != payload_crc32 {
-            return Err(TsinkError::DataCorruption(
-                "chunk payload crc mismatch".to_string(),
-            ));
-        }
-        let payload = decode_chunk_payload_from_storage(payload, chunk_flags)?;
-
-        if pos != record_end {
-            return Err(TsinkError::DataCorruption(
-                "chunk record length mismatch".to_string(),
-            ));
-        }
-
-        let total_len = u32::try_from(4usize.saturating_add(record_len)).map_err(|_| {
-            TsinkError::InvalidConfiguration("chunk record total length exceeds u32".to_string())
-        })?;
-
-        records.insert(
-            record_offset,
-            ChunkRecordMeta {
-                len: total_len,
-                chunk: Chunk {
-                    header: ChunkHeader {
-                        series_id,
-                        lane,
-                        value_family: None,
-                        point_count,
-                        min_ts,
-                        max_ts,
-                        ts_codec,
-                        value_codec,
-                    },
-                    points: Vec::new(),
-                    encoded_payload: payload,
-                    wal_highwater: WalHighWatermark::default(),
-                },
-            },
-        );
-    }
-
-    if pos != bytes.len() {
-        return Err(TsinkError::DataCorruption(
-            "chunks.bin has trailing bytes".to_string(),
-        ));
-    }
-
-    Ok(records)
 }
 
 pub(super) fn validate_chunk_index_against_chunks_file(
@@ -1262,8 +1199,13 @@ pub(super) fn validate_chunk_index_against_chunks_file(
         )));
     }
 
-    let _flags = read_u16(bytes, &mut pos)?;
-    let chunk_count = read_u64(bytes, &mut pos)? as usize;
+    if read_u16(bytes, &mut pos)? != 0 {
+        return Err(TsinkError::UnsupportedFormat(
+            "unknown chunks.bin flags".into(),
+        ));
+    }
+    let chunk_count = usize::try_from(read_u64(bytes, &mut pos)?)
+        .map_err(|_| TsinkError::DataCorruption("chunk_count exceeds platform range".into()))?;
 
     if chunk_count != index.entries.len() {
         return Err(TsinkError::DataCorruption(format!(
@@ -1317,9 +1259,9 @@ pub(super) fn validate_chunk_index_against_chunks_file(
         let header_start = pos;
 
         let series_id = read_u64(bytes, &mut pos)?;
-        let lane = decode_lane(read_u8(bytes, &mut pos)?)?;
-        let ts_codec = decode_ts_codec(read_u8(bytes, &mut pos)?)?;
-        let value_codec = decode_value_codec(read_u8(bytes, &mut pos)?)?;
+        let lane = ValueLane::try_from(read_u8(bytes, &mut pos)?)?;
+        let ts_codec = TimestampCodecId::try_from(read_u8(bytes, &mut pos)?)?;
+        let value_codec = ValueCodecId::try_from(read_u8(bytes, &mut pos)?)?;
         let chunk_flags = read_u8(bytes, &mut pos)?;
         let point_count = read_u16(bytes, &mut pos)?;
         let min_ts = read_i64(bytes, &mut pos)?;
@@ -1347,6 +1289,11 @@ pub(super) fn validate_chunk_index_against_chunks_file(
         }
         validate_chunk_payload_flags(chunk_flags)?;
 
+        if payload_len > MAX_CHUNK_BYTES {
+            return Err(TsinkError::DataCorruption(
+                "oversized chunk in segment".into(),
+            ));
+        }
         let payload = read_bytes(bytes, &mut pos, payload_len)?;
         let payload_crc32 = read_u32(bytes, &mut pos)?;
         if checksum32(payload) != payload_crc32 {
@@ -1383,16 +1330,6 @@ pub(super) fn validate_chunk_index_against_chunks_file(
     Ok(())
 }
 
-fn decode_lane(raw: u8) -> Result<ValueLane> {
-    match raw {
-        0 => Ok(ValueLane::Numeric),
-        1 => Ok(ValueLane::Blob),
-        _ => Err(TsinkError::DataCorruption(format!(
-            "invalid value lane {raw}"
-        ))),
-    }
-}
-
 fn encode_series_value_family(family: SeriesValueFamily) -> u8 {
     match family {
         SeriesValueFamily::F64 => 1,
@@ -1400,7 +1337,6 @@ fn encode_series_value_family(family: SeriesValueFamily) -> u8 {
         SeriesValueFamily::U64 => 3,
         SeriesValueFamily::Bool => 4,
         SeriesValueFamily::Blob => 5,
-        SeriesValueFamily::Histogram => 6,
     }
 }
 
@@ -1411,34 +1347,8 @@ fn decode_series_value_family(raw: u8) -> Result<SeriesValueFamily> {
         3 => Ok(SeriesValueFamily::U64),
         4 => Ok(SeriesValueFamily::Bool),
         5 => Ok(SeriesValueFamily::Blob),
-        6 => Ok(SeriesValueFamily::Histogram),
         _ => Err(TsinkError::DataCorruption(format!(
             "invalid series value family {raw}"
-        ))),
-    }
-}
-
-fn decode_ts_codec(raw: u8) -> Result<TimestampCodecId> {
-    match raw {
-        1 => Ok(TimestampCodecId::FixedStepRle),
-        2 => Ok(TimestampCodecId::DeltaOfDeltaBitpack),
-        3 => Ok(TimestampCodecId::DeltaVarint),
-        _ => Err(TsinkError::DataCorruption(format!(
-            "invalid timestamp codec id {raw}"
-        ))),
-    }
-}
-
-fn decode_value_codec(raw: u8) -> Result<ValueCodecId> {
-    match raw {
-        1 => Ok(ValueCodecId::GorillaXorF64),
-        2 => Ok(ValueCodecId::ZigZagDeltaBitpackI64),
-        3 => Ok(ValueCodecId::DeltaBitpackU64),
-        4 => Ok(ValueCodecId::ConstantRle),
-        5 => Ok(ValueCodecId::BoolBitpack),
-        6 => Ok(ValueCodecId::BytesDeltaBlock),
-        _ => Err(TsinkError::DataCorruption(format!(
-            "invalid value codec id {raw}"
         ))),
     }
 }
@@ -1447,25 +1357,30 @@ pub(super) fn hash64(bytes: &[u8]) -> u64 {
     xxhash_rust::xxh64::xxh64(bytes, 0)
 }
 
-fn encode_chunk_payload_for_storage(payload: &[u8]) -> Result<(u8, Vec<u8>)> {
+pub(in crate::engine) fn encode_chunk_payload_for_storage(
+    payload: &[u8],
+) -> Result<(u8, Cow<'_, [u8]>)> {
+    if payload.len() > MAX_CHUNK_BYTES {
+        return Err(TsinkError::Codec(
+            "chunk exceeds segment payload limit".into(),
+        ));
+    }
     let compressed =
         zstd::bulk::compress(payload, CHUNK_PAYLOAD_ZSTD_LEVEL_FAST).map_err(|err| {
             TsinkError::Compression(format!("zstd compress chunk payload failed: {err}"))
         })?;
 
-    let original_len = u32::try_from(payload.len())
-        .map_err(|_| TsinkError::InvalidConfiguration("chunk payload too large".to_string()))?;
-    let mut wrapped = Vec::with_capacity(
-        CHUNK_PAYLOAD_ZSTD_ORIGINAL_LEN_PREFIX_BYTES.saturating_add(compressed.len()),
-    );
-    append_u32(&mut wrapped, original_len);
-    wrapped.extend_from_slice(&compressed);
-
-    if wrapped.len() >= payload.len() {
-        return Ok((0u8, payload.to_vec()));
+    let stored_len = CHUNK_PAYLOAD_ZSTD_ORIGINAL_LEN_PREFIX_BYTES.saturating_add(compressed.len());
+    if stored_len >= payload.len() {
+        return Ok((0, Cow::Borrowed(payload)));
     }
 
-    Ok((CHUNK_FLAG_PAYLOAD_ZSTD, wrapped))
+    let original_len = u32::try_from(payload.len())
+        .map_err(|_| TsinkError::InvalidConfiguration("chunk payload too large".to_string()))?;
+    let mut wrapped = Vec::with_capacity(stored_len);
+    append_u32(&mut wrapped, original_len);
+    wrapped.extend_from_slice(&compressed);
+    Ok((CHUNK_FLAG_PAYLOAD_ZSTD, Cow::Owned(wrapped)))
 }
 
 pub(crate) fn validate_chunk_payload_flags(chunk_flags: u8) -> Result<()> {
@@ -1491,25 +1406,7 @@ pub(crate) fn decompress_chunk_payload_zstd(payload: &[u8]) -> Result<Vec<u8>> {
 
     let expected_len = usize::try_from(read_u32_at(payload, 0)?).unwrap_or(usize::MAX);
     let compressed = &payload[CHUNK_PAYLOAD_ZSTD_ORIGINAL_LEN_PREFIX_BYTES..];
-    let decoded = zstd::bulk::decompress(compressed, expected_len).map_err(|err| {
-        TsinkError::Compression(format!("zstd decompress chunk payload failed: {err}"))
-    })?;
-
-    if decoded.len() != expected_len {
-        return Err(TsinkError::DataCorruption(format!(
-            "chunk payload decompressed length mismatch: expected {expected_len}, got {}",
-            decoded.len()
-        )));
-    }
-
-    Ok(decoded)
-}
-
-fn decode_chunk_payload_from_storage(payload: &[u8], chunk_flags: u8) -> Result<Vec<u8>> {
-    if chunk_payload_uses_zstd(chunk_flags)? {
-        return decompress_chunk_payload_zstd(payload);
-    }
-    Ok(payload.to_vec())
+    crate::engine::binio::decompress_exact(compressed, expected_len, MAX_CHUNK_BYTES, "chunk", &[])
 }
 
 pub(crate) fn chunk_payload_from_record<'a>(
@@ -1553,7 +1450,7 @@ pub(crate) fn chunk_payload_from_record<'a>(
     let payload_end = payload_start.saturating_add(payload_len);
     let chunk_flags = read_u8_at(record, 19)?;
 
-    if payload_end.saturating_add(4) != record.len() {
+    if payload_len > MAX_CHUNK_BYTES || payload_end.saturating_add(4) != record.len() {
         return Err(TsinkError::DataCorruption(format!(
             "chunk payload length mismatch at offset {}",
             chunk_offset

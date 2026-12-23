@@ -3,10 +3,10 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use super::super::super::{
-    partition_id_for_timestamp, state, value_heap_bytes, ActiveSeriesState, ChunkPoint, FramedWal,
-    Result, SeriesDefinitionFrame, SeriesId, SeriesRegistry, SeriesResolution, SeriesValueFamily,
-    SeriesVisibilitySummary, TsinkError, ValueLane, WriteAdmissionControlContext,
-    WritePrepareContext, WritePrepareMemoryBudgetContext, WritePrepareVisibilityContext,
+    partition_id_for_timestamp, state, value_heap_bytes, ActiveSeriesState, ChunkPoint,
+    FlushRequest, FramedWal, MemoryAccountingState, Result, SeriesDefinitionFrame, SeriesId,
+    SeriesRegistry, SeriesResolution, SeriesValueFamily, SeriesVisibilitySummary, TsinkError,
+    ValueLane, WriteAdmissionControlContext, WritePrepareContext, WritePrepareVisibilityContext,
     WritePrepareWalContext, STORAGE_OPEN,
 };
 use super::apply::WriteApplier;
@@ -15,116 +15,12 @@ use super::phases::{
 };
 use super::resolve::WriteResolver;
 
-struct PendingPartitionHeadState {
-    point_cap: usize,
-    partition_heads: BTreeMap<i64, usize>,
-    current_partition_id: Option<i64>,
-}
-
-impl PendingPartitionHeadState {
-    fn new(point_cap: usize) -> Self {
-        Self {
-            point_cap: point_cap.max(1),
-            partition_heads: BTreeMap::new(),
-            current_partition_id: None,
-        }
-    }
-
-    fn from_active_state(state: &ActiveSeriesState) -> Self {
-        Self {
-            point_cap: state.point_cap,
-            partition_heads: state
-                .partition_heads
-                .iter()
-                .map(|(partition_id, head)| (*partition_id, head.builder.len()))
-                .collect(),
-            current_partition_id: state.current_partition_id,
-        }
-    }
-
-    fn rotate_partition_if_needed(
-        &mut self,
-        ts: i64,
-        partition_window: i64,
-        max_partition_heads: usize,
-    ) -> Result<()> {
-        let partition_window = partition_window.max(1);
-        let next_partition = partition_id_for_timestamp(ts, partition_window);
-        match state::plan_partition_head_open(
-            &self.partition_heads,
-            next_partition,
-            ts,
-            max_partition_heads,
-        )? {
-            state::PartitionHeadOpenAction::UseExisting => {
-                self.current_partition_id = Some(next_partition);
-                Ok(())
-            }
-            state::PartitionHeadOpenAction::OpenNew { evict_partition_id } => {
-                if let Some(partition_id) = evict_partition_id {
-                    self.finalize_partition_head(partition_id);
-                }
-                self.current_partition_id = Some(next_partition);
-                self.partition_heads.entry(next_partition).or_insert(0);
-                Ok(())
-            }
-        }
-    }
-
-    fn append_point(&mut self) {
-        let partition_id = self
-            .current_partition_id
-            .expect("rotate_partition_if_needed must run before append_point");
-        let head = self
-            .partition_heads
-            .get_mut(&partition_id)
-            .expect("active partition head must exist before append_point");
-        *head = head.saturating_add(1);
-    }
-
-    fn rotate_full_if_needed(&mut self) {
-        let Some(partition_id) = self.current_partition_id else {
-            return;
-        };
-        if self
-            .partition_heads
-            .get(&partition_id)
-            .is_some_and(|point_count| *point_count >= self.point_cap)
-        {
-            self.partition_heads.insert(partition_id, 0);
-        }
-    }
-
-    fn finalize_partition_head(&mut self, partition_id: i64) {
-        if self.partition_heads.remove(&partition_id).is_none() {
-            return;
-        }
-        if self.current_partition_id == Some(partition_id) {
-            self.current_partition_id = self.partition_heads.keys().next_back().copied();
-        }
-    }
-}
-
 impl<'a> WritePrepareVisibilityContext<'a> {
     fn validate_points_against_retention(self, points: &[PendingPoint]) -> Result<()> {
-        if !self.retention_enforced || points.is_empty() {
+        let Some(retention) = self.retention else {
             return Ok(());
-        }
-
-        let wall_clock = self.clock.current_timestamp_units();
-        let skew_cutoff = wall_clock.saturating_add(self.future_skew_window);
-        let mut effective_reference = wall_clock;
-        let current_bounded = self.max_bounded_observed_timestamp.load(Ordering::Acquire);
-        if current_bounded != i64::MIN {
-            effective_reference = effective_reference.max(current_bounded);
-        }
-        for point in points {
-            if point.ts <= skew_cutoff {
-                effective_reference = effective_reference.max(point.ts);
-            }
-        }
-
-        let cutoff = effective_reference.saturating_sub(self.retention_window);
+        };
+        let cutoff = retention.admission_cutoff(points.iter().map(|p| (p.series_id, p.ts)))?;
         for point in points {
             if point.ts < cutoff {
                 return Err(TsinkError::OutOfRetention {
@@ -154,10 +50,6 @@ impl<'a> WritePrepareVisibilityContext<'a> {
                                 if !materialized_series.contains(series_id) {
                                     metadata_bytes = metadata_bytes
                                         .saturating_add(std::mem::size_of::<SeriesId>());
-                                    if self.has_metadata_shards {
-                                        metadata_bytes = metadata_bytes
-                                            .saturating_add(std::mem::size_of::<SeriesId>());
-                                    }
                                 }
                                 if !visible_cache.contains_key(series_id) {
                                     metadata_bytes = metadata_bytes.saturating_add(
@@ -193,48 +85,21 @@ impl<'a> WritePrepareVisibilityContext<'a> {
     }
 }
 
-impl<'a> WritePrepareMemoryBudgetContext<'a> {
-    fn shortfall(self, estimated_growth_bytes: usize) -> Option<(usize, usize)> {
-        let budget = self
-            .budget_bytes
-            .load(Ordering::Acquire)
-            .min(usize::MAX as u64) as usize;
-        if budget == usize::MAX {
+impl<'a> WritePrepareWalContext<'a> {
+    fn size_shortfall(self, estimated_growth_bytes: u64) -> Option<(u64, u64)> {
+        let limit = self.wal_size_limit_bytes;
+        if limit == u64::MAX || estimated_growth_bytes == 0 {
             return None;
         }
 
-        let used = self
-            .used_bytes
-            .load(Ordering::Acquire)
-            .min(usize::MAX as u64) as usize;
-        let required = used.saturating_add(estimated_growth_bytes);
-        (required > budget).then_some((budget, required))
-    }
-}
-
-impl<'a> WritePrepareWalContext<'a> {
-    fn size_shortfall(self, estimated_growth_bytes: u64) -> Result<Option<(u64, u64)>> {
-        let limit = self.wal_size_limit_bytes;
-        if limit == u64::MAX || estimated_growth_bytes == 0 {
-            return Ok(None);
-        }
-
-        let Some(wal) = self.wal else {
-            return Ok(None);
-        };
-
-        if estimated_growth_bytes > limit {
-            return Ok(Some((limit, estimated_growth_bytes)));
-        }
-
-        let current = wal.total_size_bytes()?;
+        let current = self.wal?.total_size_bytes();
         let required = current.saturating_add(estimated_growth_bytes);
-        Ok((required > limit).then_some((limit, required)))
+        (required > limit).then_some((limit, required))
     }
 
     fn prepare_wal_write(
         self,
-        new_series_defs: &[SeriesDefinitionFrame],
+        registry: &parking_lot::RwLock<SeriesRegistry>,
         points: &[PendingPoint],
         grouped: &BTreeMap<SeriesId, (ValueLane, Vec<usize>)>,
     ) -> Result<Option<PreparedWalWrite>> {
@@ -242,34 +107,51 @@ impl<'a> WritePrepareWalContext<'a> {
             return Ok(None);
         };
 
-        let mut encoded_series_definition_payloads = Vec::with_capacity(new_series_defs.len());
+        let mut encoded_series_definition_payloads = Vec::with_capacity(grouped.len());
         let mut encoded_bytes = 0u64;
-        for definition in new_series_defs {
-            let payload = FramedWal::encode_series_definition_frame_payload(definition)?;
+        // A later retention pass may retire the final segment for any of
+        // these series before the log is replayed. Make each logical batch
+        // independent of older segments, registry checkpoints and log files.
+        let registry = registry.read();
+        for &series_id in grouped.keys() {
+            let key = registry.decode_series_key(series_id).ok_or_else(|| {
+                TsinkError::DataCorruption(format!(
+                    "missing series {series_id} during WAL preparation"
+                ))
+            })?;
+            let payload =
+                FramedWal::encode_series_definition_frame_payload(&SeriesDefinitionFrame {
+                    series_id,
+                    metric: key.metric,
+                    labels: key.labels,
+                })?;
             encoded_bytes = encoded_bytes
                 .saturating_add(FramedWal::frame_size_bytes_for_payload_len(payload.len()));
             encoded_series_definition_payloads.push(payload);
         }
 
+        drop(registry);
         let mut encoded_samples_payload = None;
-        let mut sample_batch_count = 0usize;
-        let mut sample_point_count = 0usize;
         if !grouped.is_empty() {
             let batches = WriteApplier::encode_wal_batches(points, grouped)?;
-            sample_batch_count = batches.len();
-            sample_point_count = batches.iter().map(|batch| batch.point_count as usize).sum();
             let payload = FramedWal::encode_samples_frame_payload(&batches)?;
             encoded_bytes = encoded_bytes
                 .saturating_add(FramedWal::frame_size_bytes_for_payload_len(payload.len()));
             encoded_samples_payload = Some(payload);
         }
 
+        // A flush can retire earlier records, but this batch must fit even
+        // in an empty log. Do not hold a permit waiting for impossible relief.
+        if encoded_bytes > self.wal_size_limit_bytes {
+            return Err(TsinkError::WalSizeLimitExceeded {
+                limit: self.wal_size_limit_bytes,
+                required: encoded_bytes,
+            });
+        }
         Ok(Some(PreparedWalWrite {
             encoded_series_definition_payloads,
             encoded_samples_payload,
             encoded_bytes,
-            sample_batch_count,
-            sample_point_count,
         }))
     }
 }
@@ -290,15 +172,17 @@ impl<'a> WriteAdmissionControlContext<'a> {
         Ok(())
     }
 
-    fn request_admission_pressure_relief(self) -> bool {
+    fn request_admission_pressure_relief(self, request: FlushRequest) -> bool {
         let Some(_backpressure_guard) = self.admission_backpressure_lock.try_lock() else {
             return false;
         };
 
+        #[cfg(test)]
         self.observability
-            .record_admission_pressure_relief_request();
-        self.workers.notify_flush_thread();
-        self.workers.notify_persisted_refresh_thread();
+            .flush
+            .admission_pressure_relief_requests_total
+            .fetch_add(1, Ordering::Relaxed);
+        self.workers.notify_pressure(request);
         true
     }
 
@@ -310,20 +194,29 @@ impl<'a> WriteAdmissionControlContext<'a> {
             return;
         }
 
+        #[cfg(test)]
         self.observability
-            .record_admission_backpressure_delay(delay);
+            .flush
+            .admission_backpressure_delays_total
+            .fetch_add(1, Ordering::Relaxed);
         std::thread::sleep(delay);
     }
 
     fn enforce_admission_controls(
         self,
-        memory_budget: WritePrepareMemoryBudgetContext<'a>,
+        memory_budget: &'a MemoryAccountingState,
         wal: WritePrepareWalContext<'a>,
         estimated_memory_growth_bytes: usize,
         estimated_wal_growth_bytes: u64,
     ) -> Result<()> {
-        let deadline = Instant::now() + self.write_timeout;
-        let mut relief_requested = false;
+        let deadline = Instant::now()
+            .checked_add(self.write_timeout)
+            .ok_or_else(|| {
+                TsinkError::InvalidConfiguration(
+                    "write timeout exceeds the system clock range".into(),
+                )
+            })?;
+        let mut relief_requested = None;
 
         loop {
             // A writer owns a limiter permit while it waits here. Shutdown pauses the workers
@@ -331,10 +224,17 @@ impl<'a> WriteAdmissionControlContext<'a> {
             // after the lifecycle transition would hold close() hostage until the write timeout.
             self.ensure_accepting_writes()?;
 
-            if let Some((budget, _required)) =
-                memory_budget.shortfall(estimated_memory_growth_bytes)
+            if let Some((budget, required)) = memory_budget.shortfall(estimated_memory_growth_bytes)
             {
-                self.budget.evict_persisted_sealed_chunks_to_budget(budget);
+                // Eviction and flushing can only free space occupied by earlier writes.
+                if estimated_memory_growth_bytes > budget {
+                    return Err(TsinkError::MemoryBudgetExceeded { budget, required });
+                }
+                if let Some(retention) = self.memory_retention {
+                    retention.reclaim_now()?;
+                } else {
+                    self.budget.evict_persisted_sealed_chunks_to_budget(budget);
+                }
 
                 if let Some((post_budget, post_required)) =
                     memory_budget.shortfall(estimated_memory_growth_bytes)
@@ -345,35 +245,35 @@ impl<'a> WriteAdmissionControlContext<'a> {
                             required: post_required,
                         });
                     }
-                    if !relief_requested {
-                        relief_requested = self.request_admission_pressure_relief();
+                    if relief_requested.is_none()
+                        && self.request_admission_pressure_relief(FlushRequest::Eligible)
+                    {
+                        relief_requested = Some(FlushRequest::Eligible);
                     }
                     self.delay_for_admission_backpressure(deadline);
                     continue;
                 }
             }
 
-            if let Some((_limit, _required)) = wal.size_shortfall(estimated_wal_growth_bytes)? {
-                if let Some((post_limit, post_required)) =
-                    wal.size_shortfall(estimated_wal_growth_bytes)?
+            if let Some((limit, required)) = wal.size_shortfall(estimated_wal_growth_bytes) {
+                if Instant::now() >= deadline {
+                    return Err(TsinkError::WalSizeLimitExceeded { limit, required });
+                }
+                if relief_requested != Some(FlushRequest::IncludeCurrent)
+                    && self.request_admission_pressure_relief(FlushRequest::IncludeCurrent)
                 {
-                    if Instant::now() >= deadline {
-                        return Err(TsinkError::WalSizeLimitExceeded {
-                            limit: post_limit,
-                            required: post_required,
-                        });
-                    }
-                    if !relief_requested {
-                        relief_requested = self.request_admission_pressure_relief();
-                    }
-                    self.delay_for_admission_backpressure(deadline);
-                    continue;
+                    relief_requested = Some(FlushRequest::IncludeCurrent);
                 }
+                self.delay_for_admission_backpressure(deadline);
+                continue;
             }
 
-            if relief_requested {
+            #[cfg(test)]
+            if relief_requested.is_some() {
                 self.observability
-                    .record_admission_pressure_relief_observed();
+                    .flush
+                    .admission_pressure_relief_observed_total
+                    .fetch_add(1, Ordering::Relaxed);
             }
             return Ok(());
         }
@@ -381,14 +281,6 @@ impl<'a> WriteAdmissionControlContext<'a> {
 }
 
 impl<'a> WritePrepareContext<'a> {
-    fn planner_for_series(self, series_id: SeriesId) -> PendingPartitionHeadState {
-        let active = self.series_validation.chunks.active_shard(series_id).read();
-        active
-            .get(&series_id)
-            .map(PendingPartitionHeadState::from_active_state)
-            .unwrap_or_else(|| PendingPartitionHeadState::new(self.config.chunk_point_cap))
-    }
-
     fn planned_additional_partition_heads(
         self,
         series_id: SeriesId,
@@ -483,7 +375,7 @@ impl<'a> WritePreparer<'a> {
             return Err(Box::new((resolved, err)));
         }
         let prepared_wal = match self.engine.wal.prepare_wal_write(
-            &resolved.new_series_defs,
+            self.engine.series_validation.registry,
             &resolved.pending_points,
             &grouped_points,
         ) {
@@ -522,16 +414,30 @@ impl<'a> WritePreparer<'a> {
         grouped: &BTreeMap<SeriesId, (ValueLane, Vec<usize>)>,
     ) -> Result<()> {
         for (series_id, (_, indexes)) in grouped {
-            let mut planner = self.engine.planner_for_series(*series_id);
-
+            // Full builders roll within their existing partition. Only
+            // partition membership can affect admission of a later row.
+            let mut heads: BTreeMap<i64, ()> = self
+                .engine
+                .series_validation
+                .chunks
+                .active_shard(*series_id)
+                .read()
+                .get(series_id)
+                .map(|s| s.partition_heads.keys().map(|id| (*id, ())).collect())
+                .unwrap_or_default();
             for idx in indexes {
-                planner.rotate_partition_if_needed(
-                    points[*idx].ts,
-                    self.engine.config.partition_window,
+                let ts = points[*idx].ts;
+                let id = partition_id_for_timestamp(ts, self.engine.config.partition_window);
+                if let Some(oldest) = state::partition_to_evict(
+                    &heads,
+                    id,
+                    ts,
                     self.engine.config.max_active_partition_heads_per_series,
-                )?;
-                planner.append_point();
-                planner.rotate_full_if_needed();
+                    false,
+                )? {
+                    heads.remove(&oldest);
+                }
+                heads.insert(id, ());
             }
         }
 
@@ -545,19 +451,24 @@ impl<'a> WritePreparer<'a> {
         created_series: &[SeriesResolution],
         pending_series_families: &BTreeMap<SeriesId, SeriesValueFamily>,
     ) -> usize {
+        if self.engine.memory_budget.budget() == usize::MAX {
+            return 0;
+        }
         let per_point_bytes = std::mem::size_of::<ChunkPoint>();
         let point_storage_bytes = points.len().saturating_mul(per_point_bytes);
         let heap_bytes = points.iter().fold(0usize, |acc, point| {
             acc.saturating_add(value_heap_bytes(&point.value))
         });
 
-        let per_new_partition_head = std::mem::size_of::<state::ActivePartitionHead>()
-            .saturating_add(
-                self.engine
-                    .config
-                    .chunk_point_cap
-                    .saturating_mul(std::mem::size_of::<ChunkPoint>()),
-            );
+        // Incoming points are already charged above. Only the tail block can
+        // have spare slots, even for a series with a very large chunk limit.
+        let per_new_partition_head = state::ActivePartitionHead::ENTRY_BYTES.saturating_add(
+            self.engine
+                .config
+                .chunk_point_cap
+                .min(crate::engine::chunk::ACTIVE_POINT_SNAPSHOT_BLOCK_POINTS)
+                .saturating_mul(std::mem::size_of::<ChunkPoint>()),
+        );
         let mut new_active_series = 0usize;
         let mut new_partition_heads = 0usize;
         for (series_id, (_, indexes)) in grouped {

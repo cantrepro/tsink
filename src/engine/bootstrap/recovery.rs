@@ -1,222 +1,71 @@
-use tracing::warn;
+//! Reconstruct the live segment view. The registry is a rebuildable index.
+//! Trust its series metadata only when the catalog matches the inventory
+//! and the loaded registry matches the series fingerprint.
 
-use super::super::tiering::{SegmentInventory, SegmentLaneFamily};
-use super::discovery::{StartupDiscoveredState, StartupInventoryState, StartupRegistryState};
-use super::finalize::StartupFinalizeState;
-use super::planning::StartupPlan;
+use super::super::inventory::{build_segment_inventory_fail_on_invalid, SegmentLaneFamily};
 use super::*;
 use crate::engine::segment::{
-    load_segment_indexes_from_dirs_startup_recoverable_with_series, LoadedSegmentIndexes,
-    StartupQuarantinedSegment,
+    load_segment_indexes_from_dirs_strict_with_series, SegmentValidationContext,
 };
+use crate::engine::series::LoadedSeriesRegistry;
+use tracing::warn;
 
-pub(super) struct StartupRecoveryPhase;
-
-pub(super) struct StartupRecoveryState {
-    pub(super) registry: StartupRegistryState,
-    pub(super) loaded_segments: LoadedSegmentIndexes,
-    pub(super) startup_quarantined: Vec<StartupQuarantinedSegment>,
+pub(super) struct Recovered {
+    pub(super) registry: Option<LoadedSeriesRegistry>,
+    pub(super) segments: LoadedSegmentIndexes,
+    pub(super) checkpoint_registry: bool,
 }
 
-impl StartupRecoveryPhase {
-    pub(super) fn recover(
-        plan: &StartupPlan,
-        discovered: StartupDiscoveredState,
-    ) -> Result<StartupRecoveryState> {
-        let StartupDiscoveredState {
-            mut registry,
-            mut inventory,
-        } = discovered;
-
-        let validated_catalog = validate_startup_registry_catalog(
-            plan.paths().series_index_path.as_deref(),
-            &mut registry,
-            &inventory,
-        );
-        let mut loaded_segments = load_startup_segment_state(
-            plan,
-            &mut registry,
-            &mut inventory,
-            validated_catalog.as_ref(),
-        )?;
-        reconcile_startup_registry_snapshot(
-            plan.paths().series_index_path.as_deref(),
-            plan,
-            &mut registry,
-            &mut inventory,
-            validated_catalog.as_ref(),
-            &mut loaded_segments,
-        )?;
-
-        Ok(StartupRecoveryState {
-            registry,
-            loaded_segments,
-            startup_quarantined: inventory.startup_quarantined,
-        })
+pub(super) fn recover(paths: &StoragePathLayout) -> Result<Recovered> {
+    let numeric = paths.numeric_lane_path.as_deref();
+    let blob = paths.blob_lane_path.as_deref();
+    let mut retired = BTreeSet::new();
+    for lane in [numeric, blob].into_iter().flatten() {
+        retired.extend(crate::engine::segment::set::pending_retirements(lane)?);
     }
-}
-
-impl StartupRecoveryState {
-    pub(super) fn finalize_state(&self) -> StartupFinalizeState {
-        StartupFinalizeState {
-            force_registry_checkpoint_after_startup: self
-                .registry
-                .force_registry_checkpoint_after_startup,
-            reconcile_registry_with_persisted: self.registry.reconcile_registry_with_persisted,
-        }
-    }
-
-    pub(super) fn loaded_segments(&self) -> &LoadedSegmentIndexes {
-        &self.loaded_segments
-    }
-}
-
-fn validate_startup_registry_catalog(
-    series_index_path: Option<&Path>,
-    registry: &mut StartupRegistryState,
-    inventory: &StartupInventoryState,
-) -> Option<registry_catalog::ValidatedRegistryCatalog> {
-    if !registry.reconcile_registry_with_persisted {
-        return None;
-    }
-
-    let index_path = series_index_path.expect("persisted registry requires a snapshot path");
-    let catalog_sources = registry_catalog::inventory_sources(&inventory.segment_inventory);
-    match registry_catalog::validate_registry_catalog(index_path, &catalog_sources) {
-        Ok(Some(validated_catalog)) => Some(validated_catalog),
-        Ok(None) => {
-            registry.force_registry_checkpoint();
-            None
-        }
-        Err(err) => {
-            warn!(
-                path = %index_path.display(),
-                error = %err,
-                "Failed to validate persisted registry catalog sidecar; rebuilding startup metadata from segments"
-            );
-            registry.force_registry_checkpoint();
-            None
-        }
-    }
-}
-
-fn load_startup_segment_state(
-    plan: &StartupPlan,
-    registry: &mut StartupRegistryState,
-    inventory: &mut StartupInventoryState,
-    validated_catalog: Option<&registry_catalog::ValidatedRegistryCatalog>,
-) -> Result<LoadedSegmentIndexes> {
-    let (numeric_lane_enabled, blob_lane_enabled) = plan.lane_flags();
-    let load_segment_series = should_load_segment_series(validated_catalog);
-    let (mut loaded_segments, load_quarantined) = load_startup_segments_with_recovery(
-        &inventory.segment_inventory,
-        load_segment_series,
-        numeric_lane_enabled,
-        blob_lane_enabled,
-    )?;
-
-    if inventory.apply_quarantines(load_quarantined) {
-        registry.force_registry_checkpoint();
-        if registry.reconcile_registry_with_persisted || !load_segment_series {
-            registry.discard_persisted_registry();
-            let (reloaded_segments, reloaded_quarantined) = load_startup_segments_with_recovery(
-                &inventory.segment_inventory,
-                true,
-                numeric_lane_enabled,
-                blob_lane_enabled,
-            )?;
-            loaded_segments = reloaded_segments;
-            if inventory.apply_quarantines(reloaded_quarantined) {
-                registry.force_registry_checkpoint();
+    let mut inventory =
+        build_segment_inventory_fail_on_invalid(numeric, blob, SegmentValidationContext::Startup)?;
+    inventory.exclude_retired(&retired);
+    let mut registry = None;
+    let mut catalog = None;
+    if let Some(index) = &paths.series_index_path {
+        match SeriesRegistry::load_persisted_state(index) {
+            Ok(loaded) => registry = loaded,
+            Err(err @ TsinkError::DataCorruption(_)) => {
+                warn!(path = %index.display(),error = %err,"Rebuilding damaged registry from segments")
             }
+            Err(err) => return Err(err),
+        }
+        let candidate = registry_catalog::Catalog::for_inventory(index, &inventory)?;
+        if registry.is_some() {
+            catalog = candidate;
         }
     }
-
-    Ok(loaded_segments)
-}
-
-fn reconcile_startup_registry_snapshot(
-    series_index_path: Option<&Path>,
-    plan: &StartupPlan,
-    registry: &mut StartupRegistryState,
-    inventory: &mut StartupInventoryState,
-    validated_catalog: Option<&registry_catalog::ValidatedRegistryCatalog>,
-    loaded_segments: &mut LoadedSegmentIndexes,
-) -> Result<()> {
-    let (
-        Some(loaded_registry),
-        Some(registry_catalog::ValidatedRegistryCatalog {
-            series_fingerprint: Some(series_fingerprint),
-        }),
-    ) = (registry.persisted_registry.as_ref(), validated_catalog)
-    else {
-        return Ok(());
+    let load = |load_series| {
+        let lane = |kind| {
+            load_segment_indexes_from_dirs_strict_with_series(
+                inventory.roots_for_lane(kind),
+                load_series,
+            )
+        };
+        merge_loaded_segment_indexes(
+            lane(SegmentLaneFamily::Numeric)?,
+            lane(SegmentLaneFamily::Blob)?,
+            numeric.is_some(),
+            blob.is_some(),
+        )
     };
-
-    if let Err(err) = registry_catalog::validate_registry_snapshot(
-        &loaded_registry.registry,
-        &loaded_segments.indexed_segments,
-        series_fingerprint,
-    ) {
-        let index_path = series_index_path.expect("persisted registry requires a snapshot path");
-        warn!(
-            path = %index_path.display(),
-            error = %err,
-            "Persisted registry snapshot conflicts with persisted segment metadata; rebuilding startup metadata from segments"
-        );
-        registry.force_registry_checkpoint();
-        registry.discard_persisted_registry();
-
-        let (numeric_lane_enabled, blob_lane_enabled) = plan.lane_flags();
-        let (reloaded_segments, reloaded_quarantined) = load_startup_segments_with_recovery(
-            &inventory.segment_inventory,
-            true,
-            numeric_lane_enabled,
-            blob_lane_enabled,
-        )?;
-        *loaded_segments = reloaded_segments;
-        if inventory.apply_quarantines(reloaded_quarantined) {
-            registry.force_registry_checkpoint();
+    let mut segments = load(catalog.is_none())?;
+    if let (Some(loaded), Some(cache)) = (&registry, catalog) {
+        if !cache.matches_registry(&loaded.registry, &segments.indexed_segments)? {
+            warn!("Rebuilding inconsistent registry from segment metadata");
+            registry = None;
+            segments = load(true)?;
         }
     }
-
-    Ok(())
-}
-
-fn should_load_segment_series(
-    validated_catalog: Option<&registry_catalog::ValidatedRegistryCatalog>,
-) -> bool {
-    !matches!(
-        validated_catalog,
-        Some(registry_catalog::ValidatedRegistryCatalog {
-            series_fingerprint: Some(_),
-        })
-    )
-}
-
-fn load_startup_segments_with_recovery(
-    inventory: &SegmentInventory,
-    load_series: bool,
-    numeric_lane_enabled: bool,
-    blob_lane_enabled: bool,
-) -> Result<(LoadedSegmentIndexes, Vec<StartupQuarantinedSegment>)> {
-    let loaded_numeric = load_segment_indexes_from_dirs_startup_recoverable_with_series(
-        inventory.roots_for_lane(SegmentLaneFamily::Numeric),
-        load_series,
-    )?;
-    let loaded_blob = load_segment_indexes_from_dirs_startup_recoverable_with_series(
-        inventory.roots_for_lane(SegmentLaneFamily::Blob),
-        load_series,
-    )?;
-    let mut quarantined = loaded_numeric.quarantined;
-    quarantined.extend(loaded_blob.quarantined);
-    Ok((
-        super::merge_loaded_segment_indexes(
-            loaded_numeric.loaded,
-            loaded_blob.loaded,
-            numeric_lane_enabled,
-            blob_lane_enabled,
-        )?,
-        quarantined,
-    ))
+    Ok(Recovered {
+        checkpoint_registry: registry.is_none() || catalog.is_none(),
+        registry,
+        segments,
+    })
 }

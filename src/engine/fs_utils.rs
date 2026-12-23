@@ -87,6 +87,33 @@ where
     DirectorySyncHookGuard { _lock: lock }
 }
 
+/// Anchor a database path before checking or locking it. Changes to the host
+/// working directory or a link in the parent path must not redirect later I/O.
+/// Leave the last component unresolved and strip trailing separators, which
+/// would otherwise make even symlink_metadata follow a directory link on Unix.
+pub(crate) fn absolute_root(path: &Path) -> Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(TsinkError::InvalidConfiguration(
+            "empty database path".into(),
+        ));
+    }
+    let absolute = std::path::absolute(path)?;
+    let mut existing = absolute.components().as_path();
+    let mut suffix = Vec::new();
+    while let Some(name) = existing.file_name() {
+        suffix.push(name);
+        existing = existing.parent().ok_or_else(|| {
+            TsinkError::InvalidConfiguration("database path has no parent".into())
+        })?;
+        if existing.try_exists()? {
+            break;
+        }
+    }
+    let mut root = existing.canonicalize()?;
+    root.extend(suffix.into_iter().rev());
+    Ok(root)
+}
+
 pub(crate) fn path_exists_no_follow(path: &Path) -> std::io::Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -108,17 +135,13 @@ fn retry_windows_fs_operation<T>(
     const RETRY_ATTEMPTS: usize = 128;
     const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
 
-    for attempt in 0..RETRY_ATTEMPTS {
+    for _ in 1..RETRY_ATTEMPTS {
         match operation() {
-            Ok(value) => return Ok(value),
-            Err(err) if attempt + 1 < RETRY_ATTEMPTS && is_transient_windows_fs_error(&err) => {
-                std::thread::sleep(RETRY_DELAY);
-            }
-            Err(err) => return Err(err),
+            Err(err) if is_transient_windows_fs_error(&err) => std::thread::sleep(RETRY_DELAY),
+            result => return result,
         }
     }
-
-    unreachable!("Windows filesystem retry loop should return from inside the loop")
+    operation()
 }
 
 #[cfg(windows)]
@@ -141,14 +164,15 @@ fn remove_file_with_retry(path: &Path) -> std::io::Result<()> {
     std::fs::remove_file(path)
 }
 
-#[cfg(windows)]
-fn rename_path_with_retry(source: &Path, destination: &Path) -> std::io::Result<()> {
-    retry_windows_fs_operation(|| std::fs::rename(source, destination))
-}
-
-#[cfg(not(windows))]
-fn rename_path_with_retry(source: &Path, destination: &Path) -> std::io::Result<()> {
-    std::fs::rename(source, destination)
+pub(crate) fn rename_new_path(source: &Path, destination: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        windows_move(source, destination, false)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(source, destination)
+    }
 }
 
 pub(crate) fn remove_dir_if_exists(path: &Path) -> std::io::Result<bool> {
@@ -191,7 +215,7 @@ pub(crate) fn remove_path_if_exists_and_sync_parent(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn stage_dir_path(target: &Path, purpose: &str) -> Result<PathBuf> {
+pub(crate) fn create_stage_dir(target: &Path, purpose: &str) -> Result<PathBuf> {
     let Some(parent) = target.parent() else {
         return Err(TsinkError::InvalidConfiguration(format!(
             "{purpose} target has no parent directory: {}",
@@ -208,8 +232,15 @@ pub(crate) fn stage_dir_path(target: &Path, purpose: &str) -> Result<PathBuf> {
     for _ in 0..256 {
         let nonce = STAGE_PATH_COUNTER.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".tmp-tsink-{purpose}-{target_name}-{nonce:016x}"));
-        if !path_exists_no_follow(&candidate)? {
-            return Ok(candidate);
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(source) => {
+                return Err(TsinkError::IoWithPath {
+                    path: candidate,
+                    source,
+                })
+            }
         }
     }
 
@@ -219,35 +250,58 @@ pub(crate) fn stage_dir_path(target: &Path, purpose: &str) -> Result<PathBuf> {
     )))
 }
 
-pub(crate) fn copy_dir_recursive(source: &Path, destination: &Path) -> Result<()> {
-    let metadata = std::fs::symlink_metadata(source)?;
-    if !metadata.is_dir() {
-        return Err(TsinkError::InvalidConfiguration(format!(
-            "expected directory while copying {}, found non-directory",
+fn copy_file(source: &Path, destination: &Path) -> Result<()> {
+    let mut input = std::fs::File::open(source).map_err(|source_err| TsinkError::IoWithPath {
+        path: source.into(),
+        source: source_err,
+    })?;
+    let size = input.metadata()?.len();
+    let mut output =
+        std::fs::File::create_new(destination).map_err(|source| TsinkError::IoWithPath {
+            path: destination.into(),
+            source,
+        })?;
+    if std::io::copy(&mut input, &mut output)? != size {
+        return Err(TsinkError::DataCorruption(format!(
+            "size changed while copying {}",
             source.display()
         )));
     }
+    output.sync_all().map_err(|source| TsinkError::IoWithPath {
+        path: destination.into(),
+        source,
+    })
+}
 
-    std::fs::create_dir_all(destination)?;
+fn copy_tree(source: &Path, destination: &Path, depth: usize) -> Result<()> {
+    if depth > 8 || !std::fs::symlink_metadata(source)?.is_dir() {
+        return Err(TsinkError::InvalidConfiguration(format!(
+            "invalid source directory {}",
+            source.display()
+        )));
+    }
     for entry in std::fs::read_dir(source)? {
         let entry = entry?;
-        let entry_type = entry.file_type()?;
-        let entry_source = entry.path();
-        let entry_destination = destination.join(entry.file_name());
-
-        if entry_type.is_dir() {
-            copy_dir_recursive(&entry_source, &entry_destination)?;
-        } else if entry_type.is_file() {
-            std::fs::copy(&entry_source, &entry_destination)?;
+        let kind = entry.file_type()?;
+        if depth == 0 && entry.file_name() == ".tsink.lock" && kind.is_file() {
+            // The destination gets its own lock. Reading a locked file is
+            // forbidden on systems with mandatory locking.
+            continue;
+        }
+        let out = destination.join(entry.file_name());
+        if kind.is_dir() {
+            std::fs::create_dir(&out)?;
+            copy_tree(&entry.path(), &out, depth + 1)?;
+        } else if kind.is_file() {
+            copy_file(&entry.path(), &out)?;
         } else {
             return Err(TsinkError::InvalidConfiguration(format!(
-                "unsupported non-file entry while copying snapshot: {}",
-                entry_source.display()
+                "unsupported file while copying {}",
+                entry.path().display()
             )));
         }
     }
-
-    Ok(())
+    sync_dir(destination)
 }
 
 pub(crate) fn copy_dir_if_exists(source: &Path, destination: &Path) -> Result<()> {
@@ -259,7 +313,8 @@ pub(crate) fn copy_dir_if_exists(source: &Path, destination: &Path) -> Result<()
                     source.display()
                 )));
             }
-            copy_dir_recursive(source, destination)
+            std::fs::create_dir(destination)?;
+            copy_tree(source, destination, 1)
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err.into()),
@@ -267,34 +322,25 @@ pub(crate) fn copy_dir_if_exists(source: &Path, destination: &Path) -> Result<()
 }
 
 pub(crate) fn copy_dir_contents(source: &Path, destination: &Path) -> Result<()> {
-    let metadata = std::fs::symlink_metadata(source)?;
-    if !metadata.is_dir() {
-        return Err(TsinkError::InvalidConfiguration(format!(
-            "snapshot path is not a directory: {}",
-            source.display()
-        )));
+    copy_tree(source, destination, 0)
+}
+
+/// Recognize only a temporary file created by `tmp_path_for`. Recovery must
+/// never discard an unrelated file just because its name contains ".tmp-".
+pub(crate) fn tmp_target(name: &str) -> Option<&str> {
+    let (target, suffix) = name.strip_prefix('.')?.rsplit_once(".tmp-")?;
+    let (pid, nonce) = suffix.split_once('-')?;
+    if pid.parse::<u32>().ok()?.to_string() != pid || target.is_empty() {
+        return None;
     }
+    canonical_counter(nonce).then_some(target)
+}
 
-    std::fs::create_dir_all(destination)?;
-    for entry in std::fs::read_dir(source)? {
-        let entry = entry?;
-        let entry_type = entry.file_type()?;
-        let entry_source = entry.path();
-        let entry_destination = destination.join(entry.file_name());
-
-        if entry_type.is_dir() {
-            copy_dir_recursive(&entry_source, &entry_destination)?;
-        } else if entry_type.is_file() {
-            std::fs::copy(&entry_source, &entry_destination)?;
-        } else {
-            return Err(TsinkError::InvalidConfiguration(format!(
-                "unsupported non-file entry while restoring snapshot: {}",
-                entry_source.display()
-            )));
-        }
-    }
-
-    Ok(())
+pub(crate) fn canonical_counter(nonce: &str) -> bool {
+    nonce.len() == 16
+        && nonce
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
 pub(crate) fn tmp_path_for(path: &Path) -> Result<PathBuf> {
@@ -316,13 +362,32 @@ pub(crate) fn tmp_path_for(path: &Path) -> Result<PathBuf> {
 }
 
 pub(crate) fn write_tmp_and_sync(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
+    write_tmp_with(path, |out| out.write(bytes))
+}
+
+/// All parts of a metadata file share one temporary file and one sync.
+pub(in crate::engine) struct MetadataWriter(BufWriter<std::fs::File>);
+
+impl MetadataWriter {
+    pub(in crate::engine) fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        #[cfg(test)]
+        crate::engine::interruption::Fault::MetadataFull.partial(&mut self.0, bytes)?;
+        self.0.write_all(bytes)?;
+        Ok(())
+    }
+}
+
+fn write_tmp_with(
+    path: &Path,
+    write: impl FnOnce(&mut MetadataWriter) -> Result<()>,
+) -> Result<PathBuf> {
     let Some(parent) = path.parent() else {
         return Err(TsinkError::InvalidConfiguration(format!(
             "temporary file target has no parent directory: {}",
             path.display()
         )));
     };
-    std::fs::create_dir_all(parent)?;
+    create_dir_all_synced(parent)?;
 
     for _ in 0..256 {
         let tmp_path = tmp_path_for(path)?;
@@ -333,12 +398,33 @@ pub(crate) fn write_tmp_and_sync(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
         {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err.into()),
+            Err(source) => {
+                return Err(TsinkError::IoWithPath {
+                    path: tmp_path,
+                    source,
+                })
+            }
         };
-        let mut writer = BufWriter::new(file);
-        writer.write_all(bytes)?;
-        writer.flush()?;
-        writer.get_ref().sync_all()?;
+        if let Err(err) = (|| -> Result<()> {
+            let mut writer = MetadataWriter(BufWriter::new(file));
+            write(&mut writer)?;
+            writer.0.flush()?;
+            writer.0.get_ref().sync_all()?;
+            Ok(())
+        })() {
+            // Preserve the original write error. Recovery will also
+            // recognize this exact path if removing it fails.
+            let _ = remove_file_if_exists(&tmp_path);
+            return Err(match err {
+                TsinkError::Io(source) => TsinkError::IoWithPath {
+                    path: tmp_path,
+                    source,
+                },
+                other => other,
+            });
+        }
+        #[cfg(test)]
+        crate::engine::interruption::hit("flush.metadata_synced");
         return Ok(tmp_path);
     }
 
@@ -349,17 +435,23 @@ pub(crate) fn write_tmp_and_sync(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
 }
 
 pub(crate) fn rename_tmp(tmp_path: &Path, path: &Path) -> Result<()> {
-    rename_tmp_impl(tmp_path, path)?;
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn rename_tmp_impl(tmp_path: &Path, path: &Path) -> std::io::Result<()> {
-    std::fs::rename(tmp_path, path)
+    let failure = |source| TsinkError::IoWithPath {
+        path: path.into(),
+        source,
+    };
+    #[cfg(test)]
+    if crate::engine::interruption::Fault::RenameDenied.take() {
+        return Err(failure(std::io::ErrorKind::PermissionDenied.into()));
+    }
+    #[cfg(windows)]
+    let result = windows_move(tmp_path, path, true);
+    #[cfg(not(windows))]
+    let result = std::fs::rename(tmp_path, path);
+    result.map_err(failure)
 }
 
 #[cfg(windows)]
-fn rename_tmp_impl(tmp_path: &Path, path: &Path) -> std::io::Result<()> {
+fn windows_move(tmp_path: &Path, path: &Path, replace: bool) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
 
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
@@ -389,8 +481,17 @@ fn rename_tmp_impl(tmp_path: &Path, path: &Path) -> std::io::Result<()> {
 
     let source = wide_path(tmp_path)?;
     let destination = wide_path(path)?;
-    let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    let flags = MOVEFILE_WRITE_THROUGH
+        | if replace {
+            MOVEFILE_REPLACE_EXISTING
+        } else {
+            0
+        };
     retry_windows_fs_operation(|| {
+        // SAFETY: Both pointers address nonempty NUL-terminated UTF-16
+        // arrays without interior NULs. The arrays stay alive and immutable
+        // during this synchronous call. No pointer escapes the call. The
+        // Windows ABI uses a 32-bit DWORD for flags and a 32-bit BOOL result.
         let moved = unsafe { move_file_ex_w(source.as_ptr(), destination.as_ptr(), flags) };
         if moved == 0 {
             return Err(std::io::Error::last_os_error());
@@ -400,7 +501,7 @@ fn rename_tmp_impl(tmp_path: &Path, path: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) fn rename_and_sync_parents(source: &Path, destination: &Path) -> Result<()> {
-    rename_path_with_retry(source, destination)?;
+    rename_new_path(source, destination)?;
 
     let source_parent = source.parent();
     let destination_parent = destination.parent();
@@ -443,15 +544,61 @@ pub(crate) fn sync_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Persist each newly created directory entry as well as the leaf's contents.
+/// A bare relative path has the current directory as its parent.
+pub(crate) fn create_dir_all_synced(path: &Path) -> Result<()> {
+    let mut missing = Vec::new();
+    for dir in path.ancestors().take_while(|p| !p.as_os_str().is_empty()) {
+        if dir.try_exists()? {
+            if !dir.is_dir() {
+                return Err(TsinkError::IoWithPath {
+                    path: dir.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::NotADirectory,
+                        "expected a directory",
+                    ),
+                });
+            }
+            break;
+        }
+        missing.push(dir);
+    }
+    for dir in missing.into_iter().rev() {
+        match std::fs::create_dir(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+            Err(error) => {
+                return Err(TsinkError::IoWithPath {
+                    path: dir.to_path_buf(),
+                    source: error,
+                })
+            }
+        }
+        sync_parent_dir(dir)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn sync_parent_dir(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
-        sync_dir(parent)?;
+        sync_dir(if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        })?;
     }
     Ok(())
 }
 
 pub fn write_file_atomically_and_sync_parent(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp_path = write_tmp_and_sync(path, bytes)?;
+    write_file_atomically_with(path, |out| out.write(bytes))
+}
+
+pub(in crate::engine) fn write_file_atomically_with(
+    path: &Path,
+    write: impl FnOnce(&mut MetadataWriter) -> Result<()>,
+) -> Result<()> {
+    let tmp_path = write_tmp_with(path, write)?;
     if let Err(err) = rename_tmp(&tmp_path, path) {
         let _ = remove_file_if_exists(&tmp_path);
         return Err(err);
@@ -470,6 +617,27 @@ mod tests {
     use std::sync::{Arc, Barrier};
     use std::thread;
     use tempfile::TempDir;
+
+    #[cfg(windows)]
+    #[test]
+    fn move_rejects_nul_and_respects_replace_flag() -> std::io::Result<()> {
+        let dir = TempDir::new()?;
+        let src = dir.path().join("source");
+        let dst = dir.path().join("target");
+        std::fs::write(&src, b"new")?;
+        std::fs::write(&dst, b"old")?;
+        let nul = dir.path().join("target\0suffix");
+        assert_eq!(
+            windows_move(&src, &nul, true).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert!(rename_new_path(&src, &dst).is_err());
+        assert_eq!(std::fs::read(&dst)?, b"old");
+        windows_move(&src, &dst, true)?;
+        assert_eq!(std::fs::read(&dst)?, b"new");
+        assert!(!src.try_exists()?);
+        Ok(())
+    }
 
     #[test]
     fn write_file_atomically_creates_missing_parent_directories() {

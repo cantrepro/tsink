@@ -2,12 +2,12 @@ use std::sync::OnceLock;
 
 use roaring::RoaringTreemap;
 
-use super::super::tiering::{PersistedSegmentTier, SegmentLaneFamily};
+use super::super::inventory::SegmentLaneFamily;
 use super::super::*;
 use crate::engine::encoder::TimestampSearchIndex;
 use crate::engine::segment::SegmentManifest;
 
-const PERSISTED_SEGMENT_TIME_BUCKET_TARGET_COUNT: usize = 32;
+const PERSISTED_SEGMENT_TIME_BUCKET_TARGET_COUNT: u64 = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::engine::storage_engine) struct PersistedChunkRef {
@@ -24,31 +24,23 @@ pub(in crate::engine::storage_engine) struct PersistedChunkRef {
     pub(in crate::engine::storage_engine) segment_slot: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::engine::storage_engine) struct PersistedSeriesTimeRangeSummary {
-    pub(in crate::engine::storage_engine) min_ts: i64,
-    pub(in crate::engine::storage_engine) max_ts: i64,
-}
-
 #[derive(Debug, Clone)]
 pub(in crate::engine::storage_engine) struct PersistedSegmentTimeBucketIndex {
     pub(in crate::engine::storage_engine) min_ts: i64,
     pub(in crate::engine::storage_engine) max_ts: i64,
-    pub(in crate::engine::storage_engine) bucket_width: i64,
+    bucket_width: u64,
     pub(in crate::engine::storage_engine) buckets: Vec<RoaringTreemap>,
 }
 
 impl PersistedSegmentTimeBucketIndex {
     pub(in crate::engine::storage_engine) fn new(min_ts: i64, max_ts: i64) -> Self {
-        let span = max_ts.saturating_sub(min_ts).saturating_add(1).max(1);
-        let target = i64::try_from(PERSISTED_SEGMENT_TIME_BUCKET_TARGET_COUNT)
-            .unwrap_or(i64::MAX)
-            .max(1);
-        let bucket_width = (span.saturating_add(target.saturating_sub(1)) / target).max(1);
-        let bucket_count =
-            usize::try_from(span.saturating_add(bucket_width.saturating_sub(1)) / bucket_width)
-                .unwrap_or(PERSISTED_SEGMENT_TIME_BUCKET_TARGET_COUNT)
-                .max(1);
+        // The inclusive span can contain 2^64 units. Work with the
+        // distance between endpoints so both halves of the signed domain
+        // receive buckets without adding one to u64::MAX.
+        let distance = min_ts.abs_diff(max_ts);
+        let bucket_width = distance / PERSISTED_SEGMENT_TIME_BUCKET_TARGET_COUNT + 1;
+        // Bounded above by the target count, including on 32-bit hosts.
+        let bucket_count = (distance / bucket_width) as usize + 1;
 
         Self {
             min_ts,
@@ -59,15 +51,8 @@ impl PersistedSegmentTimeBucketIndex {
     }
 
     fn bucket_idx_for_timestamp(&self, timestamp: i64) -> usize {
-        if self.buckets.len() <= 1 {
-            return 0;
-        }
-
         let clamped = timestamp.clamp(self.min_ts, self.max_ts);
-        let offset = clamped.saturating_sub(self.min_ts);
-        usize::try_from(offset / self.bucket_width)
-            .unwrap_or(usize::MAX)
-            .min(self.buckets.len().saturating_sub(1))
+        (clamped.abs_diff(self.min_ts) / self.bucket_width) as usize
     }
 
     pub(in crate::engine::storage_engine) fn insert_series_range(
@@ -76,7 +61,7 @@ impl PersistedSegmentTimeBucketIndex {
         min_ts: i64,
         max_ts: i64,
     ) {
-        if max_ts < self.min_ts || min_ts > self.max_ts {
+        if min_ts > max_ts || max_ts < self.min_ts || min_ts > self.max_ts {
             return;
         }
 
@@ -92,20 +77,14 @@ impl PersistedSegmentTimeBucketIndex {
         start: i64,
         end: i64,
     ) -> RoaringTreemap {
-        if end <= self.min_ts || start > self.max_ts {
+        if start >= end || end <= self.min_ts || start > self.max_ts {
             return RoaringTreemap::new();
         }
 
         let start_idx = self.bucket_idx_for_timestamp(start.max(self.min_ts));
         let end_idx = self.bucket_idx_for_timestamp(end.saturating_sub(1).min(self.max_ts));
-        let Some(first) = self.buckets.get(start_idx) else {
-            return RoaringTreemap::new();
-        };
-        let mut merged = first.clone();
-        if start_idx == end_idx {
-            return merged;
-        }
-        for bucket in &self.buckets[start_idx.saturating_add(1)..=end_idx] {
+        let mut merged = self.buckets[start_idx].clone();
+        for bucket in self.buckets[start_idx..=end_idx].iter().skip(1) {
             merged |= bucket;
         }
         merged
@@ -116,12 +95,9 @@ impl PersistedSegmentTimeBucketIndex {
 pub(in crate::engine::storage_engine) struct PersistedSegmentState {
     pub(in crate::engine::storage_engine) segment_slot: usize,
     pub(in crate::engine::storage_engine) lane: SegmentLaneFamily,
-    pub(in crate::engine::storage_engine) tier: PersistedSegmentTier,
     pub(in crate::engine::storage_engine) manifest: SegmentManifest,
     pub(in crate::engine::storage_engine) time_bucket_postings:
         Option<PersistedSegmentTimeBucketIndex>,
-    pub(in crate::engine::storage_engine) series_time_summaries:
-        HashMap<SeriesId, PersistedSeriesTimeRangeSummary>,
     pub(in crate::engine::storage_engine) chunk_refs_by_series:
         HashMap<SeriesId, Vec<PersistedChunkRef>>,
 }
@@ -132,7 +108,6 @@ pub(in crate::engine::storage_engine) struct PersistedIndexState {
     pub(in crate::engine::storage_engine) chunk_timestamp_indexes:
         HashMap<u64, OnceLock<TimestampSearchIndex>>,
     pub(in crate::engine::storage_engine) segment_maps: HashMap<usize, Arc<PlatformMmap>>,
-    pub(in crate::engine::storage_engine) segment_tiers: HashMap<usize, PersistedSegmentTier>,
     pub(in crate::engine::storage_engine) segments_by_root:
         BTreeMap<PathBuf, PersistedSegmentState>,
     pub(in crate::engine::storage_engine) merged_postings:
@@ -140,4 +115,31 @@ pub(in crate::engine::storage_engine) struct PersistedIndexState {
     pub(in crate::engine::storage_engine) runtime_metadata_delta_series_ids: RoaringTreemap,
     pub(in crate::engine::storage_engine) next_segment_slot: usize,
     pub(in crate::engine::storage_engine) next_chunk_sequence: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn time_buckets_cover_the_signed_domain_without_clamping_the_upper_half() {
+        let mut index = PersistedSegmentTimeBucketIndex::new(i64::MIN, i64::MAX);
+        assert_eq!(index.buckets.len(), 32);
+        for (id, ts) in [(1, i64::MIN), (2, -1), (3, 0), (4, i64::MAX - 1)] {
+            index.insert_series_range(id, ts, ts);
+        }
+        for (ts, expected) in [(i64::MIN, 1), (-1, 2), (0, 3), (i64::MAX - 1, 4)] {
+            assert_eq!(
+                index
+                    .series_ids_in_time_range(ts, ts + 1)
+                    .iter()
+                    .collect::<Vec<_>>(),
+                vec![expected]
+            );
+        }
+        assert!(index.series_ids_in_time_range(0, 0).is_empty());
+        assert!(index
+            .series_ids_in_time_range(i64::MAX, i64::MIN)
+            .is_empty());
+        assert_eq!(index.series_ids_in_time_range(i64::MIN, i64::MAX).len(), 4);
+    }
 }

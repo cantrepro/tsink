@@ -52,6 +52,58 @@ fn incremental_segment_paths(snapshot_path: &std::path::Path) -> Vec<std::path::
     paths
 }
 
+// Each durable pass gets its own deadline so slow filesystems can drain a backlog.
+#[track_caller]
+fn wait_for_background_step(
+    storage: &ChunkStorage,
+    step: &str,
+    ready: impl Fn(&crate::Stats) -> bool,
+) -> crate::Stats {
+    use std::time::Instant;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let stats = storage.stats();
+        assert!(
+            stats.background_error.is_none() && stats.maintenance_error.is_none(),
+            "{step} failed: {stats:?}"
+        );
+        if ready(&stats) {
+            return stats;
+        }
+        assert!(Instant::now() < deadline, "{step} stalled: {stats:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_single_flush_wakeup_drains_multiple_compaction_bursts_before_close() -> crate::Result<()> {
+    let dir = TempDir::new()?;
+    let storage = super::super::bootstrap::open(Config::new().with_data_path(dir.path()), false)?;
+    let db = crate::Database::from_storage(Arc::clone(&storage));
+    for t in 0..47 {
+        db.insert("sensor", t, t)?;
+        db.flush()?;
+    }
+    assert_eq!(db.stats().segments, 47);
+    // A long timer makes this depend on publication waking the worker.
+    // Forty-eight disjoint L0 inputs require twelve L0 and three L1 passes.
+    storage.start_background_compaction_thread(Duration::from_secs(60))?;
+    storage.start_background_persisted_refresh_thread()?;
+    db.insert("sensor", 47, 47_i64)?;
+    db.flush()?;
+    for pass in 1..=15 {
+        wait_for_background_step(&storage, "compaction", |stats| stats.compactions >= pass);
+    }
+    let stats = wait_for_background_step(&storage, "index refresh", |stats| stats.segments == 3);
+    assert_eq!(stats.compactions, 15);
+    assert_eq!(db.query("sensor").collect()?.len(), 48);
+    db.close()?;
+    let reopened = crate::Database::open(dir.path())?;
+    assert_eq!(reopened.query("sensor").collect()?.len(), 48);
+    reopened.close()
+}
+
 #[test]
 fn background_compaction_reduces_l0_segments_while_storage_is_open() {
     use std::thread;
@@ -93,7 +145,6 @@ fn background_compaction_reduces_l0_segments_while_storage_is_open() {
             retention_window: i64::MAX,
             future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -106,10 +157,6 @@ fn background_compaction_reduces_l0_segments_while_storage_is_open() {
             compaction_interval: Duration::from_millis(25),
             background_threads_enabled: true,
             background_fail_fast: false,
-            metadata_shard_count: None,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             #[cfg(test)]
             current_time_override: None,
         },
@@ -120,8 +167,13 @@ fn background_compaction_reduces_l0_segments_while_storage_is_open() {
     let mut compacted = false;
 
     while Instant::now() < deadline {
-        let l0 = load_segments_for_level(&lane_path, 0).unwrap();
-        let l1 = load_segments_for_level(&lane_path, 1).unwrap();
+        let (l0, l1) = {
+            let _guard = storage.compaction_gate();
+            (
+                load_segments_for_level(&lane_path, 0).unwrap(),
+                load_segments_for_level(&lane_path, 1).unwrap(),
+            )
+        };
         if l0.len() < 4 && !l1.is_empty() {
             compacted = true;
             break;
@@ -176,7 +228,6 @@ fn background_compaction_refreshes_persisted_index_in_background() {
                 retention_window: i64::MAX,
                 future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
                 retention_enforced: false,
-                runtime_mode: StorageRuntimeMode::ReadWrite,
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -189,10 +240,6 @@ fn background_compaction_refreshes_persisted_index_in_background() {
                 compaction_interval: Duration::from_millis(25),
                 background_threads_enabled: true,
                 background_fail_fast: false,
-                metadata_shard_count: None,
-                remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-                remote_segment_refresh_interval: Duration::from_secs(5),
-                tiered_storage: None,
                 #[cfg(test)]
                 current_time_override: None,
             },
@@ -207,8 +254,13 @@ fn background_compaction_refreshes_persisted_index_in_background() {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut compacted = false;
     while Instant::now() < deadline {
-        let l0 = load_segments_for_level(&lane_path, 0).unwrap();
-        let l1 = load_segments_for_level(&lane_path, 1).unwrap();
+        let (l0, l1) = {
+            let _guard = storage.compaction_gate();
+            (
+                load_segments_for_level(&lane_path, 0).unwrap(),
+                load_segments_for_level(&lane_path, 1).unwrap(),
+            )
+        };
         if l0.len() < 4 && !l1.is_empty() {
             compacted = true;
             break;
@@ -361,12 +413,50 @@ fn flush_pipeline_reconciles_known_dirty_compaction_changes_before_checkpointing
     storage.close().unwrap();
 }
 
+#[track_caller]
+fn wait_for_background_flush(
+    storage: &ChunkStorage,
+    series_id: crate::engine::series::SeriesId,
+    expected_chunks: usize,
+) {
+    // The insert can wake the worker for the sealed chunk before the next
+    // scheduled tick includes the partial head, or both can flush together.
+    for count in 1..=expected_chunks {
+        wait_for_background_step(storage, "background flush", |_| {
+            storage
+                .persisted
+                .persisted_index
+                .read()
+                .chunk_refs
+                .get(&series_id)
+                .is_some_and(|chunks| chunks.len() >= count)
+        });
+    }
+
+    // Index installation and eviction share the same visibility transition.
+    let _visibility = storage.visibility_read_fence();
+    assert_eq!(
+        storage
+            .active_shard(series_id)
+            .read()
+            .get(&series_id)
+            .map_or(0, |state| state.point_count()),
+        0,
+        "background flush should seal the current head",
+    );
+    assert_eq!(
+        storage
+            .sealed_shard(series_id)
+            .read()
+            .get(&series_id)
+            .map_or(0, |chunks| chunks.len()),
+        0,
+        "background flush should evict persisted chunks",
+    );
+}
+
 #[test]
 fn background_flush_pipeline_refreshes_persisted_index_and_evicts_sealed_chunks_while_open() {
-    use std::sync::Arc;
-    use std::thread;
-    use std::time::Instant;
-
     let temp_dir = TempDir::new().unwrap();
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
     let labels = vec![Label::new("host", "a")];
@@ -404,40 +494,11 @@ fn background_flush_pipeline_refreshes_persisted_index_and_evicts_sealed_chunks_
         .unwrap()
         .series_id;
 
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut flushed = false;
-    while Instant::now() < deadline {
-        let active_len = storage
-            .active_shard(series_id)
-            .read()
-            .get(&series_id)
-            .map_or(0, |state| state.point_count());
-        let sealed_len = storage
-            .sealed_shard(series_id)
-            .read()
-            .get(&series_id)
-            .map_or(0, |chunks| chunks.len());
-        let persisted_len = storage
-            .persisted
-            .persisted_index
-            .read()
-            .chunk_refs
-            .get(&series_id)
-            .map_or(0, |chunks| chunks.len());
-        let l0 = load_segments_for_level(&lane_path, 0).unwrap();
-
-        if active_len == 0 && sealed_len == 0 && persisted_len >= 2 && !l0.is_empty() {
-            flushed = true;
-            break;
-        }
-
-        thread::sleep(Duration::from_millis(25));
-    }
-
+    wait_for_background_flush(&storage, series_id, 2);
     assert!(
-            flushed,
-            "background flush pipeline did not refresh persisted indexes and evict flushed sealed chunks"
-        );
+        !load_segments_for_level(&lane_path, 0).unwrap().is_empty(),
+        "background flush should publish L0 segments before close",
+    );
     assert_eq!(
         storage
             .select("background_flush", &labels, 0, 10)
@@ -445,16 +506,6 @@ fn background_flush_pipeline_refreshes_persisted_index_and_evicts_sealed_chunks_
             .len(),
         3
     );
-    assert_eq!(
-        storage
-            .active_shard(series_id)
-            .read()
-            .get(&series_id)
-            .map_or(0, |state| state.point_count()),
-        0,
-        "background flush should seal the remaining current head once it becomes the freshness bottleneck",
-    );
-
     storage.close().unwrap();
 }
 
@@ -567,8 +618,6 @@ fn flush_pipeline_waits_for_inflight_tombstone_visibility_publication() {
 fn flush_pipeline_adopts_new_segments_without_full_inventory_scan() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
-    use std::thread;
-    use std::time::Instant;
 
     let temp_dir = TempDir::new().unwrap();
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
@@ -651,52 +700,11 @@ fn flush_pipeline_adopts_new_segments_without_full_inventory_scan() {
         .unwrap()
         .series_id;
 
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut flushed = false;
-    while Instant::now() < deadline {
-        let active_len = storage
-            .active_shard(series_id)
-            .read()
-            .get(&series_id)
-            .map_or(0, |state| state.point_count());
-        let sealed_len = storage
-            .sealed_shard(series_id)
-            .read()
-            .get(&series_id)
-            .map_or(0, |chunks| chunks.len());
-        let persisted_len = storage
-            .persisted
-            .persisted_index
-            .read()
-            .chunk_refs
-            .get(&series_id)
-            .map_or(0, |chunks| chunks.len());
-
-        if active_len == 0 && sealed_len == 0 && persisted_len >= 2 {
-            flushed = true;
-            break;
-        }
-
-        thread::sleep(Duration::from_millis(25));
-    }
-
-    assert!(
-        flushed,
-        "background flush did not persist the incremental series"
-    );
+    wait_for_background_flush(&storage, series_id, 2);
     assert_eq!(
         full_scans.load(Ordering::SeqCst),
         0,
         "steady-state flush should not trigger a full persisted inventory scan",
-    );
-    assert_eq!(
-        storage
-            .active_shard(series_id)
-            .read()
-            .get(&series_id)
-            .map_or(0, |state| state.point_count()),
-        0,
-        "background flush should seal the last current head once it is the only unpublished data",
     );
 
     storage.clear_full_inventory_scan_hook();
@@ -790,7 +798,7 @@ fn background_flush_persists_current_partial_head_and_resets_wal() {
         "background flush should persist both the previously sealed chunk and the current partial head",
     );
     assert_eq!(
-        wal.total_size_bytes().unwrap(),
+        wal.total_size_bytes(),
         0,
         "background flush should reset the WAL once it durably publishes the current head",
     );
@@ -817,7 +825,7 @@ fn background_flush_persists_current_partial_head_and_resets_wal() {
         "explicit flush should be a no-op once background flush has already published the current head",
     );
     assert_eq!(
-        wal.total_size_bytes().unwrap(),
+        wal.total_size_bytes(),
         0,
         "WAL should stay reset once the current head has already been durably published",
     );
@@ -835,6 +843,7 @@ fn background_flush_persists_current_partial_head_and_resets_wal() {
 #[test]
 fn background_flush_persists_sealed_and_live_series_together() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Nanoseconds);
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
     let wal_path = temp_dir.path().join(WAL_DIR_NAME);
     let target_labels = vec![Label::new("host", "sealed")];
@@ -939,7 +948,7 @@ fn background_flush_persists_sealed_and_live_series_together() {
         "background flush should write a persisted segment without waiting for close",
     );
     assert_eq!(
-        storage.persisted.wal.as_ref().unwrap().total_size_bytes().unwrap(),
+        storage.persisted.wal.as_ref().unwrap().total_size_bytes(),
         0,
         "background flush should reset the WAL once both the sealed series and the live head are durably published",
     );
@@ -958,9 +967,8 @@ fn background_flush_persists_sealed_and_live_series_together() {
 
     drop(storage);
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
-        .with_retention_enforced(false)
         .with_chunk_points(2)
         .build()
         .unwrap();
@@ -981,96 +989,6 @@ fn background_flush_persists_sealed_and_live_series_together() {
     );
 
     reopened.close().unwrap();
-}
-
-#[test]
-fn background_flush_publishes_current_heads_to_compute_only_readers() {
-    let data_dir = TempDir::new().unwrap();
-    let object_store_dir = TempDir::new().unwrap();
-    let labels = vec![Label::new("host", "a")];
-    let metric = "background_flush_compute_only_visibility";
-
-    let writer = ChunkStorage::new_with_data_path_and_options(
-        8,
-        None,
-        Some(data_dir.path().join(NUMERIC_LANE_ROOT)),
-        None,
-        1,
-        ChunkStorageOptions {
-            retention_enforced: false,
-            background_threads_enabled: false,
-            remote_segment_refresh_interval: Duration::from_millis(1),
-            tiered_storage: Some(super::super::config::TieredStorageConfig {
-                object_store_root: object_store_dir.path().to_path_buf(),
-                segment_catalog_path: None,
-                mirror_hot_segments: true,
-                hot_retention_window: i64::MAX,
-                warm_retention_window: i64::MAX,
-            }),
-            ..ChunkStorageOptions::default()
-        },
-    )
-    .unwrap();
-    let reader = ChunkStorage::new_with_data_path_and_options(
-        8,
-        None,
-        None,
-        None,
-        1,
-        ChunkStorageOptions {
-            retention_enforced: false,
-            runtime_mode: StorageRuntimeMode::ComputeOnly,
-            background_threads_enabled: false,
-            remote_segment_refresh_interval: Duration::from_millis(1),
-            tiered_storage: Some(super::super::config::TieredStorageConfig {
-                object_store_root: object_store_dir.path().to_path_buf(),
-                segment_catalog_path: None,
-                mirror_hot_segments: false,
-                hot_retention_window: i64::MAX,
-                warm_retention_window: i64::MAX,
-            }),
-            ..ChunkStorageOptions::default()
-        },
-    )
-    .unwrap();
-
-    writer
-        .insert_rows(&[Row::with_labels(
-            metric,
-            labels.clone(),
-            DataPoint::new(1, 1.0),
-        )])
-        .unwrap();
-
-    assert!(
-        reader.select(metric, &labels, 0, 10).unwrap().is_empty(),
-        "compute-only readers should not see the current head before it is background-published",
-    );
-
-    writer.background_flush_pipeline_once().unwrap();
-
-    assert_eq!(
-        load_segments_for_level(
-            object_store_dir.path().join("hot").join(NUMERIC_LANE_ROOT),
-            0
-        )
-        .unwrap()
-        .len(),
-        1,
-        "background flush should mirror the sealed current head into the object-store hot tier",
-    );
-
-    std::thread::sleep(Duration::from_millis(5));
-    reader.sync_persisted_segments_from_disk_if_dirty().unwrap();
-
-    assert_eq!(
-        reader.select(metric, &labels, 0, 10).unwrap(),
-        vec![DataPoint::new(1, 1.0)],
-        "compute-only readers should observe current-head writes after the bounded background flush and refresh interval",
-    );
-
-    reader.close().unwrap();
-    writer.close().unwrap();
 }
 
 #[test]
@@ -1670,290 +1588,10 @@ fn dirty_persisted_refresh_skips_stale_scanned_state_after_delete_visibility_cha
 }
 
 #[test]
-fn remote_catalog_refresh_keeps_concurrent_queries_running() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::mpsc;
-    use std::sync::Arc;
-    use std::thread;
-    use std::time::Instant;
-
-    let object_store_dir = TempDir::new().unwrap();
-    let hot_lane = object_store_dir.path().join("hot").join(NUMERIC_LANE_ROOT);
-    let labels = vec![Label::new("host", "a")];
-    let registry = SeriesRegistry::new();
-    let series_id = registry
-        .resolve_or_insert("remote_refresh_query_metric", &labels)
-        .unwrap()
-        .series_id;
-    let segment_root =
-        write_numeric_segment_to_path(&hot_lane, &registry, series_id, 0, 1, &[(1, 1.0), (2, 2.0)]);
-
-    let storage = Arc::new(
-        ChunkStorage::new_with_data_path_and_options(
-            2,
-            None,
-            None,
-            None,
-            2,
-            ChunkStorageOptions {
-                timestamp_precision: TimestampPrecision::Seconds,
-                retention_window: i64::MAX,
-                future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
-                retention_enforced: false,
-                runtime_mode: StorageRuntimeMode::ComputeOnly,
-                partition_window: i64::MAX,
-                max_active_partition_heads_per_series:
-                    crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
-                max_writers: 2,
-                write_timeout: Duration::from_secs(1),
-                memory_budget_bytes: u64::MAX,
-                cardinality_limit: usize::MAX,
-                wal_size_limit_bytes: u64::MAX,
-                admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,
-                compaction_interval: DEFAULT_COMPACTION_INTERVAL,
-                background_threads_enabled: false,
-                background_fail_fast: false,
-                metadata_shard_count: None,
-                remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-                remote_segment_refresh_interval: Duration::from_millis(1),
-                tiered_storage: Some(super::super::config::TieredStorageConfig {
-                    object_store_root: object_store_dir.path().to_path_buf(),
-                    segment_catalog_path: None,
-                    mirror_hot_segments: false,
-                    hot_retention_window: 10,
-                    warm_retention_window: 50,
-                }),
-                #[cfg(test)]
-                current_time_override: None,
-            },
-        )
-        .unwrap(),
-    );
-    storage
-        .apply_loaded_segment_indexes(
-            crate::engine::segment::load_segment_indexes_from_dirs_with_series(
-                vec![segment_root],
-                true,
-            )
-            .unwrap(),
-            false,
-        )
-        .unwrap();
-    storage.mark_remote_catalog_refresh_success();
-
-    thread::sleep(Duration::from_millis(5));
-
-    let scan_started = Arc::new(AtomicBool::new(false));
-    let release_scan = Arc::new(AtomicBool::new(false));
-    let scan_count = Arc::new(AtomicUsize::new(0));
-    storage.set_full_inventory_scan_hook({
-        let scan_started = Arc::clone(&scan_started);
-        let release_scan = Arc::clone(&release_scan);
-        let scan_count = Arc::clone(&scan_count);
-        move || {
-            scan_count.fetch_add(1, Ordering::SeqCst);
-            scan_started.store(true, Ordering::SeqCst);
-            while !release_scan.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_millis(10));
-            }
-        }
-    });
-    storage.start_background_persisted_refresh_thread().unwrap();
-    storage.notify_persisted_refresh_thread();
-
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !scan_started.load(Ordering::SeqCst) && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(
-        scan_started.load(Ordering::SeqCst),
-        "background remote refresh did not reach the full inventory scan hook",
-    );
-
-    let concurrent_storage = Arc::clone(&storage);
-    let concurrent_labels = labels.clone();
-    let (query_tx, query_rx) = mpsc::channel();
-    let concurrent_query = thread::spawn(move || {
-        let result =
-            concurrent_storage.select("remote_refresh_query_metric", &concurrent_labels, 0, 10);
-        query_tx.send(result).unwrap();
-    });
-
-    let concurrent_points = query_rx
-        .recv_timeout(Duration::from_millis(500))
-        .expect("concurrent query should not block on remote inventory refresh");
-    assert_eq!(
-        concurrent_points.unwrap(),
-        vec![DataPoint::new(1, 1.0), DataPoint::new(2, 2.0)]
-    );
-
-    release_scan.store(true, Ordering::SeqCst);
-
-    concurrent_query.join().unwrap();
-    assert_eq!(
-        scan_count.load(Ordering::SeqCst),
-        1,
-        "only one remote refresh should scan the object-store inventory",
-    );
-
-    storage.clear_full_inventory_scan_hook();
-    storage.close().unwrap();
-}
-
-#[test]
-fn remote_catalog_refresh_uses_shared_catalog_without_full_inventory_scans() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    let object_store_dir = TempDir::new().unwrap();
-    let hot_lane = object_store_dir.path().join("hot").join(NUMERIC_LANE_ROOT);
-    let labels = vec![Label::new("host", "a")];
-    let registry = SeriesRegistry::new();
-    let series_id = registry
-        .resolve_or_insert("remote_catalog_incremental_metric", &labels)
-        .unwrap()
-        .series_id;
-
-    let mut initial_roots = Vec::new();
-    for segment_id in 1..=256 {
-        initial_roots.push(write_numeric_segment_to_path(
-            &hot_lane,
-            &registry,
-            series_id,
-            0,
-            segment_id,
-            &[(segment_id as i64, segment_id as f64)],
-        ));
-    }
-
-    let tiered_storage = super::super::config::TieredStorageConfig {
-        object_store_root: object_store_dir.path().to_path_buf(),
-        segment_catalog_path: None,
-        mirror_hot_segments: false,
-        hot_retention_window: 10,
-        warm_retention_window: 50,
-    };
-    let shared_catalog_path = super::super::tiering::shared_segment_catalog_path(&tiered_storage);
-    let initial_inventory = super::super::tiering::build_segment_inventory_runtime_strict(
-        None,
-        None,
-        Some(&tiered_storage),
-    )
-    .unwrap();
-    super::super::tiering::persist_segment_catalog(&shared_catalog_path, &initial_inventory)
-        .unwrap();
-
-    let storage = ChunkStorage::new_with_data_path_and_options(
-        2,
-        None,
-        None,
-        None,
-        257,
-        ChunkStorageOptions {
-            timestamp_precision: TimestampPrecision::Seconds,
-            retention_window: i64::MAX,
-            future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
-            retention_enforced: false,
-            runtime_mode: StorageRuntimeMode::ComputeOnly,
-            partition_window: i64::MAX,
-            max_active_partition_heads_per_series:
-                crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
-            max_writers: 2,
-            write_timeout: Duration::from_secs(1),
-            memory_budget_bytes: u64::MAX,
-            cardinality_limit: usize::MAX,
-            wal_size_limit_bytes: u64::MAX,
-            admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,
-            compaction_interval: DEFAULT_COMPACTION_INTERVAL,
-            background_threads_enabled: false,
-            background_fail_fast: false,
-            metadata_shard_count: None,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_millis(1),
-            tiered_storage: Some(tiered_storage.clone()),
-            #[cfg(test)]
-            current_time_override: None,
-        },
-    )
-    .unwrap();
-    storage
-        .apply_loaded_segment_indexes(
-            crate::engine::segment::load_segment_indexes_from_dirs_with_series(
-                initial_roots.clone(),
-                true,
-            )
-            .unwrap(),
-            false,
-        )
-        .unwrap();
-    storage.mark_remote_catalog_refresh_success();
-    std::thread::sleep(Duration::from_millis(5));
-
-    let full_scans = Arc::new(AtomicUsize::new(0));
-    storage.set_full_inventory_scan_hook({
-        let full_scans = Arc::clone(&full_scans);
-        move || {
-            full_scans.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-
-    let removed_root = initial_roots[0].clone();
-    crate::engine::fs_utils::remove_path_if_exists_and_sync_parent(&removed_root).unwrap();
-    let added_root = write_numeric_segment_to_path(
-        &hot_lane,
-        &registry,
-        series_id,
-        0,
-        257,
-        &[(10_000, 10_000.0)],
-    );
-    let updated_inventory = super::super::tiering::build_segment_inventory_runtime_strict(
-        None,
-        None,
-        Some(&tiered_storage),
-    )
-    .unwrap();
-    super::super::tiering::persist_segment_catalog(&shared_catalog_path, &updated_inventory)
-        .unwrap();
-
-    storage
-        .sync_persisted_segments_from_disk_if_dirty()
-        .unwrap();
-
-    assert_eq!(
-        full_scans.load(Ordering::SeqCst),
-        0,
-        "remote refresh should consume the shared catalog instead of rescanning the object-store tree",
-    );
-    assert!(storage
-        .persisted
-        .persisted_index
-        .read()
-        .segments_by_root
-        .contains_key(&added_root));
-    assert!(!storage
-        .persisted
-        .persisted_index
-        .read()
-        .segments_by_root
-        .contains_key(&removed_root));
-    let points = storage
-        .select("remote_catalog_incremental_metric", &labels, 0, 20_000)
-        .unwrap();
-    assert_eq!(points.len(), 256);
-    assert!(!points.contains(&DataPoint::new(1, 1.0)));
-    assert!(points.contains(&DataPoint::new(10_000, 10_000.0)));
-
-    storage.clear_full_inventory_scan_hook();
-    storage.close().unwrap();
-}
-
-#[test]
 fn flush_pipeline_writes_incremental_registry_sidecar_without_rewriting_checkpoint() {
     let temp_dir = TempDir::new().unwrap();
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
     let checkpoint_path = temp_dir.path().join(SERIES_INDEX_FILE_NAME);
-    let delta_path = SeriesRegistry::incremental_path(&checkpoint_path);
     let delta_dir = SeriesRegistry::incremental_dir(&checkpoint_path);
     let base_labels = vec![Label::new("host", "base")];
     let delta_labels = vec![Label::new("host", "delta")];
@@ -1996,7 +1634,6 @@ fn flush_pipeline_writes_incremental_registry_sidecar_without_rewriting_checkpoi
     storage.flush_pipeline_once().unwrap();
 
     assert_eq!(std::fs::read(&checkpoint_path).unwrap(), checkpoint_before);
-    assert!(!delta_path.exists());
     assert!(delta_dir.exists());
     assert_eq!(incremental_segment_paths(&checkpoint_path).len(), 1);
     let delta_registry = SeriesRegistry::load_incremental_state(&checkpoint_path)
@@ -2021,14 +1658,20 @@ fn flush_pipeline_writes_incremental_registry_sidecar_without_rewriting_checkpoi
         .resolve_existing("flush_registry_delta", &delta_labels)
         .is_some());
     let visible_inventory =
-        super::super::tiering::build_segment_inventory_runtime_strict(Some(&lane_path), None, None)
+        super::super::inventory::build_segment_inventory_runtime_strict(Some(&lane_path), None)
             .unwrap();
-    assert!(super::super::registry_catalog::validate_registry_catalog(
+    let cache = super::super::registry_catalog::Catalog::for_inventory(
         &checkpoint_path,
-        &super::super::registry_catalog::inventory_sources(&visible_inventory),
+        &visible_inventory,
     )
     .unwrap()
-    .is_some());
+    .expect("catalog should match the visible segment inventory");
+    assert!(cache
+        .matches_registry(
+            &loaded_registry.registry,
+            &load_segment_indexes(&lane_path).unwrap().indexed_segments
+        )
+        .unwrap());
 }
 
 #[test]
@@ -2038,7 +1681,6 @@ fn dirty_reconcile_writes_incremental_registry_sidecar_without_rewriting_checkpo
     let temp_dir = TempDir::new().unwrap();
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
     let checkpoint_path = temp_dir.path().join(SERIES_INDEX_FILE_NAME);
-    let delta_path = SeriesRegistry::incremental_path(&checkpoint_path);
     let delta_dir = SeriesRegistry::incremental_dir(&checkpoint_path);
     let base_labels = vec![Label::new("host", "base")];
     let delta_labels = vec![Label::new("host", "reconcile")];
@@ -2088,7 +1730,6 @@ fn dirty_reconcile_writes_incremental_registry_sidecar_without_rewriting_checkpo
         .unwrap();
 
     assert_eq!(std::fs::read(&checkpoint_path).unwrap(), checkpoint_before);
-    assert!(!delta_path.exists());
     assert!(delta_dir.exists());
     assert_eq!(incremental_segment_paths(&checkpoint_path).len(), 1);
     let delta_registry = SeriesRegistry::load_incremental_state(&checkpoint_path)
@@ -2113,14 +1754,20 @@ fn dirty_reconcile_writes_incremental_registry_sidecar_without_rewriting_checkpo
         .resolve_existing("reconcile_registry_delta", &delta_labels)
         .is_some());
     let visible_inventory =
-        super::super::tiering::build_segment_inventory_runtime_strict(Some(&lane_path), None, None)
+        super::super::inventory::build_segment_inventory_runtime_strict(Some(&lane_path), None)
             .unwrap();
-    assert!(super::super::registry_catalog::validate_registry_catalog(
+    let cache = super::super::registry_catalog::Catalog::for_inventory(
         &checkpoint_path,
-        &super::super::registry_catalog::inventory_sources(&visible_inventory),
+        &visible_inventory,
     )
     .unwrap()
-    .is_some());
+    .expect("catalog should match the visible segment inventory");
+    assert!(cache
+        .matches_registry(
+            &loaded_registry.registry,
+            &load_segment_indexes(&lane_path).unwrap().indexed_segments
+        )
+        .unwrap());
 }
 
 #[test]
@@ -2240,7 +1887,6 @@ fn checkpoint_rollover_compacts_incremental_registry_segments() {
     let temp_dir = TempDir::new().unwrap();
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
     let checkpoint_path = temp_dir.path().join(SERIES_INDEX_FILE_NAME);
-    let delta_path = SeriesRegistry::incremental_path(&checkpoint_path);
     let delta_dir = SeriesRegistry::incremental_dir(&checkpoint_path);
     let base_labels = vec![Label::new("host", "base")];
     let delta_labels_a = vec![Label::new("host", "delta-a")];
@@ -2309,7 +1955,6 @@ fn checkpoint_rollover_compacts_incremental_registry_segments() {
         std::fs::read(&checkpoint_path).unwrap(),
         checkpoint_before_rollover
     );
-    assert!(!delta_path.exists());
     assert!(!delta_dir.exists());
 
     let loaded_registry = SeriesRegistry::load_persisted_state(&checkpoint_path)
@@ -2351,7 +1996,6 @@ fn flush_pipeline_completes_while_another_writer_permit_is_held() {
             retention_window: i64::MAX,
             future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -2364,10 +2008,6 @@ fn flush_pipeline_completes_while_another_writer_permit_is_held() {
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: false,
             background_fail_fast: false,
-            metadata_shard_count: None,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             #[cfg(test)]
             current_time_override: None,
         },
@@ -2508,14 +2148,7 @@ fn flush_stage_keeps_staged_segments_and_wal_behind_visibility_publish_boundary(
         "staged flush roots must stay hidden until the visibility swap publishes them",
     );
     assert!(
-        storage
-            .persisted
-            .wal
-            .as_ref()
-            .unwrap()
-            .total_size_bytes()
-            .unwrap()
-            > 0,
+        storage.persisted.wal.as_ref().unwrap().total_size_bytes() > 0,
         "WAL reset must wait until the flush visibility publication commits",
     );
     assert!(
@@ -2537,13 +2170,7 @@ fn flush_stage_keeps_staged_segments_and_wal_behind_visibility_publish_boundary(
         .segments_by_root
         .contains_key(&staged_root));
     assert_eq!(
-        storage
-            .persisted
-            .wal
-            .as_ref()
-            .unwrap()
-            .total_size_bytes()
-            .unwrap(),
+        storage.persisted.wal.as_ref().unwrap().total_size_bytes(),
         0,
         "WAL reset should only happen after the new persisted view is published",
     );
@@ -2559,6 +2186,7 @@ fn flush_snapshot_waits_for_active_to_sealed_publication() {
     use std::thread;
 
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
     let wal_path = temp_dir.path().join(WAL_DIR_NAME);
     let wal = FramedWal::open(&wal_path, WalSyncMode::PerAppend).unwrap();
@@ -2615,9 +2243,7 @@ fn flush_snapshot_waits_for_active_to_sealed_publication() {
     let flush_storage = Arc::clone(&storage);
     let (flush_tx, flush_rx) = mpsc::channel();
     let flush_thread = thread::spawn(move || {
-        flush_tx
-            .send(flush_storage.persist_segment_with_outcome())
-            .unwrap();
+        flush_tx.send(flush_storage.persist_segment()).unwrap();
     });
 
     assert!(
@@ -2628,16 +2254,19 @@ fn flush_snapshot_waits_for_active_to_sealed_publication() {
     publish_release_tx.send(()).unwrap();
 
     writer_thread.join().unwrap().unwrap();
-    let outcome = flush_rx
+    let persisted = flush_rx
         .recv_timeout(Duration::from_secs(2))
         .unwrap()
         .unwrap();
     flush_thread.join().unwrap();
     storage.clear_ingest_pre_sealed_chunk_publish_hook();
 
-    assert!(outcome.persisted);
-    assert_eq!(outcome.series, 1);
-    assert_eq!(outcome.chunks, 1);
+    assert!(persisted);
+    {
+        let index = storage.persisted.persisted_index.read();
+        assert_eq!(index.chunk_refs.len(), 1);
+        assert_eq!(index.chunk_refs.values().next().unwrap().len(), 1);
+    }
     assert_eq!(
         storage.select(metric, &labels, 0, 10).unwrap(),
         vec![DataPoint::new(1, 1.0), DataPoint::new(2, 2.0)]
@@ -2645,7 +2274,7 @@ fn flush_snapshot_waits_for_active_to_sealed_publication() {
 
     storage.close().unwrap();
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_chunk_points(2)
         .with_timestamp_precision(TimestampPrecision::Seconds)
@@ -2665,8 +2294,9 @@ fn snapshot_fences_background_flush_before_copying_wal_state() {
     use std::thread;
 
     let temp_dir = TempDir::new().unwrap();
-    let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
-    let wal_path = temp_dir.path().join(WAL_DIR_NAME);
+    let data_path = temp_dir.path().join("data");
+    let lane_path = data_path.join(NUMERIC_LANE_ROOT);
+    let wal_path = data_path.join(WAL_DIR_NAME);
     let snapshot_path = temp_dir.path().join("snapshot");
     let restore_path = temp_dir.path().join("restore");
 
@@ -2723,14 +2353,20 @@ fn snapshot_fences_background_flush_before_copying_wal_state() {
     let snapshot_wal =
         FramedWal::open(snapshot_path.join(WAL_DIR_NAME), WalSyncMode::PerAppend).unwrap();
     assert!(
-        snapshot_wal.total_size_bytes().unwrap() > 0,
+        snapshot_wal.total_size_bytes() > 0,
         "snapshot should keep WAL-backed writes when a background flush races the staging copy",
     );
     drop(snapshot_wal);
-    let _ = std::fs::remove_dir_all(snapshot_path.join(NUMERIC_LANE_ROOT));
+    // The snapshot has only a log and empty inventories. All points must
+    // come from the captured log even after the original finishes flushing.
+    assert!(
+        crate::engine::segment::list_segment_dirs(snapshot_path.join(NUMERIC_LANE_ROOT))
+            .unwrap()
+            .is_empty()
+    );
 
-    StorageBuilder::restore_from_snapshot(&snapshot_path, &restore_path).unwrap();
-    let restored = StorageBuilder::new()
+    Config::restore_from_snapshot(&snapshot_path, &restore_path).unwrap();
+    let restored = Config::new()
         .with_data_path(&restore_path)
         .with_chunk_points(4_096)
         .with_timestamp_precision(TimestampPrecision::Seconds)
@@ -2745,6 +2381,59 @@ fn snapshot_fences_background_flush_before_copying_wal_state() {
 
     restored.close().unwrap();
     storage.close().unwrap();
+}
+
+#[test]
+fn background_flush_reclaims_old_wal_files_even_when_every_publish_races_a_write(
+) -> crate::Result<()> {
+    let dir = TempDir::new()?;
+    let mut storage =
+        super::super::bootstrap::open(Config::new().with_data_path(dir.path().join("db")), false)?;
+    Arc::get_mut(&mut storage)
+        .unwrap()
+        .persisted
+        .wal
+        .as_mut()
+        .unwrap()
+        .rotate_each_batch();
+
+    let row = |ts: i64| Row::new("counter", DataPoint::new(ts, ts));
+    storage.insert_rows(&[row(0)])?;
+    for ts in (1..=15).step_by(2) {
+        storage.insert_rows(&[row(ts)])?;
+        let writer = Arc::downgrade(&storage);
+        storage.set_persist_post_publish_hook(move |_| {
+            writer
+                .upgrade()
+                .unwrap()
+                .insert_rows(&[row(ts + 1)])
+                .unwrap();
+        });
+        storage.background_flush_pipeline_once()?;
+        storage.clear_persist_post_publish_hook();
+        let wal = storage.persisted.wal.as_ref().unwrap();
+        assert!(wal.segment_count() <= 2, "WAL grew at batch {ts}");
+        assert!(
+            wal.total_size_bytes() > 0,
+            "newest write still needs replay"
+        );
+    }
+
+    // The live database has never had a quiet flush. Its last write exists
+    // only in the log copied into the snapshot.
+    let snapshot = dir.path().join("snapshot");
+    storage.snapshot(&snapshot)?;
+    storage.close()?;
+    let restored = dir.path().join("restored");
+    Config::restore_from_snapshot(&snapshot, &restored)?;
+    let reopened = Config::new().with_data_path(restored).build()?;
+    assert_eq!(
+        reopened.select("counter", &[], 0, 17)?,
+        (0_i64..=16)
+            .map(|ts| DataPoint::new(ts, ts))
+            .collect::<Vec<_>>()
+    );
+    reopened.close()
 }
 
 #[test]
@@ -2803,7 +2492,7 @@ fn flush_pipeline_skips_wal_reset_when_a_new_write_commits_after_publish() {
 
     let wal = storage.persisted.wal.as_ref().unwrap();
     assert!(
-        wal.total_size_bytes().unwrap() > 0,
+        wal.total_size_bytes() > 0,
         "WAL reset should be skipped once a newer write lands after publish",
     );
     assert_eq!(
@@ -2855,7 +2544,6 @@ fn flush_pipeline_runs_steady_state_post_flush_maintenance_without_full_inventor
                 retention_window: 10,
                 future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
                 retention_enforced: true,
-                runtime_mode: StorageRuntimeMode::ReadWrite,
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -2868,10 +2556,6 @@ fn flush_pipeline_runs_steady_state_post_flush_maintenance_without_full_inventor
                 compaction_interval: DEFAULT_COMPACTION_INTERVAL,
                 background_threads_enabled: false,
                 background_fail_fast: false,
-                metadata_shard_count: None,
-                remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-                remote_segment_refresh_interval: Duration::from_secs(5),
-                tiered_storage: None,
                 #[cfg(test)]
                 current_time_override: Some(100),
             },
@@ -2970,7 +2654,6 @@ fn background_post_flush_maintenance_applies_known_dirty_diff_before_inventory_s
                 retention_window: 10,
                 future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
                 retention_enforced: true,
-                runtime_mode: StorageRuntimeMode::ReadWrite,
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -2983,10 +2666,6 @@ fn background_post_flush_maintenance_applies_known_dirty_diff_before_inventory_s
                 compaction_interval: DEFAULT_COMPACTION_INTERVAL,
                 background_threads_enabled: false,
                 background_fail_fast: false,
-                metadata_shard_count: None,
-                remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-                remote_segment_refresh_interval: Duration::from_secs(5),
-                tiered_storage: None,
                 #[cfg(test)]
                 current_time_override: Some(100),
             },
@@ -3068,15 +2747,7 @@ fn background_post_flush_maintenance_stage_does_not_block_queries() {
     use std::time::Instant;
 
     let data_dir = TempDir::new().unwrap();
-    let object_store_dir = TempDir::new().unwrap();
-    let hot_lane = data_dir.path().join(NUMERIC_LANE_ROOT);
-    let warm_root = object_store_dir
-        .path()
-        .join("warm")
-        .join(NUMERIC_LANE_ROOT)
-        .join("segments")
-        .join("L0")
-        .join("seg-0000000000000001");
+    let numeric_lane = data_dir.path().join(NUMERIC_LANE_ROOT);
     let labels = vec![Label::new("host", "a")];
     let metric = "background_post_flush_query_metric";
     let registry = SeriesRegistry::new();
@@ -3085,19 +2756,19 @@ fn background_post_flush_maintenance_stage_does_not_block_queries() {
         .unwrap()
         .series_id;
     write_numeric_segment_to_path(
-        &hot_lane,
+        &numeric_lane,
         &registry,
         series_id,
         0,
         1,
-        &[(60, 60.0), (61, 61.0)],
+        &[(-1, -1.0), (60, 60.0), (61, 61.0)],
     );
 
     let storage = Arc::new(
         ChunkStorage::new_with_data_path_and_options(
             2,
             None,
-            Some(hot_lane.clone()),
+            Some(numeric_lane.clone()),
             None,
             2,
             ChunkStorageOptions {
@@ -3105,7 +2776,6 @@ fn background_post_flush_maintenance_stage_does_not_block_queries() {
                 retention_window: 100,
                 future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
                 retention_enforced: true,
-                runtime_mode: StorageRuntimeMode::ReadWrite,
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -3118,16 +2788,6 @@ fn background_post_flush_maintenance_stage_does_not_block_queries() {
                 compaction_interval: DEFAULT_COMPACTION_INTERVAL,
                 background_threads_enabled: false,
                 background_fail_fast: false,
-                metadata_shard_count: None,
-                remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-                remote_segment_refresh_interval: Duration::from_secs(5),
-                tiered_storage: Some(super::super::config::TieredStorageConfig {
-                    object_store_root: object_store_dir.path().to_path_buf(),
-                    segment_catalog_path: None,
-                    mirror_hot_segments: false,
-                    hot_retention_window: 10,
-                    warm_retention_window: 50,
-                }),
                 #[cfg(test)]
                 current_time_override: Some(100),
             },
@@ -3135,7 +2795,7 @@ fn background_post_flush_maintenance_stage_does_not_block_queries() {
         .unwrap(),
     );
     storage
-        .apply_loaded_segment_indexes(load_segment_indexes(&hot_lane).unwrap(), false)
+        .apply_loaded_segment_indexes(load_segment_indexes(&numeric_lane).unwrap(), false)
         .unwrap();
 
     let stage_started = Arc::new(AtomicBool::new(false));
@@ -3189,8 +2849,9 @@ fn background_post_flush_maintenance_stage_does_not_block_queries() {
             .coordination
             .post_flush_maintenance_pending
             .load(Ordering::SeqCst)
-            && warm_root.exists()
-            && !hot_lane
+            && load_segments_for_level(&numeric_lane, 0)
+                .is_ok_and(|s| s.len() == 1 && s[0].manifest.min_ts == Some(60))
+            && !numeric_lane
                 .join("segments")
                 .join("L0")
                 .join("seg-0000000000000001")
@@ -3203,117 +2864,10 @@ fn background_post_flush_maintenance_stage_does_not_block_queries() {
     }
     assert!(
         settled,
-        "background post-flush maintenance did not finish the staged tier move"
+        "background post-flush maintenance did not finish the staged retention rewrite"
     );
 
     storage.clear_post_flush_maintenance_stage_hook();
-    storage.close().unwrap();
-}
-
-#[test]
-fn background_post_flush_maintenance_syncs_registry_catalog_after_tier_move() {
-    let data_dir = TempDir::new().unwrap();
-    let object_store_dir = TempDir::new().unwrap();
-    let hot_lane = data_dir.path().join(NUMERIC_LANE_ROOT);
-    let checkpoint_path = data_dir.path().join(SERIES_INDEX_FILE_NAME);
-    let hot_root = hot_lane
-        .join("segments")
-        .join("L0")
-        .join("seg-0000000000000001");
-    let warm_root = object_store_dir
-        .path()
-        .join("warm")
-        .join(NUMERIC_LANE_ROOT)
-        .join("segments")
-        .join("L0")
-        .join("seg-0000000000000001");
-    let labels = vec![Label::new("host", "a")];
-    let metric = "background_post_flush_catalog_sync_metric";
-    let registry = SeriesRegistry::new();
-    let series_id = registry
-        .resolve_or_insert(metric, &labels)
-        .unwrap()
-        .series_id;
-    write_numeric_segment_to_path(
-        &hot_lane,
-        &registry,
-        series_id,
-        0,
-        1,
-        &[(60, 60.0), (61, 61.0)],
-    );
-
-    let tiered_storage = super::super::config::TieredStorageConfig {
-        object_store_root: object_store_dir.path().to_path_buf(),
-        segment_catalog_path: None,
-        mirror_hot_segments: false,
-        hot_retention_window: 10,
-        warm_retention_window: 50,
-    };
-    let storage = ChunkStorage::new_with_data_path_and_options(
-        2,
-        None,
-        Some(hot_lane.clone()),
-        None,
-        2,
-        ChunkStorageOptions {
-            timestamp_precision: TimestampPrecision::Seconds,
-            retention_window: 100,
-            future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
-            retention_enforced: true,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
-            partition_window: i64::MAX,
-            max_active_partition_heads_per_series:
-                crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
-            max_writers: 2,
-            write_timeout: Duration::from_secs(1),
-            memory_budget_bytes: u64::MAX,
-            cardinality_limit: usize::MAX,
-            wal_size_limit_bytes: u64::MAX,
-            admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,
-            compaction_interval: DEFAULT_COMPACTION_INTERVAL,
-            background_threads_enabled: false,
-            background_fail_fast: false,
-            metadata_shard_count: None,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: Some(tiered_storage.clone()),
-            #[cfg(test)]
-            current_time_override: Some(100),
-        },
-    )
-    .unwrap();
-    storage
-        .apply_loaded_segment_indexes(load_segment_indexes(&hot_lane).unwrap(), false)
-        .unwrap();
-    storage.checkpoint_series_registry_index().unwrap();
-
-    storage.schedule_post_flush_maintenance().unwrap();
-
-    assert!(!hot_root.exists());
-    assert!(warm_root.exists());
-    assert_eq!(
-        storage.select(metric, &labels, 0, 200).unwrap(),
-        vec![DataPoint::new(60, 60.0), DataPoint::new(61, 61.0)],
-    );
-
-    let visible_inventory = super::super::tiering::build_segment_inventory_runtime_strict(
-        Some(&hot_lane),
-        None,
-        Some(&tiered_storage),
-    )
-    .unwrap();
-    assert!(visible_inventory
-        .entries()
-        .iter()
-        .any(|entry| entry.root == warm_root));
-    assert!(super::super::registry_catalog::validate_registry_catalog(
-        &checkpoint_path,
-        &super::super::registry_catalog::inventory_sources(&visible_inventory),
-    )
-    .unwrap()
-    .is_some());
-
     storage.close().unwrap();
 }
 
@@ -3325,8 +2879,7 @@ fn flush_pipeline_returns_while_background_post_flush_maintenance_is_staged() {
     use std::time::Instant;
 
     let data_dir = TempDir::new().unwrap();
-    let object_store_dir = TempDir::new().unwrap();
-    let hot_lane = data_dir.path().join(NUMERIC_LANE_ROOT);
+    let numeric_lane = data_dir.path().join(NUMERIC_LANE_ROOT);
     let labels = vec![Label::new("host", "a")];
     let metric = "background_post_flush_flush_metric";
     let registry = SeriesRegistry::new();
@@ -3335,19 +2888,19 @@ fn flush_pipeline_returns_while_background_post_flush_maintenance_is_staged() {
         .unwrap()
         .series_id;
     write_numeric_segment_to_path(
-        &hot_lane,
+        &numeric_lane,
         &registry,
         series_id,
         0,
         1,
-        &[(60, 60.0), (61, 61.0)],
+        &[(-1, -1.0), (60, 60.0), (61, 61.0)],
     );
 
     let storage = Arc::new(
         ChunkStorage::new_with_data_path_and_options(
             2,
             None,
-            Some(hot_lane.clone()),
+            Some(numeric_lane.clone()),
             None,
             2,
             ChunkStorageOptions {
@@ -3355,7 +2908,6 @@ fn flush_pipeline_returns_while_background_post_flush_maintenance_is_staged() {
                 retention_window: 100,
                 future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
                 retention_enforced: true,
-                runtime_mode: StorageRuntimeMode::ReadWrite,
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -3368,16 +2920,6 @@ fn flush_pipeline_returns_while_background_post_flush_maintenance_is_staged() {
                 compaction_interval: DEFAULT_COMPACTION_INTERVAL,
                 background_threads_enabled: false,
                 background_fail_fast: false,
-                metadata_shard_count: None,
-                remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-                remote_segment_refresh_interval: Duration::from_secs(5),
-                tiered_storage: Some(super::super::config::TieredStorageConfig {
-                    object_store_root: object_store_dir.path().to_path_buf(),
-                    segment_catalog_path: None,
-                    mirror_hot_segments: false,
-                    hot_retention_window: 10,
-                    warm_retention_window: 50,
-                }),
                 #[cfg(test)]
                 current_time_override: Some(100),
             },
@@ -3385,7 +2927,7 @@ fn flush_pipeline_returns_while_background_post_flush_maintenance_is_staged() {
         .unwrap(),
     );
     storage
-        .apply_loaded_segment_indexes(load_segment_indexes(&hot_lane).unwrap(), false)
+        .apply_loaded_segment_indexes(load_segment_indexes(&numeric_lane).unwrap(), false)
         .unwrap();
 
     let stage_started = Arc::new(AtomicBool::new(false));
@@ -3463,10 +3005,9 @@ fn wal_disabled_persistent_storage_still_runs_background_flush() {
     let labels = vec![Label::new("host", "a")];
     let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
-        .with_retention_enforced(false)
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
         .build()
@@ -3705,4 +3246,216 @@ fn close_waits_for_inflight_background_refresh_before_final_persist() {
         .is_ok());
     close_thread.join().unwrap();
     assert!(scan_calls.load(Ordering::SeqCst) >= 1);
+}
+
+#[test]
+fn unknown_catalog_changes_still_need_a_scan_after_successful_compaction() {
+    use super::super::PendingPersistedSegmentDiff;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut pending = PendingPersistedSegmentDiff::default();
+    let dirty = AtomicBool::new(false);
+    let mut changes = PendingPersistedSegmentDiff::default();
+    changes.record_changes(
+        [std::path::PathBuf::from("new")],
+        [std::path::PathBuf::from("old")],
+    );
+    pending.record_compaction(&dirty, changes.clone());
+    assert!(!pending.is_empty());
+    assert!(dirty.load(Ordering::Acquire));
+    // An inventory failure clears the partial diff but leaves the dirty flag set.
+    let mut unknown = PendingPersistedSegmentDiff::default();
+    unknown.record_compaction(&dirty, changes);
+    assert!(unknown.is_empty());
+    assert!(dirty.load(Ordering::Acquire));
+}
+
+#[test]
+fn registry_checkpoint_does_not_clear_a_concurrent_new_series() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Mutex};
+    let dir = TempDir::new().unwrap();
+    let config = Config::new().with_data_path(dir.path());
+    let storage = super::super::bootstrap::open(config, false).unwrap();
+    storage
+        .insert_rows(&[Row::new("before", DataPoint::new(1, 1_i64))])
+        .unwrap();
+    let (ready, entered) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let parent = dir.path().to_owned();
+    let first = AtomicBool::new(true);
+    let guard = crate::engine::fs_utils::fail_directory_sync_matching_once(
+        move |path| {
+            if path == parent && first.swap(false, Ordering::SeqCst) {
+                ready.send(()).unwrap();
+                wait.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }
+            false
+        },
+        "unreachable failure",
+    );
+    let worker = storage.clone();
+    let join = std::thread::spawn(move || {
+        let _gate = worker.compaction_gate();
+        worker.checkpoint_series_registry_index()
+    });
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    storage
+        .insert_rows(&[Row::new("during", DataPoint::new(2, 2_i64))])
+        .unwrap();
+    resume.send(()).unwrap();
+    join.join().unwrap().unwrap();
+    drop(guard);
+    let id = storage
+        .catalog
+        .registry
+        .read()
+        .resolve_existing("during", &[])
+        .unwrap()
+        .series_id;
+    assert_eq!(
+        storage
+            .catalog
+            .pending_series_ids
+            .read()
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        [id]
+    );
+    storage.flush_pipeline_once().unwrap();
+    let state = SeriesRegistry::load_persisted_state(&dir.path().join(SERIES_INDEX_FILE_NAME))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state
+            .registry
+            .resolve_existing("during", &[])
+            .unwrap()
+            .series_id,
+        id
+    );
+    assert!(storage.catalog.pending_series_ids.read().is_empty());
+    storage.close().unwrap();
+}
+
+#[test]
+fn paused_snapshot_drains_writers_and_allows_reads_in_each_mode() {
+    use crate::{Database, Durability};
+    use std::sync::{mpsc, Mutex};
+    for mode in [
+        Durability::Sync,
+        Durability::Periodic(Duration::from_secs(60)),
+        Durability::NoWal,
+    ] {
+        let temp = TempDir::new().unwrap();
+        let config = Config::new()
+            .with_durability(mode)
+            .with_write_timeout(Duration::ZERO)
+            .with_data_path(temp.path().join("db"));
+        let engine = super::super::bootstrap::open(config, false).unwrap();
+        let db = Database::from_storage(engine.clone());
+        db.insert("s", 1, true).unwrap();
+        let (tx, ready) = mpsc::sync_channel(1);
+        let (resume, rx) = mpsc::sync_channel(1);
+        let rx = Mutex::new(rx);
+        let timeout = Duration::from_secs(10);
+        engine.set_snapshot_pre_wal_copy_hook(move || {
+            tx.send(()).unwrap();
+            rx.lock()
+                .unwrap()
+                .recv_timeout(timeout)
+                .expect("checked admission");
+        });
+        let dest = temp.path().join("copy");
+        let task = {
+            let db = db.clone();
+            let dest = dest.clone();
+            std::thread::spawn(move || db.snapshot(dest))
+        };
+        ready.recv_timeout(timeout).expect("snapshot paused");
+        assert!(matches!(
+            db.insert("s", 2, false),
+            Err(TsinkError::WriteTimeout { .. })
+        ));
+        assert_eq!(db.query("s").collect().unwrap(), [DataPoint::new(1, true)]);
+        resume.send(()).unwrap();
+        task.join().unwrap().unwrap();
+        engine.clear_snapshot_pre_wal_copy_hook();
+        db.insert("s", 2, false).unwrap();
+        let copy = Database::open(dest).unwrap();
+        assert_eq!(
+            copy.query("s").collect().unwrap(),
+            [DataPoint::new(1, true)]
+        );
+        copy.close().unwrap();
+        assert_eq!(
+            db.query("s").collect().unwrap(),
+            [DataPoint::new(1, true), DataPoint::new(2, false)]
+        );
+        db.close().unwrap();
+    }
+}
+
+#[test]
+fn checkpoint_during_failed_write_allows_retry_and_restart() -> crate::Result<()> {
+    use crate::Database;
+    use std::sync::{mpsc, Mutex};
+
+    let temp = TempDir::new()?;
+    let config = Config::new().with_data_path(temp.path());
+    let engine = super::super::bootstrap::open(config, false)?;
+    let db = Database::from_storage(engine.clone());
+    db.insert("existing", 1, 1_i64)?;
+    db.flush()?;
+
+    // Pause after reserving an ID, before WAL publication. Force the same
+    // full checkpoint a background flush makes at 4,096 pending definitions.
+    let (entered, ready) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let resume = Mutex::new(resume);
+    let wal = engine.persisted.wal.as_ref().unwrap();
+    wal.set_append_sync_hook(move || {
+        entered.send(()).unwrap();
+        resume
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        Err(TsinkError::Other("injected WAL sync failure".into()))
+    });
+    let writer = db.clone();
+    let job = std::thread::spawn(move || writer.insert("retry", 2, 42_i64));
+    ready.recv_timeout(Duration::from_secs(10)).unwrap();
+    {
+        let _gate = engine.compaction_gate();
+        engine.checkpoint_series_registry_index()?;
+    }
+    release.send(()).unwrap();
+    assert!(matches!(job.join().unwrap(), Err(TsinkError::Other(_))));
+    wal.clear_append_sync_hook();
+    assert!(db.query("retry").latest()?.is_none());
+    let checkpoint = SeriesRegistry::load_from_path(&temp.path().join(SERIES_INDEX_FILE_NAME))?;
+    assert!(checkpoint.resolve_existing("existing", &[]).is_some());
+    assert!(checkpoint.resolve_existing("retry", &[]).is_none());
+
+    db.insert("retry", 2, 42_i64)?;
+    // Leave the synchronized retry in the WAL without a shutdown checkpoint.
+    engine.stop_workers_and_release()?;
+    for _ in 0..2 {
+        let recovered = Database::open(temp.path())?;
+        assert_eq!(
+            recovered.query("retry").collect()?,
+            [DataPoint::new(2, 42_i64)]
+        );
+        assert_eq!(
+            recovered.query("existing").collect()?,
+            [DataPoint::new(1, 1_i64)]
+        );
+        recovered.close()?;
+    }
+    Ok(())
 }

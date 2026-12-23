@@ -7,12 +7,9 @@ mod sealed;
 #[path = "state/snapshot.rs"]
 mod snapshot;
 
-pub(super) use active::{
-    plan_partition_head_open, ActivePartitionHead, ActiveSeriesState, PartitionHeadOpenAction,
-};
+pub(super) use active::{partition_to_evict, ActivePartitionHead, ActiveSeriesState};
 pub(super) use persisted::{
     PersistedChunkRef, PersistedIndexState, PersistedSegmentState, PersistedSegmentTimeBucketIndex,
-    PersistedSeriesTimeRangeSummary,
 };
 pub(super) use sealed::SealedChunkKey;
 #[cfg(test)]

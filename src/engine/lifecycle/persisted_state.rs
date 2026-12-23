@@ -9,11 +9,11 @@ mod visibility;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::super::tiering::{PersistedSegmentTier, SegmentLaneFamily};
+use super::super::inventory::SegmentLaneFamily;
 use super::{
     saturating_u64_from_usize, state, Arc, ChunkStorage, HashMap, Label,
     LifecyclePublicationContext, Ordering, Path, PathBuf, PersistedChunkRef, PersistedIndexState,
-    Result, SeriesId, SeriesRegistry, SeriesValueFamily, TsinkError,
+    Result, SeriesId, SeriesRegistry, TsinkError,
 };
 use crate::engine::segment::{
     IndexedSegment, LoadedSegmentIndexes, PersistedSeries, SegmentPostingsIndex,
@@ -62,7 +62,7 @@ impl ChunkStorage {
             return Ok(());
         };
 
-        self.register_persisted_series_and_value_families(&series, &indexed_segments)?;
+        self.register_persisted_series(&series)?;
         let state_update = self.apply_loaded_segments_state_update(indexed_segments, &series)?;
         self.install_visible_persisted_state(PersistedVisibleStateInstall {
             refresh_series_ids: state_update.affected_series,
@@ -93,23 +93,14 @@ impl ChunkStorage {
     pub(in super::super) fn apply_loaded_segment_indexes(
         &self,
         loaded: LoadedSegmentIndexes,
-        reconcile_registry_with_persisted: bool,
+        has_registry: bool,
     ) -> Result<()> {
-        Self::validate_loaded_segment_indexes(&loaded, reconcile_registry_with_persisted)?;
+        Self::validate_loaded_segment_indexes(&loaded, has_registry)?;
         if !loaded.series.is_empty() {
-            self.register_persisted_series_and_value_families(
-                &loaded.series,
-                &loaded.indexed_segments,
-            )?;
+            self.register_persisted_series(&loaded.series)?;
         }
 
         let mut prepared_install = self.prepare_persisted_index_install(loaded)?;
-        if reconcile_registry_with_persisted {
-            self.reconcile_registry_with_persisted_series_ids(
-                &prepared_install.persisted_series_ids,
-            );
-        }
-
         self.rebuild_merged_postings_from_registry(&mut prepared_install.persisted_index)?;
         self.install_persisted_index_rebuild(prepared_install)
     }
@@ -117,8 +108,8 @@ impl ChunkStorage {
     pub(in super::super) fn persisted_segment_location_for_root(
         &self,
         root: &Path,
-    ) -> Result<(SegmentLaneFamily, PersistedSegmentTier)> {
-        for (lane, hot_root) in [
+    ) -> Result<SegmentLaneFamily> {
+        for (lane, lane_root) in [
             (
                 SegmentLaneFamily::Numeric,
                 self.persisted.numeric_lane_path.as_deref(),
@@ -128,23 +119,8 @@ impl ChunkStorage {
                 self.persisted.blob_lane_path.as_deref(),
             ),
         ] {
-            if hot_root.is_some_and(|hot_root| root.starts_with(hot_root)) {
-                return Ok((lane, PersistedSegmentTier::Hot));
-            }
-        }
-
-        if let Some(tiered_storage) = &self.persisted.tiered_storage {
-            for tier in [
-                PersistedSegmentTier::Hot,
-                PersistedSegmentTier::Warm,
-                PersistedSegmentTier::Cold,
-            ] {
-                for lane in [SegmentLaneFamily::Numeric, SegmentLaneFamily::Blob] {
-                    let lane_path = tiered_storage.lane_path(lane, tier);
-                    if root.starts_with(&lane_path) {
-                        return Ok((lane, tier));
-                    }
-                }
+            if lane_root.is_some_and(|lane_root| root.starts_with(lane_root)) {
+                return Ok(lane);
             }
         }
 
@@ -159,7 +135,7 @@ impl ChunkStorage {
         segment_roots: &[PathBuf],
     ) -> Result<()> {
         for root in segment_roots.iter().rev() {
-            crate::engine::fs_utils::remove_path_if_exists_and_sync_parent(root)?;
+            crate::engine::segment::set::rollback(root)?;
         }
 
         Ok(())

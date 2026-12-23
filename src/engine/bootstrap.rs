@@ -1,146 +1,139 @@
 use super::*;
-use crate::engine::fs_utils::{
-    copy_dir_contents, path_exists_no_follow, remove_path_if_exists_and_sync_parent,
-    rename_and_sync_parents, stage_dir_path, sync_dir,
-};
 use crate::engine::segment::{LoadedSegmentIndexes, WalHighWatermark};
 
-#[path = "bootstrap/discovery.rs"]
-mod discovery;
-#[path = "bootstrap/finalize.rs"]
-mod finalize;
-#[path = "bootstrap/hydrate.rs"]
-mod hydrate;
-#[path = "bootstrap/planning.rs"]
-mod planning;
 #[path = "bootstrap/recovery.rs"]
 mod recovery;
-#[path = "bootstrap/wal_open.rs"]
-mod wal_open;
-
 #[cfg(test)]
 #[path = "bootstrap/tests.rs"]
 mod tests;
 
-use discovery::StartupDiscoveryPhase;
-use finalize::StartupFinalizePhase;
-use hydrate::StartupHydrationPhase;
-use planning::StartupPlanningPhase;
-use recovery::StartupRecoveryPhase;
-use wal_open::StartupWalOpenPhase;
+use super::config::StoragePathLayout;
 
-pub(super) fn build_storage(builder: StorageBuilder) -> Result<Arc<dyn Storage>> {
-    let plan = StartupPlanningPhase::prepare(&builder)?;
-    let discovered = StartupDiscoveryPhase::discover(&builder, &plan)?;
-    let recovered = StartupRecoveryPhase::recover(&plan, discovered)?;
-    let finalize_state = recovered.finalize_state();
-    let replay_highwater = recovered.loaded_segments().wal_replay_highwater;
-    let next_segment_id = recovered.loaded_segments().next_segment_id;
-
-    let wal = StartupWalOpenPhase::open(&builder, &plan, replay_highwater)?;
-    let storage_options = plan.storage_options().clone();
-    let paths = plan.paths().clone();
-    let runtime_inputs = plan.into_runtime_inputs();
-
-    let storage = StartupHydrationPhase::create_storage(
-        builder.chunk_points(),
-        storage_options,
-        &paths,
-        next_segment_id,
-        wal,
-    )?;
-    StartupHydrationPhase::hydrate(
-        storage.as_ref(),
-        &builder,
-        recovered,
-        runtime_inputs.data_path_process_lock,
-    )?;
-    StartupFinalizePhase::run(
-        &storage,
-        finalize_state,
-        runtime_inputs.background_threads_enabled,
-        runtime_inputs.background_fail_fast,
-    )?;
-
-    Ok(storage as Arc<dyn Storage>)
+pub(super) fn build_storage(config: Config) -> Result<Arc<ChunkStorage>> {
+    open(config, true)
 }
 
-pub(super) fn restore_storage_from_snapshot(snapshot_path: &Path, data_path: &Path) -> Result<()> {
-    if snapshot_path == data_path {
-        return Err(TsinkError::InvalidConfiguration(
-            "snapshot and restore paths must differ".to_string(),
-        ));
+/// Staged copies are validated without launching background workers.
+pub(super) fn open(config: Config, start_workers: bool) -> Result<Arc<ChunkStorage>> {
+    directory::preflight(&config)?;
+    let lock = config
+        .data_path()
+        .map(DataPathProcessLock::acquire)
+        .transpose()?;
+    let stale = directory::validate_locked(&config)?;
+
+    let paths = StoragePathLayout::from(&config);
+    let recovered = recovery::recover(&paths)?;
+    let replay_from = recovered.segments.wal_replay_highwater;
+    // Neither compaction nor flushing may race with initial hydration and replay.
+    let mut options = ChunkStorageOptions::from(&config);
+    let background = start_workers && options.background_threads_enabled;
+    let defer_maintenance = background && !config.background_fail_fast;
+    let compaction_interval = options.compaction_interval;
+    options.background_threads_enabled = false;
+    let mut storage = ChunkStorage::new_with_data_path_and_options(
+        config.chunk_points,
+        None,
+        paths.numeric_lane_path,
+        paths.blob_lane_path,
+        recovered.segments.next_segment_id,
+        options,
+    )?;
+    if let Some(lock) = lock {
+        storage.install_data_path_process_lock(lock);
     }
 
-    let snapshot_meta =
-        std::fs::symlink_metadata(snapshot_path).map_err(|err| TsinkError::IoWithPath {
-            path: snapshot_path.to_path_buf(),
-            source: err,
-        })?;
-    if !snapshot_meta.is_dir() {
-        return Err(TsinkError::InvalidConfiguration(format!(
-            "snapshot path is not a directory: {}",
-            snapshot_path.display()
-        )));
-    }
-
-    let Some(parent) = data_path.parent() else {
-        return Err(TsinkError::InvalidConfiguration(format!(
-            "restore target has no parent directory: {}",
-            data_path.display()
-        )));
-    };
-    std::fs::create_dir_all(parent)?;
-
-    let staging = stage_dir_path(data_path, "restore-staging")?;
-    std::fs::create_dir_all(&staging)?;
-    if let Err(err) = copy_dir_contents(snapshot_path, &staging) {
-        let _ = remove_path_if_exists_and_sync_parent(&staging);
-        return Err(err);
-    }
-
-    sync_dir(&staging)?;
-
-    let backup = if path_exists_no_follow(data_path)? {
-        Some(stage_dir_path(data_path, "restore-backup")?)
-    } else {
-        None
-    };
-
-    if let Some(backup_path) = backup.as_ref() {
-        if let Err(err) = rename_and_sync_parents(data_path, backup_path) {
-            let _ = remove_path_if_exists_and_sync_parent(&staging);
-            return Err(err);
+    let hydrated = (|| -> Result<()> {
+        let reconcile = recovered.registry.is_some();
+        if let Some(loaded) = recovered.registry {
+            storage.replace_registry_from_persisted_state(
+                loaded.registry,
+                loaded.delta_series_count,
+            )?;
         }
-    }
-
-    if let Err(activate_err) = rename_and_sync_parents(&staging, data_path) {
-        let mut rollback_err = None;
-        if let Some(backup_path) = backup.as_ref() {
-            if let Err(err) = rename_and_sync_parents(backup_path, data_path) {
-                rollback_err = Some(err);
+        storage.load_tombstones_index()?;
+        // Opening the log can trim an unpublished suffix. Verify all input
+        // formats and the deletion store before allowing that or index repairs.
+        storage.persisted.wal = open_wal(
+            &config,
+            paths.wal_path.as_deref(),
+            recovered.segments.wal_append_floor,
+        )?;
+        if !recovered.checkpoint_registry {
+            let registry = storage.catalog.registry.read();
+            for segment in &recovered.segments.indexed_segments {
+                crate::engine::segment::restore_missing_indexes(segment, &registry)?;
             }
         }
-        let _ = remove_path_if_exists_and_sync_parent(&staging);
-
-        if let Some(rollback_err) = rollback_err {
-            return Err(TsinkError::Other(format!(
-                "restore activation failed: {activate_err}; rollback failed: {rollback_err}"
-            )));
+        storage.apply_loaded_segment_indexes(recovered.segments, reconcile)?;
+        storage.replay_from_wal(replay_from)?;
+        // A delta can add a definition but cannot revoke a stale binding.
+        // Checkpoint removals before a new write can assign another ID to
+        // the same key and leave the next WAL replay with both definitions.
+        let pruned = reconcile && storage.retain_recovered_series()?;
+        for lane in [
+            storage.persisted.numeric_lane_path.as_deref(),
+            storage.persisted.blob_lane_path.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            crate::engine::segment::set::initialize(lane)?;
         }
-        return Err(activate_err);
-    }
-
-    if let Some(backup_path) = backup {
-        if let Err(cleanup_err) = remove_path_if_exists_and_sync_parent(&backup_path) {
-            return Err(TsinkError::Other(format!(
-                "restore succeeded but failed to remove backup {}: {cleanup_err}",
-                backup_path.display()
-            )));
+        if let Some(path) = storage.tombstone_path() {
+            crate::engine::tombstone::initialize(&path)?;
         }
-    }
+        directory::record_identity(&config)?;
+        directory::clean_staging(stale)?;
 
-    Ok(())
+        if !defer_maintenance {
+            storage.sweep_expired_persisted_segments()?;
+            storage.reconcile_live_metadata_indexes()?;
+        }
+        if recovered.checkpoint_registry || pruned {
+            storage.checkpoint_series_registry_index()?;
+        } else {
+            storage.persist_series_registry_index()?;
+        }
+        if storage.memory_budget_value() != usize::MAX {
+            storage.refresh_memory_usage();
+            storage.enforce_memory_budget_if_needed()?;
+        }
+
+        Ok(())
+    })();
+    let storage = Arc::new(storage);
+    let opened = hydrated.and_then(|()| {
+        if background {
+            storage.start_background_flush_thread(DEFAULT_FLUSH_INTERVAL)?;
+            storage.start_background_persisted_refresh_thread()?;
+            storage.start_background_compaction_thread(compaction_interval)?;
+            if defer_maintenance {
+                storage.schedule_startup_maintenance();
+            }
+        }
+        Ok(())
+    });
+    if let Err(err) = opened {
+        // Drop must never checkpoint a partially hydrated view over the original.
+        storage.stop_workers_and_release()?;
+        return Err(err);
+    }
+    Ok(storage)
+}
+
+fn open_wal(
+    config: &Config,
+    wal_path: Option<&Path>,
+    append_floor: WalHighWatermark,
+) -> Result<Option<FramedWal>> {
+    let Some(path) = wal_path.filter(|_| config.wal_enabled()) else {
+        return Ok(None);
+    };
+    let wal =
+        FramedWal::open_with_buffer_size(path, config.wal_sync_mode(), config.wal_buffer_size)?;
+    wal.ensure_min_highwater(append_floor)?;
+    Ok(Some(wal))
 }
 
 pub(super) fn merge_loaded_segment_indexes(
@@ -156,8 +149,7 @@ pub(super) fn merge_loaded_segment_indexes(
 
     for series in blob.series.drain(..) {
         match series_by_id.get(&series.series_id) {
-            Some(existing)
-                if existing.metric == series.metric && existing.labels == series.labels => {}
+            Some(existing) if existing == &series => {}
             Some(_) => {
                 return Err(TsinkError::DataCorruption(format!(
                     "series id {} conflicts across lane segment families",
@@ -187,10 +179,15 @@ pub(super) fn merge_loaded_segment_indexes(
         (false, false) => WalHighWatermark::default(),
     };
 
+    // A NoWal snapshot can retain old segment checkpoints without the log.
+    // If the new log reused those positions, an interrupted two-lane flush
+    // could make the old lane appear to cover a newly acknowledged batch.
+    let append_floor = numeric.wal_append_floor.max(blob.wal_append_floor);
     Ok(LoadedSegmentIndexes {
         next_segment_id: numeric.next_segment_id.max(blob.next_segment_id).max(1),
         series: series_by_id.into_values().collect(),
         indexed_segments,
         wal_replay_highwater: replay_highwater,
+        wal_append_floor: append_floor,
     })
 }

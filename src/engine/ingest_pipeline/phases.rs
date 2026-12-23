@@ -1,11 +1,9 @@
 use std::collections::BTreeMap;
 
 use super::super::super::{
-    SeriesDefinitionFrame, SeriesId, SeriesResolution, SeriesValueFamily, TsinkError, Value,
-    ValueLane, WalHighWatermark,
+    SeriesId, SeriesResolution, SeriesValueFamily, TsinkError, Value, ValueLane, WalHighWatermark,
 };
 use crate::engine::wal::LogicalWalWrite;
-use crate::WriteAcknowledgement;
 
 #[derive(Debug)]
 pub(super) struct PendingPoint {
@@ -13,7 +11,6 @@ pub(super) struct PendingPoint {
     pub(super) lane: ValueLane,
     pub(super) ts: i64,
     pub(super) value: Value,
-    pub(super) wal_highwater: WalHighWatermark,
 }
 
 #[derive(Debug)]
@@ -21,14 +18,11 @@ pub(super) struct PreparedWalWrite {
     pub(super) encoded_series_definition_payloads: Vec<Vec<u8>>,
     pub(super) encoded_samples_payload: Option<Vec<u8>>,
     pub(super) encoded_bytes: u64,
-    pub(super) sample_batch_count: usize,
-    pub(super) sample_point_count: usize,
 }
 
 #[derive(Debug)]
 pub(super) struct ResolvedWrite {
     pub(super) pending_points: Vec<PendingPoint>,
-    pub(super) new_series_defs: Vec<SeriesDefinitionFrame>,
     pub(super) created_series: Vec<SeriesResolution>,
 }
 
@@ -51,13 +45,17 @@ pub(super) struct StagedWrite<'a> {
     pub(super) assigned_series_families: Vec<SeriesId>,
 }
 
-pub(super) struct AppliedWrite<'a> {
-    pub(super) prepared_wal: Option<PreparedWalWrite>,
-    pub(super) staged_wal: Option<StagedWalWrite<'a>>,
+pub(super) struct PreparedShard {
+    pub(super) index: usize,
+    pub(super) states: BTreeMap<SeriesId, super::super::super::ActiveSeriesState>,
+    pub(super) finalized: Vec<(SeriesId, super::super::super::Chunk)>,
+    pub(super) timestamps: Vec<(SeriesId, i64)>,
 }
 
-pub(super) struct CommittedWrite {
-    pub(super) acknowledgement: WriteAcknowledgement,
+pub(super) struct AppliedWrite<'a> {
+    pub(super) staged: StagedWrite<'a>,
+    pub(super) changes: Vec<PreparedShard>,
+    pub(super) _stable: parking_lot::RwLockReadGuard<'a, ()>,
 }
 
 pub(super) type PrepareResolvedWriteError = Box<(ResolvedWrite, TsinkError)>;

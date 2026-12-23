@@ -3,59 +3,51 @@ use super::super::*;
 use super::snapshot::record_active_series_snapshot_point_count;
 use super::snapshot::{ActivePartitionSnapshot, ActiveSeriesSnapshot};
 
+#[derive(Clone)]
 pub(in crate::engine::storage_engine) struct ActiveSeriesState {
     pub(in crate::engine::storage_engine) series_id: SeriesId,
     pub(in crate::engine::storage_engine) lane: ValueLane,
     pub(in crate::engine::storage_engine) point_cap: usize,
-    pub(in crate::engine::storage_engine) partition_heads: BTreeMap<i64, ActivePartitionHead>,
+    // A B-tree node has room for several entries, but most series use one
+    // partition. Keep unused slots pointer-sized instead of reserving builders.
+    pub(in crate::engine::storage_engine) partition_heads: BTreeMap<i64, Box<ActivePartitionHead>>,
     pub(in crate::engine::storage_engine) current_partition_id: Option<i64>,
 }
 
+#[derive(Clone)]
 pub(in crate::engine::storage_engine) struct ActivePartitionHead {
     pub(in crate::engine::storage_engine) builder: ChunkBuilder,
     pub(in crate::engine::storage_engine) builder_value_heap_bytes: usize,
-    pub(in crate::engine::storage_engine) min_wal_highwater: Option<WalHighWatermark>,
-    pub(in crate::engine::storage_engine) max_wal_highwater: WalHighWatermark,
 }
 
-pub(in crate::engine::storage_engine) enum PartitionHeadOpenAction {
-    UseExisting,
-    OpenNew { evict_partition_id: Option<i64> },
-}
-
-pub(in crate::engine::storage_engine) fn plan_partition_head_open<T>(
+pub(in crate::engine::storage_engine) fn partition_to_evict<T>(
     partition_heads: &BTreeMap<i64, T>,
     next_partition: i64,
     ts: i64,
     max_partition_heads: usize,
-) -> Result<PartitionHeadOpenAction> {
-    if partition_heads.contains_key(&next_partition) {
-        return Ok(PartitionHeadOpenAction::UseExisting);
+    replay: bool,
+) -> Result<Option<i64>> {
+    if partition_heads.len() < max_partition_heads.max(1)
+        || partition_heads.contains_key(&next_partition)
+    {
+        return Ok(None);
     }
-
-    let max_partition_heads = max_partition_heads.max(1);
-    if partition_heads.len() < max_partition_heads {
-        return Ok(PartitionHeadOpenAction::OpenNew {
-            evict_partition_id: None,
-        });
-    }
-
-    let Some(oldest_active_partition_id) = partition_heads.keys().next().copied() else {
-        return Ok(PartitionHeadOpenAction::OpenNew {
-            evict_partition_id: None,
-        });
+    let Some((&oldest_active_partition_id, _)) = partition_heads.first_key_value() else {
+        return Ok(None);
     };
-    let newest_active_partition_id = partition_heads
-        .keys()
-        .next_back()
-        .copied()
-        .expect("non-empty partition head set must have a newest partition");
 
     // Once the fanout limit is full, keep a sliding window of the newest active
     // partitions. Existing heads remain writable, and mildly late partitions can
     // displace the oldest active head. Only writes older than the current active
     // window are rejected.
-    if next_partition < oldest_active_partition_id {
+    // Recovery replays already admitted writes, possibly with a new
+    // partition duration or a smaller head limit.
+    if !replay && next_partition < oldest_active_partition_id {
+        let newest_active_partition_id = partition_heads
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(oldest_active_partition_id);
         return Err(TsinkError::LateWritePartitionFanoutExceeded {
             timestamp: ts,
             partition_id: next_partition,
@@ -65,18 +57,18 @@ pub(in crate::engine::storage_engine) fn plan_partition_head_open<T>(
         });
     }
 
-    Ok(PartitionHeadOpenAction::OpenNew {
-        evict_partition_id: Some(oldest_active_partition_id),
-    })
+    Ok(Some(oldest_active_partition_id))
 }
 
 impl ActivePartitionHead {
+    // Owned allocation and the key and pointer in the series' partition map.
+    pub(in crate::engine::storage_engine) const ENTRY_BYTES: usize =
+        std::mem::size_of::<Self>() + std::mem::size_of::<(i64, Box<Self>)>();
+
     fn new(series_id: SeriesId, lane: ValueLane, point_cap: usize) -> Self {
         Self {
             builder: ChunkBuilder::new(series_id, lane, point_cap),
             builder_value_heap_bytes: 0,
-            min_wal_highwater: None,
-            max_wal_highwater: WalHighWatermark::default(),
         }
     }
 
@@ -90,13 +82,9 @@ impl ActivePartitionHead {
             ChunkBuilder::new(series_id, lane, point_cap),
         );
         let builder_value_heap_bytes = std::mem::take(&mut self.builder_value_heap_bytes);
-        let min_wal_highwater = self.min_wal_highwater.take();
-        let max_wal_highwater = std::mem::take(&mut self.max_wal_highwater);
         Self {
             builder,
             builder_value_heap_bytes,
-            min_wal_highwater,
-            max_wal_highwater,
         }
     }
 }
@@ -120,56 +108,27 @@ impl ActiveSeriesState {
         &mut self,
         ts: i64,
         value: Value,
-        wal_highwater: WalHighWatermark,
-    ) {
-        let partition_id = self
-            .current_partition_id
-            .expect("rotate_partition_if_needed must run before append_point");
-        let head = self
-            .partition_heads
-            .get_mut(&partition_id)
-            .expect("active partition head must exist before append_point");
+        partition_window: i64,
+        max_heads: usize,
+        replay: bool,
+    ) -> Result<Option<Chunk>> {
+        let id = super::super::partition_id_for_timestamp(ts, partition_window);
+        let evicted = match partition_to_evict(&self.partition_heads, id, ts, max_heads, replay)? {
+            Some(oldest) => self.finalize_partition_head(oldest)?,
+            None => None,
+        };
+        self.current_partition_id = Some(id);
+        let head = self.partition_heads.entry(id).or_insert_with(|| {
+            Box::new(ActivePartitionHead::new(
+                self.series_id,
+                self.lane,
+                self.point_cap,
+            ))
+        });
         head.builder_value_heap_bytes = head
             .builder_value_heap_bytes
             .saturating_add(super::super::value_heap_bytes(&value));
         head.builder.append(ts, value);
-        head.min_wal_highwater = Some(
-            head.min_wal_highwater
-                .map_or(wal_highwater, |current| current.min(wal_highwater)),
-        );
-        head.max_wal_highwater = head.max_wal_highwater.max(wal_highwater);
-    }
-
-    pub(in crate::engine::storage_engine) fn rotate_partition_if_needed(
-        &mut self,
-        ts: i64,
-        partition_window: i64,
-        max_partition_heads: usize,
-    ) -> Result<Option<Chunk>> {
-        let partition_window = partition_window.max(1);
-        let next_partition = super::super::partition_id_for_timestamp(ts, partition_window);
-        let mut evicted = None;
-        match plan_partition_head_open(
-            &self.partition_heads,
-            next_partition,
-            ts,
-            max_partition_heads,
-        )? {
-            PartitionHeadOpenAction::UseExisting => {
-                self.current_partition_id = Some(next_partition);
-                return Ok(None);
-            }
-            PartitionHeadOpenAction::OpenNew { evict_partition_id } => {
-                if let Some(partition_id) = evict_partition_id {
-                    evicted = self.finalize_partition_head(partition_id)?;
-                }
-            }
-        }
-
-        self.current_partition_id = Some(next_partition);
-        self.partition_heads
-            .entry(next_partition)
-            .or_insert_with(|| ActivePartitionHead::new(self.series_id, self.lane, self.point_cap));
         Ok(evicted)
     }
 
@@ -189,11 +148,35 @@ impl ActiveSeriesState {
         self.finalize_full_partition_chunk(partition_id)
     }
 
+    pub(in crate::engine::storage_engine) fn expire_before(&mut self, cutoff: i64) -> bool {
+        let mut changed = false;
+        self.partition_heads.retain(|_, head| {
+            if head.builder.expire_before(cutoff) {
+                changed = true;
+                head.builder_value_heap_bytes = head
+                    .builder
+                    .iter_points()
+                    .map(|point| value_heap_bytes(&point.value))
+                    .sum();
+            }
+            !head.builder.is_empty()
+        });
+        if self
+            .current_partition_id
+            .is_some_and(|id| !self.partition_heads.contains_key(&id))
+        {
+            self.current_partition_id = self.partition_heads.keys().next_back().copied();
+        }
+        changed
+    }
+
     pub(in crate::engine::storage_engine) fn flush_partial(&mut self) -> Result<Option<Chunk>> {
-        let Some(partition_id) = self.partition_heads.keys().next().copied() else {
-            return Ok(None);
-        };
-        self.finalize_partition_head(partition_id)
+        while let Some(partition_id) = self.partition_heads.keys().next().copied() {
+            if let Some(chunk) = self.finalize_partition_head(partition_id)? {
+                return Ok(Some(chunk));
+            }
+        }
+        Ok(None)
     }
 
     pub(in crate::engine::storage_engine) fn flush_background_eligible_partial(
@@ -201,15 +184,23 @@ impl ActiveSeriesState {
     ) -> Result<Option<Chunk>> {
         // Background-eligible flushes keep the current head open so callers like admission
         // pressure relief can persist older work without fragmenting the live head.
-        let Some(partition_id) = self
+        while let Some(partition_id) = self
             .partition_heads
             .keys()
             .copied()
             .find(|partition_id| Some(*partition_id) != self.current_partition_id)
-        else {
-            return Ok(None);
-        };
-        self.finalize_partition_head(partition_id)
+        {
+            if let Some(chunk) = self.finalize_partition_head(partition_id)? {
+                return Ok(Some(chunk));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(in crate::engine::storage_engine) fn has_points(&self) -> bool {
+        self.partition_heads
+            .values()
+            .any(|head| !head.builder.is_empty())
     }
 
     pub(in crate::engine::storage_engine) fn flush_current_partial(
@@ -289,22 +280,18 @@ impl ActiveSeriesState {
             .flat_map(|head| head.builder.iter_points())
     }
 
-    pub(in crate::engine::storage_engine) fn min_wal_highwater(&self) -> Option<WalHighWatermark> {
-        self.partition_heads
-            .values()
-            .filter_map(|head| head.min_wal_highwater)
-            .min()
-    }
-
     fn finalize_partition_head(&mut self, partition_id: i64) -> Result<Option<Chunk>> {
-        let Some(head) = self.partition_heads.remove(&partition_id) else {
+        let Some(head) = self.partition_heads.get(&partition_id) else {
             return Ok(None);
         };
+        // A failed encoder must leave the original head available to retry.
+        let chunk = self.finalize_head_chunk(head.as_ref().clone())?;
+        self.partition_heads.remove(&partition_id);
         if self.current_partition_id == Some(partition_id) {
             self.current_partition_id = self.partition_heads.keys().next_back().copied();
         }
 
-        self.finalize_head_chunk(head)
+        Ok(chunk)
     }
 
     fn finalize_full_partition_chunk(&mut self, partition_id: i64) -> Result<Option<Chunk>> {
@@ -344,7 +331,6 @@ impl ActiveSeriesState {
             self.lane,
         )?);
         chunk.encoded_payload = encoded.payload;
-        chunk.wal_highwater = head.max_wal_highwater;
 
         Ok(Some(chunk))
     }
@@ -359,8 +345,9 @@ mod tests {
     fn active_series_snapshot_in_range_skips_irrelevant_partitions() {
         let mut state = ActiveSeriesState::new(1, ValueLane::Numeric, 8);
         for ts in [1, 2, 12, 17, 22] {
-            state.rotate_partition_if_needed(ts, 10, 8).unwrap();
-            state.append_point(ts, Value::I64(ts), WalHighWatermark::default());
+            state
+                .append_point(ts, Value::I64(ts), 10, 8, false)
+                .unwrap();
         }
 
         let points = state

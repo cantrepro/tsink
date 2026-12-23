@@ -26,8 +26,8 @@ fn replace_numeric_lane_with_file(root: &Path) {
 
 #[test]
 fn rejects_mixed_numeric_insert_when_wal_is_disabled() {
-    let storage = StorageBuilder::new()
-        .with_wal_enabled(false)
+    let storage = Config::new()
+        .with_durability(crate::Durability::NoWal)
         .with_chunk_points(8)
         .build()
         .unwrap();
@@ -48,8 +48,8 @@ fn rejects_mixed_numeric_insert_when_wal_is_disabled() {
 
 #[test]
 fn rejects_mixed_numeric_insert_across_calls_when_wal_is_disabled() {
-    let storage = StorageBuilder::new()
-        .with_wal_enabled(false)
+    let storage = Config::new()
+        .with_durability(crate::Durability::NoWal)
         .with_chunk_points(8)
         .build()
         .unwrap();
@@ -103,6 +103,7 @@ fn failed_insert_rolls_back_new_series_metadata_immediately() {
 #[test]
 fn repeated_failed_high_cardinality_inserts_keep_registry_memory_accounting_aligned() {
     let storage = ChunkStorage::new(4, None);
+    let before = storage.memory_used();
 
     for series_idx in 0..256 {
         let labels = vec![
@@ -145,6 +146,11 @@ fn repeated_failed_high_cardinality_inserts_keep_registry_memory_accounting_alig
         storage.list_metrics().unwrap().is_empty(),
         "repeated rollback churn should not materialize any committed series",
     );
+    assert_eq!(
+        storage.memory_used(),
+        before,
+        "rejected label strings must be released"
+    );
 }
 
 #[test]
@@ -153,7 +159,7 @@ fn failed_mixed_numeric_insert_does_not_resurrect_series_after_reopen() {
     let labels = vec![Label::new("host", "a")];
 
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(temp_dir.path())
             .with_timestamp_precision(TimestampPrecision::Seconds)
             .with_chunk_points(2)
@@ -171,7 +177,7 @@ fn failed_mixed_numeric_insert_does_not_resurrect_series_after_reopen() {
         storage.close().unwrap();
     }
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
@@ -189,13 +195,13 @@ fn failed_mixed_numeric_insert_does_not_resurrect_series_after_reopen() {
 }
 
 #[test]
-fn wal_append_failure_does_not_ingest_points_or_survive_reopen() {
+fn oversized_batch_rejected_before_registration_and_after_reopen() {
     let temp_dir = TempDir::new().unwrap();
     let metric = "wal_append_atomicity";
     let oversized_value = vec![0xAB; (64 * 1024 * 1024) + 1];
 
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(temp_dir.path())
             .with_timestamp_precision(TimestampPrecision::Seconds)
             .with_chunk_points(2)
@@ -207,20 +213,20 @@ fn wal_append_failure_does_not_ingest_points_or_survive_reopen() {
             .unwrap_err();
         assert!(matches!(
             err,
-            TsinkError::InvalidConfiguration(message)
-                if message.contains("WAL frame payload too large")
+            TsinkError::BatchTooLarge { unit: "bytes of keys and variable data",actual,limit }
+                if limit==64*1024*1024 && actual==limit+1+metric.len()+12
         ));
 
         let points = storage.select(metric, &[], 0, 10).unwrap();
         assert!(
             points.is_empty(),
-            "failed WAL append must not expose ingested points in memory"
+            "oversized write must not expose ingested points in memory"
         );
 
         storage.close().unwrap();
     }
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
@@ -230,7 +236,7 @@ fn wal_append_failure_does_not_ingest_points_or_survive_reopen() {
     let points = reopened.select(metric, &[], 0, 10).unwrap();
     assert!(
         points.is_empty(),
-        "failed WAL append must not leave points durable after reopen"
+        "oversized write must not leave points durable after reopen"
     );
 
     reopened.close().unwrap();
@@ -239,6 +245,7 @@ fn wal_append_failure_does_not_ingest_points_or_survive_reopen() {
 #[test]
 fn wal_sync_failure_does_not_ingest_points_or_survive_reopen() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let metric = "wal_sync_atomicity";
 
     {
@@ -305,11 +312,11 @@ fn wal_sync_failure_does_not_ingest_points_or_survive_reopen() {
         storage.close().unwrap();
     }
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
-        .with_wal_sync_mode(WalSyncMode::PerAppend)
+        .with_durability(crate::Durability::Sync)
         .build()
         .unwrap();
 
@@ -322,7 +329,7 @@ fn wal_sync_failure_does_not_ingest_points_or_survive_reopen() {
 }
 
 #[test]
-fn wal_observability_distinguishes_appended_and_durable_progress_for_periodic_mode() {
+fn periodic_sync_advances_the_durable_boundary_to_the_appended_batch() {
     let temp_dir = TempDir::new().unwrap();
     let wal = FramedWal::open(
         temp_dir.path().join(WAL_DIR_NAME),
@@ -344,23 +351,21 @@ fn wal_observability_distinguishes_appended_and_durable_progress_for_periodic_mo
     .unwrap();
 
     storage
-        .insert_rows(&[Row::new("wal_observability_gap", DataPoint::new(1, 1.0))])
+        .insert_rows(&[Row::new("periodic_sync", DataPoint::new(1, 1.0))])
         .unwrap();
 
-    let obs = storage.observability_snapshot();
-    assert_eq!(obs.wal.sync_mode, "periodic");
-    assert!(!obs.wal.acknowledged_writes_durable);
-    assert_eq!(obs.wal.durable_highwater_segment, 0);
-    assert_eq!(obs.wal.durable_highwater_frame, 0);
-    assert!(
-        obs.wal.highwater_frame > obs.wal.durable_highwater_frame,
-        "periodic mode should expose appended WAL progress ahead of durable progress"
-    );
+    let wal = storage.persisted.wal.as_ref().unwrap();
+    let appended = wal.current_appended_highwater();
+    assert_eq!(wal.current_durable_highwater(), WalHighWatermark::default());
+    assert!(appended > wal.current_durable_highwater());
+    storage.sync().unwrap();
+    assert_eq!(wal.current_durable_highwater(), appended);
 }
 
 #[test]
 fn committed_write_survives_post_commit_memory_pressure_failure() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let numeric_root = temp_dir.path().join(NUMERIC_LANE_ROOT);
     let wal = FramedWal::open(temp_dir.path().join(WAL_DIR_NAME), WalSyncMode::PerAppend).unwrap();
     let storage = Arc::new(
@@ -422,12 +427,11 @@ fn committed_write_survives_post_commit_memory_pressure_failure() {
     std::fs::remove_file(&numeric_root).unwrap();
     std::fs::create_dir_all(&numeric_root).unwrap();
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
-        .with_retention_enforced(false)
-        .with_wal_sync_mode(WalSyncMode::PerAppend)
+        .with_durability(crate::Durability::Sync)
         .build()
         .unwrap();
 
@@ -444,6 +448,7 @@ fn committed_write_survives_post_commit_memory_pressure_failure() {
 #[test]
 fn post_wal_append_failure_aborts_staged_frames_and_does_not_survive_reopen() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let labels = vec![Label::new("host", "a")];
     let metric = "post_wal_append_failure";
 
@@ -516,7 +521,7 @@ fn post_wal_append_failure_aborts_staged_frames_and_does_not_survive_reopen() {
         );
         assert!(
             !storage
-                .list_metrics_with_wal()
+                .list_metrics()
                 .unwrap()
                 .into_iter()
                 .any(|series| series.name == metric && series.labels == labels),
@@ -526,18 +531,18 @@ fn post_wal_append_failure_aborts_staged_frames_and_does_not_survive_reopen() {
         storage.close().unwrap();
     }
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
-        .with_wal_sync_mode(WalSyncMode::PerAppend)
+        .with_durability(crate::Durability::Sync)
         .build()
         .unwrap();
 
     assert!(reopened.select(metric, &labels, 0, 10).unwrap().is_empty());
     assert!(
         !reopened
-            .list_metrics_with_wal()
+            .list_metrics()
             .unwrap()
             .into_iter()
             .any(|series| series.name == metric && series.labels == labels),
@@ -550,6 +555,7 @@ fn post_wal_append_failure_aborts_staged_frames_and_does_not_survive_reopen() {
 #[test]
 fn crash_after_wal_persist_before_memory_ingest_does_not_resurrect_write() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let labels = vec![Label::new("host", "a")];
     let metric = "persist_before_ingest_crash";
 
@@ -598,18 +604,18 @@ fn crash_after_wal_persist_before_memory_ingest_does_not_resurrect_write() {
         );
     }
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
-        .with_wal_sync_mode(WalSyncMode::PerAppend)
+        .with_durability(crate::Durability::Sync)
         .build()
         .unwrap();
 
     assert!(reopened.select(metric, &labels, 0, 10).unwrap().is_empty());
     assert!(
         !reopened
-            .list_metrics_with_wal()
+            .list_metrics()
             .unwrap()
             .into_iter()
             .any(|series| series.name == metric && series.labels == labels),
@@ -620,8 +626,9 @@ fn crash_after_wal_persist_before_memory_ingest_does_not_resurrect_write() {
 }
 
 #[test]
-fn crash_after_memory_ingest_before_wal_publish_does_not_resurrect_write() {
+fn crash_after_staging_before_wal_publish_does_not_resurrect_write() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let labels = vec![Label::new("host", "a")];
     let metric = "ingest_before_publish_crash";
 
@@ -644,7 +651,7 @@ fn crash_after_memory_ingest_before_wal_publish_does_not_resurrect_write() {
             .unwrap(),
         );
 
-        storage.set_ingest_crash_after_memory_ingest_before_publish();
+        storage.set_ingest_crash_after_staging_before_publish();
 
         let panic_result = catch_unwind(AssertUnwindSafe({
             let storage = Arc::clone(&storage);
@@ -658,8 +665,8 @@ fn crash_after_memory_ingest_before_wal_publish_does_not_resurrect_write() {
         assert!(panic_result.is_err());
         assert_eq!(
             storage.select(metric, &labels, 0, 10).unwrap(),
-            vec![DataPoint::new(1, 1.0)],
-            "the write should already be live in memory before the publish step crashes"
+            Vec::<DataPoint>::new(),
+            "staged points must stay private until WAL publication"
         );
         assert!(
             !storage
@@ -685,18 +692,18 @@ fn crash_after_memory_ingest_before_wal_publish_does_not_resurrect_write() {
         );
     }
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
-        .with_wal_sync_mode(WalSyncMode::PerAppend)
+        .with_durability(crate::Durability::Sync)
         .build()
         .unwrap();
 
     assert!(reopened.select(metric, &labels, 0, 10).unwrap().is_empty());
     assert!(
         !reopened
-            .list_metrics_with_wal()
+            .list_metrics()
             .unwrap()
             .into_iter()
             .any(|series| series.name == metric && series.labels == labels),
@@ -746,13 +753,14 @@ fn failed_ingest_does_not_append_wal_samples() {
         let mut active = storage.active_shard(series_id).write();
         let state = active.get_mut(&series_id).unwrap();
         state
-            .rotate_partition_if_needed(
+            .append_point(
                 2,
+                Value::I64(2),
                 storage.runtime.partition_window,
                 storage.runtime.max_active_partition_heads_per_series,
+                false,
             )
             .unwrap();
-        state.append_point(2, Value::I64(2), WalHighWatermark::default());
     }
 
     let err = storage
@@ -933,7 +941,7 @@ fn wal_replay_rejects_family_drift_after_persisted_history() {
         .unwrap();
 
     let err = reopened
-        .replay_from_wal(WalHighWatermark::default(), WalReplayMode::Strict)
+        .replay_from_wal(WalHighWatermark::default())
         .unwrap_err();
     assert!(matches!(
         err,
@@ -999,7 +1007,6 @@ fn incremental_persisted_segment_adoption_rejects_family_drift() {
         },
         points: conflicting_points,
         encoded_payload: encoded.payload,
-        wal_highwater: WalHighWatermark::default(),
     };
     let mut conflicting_chunks = HashMap::new();
     conflicting_chunks.insert(series_id, vec![conflicting_chunk]);

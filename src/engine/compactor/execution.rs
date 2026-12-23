@@ -1,221 +1,42 @@
 use super::*;
 
-fn compaction_replacement_dir(data_path: &Path) -> PathBuf {
-    data_path.join(COMPACTION_REPLACEMENT_DIR)
-}
-
-fn validate_relative_segment_path(path: &str) -> Result<&Path> {
-    let candidate = Path::new(path);
-    if candidate.is_absolute()
-        || candidate
-            .components()
-            .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err(TsinkError::DataCorruption(format!(
-            "invalid compaction replacement path: {path}"
-        )));
-    }
-    Ok(candidate)
-}
-
-fn segment_rel_path(data_path: &Path, segment_root: &Path) -> Result<String> {
-    let relative = segment_root.strip_prefix(data_path).map_err(|_| {
-        TsinkError::InvalidConfiguration(format!(
-            "segment root {} is outside compactor data path {}",
-            segment_root.display(),
-            data_path.display()
-        ))
-    })?;
-
-    Ok(relative.to_string_lossy().into_owned())
-}
-
-fn replacement_marker_path(data_path: &Path) -> PathBuf {
-    let ts_nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos() as u64)
-        .unwrap_or(0);
-    let nonce = COMPACTION_REPLACEMENT_COUNTER.fetch_add(1, Ordering::Relaxed);
-    compaction_replacement_dir(data_path).join(format!("replace-{ts_nanos:016x}-{nonce:016x}.json"))
-}
-
-pub(super) fn write_compaction_replacement_marker(
-    data_path: &Path,
-    source_segments: &[PathBuf],
-    output_segments: &[PathBuf],
-) -> Result<PathBuf> {
-    if source_segments.is_empty() || output_segments.is_empty() {
-        return Err(TsinkError::InvalidConfiguration(
-            "compaction replacement marker requires source and output segments".to_string(),
-        ));
-    }
-
-    let source_segments = source_segments
-        .iter()
-        .map(|path| segment_rel_path(data_path, path))
-        .collect::<Result<Vec<_>>>()?;
-    let output_segments = output_segments
-        .iter()
-        .map(|path| segment_rel_path(data_path, path))
-        .collect::<Result<Vec<_>>>()?;
-    let marker = CompactionReplacementMarker {
-        version: COMPACTION_REPLACEMENT_VERSION,
-        source_segments,
-        output_segments,
-    };
-
-    let marker_dir = compaction_replacement_dir(data_path);
-    fs::create_dir_all(&marker_dir)?;
-    let marker_path = replacement_marker_path(data_path);
-    let payload = serde_json::to_vec(&marker)?;
-    write_file_atomically_and_sync_parent(&marker_path, &payload)?;
-    Ok(marker_path)
-}
-
-fn parse_compaction_replacement_marker(path: &Path) -> Result<CompactionReplacementMarker> {
-    let bytes = fs::read(path)?;
-    let marker: CompactionReplacementMarker = serde_json::from_slice(&bytes)?;
-    if marker.version != COMPACTION_REPLACEMENT_VERSION {
-        return Err(TsinkError::DataCorruption(format!(
-            "unsupported compaction replacement marker version {}",
-            marker.version
-        )));
-    }
-    if marker.source_segments.is_empty() || marker.output_segments.is_empty() {
-        return Err(TsinkError::DataCorruption(
-            "compaction replacement marker has empty segment sets".to_string(),
-        ));
-    }
-    Ok(marker)
-}
-
-fn apply_compaction_replacement_marker(data_path: &Path, marker_path: &Path) -> Result<()> {
-    let marker = parse_compaction_replacement_marker(marker_path)?;
-
-    let output_segments = marker
-        .output_segments
-        .iter()
-        .map(|path| {
-            let relative = validate_relative_segment_path(path)?;
-            Ok(data_path.join(relative))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let source_segments = marker
-        .source_segments
-        .iter()
-        .map(|path| {
-            let relative = validate_relative_segment_path(path)?;
-            Ok(data_path.join(relative))
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    for output in &output_segments {
-        if !output.join("manifest.bin").exists() {
-            return Err(TsinkError::DataCorruption(format!(
-                "compaction replacement output segment missing manifest: {}",
-                output.display()
-            )));
-        }
-    }
-
-    for source in &source_segments {
-        remove_dir_if_exists(source).map_err(|err| TsinkError::IoWithPath {
-            path: source.clone(),
-            source: err,
-        })?;
-    }
-
-    match fs::remove_file(marker_path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(TsinkError::IoWithPath {
-                path: marker_path.to_path_buf(),
-                source: err,
-            });
-        }
-    }
-
-    Ok(())
-}
-
 fn rollback_output_segments(output_segments: &[PathBuf]) -> Result<()> {
-    for segment in output_segments.iter().rev() {
-        remove_dir_if_exists(segment).map_err(|err| TsinkError::IoWithPath {
-            path: segment.clone(),
-            source: err,
-        })?;
+    for root in output_segments.iter().rev() {
+        crate::engine::segment::retire_segment(root)?
     }
     Ok(())
 }
 
-pub(in crate::engine) fn finalize_pending_compaction_replacements(data_path: &Path) -> Result<()> {
-    let marker_dir = compaction_replacement_dir(data_path);
-    let read_dir = match fs::read_dir(&marker_dir) {
-        Ok(read_dir) => read_dir,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(TsinkError::IoWithPath {
-                path: marker_dir,
-                source: err,
-            });
-        }
-    };
-
-    let mut marker_paths = Vec::new();
-    for entry in read_dir {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                return Err(TsinkError::IoWithPath {
-                    path: marker_dir.clone(),
-                    source: err,
-                });
-            }
-        };
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        marker_paths.push(entry.path());
+pub(super) fn record_replacement(
+    data_path: &Path,
+    inputs: &[PathBuf],
+    outputs: &[PathBuf],
+) -> Result<()> {
+    for output in outputs {
+        crate::engine::segment::load_segment_index(output)?;
     }
-    marker_paths.sort();
-
-    for marker_path in marker_paths {
-        apply_compaction_replacement_marker(data_path, &marker_path)?;
-    }
-
-    Ok(())
+    crate::engine::segment::set::publish(data_path, outputs, inputs)
 }
 
 impl Compactor {
     pub(in crate::engine) fn stage_segment_rewrite_with_retention(
         &self,
-        segment: &LoadedSegment,
+        segment: &IndexedSegment,
         retention_cutoff: i64,
     ) -> Result<CompactionOutcome> {
         self.rewrite_segments(
             segment.manifest.level,
-            &[segment],
+            std::slice::from_ref(segment),
             &TombstoneMap::new(),
             Some(retention_cutoff),
             false,
         )
     }
 
-    pub(super) fn compact_segments(
+    pub(super) fn rewrite_segments(
         &self,
         target_level: u8,
-        segments: &[&LoadedSegment],
-        tombstones: &TombstoneMap,
-    ) -> Result<CompactionOutcome> {
-        self.rewrite_segments(target_level, segments, tombstones, None, true)
-    }
-
-    fn rewrite_segments(
-        &self,
-        target_level: u8,
-        segments: &[&LoadedSegment],
+        segments: &[IndexedSegment],
         tombstones: &TombstoneMap,
         retention_cutoff: Option<i64>,
         apply_replacement: bool,
@@ -229,38 +50,15 @@ impl Compactor {
             .iter()
             .map(|segment| segment.root.clone())
             .collect::<Vec<_>>();
-        let source_segments = segments.len();
-        let (series, chunks_by_series) = collect_series_and_chunk_refs(segments)?;
-        let source_chunks = chunks_by_series
-            .values()
-            .map(std::vec::Vec::len)
-            .sum::<usize>();
-        let source_points = chunks_by_series
-            .values()
-            .flat_map(|chunks| chunks.iter())
-            .map(|chunk| chunk.header.point_count as usize)
-            .sum::<usize>();
-
-        if chunks_by_series.is_empty() {
-            return Ok(CompactionOutcome {
-                stats: CompactionRunStats {
-                    compacted: false,
-                    source_level: None,
-                    target_level: Some(target_level),
-                    source_segments,
-                    output_segments: 0,
-                    source_chunks,
-                    output_chunks: 0,
-                    source_points,
-                    output_points: 0,
-                },
-                source_roots,
-                output_roots: Vec::new(),
-            });
+        let grouped = collect_inputs(segments)?;
+        if grouped.is_empty() {
+            return Err(TsinkError::DataCorruption(
+                "compaction input has no series".into(),
+            ));
         }
-
         let registry = SeriesRegistry::new();
-        for series_def in &series {
+        for inputs in grouped.values() {
+            let series_def = inputs.series;
             registry.register_series_with_id(
                 series_def.series_id,
                 &series_def.metric,
@@ -274,57 +72,68 @@ impl Compactor {
             .max(self.point_cap);
         let mut pending_chunks = HashMap::<SeriesId, Vec<Chunk>>::new();
         let mut pending_points = 0usize;
-        let mut emitted_segments = 0usize;
-        let mut emitted_chunks = 0usize;
-        let mut emitted_points = 0usize;
+        let mut pending_bytes = 0usize;
+        let mut pending_key_bytes = 0usize;
         let mut output_roots = Vec::<PathBuf>::new();
         let write_outputs_result = (|| -> Result<()> {
-            for series_def in &series {
-                let series_id = series_def.series_id;
-                let Some(chunks) = chunks_by_series.get(&series_id) else {
-                    continue;
-                };
+            for (series_id, inputs) in grouped {
                 let tombstone_ranges = tombstones.get(&series_id).map(|ranges| ranges.as_slice());
 
+                let key_bytes = crate::engine::segment::expanded_series_bytes(
+                    &inputs.series.metric,
+                    &inputs.series.labels,
+                );
                 stream_merge_series_chunks(
                     series_id,
-                    chunks,
+                    inputs,
                     self.point_cap,
                     tombstone_ranges,
                     retention_cutoff,
                     |chunk| {
-                        emitted_chunks = emitted_chunks.saturating_add(1);
-                        emitted_points =
-                            emitted_points.saturating_add(chunk.header.point_count as usize);
-                        pending_points =
-                            pending_points.saturating_add(chunk.header.point_count as usize);
-                        pending_chunks.entry(series_id).or_default().push(chunk);
-                        if pending_points >= output_segment_point_budget {
-                            let output_root = self.flush_compacted_segment(
+                        // A series contributes one key per output, even if it spans
+                        // multiple chunks. Split before the key would exceed the limit.
+                        let exceeds_keys = pending_key_bytes.saturating_add(key_bytes)
+                            > crate::engine::segment::expanded_series_limit()
+                            && !pending_chunks.contains_key(&series_id);
+                        if !pending_chunks.is_empty()
+                            && (pending_points >= output_segment_point_budget
+                                || pending_bytes >= crate::engine::encoder::MAX_CHUNK_BYTES
+                                || exceeds_keys)
+                        {
+                            self.flush_compacted_segments(
                                 target_level,
                                 &registry,
-                                &pending_chunks,
+                                std::mem::take(&mut pending_chunks),
                                 source_wal_highwater,
+                                &mut output_roots,
                             )?;
-                            output_roots.push(output_root);
-                            pending_chunks.clear();
                             pending_points = 0;
-                            emitted_segments = emitted_segments.saturating_add(1);
+                            pending_bytes = 0;
+                            pending_key_bytes = 0;
                         }
+                        pending_points =
+                            pending_points.saturating_add(chunk.header.point_count as usize);
+                        pending_bytes = pending_bytes.saturating_add(chunk.encoded_payload.len());
+                        pending_chunks
+                            .entry(series_id)
+                            .or_insert_with(|| {
+                                pending_key_bytes = pending_key_bytes.saturating_add(key_bytes);
+                                Vec::new()
+                            })
+                            .push(chunk.into_sealed_storage());
                         Ok(())
                     },
                 )?;
             }
 
             if !pending_chunks.is_empty() {
-                let output_root = self.flush_compacted_segment(
+                self.flush_compacted_segments(
                     target_level,
                     &registry,
-                    &pending_chunks,
+                    pending_chunks,
                     source_wal_highwater,
+                    &mut output_roots,
                 )?;
-                output_roots.push(output_root);
-                emitted_segments = emitted_segments.saturating_add(1);
             }
 
             Ok(())
@@ -338,105 +147,87 @@ impl Compactor {
             return Err(err);
         }
 
-        if emitted_segments == 0 {
-            return Ok(CompactionOutcome {
-                stats: CompactionRunStats {
-                    compacted: false,
-                    source_level: None,
-                    target_level: Some(target_level),
-                    source_segments,
-                    output_segments: emitted_segments,
-                    source_chunks,
-                    output_chunks: emitted_chunks,
-                    source_points,
-                    output_points: emitted_points,
-                },
-                source_roots,
-                output_roots,
-            });
-        }
-
         if apply_replacement {
-            let replacement_marker_path =
-                write_compaction_replacement_marker(&self.data_path, &source_roots, &output_roots)?;
-            apply_compaction_replacement_marker(&self.data_path, &replacement_marker_path)?;
+            // An empty result is a real replacement when every input point
+            // was deleted. Persist this decision before removing any source.
+            #[cfg(test)]
+            crate::engine::interruption::hit("compact.outputs");
+            record_replacement(&self.data_path, &source_roots, &output_roots)?;
+            #[cfg(test)]
+            crate::engine::interruption::hit("compact.committed");
+            for root in &source_roots {
+                crate::engine::segment::retire_segment(root)?;
+                #[cfg(test)]
+                crate::engine::interruption::hit("compact.retired");
+            }
         }
 
         Ok(CompactionOutcome {
-            stats: CompactionRunStats {
-                compacted: true,
-                source_level: None,
-                target_level: Some(target_level),
-                source_segments,
-                output_segments: emitted_segments,
-                source_chunks,
-                output_chunks: emitted_chunks,
-                source_points,
-                output_points: emitted_points,
-            },
             source_roots,
             output_roots,
         })
     }
 
-    fn flush_compacted_segment(
+    fn flush_compacted_segments(
         &self,
         target_level: u8,
         registry: &SeriesRegistry,
-        chunks_by_series: &HashMap<SeriesId, Vec<Chunk>>,
+        chunks_by_series: HashMap<SeriesId, Vec<Chunk>>,
         wal_highwater: WalHighWatermark,
-    ) -> Result<PathBuf> {
-        if chunks_by_series.is_empty() {
-            return Err(TsinkError::InvalidConfiguration(
-                "cannot flush empty compacted segment".to_string(),
-            ));
-        }
-
-        let next_segment_id = match &self.next_segment_id {
-            Some(next_segment_id) => next_segment_id.fetch_add(1, Ordering::SeqCst),
-            None => load_segments_runtime_strict(&self.data_path)?.next_segment_id,
-        };
-        let writer = SegmentWriter::new(&self.data_path, target_level, next_segment_id)?;
-        writer.write_segment_with_wal_highwater(registry, chunks_by_series, wal_highwater)?;
-        Ok(writer.layout().root.clone())
+        published: &mut Vec<PathBuf>,
+    ) -> Result<()> {
+        SegmentWriter::write_parts(registry, chunks_by_series, published, |_| {
+            let id = crate::engine::segment::allocate_id(&self.next_segment_id)?;
+            let writer = SegmentWriter::new(&self.data_path, target_level, id)?;
+            Ok((writer, wal_highwater))
+        })
     }
 }
 
-fn collect_series_and_chunk_refs<'a>(
-    segments: &[&'a LoadedSegment],
-) -> Result<MergeSegmentsOutput<'a>> {
-    let mut series_by_id = BTreeMap::<SeriesId, PersistedSeries>::new();
-    let mut chunks_by_series = SeriesChunkRefs::new();
+struct SeriesInputs<'a> {
+    series: &'a PersistedSeries,
+    chunks: Vec<Input<'a>>,
+}
 
+struct Input<'a> {
+    file: &'a [u8],
+    entry: &'a crate::engine::index::ChunkIndexEntry,
+}
+
+fn collect_inputs(segments: &[IndexedSegment]) -> Result<BTreeMap<SeriesId, SeriesInputs<'_>>> {
+    let mut grouped = BTreeMap::new();
     for segment in segments {
-        for series in &segment.series {
-            match series_by_id.get(&series.series_id) {
-                Some(existing)
-                    if existing.metric == series.metric && existing.labels == series.labels => {}
-                Some(_) => {
-                    return Err(TsinkError::DataCorruption(format!(
-                        "series id {} conflicts during compaction",
-                        series.series_id
-                    )));
-                }
-                None => {
-                    series_by_id.insert(series.series_id, series.clone());
-                }
+        // check_series_index establishes one non-empty, lane-consistent
+        // chunk group for each row in the series table, in the same order.
+        let groups = segment
+            .chunk_index
+            .entries
+            .chunk_by(|a, b| a.series_id == b.series_id);
+        for (series, entries) in segment.series.iter().zip(groups) {
+            let input = grouped
+                .entry(series.series_id)
+                .or_insert_with(|| SeriesInputs {
+                    series,
+                    chunks: Vec::new(),
+                });
+            if input.series != series {
+                return Err(TsinkError::DataCorruption(format!(
+                    "series id {} conflicts during compaction",
+                    series.series_id
+                )));
             }
-        }
-
-        for (series_id, chunks) in &segment.chunks_by_series {
-            let entry = chunks_by_series.entry(*series_id).or_default();
-            entry.extend(chunks.iter());
+            input.chunks.extend(entries.iter().map(|entry| Input {
+                file: segment.chunks_mmap.as_slice(),
+                entry,
+            }));
         }
     }
-
-    Ok((series_by_id.into_values().collect(), chunks_by_series))
+    Ok(grouped)
 }
 
 fn stream_merge_series_chunks<F>(
     series_id: SeriesId,
-    chunks: &[&Chunk],
+    inputs: SeriesInputs<'_>,
     point_cap: usize,
     tombstone_ranges: Option<&[TombstoneRange]>,
     retention_cutoff: Option<i64>,
@@ -445,62 +236,56 @@ fn stream_merge_series_chunks<F>(
 where
     F: FnMut(Chunk) -> Result<()>,
 {
-    let lane = infer_lane_for_refs(chunks)?;
+    let SeriesInputs { mut chunks, series } = inputs;
+    let lane = chunks
+        .first()
+        .ok_or_else(|| TsinkError::DataCorruption("empty compaction input".into()))?
+        .entry
+        .lane;
     let point_cap = point_cap.max(1);
-
-    let mut cursors = Vec::with_capacity(chunks.len());
-    let mut heap = BinaryHeap::<MergeCursorKey>::new();
-
-    for (chunk_order, chunk) in chunks.iter().enumerate() {
-        let Some(cursor) = ChunkPointCursor::from_chunk(chunk_order, chunk)? else {
-            continue;
-        };
-
-        let cursor_idx = cursors.len();
-        let first_ts = cursor.current().map(|point| point.ts).unwrap_or_default();
-        cursors.push(cursor);
-        heap.push(MergeCursorKey {
-            ts: first_ts,
-            chunk_order,
-            cursor_idx,
-        });
-    }
-
-    if heap.is_empty() {
-        return Ok(());
-    }
-
+    chunks.sort_unstable_by_key(|input| input.entry.min_ts);
+    let mut chunks = chunks.into_iter().peekable();
+    let mut merge = crate::engine::merge::PointMerge::<ChunkPoint>::new();
     let mut chunk_points = Vec::with_capacity(point_cap);
-    let mut last_emitted_point: Option<ChunkPoint> = None;
+    let mut variable_bytes = 0usize;
 
-    while let Some(key) = heap.pop() {
-        let Some(cursor) = cursors.get_mut(key.cursor_idx) else {
-            return Err(TsinkError::DataCorruption(
-                "compaction cursor index out of bounds".to_string(),
-            ));
-        };
-
-        let Some(point) = cursor.current().cloned() else {
-            return Err(TsinkError::DataCorruption(
-                "compaction cursor missing point".to_string(),
-            ));
-        };
-
-        cursor.advance();
-        if let Some(next_point) = cursor.current() {
-            heap.push(MergeCursorKey {
-                ts: next_point.ts,
-                chunk_order: cursor.chunk_order,
-                cursor_idx: key.cursor_idx,
-            });
-        }
-
-        if last_emitted_point
-            .as_ref()
-            .is_some_and(|previous| previous.ts == point.ts && previous.value == point.value)
-        {
+    loop {
+        // Open all sources that can contain the next timestamp, and no more.
+        // Once the last point of a run is emitted its decode buffer is freed.
+        if let Some(chunk) = chunks.next_if(|chunk| {
+            merge
+                .peek()
+                .is_none_or(|head| chunk.entry.min_ts <= head.ts)
+        }) {
+            let entry = chunk.entry;
+            let payload = crate::engine::segment::chunk_payload_from_record(
+                chunk.file,
+                entry.chunk_offset,
+                entry.chunk_len,
+            )?;
+            if entry.lane != lane {
+                return Err(TsinkError::DataCorruption(format!(
+                    "series {series_id} uses multiple value lanes"
+                )));
+            }
+            let header = ChunkHeader {
+                series_id,
+                lane,
+                value_family: Some(series.value_family),
+                point_count: entry.point_count,
+                min_ts: entry.min_ts,
+                max_ts: entry.max_ts,
+                ts_codec: entry.ts_codec,
+                value_codec: entry.value_codec,
+            };
+            let points: Vec<_> =
+                Encoder::decode_sorted(&header, &payload, i64::MIN..i64::MAX)?.collect();
+            merge.add(points);
             continue;
         }
+        let Some(point) = merge.pop() else {
+            break;
+        };
         if tombstone_ranges.is_some_and(|ranges| timestamp_is_tombstoned(point.ts, ranges)) {
             continue;
         }
@@ -508,9 +293,13 @@ where
             continue;
         }
 
-        last_emitted_point = Some(point.clone());
+        variable_bytes =
+            variable_bytes.saturating_add(crate::engine::encoder::variable_bytes(&point.value));
         chunk_points.push(point);
-        if chunk_points.len() >= point_cap {
+        if chunk_points.len() >= point_cap
+            || variable_bytes >= crate::engine::encoder::ROLL_VARIABLE_BYTES
+        {
+            variable_bytes = 0;
             let points = std::mem::replace(&mut chunk_points, Vec::with_capacity(point_cap));
             emit_chunk(encode_compacted_chunk(series_id, lane, points)?)?;
         }
@@ -521,23 +310,6 @@ where
     }
 
     Ok(())
-}
-
-fn infer_lane_for_refs(chunks: &[&Chunk]) -> Result<ValueLane> {
-    let Some(first) = chunks.first() else {
-        return Ok(ValueLane::Numeric);
-    };
-
-    let expected = first.header.lane;
-    for chunk in chunks {
-        if chunk.header.lane != expected {
-            return Err(TsinkError::DataCorruption(
-                "series mixes numeric and blob lanes across chunks".to_string(),
-            ));
-        }
-    }
-
-    Ok(expected)
 }
 
 fn encode_compacted_chunk(
@@ -572,63 +344,5 @@ fn encode_compacted_chunk(
         },
         points,
         encoded_payload: encoded.payload,
-        wal_highwater: WalHighWatermark::default(),
     })
-}
-
-pub(super) fn decode_chunk_points_for_compaction(chunk: &Chunk) -> Result<Vec<ChunkPoint>> {
-    chunk.decode_points()
-}
-
-#[derive(Debug)]
-struct ChunkPointCursor {
-    chunk_order: usize,
-    points: Vec<ChunkPoint>,
-    point_idx: usize,
-}
-
-impl ChunkPointCursor {
-    fn from_chunk(chunk_order: usize, chunk: &Chunk) -> Result<Option<Self>> {
-        let points = decode_chunk_points_for_compaction(chunk)?;
-        if points.is_empty() {
-            return Ok(None);
-        }
-
-        Ok(Some(Self {
-            chunk_order,
-            points,
-            point_idx: 0,
-        }))
-    }
-
-    fn current(&self) -> Option<&ChunkPoint> {
-        self.points.get(self.point_idx)
-    }
-
-    fn advance(&mut self) {
-        self.point_idx = self.point_idx.saturating_add(1);
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct MergeCursorKey {
-    ts: i64,
-    chunk_order: usize,
-    cursor_idx: usize,
-}
-
-impl PartialOrd for MergeCursorKey {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for MergeCursorKey {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        other
-            .ts
-            .cmp(&self.ts)
-            .then_with(|| other.chunk_order.cmp(&self.chunk_order))
-            .then_with(|| other.cursor_idx.cmp(&self.cursor_idx))
-    }
 }

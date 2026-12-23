@@ -5,23 +5,51 @@ pub(super) enum BackgroundThreadKind {
     Compaction,
     Flush,
     PersistedRefresh,
-    Rollup,
 }
 
 impl BackgroundThreadKind {
-    const SHUTDOWN_ORDER: [Self; 4] = [
-        Self::Compaction,
-        Self::Flush,
-        Self::PersistedRefresh,
-        Self::Rollup,
-    ];
+    const SHUTDOWN_ORDER: [Self; 3] = [Self::Compaction, Self::Flush, Self::PersistedRefresh];
+
+    fn panic_error(self, payload: &(dyn std::any::Any + Send)) -> TsinkError {
+        let details = if let Some(message) = payload.downcast_ref::<String>() {
+            message.clone()
+        } else if let Some(message) = payload.downcast_ref::<&str>() {
+            (*message).to_string()
+        } else {
+            "non-string panic payload".to_owned()
+        };
+        TsinkError::WorkerPanicked {
+            worker: self.worker_name(),
+            details,
+        }
+    }
+
+    pub(super) fn spawn(
+        self,
+        observability: Arc<EngineMetrics>,
+        run: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<std::thread::JoinHandle<()>> {
+        use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+        std::thread::Builder::new()
+            .name(format!("tsink-{}", self.worker_name()))
+            .spawn(move || {
+                if let Err(payload) = catch_unwind(AssertUnwindSafe(run)) {
+                    observability.record_background_worker_error(
+                        self.worker_name(),
+                        &self.panic_error(&*payload),
+                        true,
+                    );
+                    // Preserve the original payload for the owner joining us.
+                    resume_unwind(payload);
+                }
+            })
+    }
 
     fn worker_name(self) -> &'static str {
         match self {
             Self::Compaction => "compaction",
             Self::Flush => "flush",
             Self::PersistedRefresh => "persisted_refresh",
-            Self::Rollup => "rollup",
         }
     }
 }
@@ -35,7 +63,6 @@ impl BackgroundWorkerSupervisorState {
             BackgroundThreadKind::Compaction => &self.compaction_thread,
             BackgroundThreadKind::Flush => &self.flush_thread,
             BackgroundThreadKind::PersistedRefresh => &self.persisted_refresh_thread,
-            BackgroundThreadKind::Rollup => &self.rollup_thread,
         }
     }
 
@@ -57,12 +84,20 @@ impl BackgroundWorkerSupervisorState {
         self.thread_slot(worker).lock().is_some()
     }
 
-    pub(super) fn notify_worker(&self, worker: BackgroundThreadKind) {
-        if matches!(worker, BackgroundThreadKind::Flush) {
-            self.flush_thread_wakeup_requested
-                .store(true, Ordering::SeqCst);
+    fn request_flush(&self, request: FlushRequest) {
+        {
+            let mut pending = self.flush_request.lock();
+            *pending = (*pending).max(Some(request));
         }
+        self.notify_worker(BackgroundThreadKind::Flush);
+    }
 
+    pub(in super::super) fn notify_pressure(&self, request: FlushRequest) {
+        self.request_flush(request);
+        self.notify_worker(BackgroundThreadKind::PersistedRefresh);
+    }
+
+    fn notify_worker(&self, worker: BackgroundThreadKind) {
         let thread_slot = self.thread_slot(worker).lock();
         if let Some(thread) = thread_slot.as_ref() {
             thread.thread().unpark();
@@ -70,51 +105,34 @@ impl BackgroundWorkerSupervisorState {
     }
 
     fn notify_all_workers(&self) {
-        for worker in BackgroundThreadKind::SHUTDOWN_ORDER {
-            self.notify_worker(worker);
-        }
+        self.notify_worker(BackgroundThreadKind::Compaction);
+        self.request_flush(FlushRequest::Eligible);
+        self.notify_worker(BackgroundThreadKind::PersistedRefresh);
     }
 
-    pub(super) fn take_flush_wakeup_request(&self) -> bool {
-        self.flush_thread_wakeup_requested
-            .swap(false, Ordering::SeqCst)
+    pub(super) fn take_flush_wakeup_request(&self) -> Option<FlushRequest> {
+        self.flush_request.lock().take()
     }
 
     fn take_thread(&self, worker: BackgroundThreadKind) -> Option<std::thread::JoinHandle<()>> {
         self.thread_slot(worker).lock().take()
     }
 
-    fn panic_payload_message(payload: Box<dyn std::any::Any + Send + 'static>) -> String {
-        let payload = match payload.downcast::<String>() {
-            Ok(message) => return *message,
-            Err(payload) => payload,
-        };
-        let payload = match payload.downcast::<&'static str>() {
-            Ok(message) => return (*message).to_string(),
-            Err(payload) => payload,
-        };
-        format!("unknown panic payload type: {:?}", payload.type_id())
-    }
-
-    fn join_thread(handle: std::thread::JoinHandle<()>, worker_name: &str) -> Result<()> {
-        if handle.thread().id() == std::thread::current().id() {
-            return Ok(());
-        }
-        handle.join().map_err(|payload| {
-            TsinkError::Other(format!(
-                "{worker_name} worker panicked: {}",
-                Self::panic_payload_message(payload)
-            ))
-        })
-    }
-
     fn join_all_threads(&self) -> Result<()> {
+        let mut first_error = None;
         for worker in BackgroundThreadKind::SHUTDOWN_ORDER {
-            if let Some(thread) = self.take_thread(worker) {
-                Self::join_thread(thread, worker.worker_name())?;
+            let Some(handle) = self.take_thread(worker) else {
+                continue;
+            };
+            if handle.thread().id() == std::thread::current().id() {
+                continue;
+            }
+            // Never detach a later worker because an earlier join failed.
+            if let Err(payload) = handle.join() {
+                first_error.get_or_insert_with(|| worker.panic_error(&*payload));
             }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 }
 
@@ -129,16 +147,12 @@ impl ChunkStorage {
     }
 
     pub(in super::super) fn notify_flush_thread(&self) {
-        self.background.notify_worker(BackgroundThreadKind::Flush);
+        self.background.request_flush(FlushRequest::Eligible);
     }
 
     pub(in super::super) fn notify_persisted_refresh_thread(&self) {
         self.background
             .notify_worker(BackgroundThreadKind::PersistedRefresh);
-    }
-
-    pub(in super::super) fn notify_rollup_thread(&self) {
-        self.background.notify_worker(BackgroundThreadKind::Rollup);
     }
 
     pub(in super::super) fn join_background_threads(&self) -> Result<()> {
@@ -169,27 +183,41 @@ impl ChunkStorage {
         Ok(())
     }
 
-    pub(in super::super) fn finish_close_transition(
-        &self,
-        mut close_result: Result<()>,
-    ) -> Result<()> {
-        if close_result.is_ok() {
-            self.coordination
-                .lifecycle
-                .store(STORAGE_CLOSED, Ordering::SeqCst);
-            self.notify_background_threads();
-            self.release_data_path_process_lock();
-            if let Err(err) = self.join_background_threads() {
-                close_result = Err(err);
-            }
-        } else {
+    pub(in super::super) fn finish_close_transition(&self, close_result: Result<()>) -> Result<()> {
+        if let Err(error) = close_result {
             self.coordination
                 .lifecycle
                 .store(STORAGE_OPEN, Ordering::SeqCst);
             self.notify_background_threads();
+            return Err(error);
         }
+        self.stop_workers_and_release()
+    }
 
-        close_result
+    pub(in super::super) fn stop_workers_and_release(&self) -> Result<()> {
+        self.coordination
+            .lifecycle
+            .store(STORAGE_CLOSED, Ordering::SeqCst);
+        self.notify_background_threads();
+        let joined = self.join_background_threads();
+        if let Some(wal) = &self.persisted.wal {
+            wal.close_writer();
+        }
+        self.release_data_path_process_lock();
+        joined
+    }
+
+    pub(crate) fn shutdown_on_drop(&self) {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        if self.coordination.lifecycle.load(Ordering::Acquire) == STORAGE_CLOSED {
+            return;
+        }
+        // A panicking host callback (for example a tracing subscriber) must
+        // neither trigger a second unwind nor strand workers during Drop.
+        let _ = catch_unwind(AssertUnwindSafe(|| self.close()));
+        if self.coordination.lifecycle.load(Ordering::Acquire) != STORAGE_CLOSED {
+            let _ = catch_unwind(AssertUnwindSafe(|| self.stop_workers_and_release()));
+        }
     }
 }
 
@@ -202,9 +230,8 @@ mod tests {
         BackgroundWorkerSupervisorState {
             compaction_thread: Mutex::new(None),
             flush_thread: Mutex::new(None),
-            flush_thread_wakeup_requested: AtomicBool::new(false),
+            flush_request: Mutex::new(None),
             persisted_refresh_thread: Mutex::new(None),
-            rollup_thread: Mutex::new(None),
             fail_fast_enabled: false,
         }
     }
@@ -213,10 +240,19 @@ mod tests {
     fn flush_notifications_record_explicit_wakeup_requests() {
         let supervisor = test_background_supervisor();
 
-        assert!(!supervisor.take_flush_wakeup_request());
-        supervisor.notify_worker(BackgroundThreadKind::Flush);
-        assert!(supervisor.take_flush_wakeup_request());
-        assert!(!supervisor.take_flush_wakeup_request());
+        assert_eq!(supervisor.take_flush_wakeup_request(), None);
+        supervisor.request_flush(FlushRequest::Eligible);
+        assert_eq!(
+            supervisor.take_flush_wakeup_request(),
+            Some(FlushRequest::Eligible)
+        );
+        supervisor.notify_pressure(FlushRequest::IncludeCurrent);
+        supervisor.request_flush(FlushRequest::Eligible);
+        assert_eq!(
+            supervisor.take_flush_wakeup_request(),
+            Some(FlushRequest::IncludeCurrent)
+        );
+        assert_eq!(supervisor.take_flush_wakeup_request(), None);
     }
 
     #[test]
@@ -252,10 +288,13 @@ mod tests {
             .unwrap();
 
         let err = supervisor.join_all_threads().unwrap_err();
-        let TsinkError::Other(message) = err else {
-            panic!("expected panic join error");
-        };
-        assert!(message.contains("compaction worker panicked"));
-        assert!(message.contains("boom"));
+        assert!(matches!(
+            err,
+            TsinkError::WorkerPanicked {
+                worker: "compaction",
+                ..
+            }
+        ));
+        assert_eq!(err.to_string(), "compaction worker panicked: boom");
     }
 }

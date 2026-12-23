@@ -8,6 +8,46 @@ use super::assert_memory_usage_reconciled;
 use crate::Label;
 
 #[test]
+fn unique_label_ids_promote_and_demote_without_truncating_or_duplicating_ids() {
+    use super::super::PostingList;
+    use roaring::RoaringTreemap;
+
+    let mut list = PostingList::default();
+    let mut reference = RoaringTreemap::new();
+    let large = u64::from(u32::MAX) + 2;
+    let filter = [large, u64::MAX].into_iter().collect::<RoaringTreemap>();
+    for (insert, id) in [
+        (true, large),
+        (true, large),
+        (false, 1),
+        (true, 1),
+        (true, u64::MAX),
+        (false, large),
+        (false, 1),
+        (false, u64::MAX),
+    ] {
+        if insert {
+            list.insert(id);
+            reference.insert(id);
+        } else {
+            list.remove(id);
+            reference.remove(id);
+        }
+        assert_eq!(list.bitmap().as_ref(), &reference);
+        assert_eq!(list.clone().into_bitmap(), reference);
+        assert_eq!(
+            list.intersection(&filter).into_bitmap(),
+            &reference & &filter
+        );
+        let mut union = filter.clone();
+        list.union_into(&mut union);
+        assert_eq!(union, &reference | &filter);
+        assert_eq!(matches!(list, PostingList::Single(_)), reference.len() == 1);
+        assert_eq!(list.estimated_bytes() == 0, reference.is_empty());
+    }
+}
+
+#[test]
 fn postings_track_all_series_for_same_label_pair() {
     let registry = SeriesRegistry::new();
 
@@ -91,7 +131,7 @@ fn missing_label_cache_invalidates_after_new_series_changes() {
 
 #[test]
 fn rollback_invalidates_missing_label_cache_for_untouched_shards() {
-    let registry = SeriesRegistry::new();
+    let mut registry = SeriesRegistry::new();
     registry
         .resolve_or_insert("cpu", &[Label::new("host", "a"), Label::new("job", "api")])
         .unwrap();
@@ -182,4 +222,37 @@ fn active_missing_label_caches_do_not_block_unrelated_new_series_registration() 
         .expect("unrelated postings shards should not serialize new-series inserts");
     assert!(result.unwrap().created);
     writer.join().unwrap();
+}
+
+#[test]
+fn label_scans_lock_values_before_postings_like_exact_lookups() {
+    let registry = Arc::new(SeriesRegistry::new());
+    registry
+        .resolve_or_insert("cpu", &[Label::new("host", "a")])
+        .unwrap();
+    let name = registry.label_name_id("host").unwrap();
+    let slot = SeriesRegistry::label_postings_shard_idx(name);
+    let postings = registry.label_postings_shards[slot].write();
+    let reader = Arc::clone(&registry);
+    let scan = thread::spawn(move || {
+        let mut count = 0;
+        reader.for_each_postings_for_label_name_id(name, |_, list| count += list.len());
+        count
+    });
+
+    // A scanner blocked on the postings must already hold the dictionary.
+    // Release the shard even on failure so the reader can always finish.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let dictionary_held = loop {
+        if registry.label_value_dict.try_write().is_none() {
+            break true;
+        }
+        if std::time::Instant::now() >= deadline {
+            break false;
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
+    drop(postings);
+    assert_eq!(scan.join().unwrap(), 1);
+    assert!(dictionary_held, "scan took the postings lock first");
 }

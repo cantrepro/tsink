@@ -1,6 +1,8 @@
+#[cfg(test)]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
 use crate::engine::chunk::Chunk;
 use crate::engine::durability::WalHighWatermark;
 use crate::engine::index::ChunkIndex;
@@ -44,6 +46,8 @@ impl SegmentLayout {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SegmentManifest {
+    /// Hash of the complete on-disk manifest including all four file hashes.
+    pub(crate) content_hash: u64,
     pub segment_id: u64,
     pub level: u8,
     pub chunk_count: usize,
@@ -54,12 +58,14 @@ pub struct SegmentManifest {
     pub wal_highwater: WalHighWatermark,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SegmentContentFingerprint {
     pub(crate) manifest: SegmentManifest,
     pub(crate) files: [SegmentFileFingerprint; super::format::MANIFEST_FILE_ENTRY_COUNT],
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SegmentFileFingerprint {
     pub(crate) kind: u8,
@@ -67,14 +73,15 @@ pub(crate) struct SegmentFileFingerprint {
     pub(crate) hash64: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedSeries {
     pub series_id: SeriesId,
     pub metric: String,
     pub labels: Vec<Label>,
-    pub value_family: Option<SeriesValueFamily>,
+    pub value_family: SeriesValueFamily,
 }
 
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub struct LoadedSegments {
     pub next_segment_id: u64,
@@ -82,6 +89,7 @@ pub struct LoadedSegments {
     pub chunks_by_series: HashMap<SeriesId, Vec<Chunk>>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct LoadedSegment {
     pub root: PathBuf,
@@ -104,5 +112,8 @@ pub struct LoadedSegmentIndexes {
     pub next_segment_id: u64,
     pub series: Vec<PersistedSeries>,
     pub indexed_segments: Vec<IndexedSegment>,
+    /// Batches through this position are covered by every enabled lane.
     pub wal_replay_highwater: WalHighWatermark,
+    /// New log positions must sort after every retained segment's checkpoint.
+    pub wal_append_floor: WalHighWatermark,
 }

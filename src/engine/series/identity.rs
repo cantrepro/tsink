@@ -1,9 +1,43 @@
+#[cfg(test)]
+use crate::Row;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 
 use super::*;
 use crate::validation::{canonicalize_labels, validate_metric};
-use crate::{Label, Result, Row, TsinkError};
+use crate::{Label, Result, TsinkError};
+
+/// A new identity takes over its slot until rollback or removal. Returning
+/// only unused slots on drop also covers partial registration failures.
+pub(in crate::engine) struct SeriesReservation<'a> {
+    registry: &'a SeriesRegistry,
+    remaining: usize,
+}
+
+impl SeriesReservation<'_> {
+    pub(in crate::engine) fn resolve(
+        &mut self,
+        metric: &str,
+        labels: &[Label],
+    ) -> Result<SeriesResolution> {
+        debug_assert!(self.remaining > 0);
+        let resolution = self.registry.reserve_for_write(metric, labels)?;
+        if resolution.created {
+            self.remaining -= 1;
+        }
+        Ok(resolution)
+    }
+}
+
+impl Drop for SeriesReservation<'_> {
+    fn drop(&mut self) {
+        if self.remaining != 0 {
+            self.registry
+                .occupied_slots
+                .fetch_sub(self.remaining, Ordering::AcqRel);
+        }
+    }
+}
 
 impl SeriesRegistry {
     pub(super) fn series_definitions(&self) -> Vec<SeriesDefinition> {
@@ -20,10 +54,17 @@ impl SeriesRegistry {
         let mut definitions = Vec::new();
         for shard in &self.series_shards {
             let shard = shard.read();
-            definitions.extend(shard.by_id.values().cloned().map(|definition| {
-                let family = shard.value_families.get(&definition.series_id).copied();
-                (definition, family)
-            }));
+            definitions.extend(
+                shard
+                    .by_id
+                    .values()
+                    .filter(|def| !def.provisional)
+                    .cloned()
+                    .map(|definition| {
+                        let family = shard.value_families.get(&definition.series_id).copied();
+                        (definition, family)
+                    }),
+            );
         }
         definitions
     }
@@ -236,12 +277,12 @@ impl SeriesRegistry {
             let shard_idx = Self::label_postings_shard_idx(pair.name_id);
             let shard = self.label_postings_shards[shard_idx].read();
             let mut updated = shard.postings.get(&pair).cloned().unwrap_or_default();
-            let before = Self::bitmap_memory_usage_bytes(&updated);
+            let before = updated.estimated_bytes();
             for series_id in series_ids {
                 updated.insert(series_id);
             }
-            estimated_bytes = estimated_bytes
-                .saturating_add(Self::bitmap_memory_usage_bytes(&updated).saturating_sub(before));
+            estimated_bytes =
+                estimated_bytes.saturating_add(updated.estimated_bytes().saturating_sub(before));
             if !shard.postings.contains_key(&pair)
                 && shard
                     .label_name_states
@@ -259,7 +300,18 @@ impl SeriesRegistry {
         Ok(estimated_bytes)
     }
 
+    #[cfg(test)]
     pub fn resolve_or_insert(&self, metric: &str, labels: &[Label]) -> Result<SeriesResolution> {
+        let resolution = self
+            .reserve_new_series_capacity(usize::MAX, 1)?
+            .resolve(metric, labels)?;
+        if resolution.created {
+            self.commit_created_series(std::slice::from_ref(&resolution));
+        }
+        Ok(resolution)
+    }
+
+    fn reserve_for_write(&self, metric: &str, labels: &[Label]) -> Result<SeriesResolution> {
         validate_metric(metric)?;
         let normalized_labels = canonicalize_labels(labels)?;
 
@@ -288,6 +340,7 @@ impl SeriesRegistry {
                 series_id,
                 metric_id,
                 label_pairs: label_pairs.clone(),
+                provisional: true,
             },
         );
         let added_series_bytes = Self::series_label_pairs_memory_bytes(&label_pairs);
@@ -315,22 +368,22 @@ impl SeriesRegistry {
     pub fn resolve_existing(&self, metric: &str, labels: &[Label]) -> Option<SeriesResolution> {
         validate_metric(metric).ok()?;
         let metric_id = self.metric_dict.read().get_id(metric)?;
-        let normalized_labels = canonicalize_labels(labels).ok()?;
-        let label_pairs = self.lookup_label_pairs(&normalized_labels)?;
+        // Lookup already validates the labels and sorts the interned pairs.
         let key = SeriesKeyIds {
             metric_id,
-            label_pairs: label_pairs.clone(),
+            label_pairs: self.lookup_label_pairs(labels)?,
         };
         let shard_idx = Self::key_shard_idx_for_key(&key);
         let series_id = *self.series_shards[shard_idx].read().by_key.get(&key)?;
         Some(SeriesResolution {
             series_id,
             metric_id,
-            label_pairs,
+            label_pairs: key.label_pairs,
             created: false,
         })
     }
 
+    #[cfg(test)]
     pub fn resolve_rows(&self, rows: &[Row]) -> Result<Vec<SeriesResolution>> {
         let planned_series = rows
             .iter()
@@ -347,42 +400,58 @@ impl SeriesRegistry {
         Ok(resolutions)
     }
 
-    pub fn reserve_new_series_capacity(&self, limit: usize, requested: usize) -> Result<()> {
-        if limit == usize::MAX || requested == 0 {
-            return Ok(());
+    pub(in crate::engine) fn reserve_new_series_capacity(
+        &self,
+        limit: usize,
+        requested: usize,
+    ) -> Result<SeriesReservation<'_>> {
+        // Committing a reservation must leave the compared count unchanged.
+        // Comparing pending reservations alone misses a concurrent writer
+        // that both reserves and finishes between the load and the CAS.
+        if requested != 0 {
+            let mut current = self.occupied_slots.load(Ordering::Acquire);
+            loop {
+                if requested > limit.saturating_sub(current) {
+                    return Err(TsinkError::CardinalityLimitExceeded {
+                        limit,
+                        current,
+                        requested,
+                    });
+                }
+                match self.occupied_slots.compare_exchange_weak(
+                    current,
+                    current + requested,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => current = observed,
+                }
+            }
         }
+        Ok(SeriesReservation {
+            registry: self,
+            remaining: requested,
+        })
+    }
 
-        let mut pending = self.pending_series_reservations.load(Ordering::Acquire);
-        loop {
-            let current = self.series_count();
-            if current.saturating_add(pending).saturating_add(requested) > limit {
-                return Err(TsinkError::CardinalityLimitExceeded {
-                    limit,
-                    current: current.saturating_add(pending),
-                    requested,
-                });
-            }
-            match self.pending_series_reservations.compare_exchange(
-                pending,
-                pending.saturating_add(requested),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Ok(()),
-                Err(observed) => pending = observed,
-            }
+    pub(in crate::engine) fn commit_created_series(&self, created: &[SeriesResolution]) {
+        // The writer holds the identity fence until either commit or rollback.
+        for series in created {
+            let id = series.series_id;
+            let shard_idx = self
+                .load_series_registry_shard_idx(id)
+                .expect("reserved series has a registry shard");
+            let mut shard = self.series_shards[shard_idx].write();
+            shard
+                .by_id
+                .get_mut(&id)
+                .expect("reserved series is registered")
+                .provisional = false;
         }
     }
 
-    pub fn release_new_series_capacity(&self, released: usize) {
-        if released == 0 {
-            return;
-        }
-        self.pending_series_reservations
-            .fetch_sub(released, Ordering::AcqRel);
-    }
-
-    pub(crate) fn rollback_created_series(&self, created: &[SeriesResolution]) {
+    pub(crate) fn rollback_created_series(&mut self, created: &[SeriesResolution]) {
         if created.is_empty() {
             return;
         }
@@ -420,11 +489,13 @@ impl SeriesRegistry {
                     .series_id_to_registry_shard
                     .remove(&resolution.series_id);
                 self.series_count.fetch_sub(1, Ordering::AcqRel);
+                self.occupied_slots.fetch_sub(1, Ordering::AcqRel);
                 self.sub_estimated_memory_bytes(removed_series_bytes);
                 removed_any = true;
             }
         }
         if removed_any {
+            self.trim_unused_dictionary_tails();
             self.bump_postings_generation();
         }
     }
@@ -435,6 +506,11 @@ impl SeriesRegistry {
         metric: &str,
         labels: &[Label],
     ) -> Result<SeriesResolution> {
+        if series_id == 0 || series_id == u64::MAX {
+            return Err(TsinkError::DataCorruption(format!(
+                "invalid series ID {series_id}"
+            )));
+        }
         validate_metric(metric)?;
         let normalized_labels = canonicalize_labels(labels)?;
 
@@ -462,19 +538,13 @@ impl SeriesRegistry {
             });
         }
 
-        if let Some(existing) = self.get_by_id(series_id) {
-            if existing.metric_id != metric_id || existing.label_pairs != label_pairs {
-                return Err(TsinkError::DataCorruption(format!(
-                    "series id {} already exists with a different series definition",
-                    series_id
-                )));
-            }
-            return Ok(SeriesResolution {
-                series_id,
-                metric_id,
-                label_pairs,
-                created: false,
-            });
+        // The key lookup above already ruled out an exact match. Looking
+        // the ID up via get_by_id would try to read a potentially identical
+        // shard while its write lock is held.
+        if self.load_series_registry_shard_idx(series_id).is_some() {
+            return Err(TsinkError::DataCorruption(format!(
+                "series id {series_id} already exists with a different series definition"
+            )));
         }
 
         shard.by_id.insert(
@@ -483,6 +553,7 @@ impl SeriesRegistry {
                 series_id,
                 metric_id,
                 label_pairs: label_pairs.clone(),
+                provisional: false,
             },
         );
         let added_series_bytes = Self::series_label_pairs_memory_bytes(&label_pairs);
@@ -495,6 +566,8 @@ impl SeriesRegistry {
             .insert(series_id, shard_idx);
         self.index_series_locked(metric_id, series_id, &label_pairs);
         shard.by_key.insert(key, series_id);
+        // Replay and imports register existing IDs without a writer reservation.
+        self.occupied_slots.fetch_add(1, Ordering::AcqRel);
         self.series_count.fetch_add(1, Ordering::AcqRel);
         self.add_estimated_memory_bytes(added_series_bytes);
         self.reserve_series_id(series_id)?;
@@ -551,38 +624,23 @@ impl SeriesRegistry {
         Ok(())
     }
 
-    pub fn retain_series_ids(&self, keep: &BTreeSet<SeriesId>) {
-        let mut retained_max = 0u64;
-        let mut retained_count = 0usize;
-        for shard in &self.series_shards {
-            let mut shard = shard.write();
-            shard.by_id.retain(|series_id, _| keep.contains(series_id));
-            shard.by_key.retain(|_, series_id| keep.contains(series_id));
-            shard
-                .value_families
-                .retain(|series_id, _| keep.contains(series_id));
-            retained_count = retained_count.saturating_add(shard.by_id.len());
-            retained_max = retained_max.max(shard.by_id.keys().copied().max().unwrap_or(0));
-            let label_pair_bytes = shard.by_id.values().fold(0usize, |acc, series| {
-                acc.saturating_add(Self::series_label_pairs_memory_bytes(&series.label_pairs))
-            });
-            let value_family_bytes = shard
-                .value_families
-                .len()
-                .saturating_mul(Self::value_family_entry_bytes());
-            shard.estimated_series_bytes = label_pair_bytes.saturating_add(value_family_bytes);
+    // Startup owns the registry exclusively. If pruning is necessary,
+    // rebuild from retained keys so expired names and label values can
+    // leave the dictionaries too. Keep the allocator above all prior IDs.
+    pub(in crate::engine) fn retain_series_ids(
+        &mut self,
+        keep: &BTreeSet<SeriesId>,
+    ) -> Result<bool> {
+        if self
+            .series_shards
+            .iter()
+            .all(|shard| shard.read().by_id.keys().all(|id| keep.contains(id)))
+        {
+            return Ok(false);
         }
-        for shard in &self.series_id_shards {
-            shard
-                .write()
-                .series_id_to_registry_shard
-                .retain(|series_id, _| keep.contains(series_id));
-        }
-        self.series_count.store(retained_count, Ordering::Release);
-        self.rebuild_postings_indexes();
-        if retained_max > 0 {
-            let _ = self.reserve_series_id(retained_max);
-        }
+        let retained = self.series_subset(keep.iter().copied())?;
+        self.install(retained);
+        Ok(true)
     }
 
     pub fn merge_from(&self, other: &SeriesRegistry) -> Result<usize> {
@@ -608,9 +666,6 @@ impl SeriesRegistry {
     {
         let subset = Self::new();
         let mut series_ids = series_ids.into_iter().collect::<Vec<_>>();
-        if series_ids.is_empty() {
-            return Ok(subset);
-        }
         series_ids.sort_unstable();
         series_ids.dedup();
 

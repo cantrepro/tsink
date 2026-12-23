@@ -1,56 +1,20 @@
-use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use tempfile::TempDir;
 
-use super::super::tiering::{
-    PersistedSegmentTier, SegmentInventory, SegmentInventoryEntry, SegmentLaneFamily,
-};
-use super::discovery::{StartupDiscoveryPhase, StartupInventoryState};
-use super::finalize::{RegistryPersistenceAction, StartupFinalizeState};
-use super::planning::StartupPlanningPhase;
-use super::recovery::StartupRecoveryPhase;
-use super::wal_open::StartupWalOpenPhase;
 use super::*;
-use crate::engine::segment::{QuarantinedSegmentRoot, SegmentManifest, StartupQuarantinedSegment};
 
-fn startup_builder(data_path: &Path) -> StorageBuilder {
-    StorageBuilder::new()
+fn startup_builder(data_path: &Path) -> Config {
+    Config::new()
         .with_data_path(data_path)
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
 }
 
-fn inventory_entry(root: impl Into<PathBuf>, segment_id: u64) -> SegmentInventoryEntry {
-    SegmentInventoryEntry {
-        lane: SegmentLaneFamily::Numeric,
-        tier: PersistedSegmentTier::Hot,
-        root: root.into(),
-        manifest: SegmentManifest {
-            segment_id,
-            level: 0,
-            chunk_count: 1,
-            point_count: 1,
-            series_count: 1,
-            min_ts: Some(1),
-            max_ts: Some(1),
-            wal_highwater: WalHighWatermark::default(),
-        },
-    }
-}
-
 #[test]
-fn try_new_with_data_path_succeeds_for_empty_data_path() {
+fn open_empty_directory_builds_empty_indexes() {
     let temp_dir = TempDir::new().unwrap();
-    let storage = ChunkStorage::try_new_with_data_path(
-        2,
-        None,
-        Some(temp_dir.path().join(NUMERIC_LANE_ROOT)),
-        Some(temp_dir.path().join(BLOB_LANE_ROOT)),
-        1,
-    )
-    .unwrap();
-
+    let storage = startup_builder(temp_dir.path()).build().unwrap();
     assert!(storage
         .list_metrics()
         .expect("empty startup should succeed")
@@ -87,32 +51,16 @@ fn build_storage_recovers_rows_from_preexisting_data_path() {
 }
 
 #[test]
-fn try_new_with_data_path_rejects_preexisting_data_path() {
+fn incompatible_path_is_rejected_before_any_files_are_created() {
     let temp_dir = TempDir::new().unwrap();
-
-    {
-        let storage = startup_builder(temp_dir.path()).build().unwrap();
-        storage
-            .insert_rows(&[Row::new("startup_builder_reopen", DataPoint::new(1, 1.0))])
-            .unwrap();
-        storage.close().unwrap();
-    }
-
-    let err = match ChunkStorage::try_new_with_data_path(
-        2,
-        None,
-        Some(temp_dir.path().join(NUMERIC_LANE_ROOT)),
-        Some(temp_dir.path().join(BLOB_LANE_ROOT)),
-        1,
-    ) {
-        Ok(_) => panic!("expected constructor to reject existing on-disk state"),
-        Err(err) => err,
-    };
+    let file = temp_dir.path().join("unrelated");
+    std::fs::write(&file, b"keep").unwrap();
     assert!(matches!(
-        err,
-        TsinkError::InvalidConfiguration(message)
-            if message.contains("StorageBuilder::build()")
+        startup_builder(temp_dir.path()).build(),
+        Err(TsinkError::UnsupportedFormat(_))
     ));
+    assert_eq!(std::fs::read_dir(temp_dir.path()).unwrap().count(), 1);
+    assert_eq!(std::fs::read(&file).unwrap(), b"keep");
 }
 
 #[test]
@@ -154,15 +102,11 @@ fn recovery_phase_rebuilds_registry_from_segments_when_checkpoint_load_fails() {
     std::fs::write(&checkpoint_path, checkpoint_bytes).unwrap();
 
     let builder = startup_builder(temp_dir.path());
-    let plan = StartupPlanningPhase::prepare(&builder).unwrap();
-    let discovered = StartupDiscoveryPhase::discover(&builder, &plan).unwrap();
-    let recovered = StartupRecoveryPhase::recover(&plan, discovered).unwrap();
-    let finalize_state = recovered.finalize_state();
-
-    assert!(finalize_state.force_registry_checkpoint_after_startup);
-    assert!(!finalize_state.reconcile_registry_with_persisted);
+    let recovered = recovery::recover(&StoragePathLayout::from(&builder)).unwrap();
+    assert!(recovered.checkpoint_registry);
+    assert!(recovered.registry.is_none());
     assert!(recovered
-        .loaded_segments()
+        .segments
         .series
         .iter()
         .any(|series| series.metric == metric
@@ -170,44 +114,14 @@ fn recovery_phase_rebuilds_registry_from_segments_when_checkpoint_load_fails() {
 }
 
 #[test]
-fn inventory_state_apply_quarantines_removes_roots_from_visible_inventory() {
-    let keep_root = PathBuf::from("/tmp/bootstrap-keep");
-    let bad_root = PathBuf::from("/tmp/bootstrap-bad");
-    let mut inventory = StartupInventoryState {
-        segment_inventory: SegmentInventory::from_entries(vec![
-            inventory_entry(keep_root.clone(), 1),
-            inventory_entry(bad_root.clone(), 2),
-        ]),
-        startup_quarantined: Vec::new(),
-    };
-
-    let changed = inventory.apply_quarantines(vec![StartupQuarantinedSegment {
-        original_root: bad_root.clone(),
-        quarantined: QuarantinedSegmentRoot {
-            path: PathBuf::from("/tmp/bootstrap-quarantine"),
-            sync_failed: false,
-        },
-        details: "manifest crc32 mismatch".to_string(),
-    }]);
-
-    assert!(changed);
-    assert_eq!(
-        inventory.segment_inventory.root_set(),
-        BTreeSet::from([keep_root])
-    );
-    assert_eq!(inventory.startup_quarantined.len(), 1);
-    assert_eq!(inventory.startup_quarantined[0].original_root, bad_root);
-}
-
-#[test]
-fn wal_open_phase_applies_replay_highwater_floor() {
+fn wal_open_phase_applies_append_floor() {
     let temp_dir = TempDir::new().unwrap();
     let builder = startup_builder(temp_dir.path());
-    let plan = StartupPlanningPhase::prepare(&builder).unwrap();
+    let plan = StoragePathLayout::from(&builder);
 
-    let wal = StartupWalOpenPhase::open(
+    let wal = open_wal(
         &builder,
-        &plan,
+        plan.wal_path.as_deref(),
         WalHighWatermark {
             segment: 4,
             frame: 9,
@@ -240,39 +154,122 @@ fn wal_open_phase_applies_replay_highwater_floor() {
 }
 
 #[test]
-fn finalize_state_actions_cover_checkpoint_persist_and_maintenance_modes() {
-    let rebuild_actions = StartupFinalizeState {
-        force_registry_checkpoint_after_startup: true,
-        reconcile_registry_with_persisted: false,
-    }
-    .actions(false, false);
-    assert_eq!(
-        rebuild_actions.registry_persistence,
-        RegistryPersistenceAction::Checkpoint
-    );
-    assert!(rebuild_actions.run_sync_maintenance);
-    assert!(!rebuild_actions.start_background_threads);
-    assert!(!rebuild_actions.schedule_startup_maintenance);
+fn startup_writes_a_checkpoint_only_when_required() {
+    let temp_dir = TempDir::new().unwrap();
+    let config = startup_builder(temp_dir.path());
+    let paths = StoragePathLayout::from(&config);
+    assert!(recovery::recover(&paths).unwrap().checkpoint_registry);
+    let storage = config.open(temp_dir.path()).unwrap();
+    storage.insert("counter", 1, 1u64).unwrap();
+    storage.flush().unwrap();
+    storage.close().unwrap();
+    let recovered = recovery::recover(&paths).unwrap();
+    assert!(!recovered.checkpoint_registry);
+    assert!(recovered.registry.is_some());
+}
 
-    let reconciled_actions = StartupFinalizeState {
-        force_registry_checkpoint_after_startup: false,
-        reconcile_registry_with_persisted: true,
+#[test]
+fn registry_io_and_incompatible_versions_fail_before_repair() {
+    let root = TempDir::new().unwrap();
+    let config = startup_builder(root.path());
+    config.clone().build().unwrap().close().unwrap();
+    let file = root
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(SERIES_INDEX_FILE_NAME);
+    let original = std::fs::read(&file).unwrap();
+    let version = u16::from_le_bytes(original[4..6].try_into().unwrap());
+    for unsupported in [version - 1, version + 1] {
+        let mut modified = original.clone();
+        modified[4..6].copy_from_slice(&unsupported.to_le_bytes());
+        std::fs::write(&file, &modified).unwrap();
+        assert!(matches!(
+            config.clone().build(),
+            Err(TsinkError::UnsupportedFormat(_))
+        ));
+        assert_eq!(std::fs::read(&file).unwrap(), modified);
     }
-    .actions(true, false);
-    assert_eq!(
-        reconciled_actions.registry_persistence,
-        RegistryPersistenceAction::Persist
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    assert!(
+        matches!(config.clone().build(), Err(TsinkError::IoWithPath { path, .. }) if path == file)
     );
-    assert!(!reconciled_actions.run_sync_maintenance);
-    assert!(reconciled_actions.start_background_threads);
-    assert!(reconciled_actions.schedule_startup_maintenance);
+    assert!(file.is_dir());
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, &original).unwrap();
+    config.build().unwrap().close().unwrap();
+}
 
-    let fail_fast_actions = StartupFinalizeState {
-        force_registry_checkpoint_after_startup: false,
-        reconcile_registry_with_persisted: true,
+#[test]
+fn foreign_files_in_the_incremental_registry_are_never_cleaned_up() {
+    let root = TempDir::new().unwrap();
+    let config = startup_builder(root.path());
+    let storage = config.clone().build().unwrap();
+    let checkpoint = root.path().join(SERIES_INDEX_FILE_NAME);
+    let delta = SeriesRegistry::incremental_dir(&checkpoint);
+    std::fs::create_dir_all(&delta).unwrap();
+    let foreign = delta.join(".delta-not-tsink.bin.tmp-other");
+    std::fs::write(&foreign, b"keep").unwrap();
+    assert!(matches!(
+        storage.close(),
+        Err(TsinkError::UnsupportedFormat(_))
+    ));
+    drop(storage);
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"keep");
+    assert!(matches!(
+        config.build(),
+        Err(TsinkError::UnsupportedFormat(_))
+    ));
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"keep");
+}
+
+#[test]
+fn registry_cache_checks_value_families_and_heals_bad_cache_files() {
+    let dir = TempDir::new().unwrap();
+    let cfg = startup_builder(dir.path());
+    let index = dir.path().join(SERIES_INDEX_FILE_NAME);
+    let cache = registry_catalog::catalog_path(&index);
+    let db = cfg.clone().build().unwrap();
+    db.insert_rows(&[Row::new("a", DataPoint::new(1, 2_i64))])
+        .unwrap();
+    let id = db
+        .catalog
+        .registry
+        .read()
+        .resolve_existing("a", &[])
+        .unwrap()
+        .series_id;
+    db.close().unwrap();
+    let original_cache = std::fs::read(&cache).unwrap();
+    assert_eq!(original_cache.len(), 28);
+
+    // A valid checkpoint with the right ID and key, but a different family.
+    let wrong = SeriesRegistry::new();
+    wrong.register_series_with_id(id, "a", &[]).unwrap();
+    wrong
+        .record_series_value_family(id, SeriesValueFamily::Bool)
+        .unwrap();
+    wrong.persist_to_path(&index).unwrap();
+    let db = cfg.clone().build().unwrap();
+    assert_eq!(
+        db.catalog.registry.read().series_value_family(id),
+        Some(SeriesValueFamily::I64)
+    );
+    assert_eq!(
+        db.select("a", &[], 0, 10).unwrap(),
+        [DataPoint::new(1, 2_i64)]
+    );
+    db.close().unwrap();
+
+    for broken in [&b"invalid"[..], &original_cache[..27], &[0; 28], &[0; 29]] {
+        std::fs::write(&cache, broken).unwrap();
+        let db = cfg.clone().build().unwrap();
+        assert_eq!(
+            db.select("a", &[], 0, 10).unwrap(),
+            [DataPoint::new(1, 2_i64)]
+        );
+        assert_eq!(std::fs::read(&cache).unwrap(), original_cache);
+        db.close().unwrap();
     }
-    .actions(true, true);
-    assert!(fail_fast_actions.run_sync_maintenance);
-    assert!(fail_fast_actions.start_background_threads);
-    assert!(!fail_fast_actions.schedule_startup_maintenance);
 }

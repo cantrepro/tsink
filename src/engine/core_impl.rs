@@ -15,14 +15,14 @@ mod write_memory;
 mod write_visibility;
 
 pub(super) use self::contexts::{
-    CatalogContext, ChunkContext, PersistedRefreshContext, WriteApplyContext, WriteCommitContext,
-    WritePrepareContext, WriteResolveContext, WriteSeriesValidationContext,
+    CatalogContext, ChunkContext, WriteApplyContext, WriteCommitContext, WritePrepareContext,
+    WriteResolveContext, WriteSeriesValidationContext,
 };
 pub(super) use self::metadata_publication::*;
 pub(super) use self::utilities::{
-    current_unix_millis_u64, current_unix_timestamp_units, duration_to_timestamp_units,
-    elapsed_nanos_u64, lane_for_value, partition_id_for_timestamp, persisted_chunk_payload,
-    saturating_u64_from_usize, value_heap_bytes, MemoryDeltaBytes,
+    current_unix_timestamp_units, duration_to_timestamp_units, lane_for_value,
+    partition_id_for_timestamp, persisted_chunk_payload, saturating_u64_from_usize,
+    value_heap_bytes, MemoryDeltaBytes,
 };
 pub(super) use self::write_capabilities::*;
 pub(super) use self::write_memory::*;
@@ -49,7 +49,60 @@ impl ChunkStorage {
 
     pub fn flush(&self) -> Result<()> {
         self.ensure_open()?;
+        let _drain = self.drain_writers_and_maintenance()?;
+        self.ensure_open()?;
+        self.sync_tombstones()?;
         self.flush_pipeline_once()
+    }
+
+    pub(crate) fn sync(&self) -> Result<()> {
+        let Some(wal) = &self.persisted.wal else {
+            return self.flush();
+        };
+        self.ensure_open()?;
+        let _permit = self
+            .runtime
+            .write_limiter
+            .try_acquire_for(self.runtime.write_timeout)?;
+        self.ensure_open()?;
+        self.sync_tombstones()?;
+        wal.sync()
+    }
+
+    pub(crate) fn stats(&self) -> crate::Stats {
+        let memory = self.memory_observability_snapshot();
+        let series = self.catalog.registry.read().series_count();
+        let segments = self.persisted.persisted_index.read().segments_by_root.len();
+        let retention_cutoff = self.active_retention_cutoff().unwrap_or_else(|err| {
+            self.observability
+                .record_maintenance_error("refresh retention cutoff", &err);
+            None
+        });
+        crate::Stats {
+            series,
+            segments,
+            retention_cutoff,
+            memory_bytes: memory.budgeted_bytes,
+            mapped_bytes: memory.persisted_mmap_bytes,
+            wal_bytes: self
+                .persisted
+                .wal
+                .as_ref()
+                .map_or(0, |wal| wal.total_size_bytes()),
+            compactions: self.observability.compactions.load(Ordering::Relaxed),
+            background_error: self
+                .observability
+                .health
+                .last_background_error
+                .read()
+                .clone(),
+            maintenance_error: self
+                .observability
+                .health
+                .last_maintenance_error
+                .read()
+                .clone(),
+        }
     }
 
     pub(super) fn metric_series_for_ids<I>(&self, series_ids: I) -> Vec<MetricSeries>
@@ -62,13 +115,9 @@ impl ChunkStorage {
             .filter_map(|series_id| {
                 registry
                     .decode_series_key(series_id)
-                    .and_then(|series_key| {
-                        (!rollups::is_internal_rollup_metric(&series_key.metric)).then_some(
-                            MetricSeries {
-                                name: series_key.metric,
-                                labels: series_key.labels,
-                            },
-                        )
+                    .map(|series_key| MetricSeries {
+                        name: series_key.metric,
+                        labels: series_key.labels,
                     })
             })
             .collect()
@@ -233,7 +282,7 @@ impl ChunkStorage {
         )
     }
 
-    fn persisted_chunk_timestamp_search_index<'a>(
+    pub(super) fn persisted_chunk_timestamp_search_index<'a>(
         &self,
         persisted_index: &'a PersistedIndexState,
         chunk_ref: &PersistedChunkRef,
@@ -257,16 +306,13 @@ impl ChunkStorage {
             chunk_ref.point_count as usize,
             payload.as_ref(),
         )?;
-        let built_bytes = built.memory_usage_bytes();
-        if timestamp_search_index.set(built).is_ok() {
-            self.add_included_memory_component_bytes(
-                &self.memory.persisted_index_used_bytes,
-                built_bytes,
-            );
-        }
-        Ok(timestamp_search_index
-            .get()
-            .expect("timestamp search index must be initialized after set"))
+        Ok(timestamp_search_index.get_or_init(|| {
+            if self.memory.accounting_enabled {
+                MemoryDeltaBytes::from_totals(built.memory_usage_bytes(), 0)
+                    .apply(&self.memory.persisted_index_used_bytes);
+            }
+            built
+        }))
     }
 
     fn latest_visible_timestamp_in_persisted_chunk_payload(
@@ -325,6 +371,12 @@ impl ChunkStorage {
     ) -> Result<Option<i64>> {
         if chunk_ref.max_ts <= floor_exclusive || chunk_ref.min_ts > ceiling_inclusive {
             return Ok(None);
+        }
+        if chunk_ref.min_ts == chunk_ref.max_ts {
+            // Single-timestamp chunks have no deferred search index.
+            let deleted = tombstone_ranges
+                .is_some_and(|ranges| tombstone::timestamp_is_tombstoned(chunk_ref.max_ts, ranges));
+            return Ok((!deleted).then_some(chunk_ref.max_ts));
         }
 
         let Some(tombstone_ranges) = tombstone_ranges else {

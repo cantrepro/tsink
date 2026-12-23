@@ -9,9 +9,8 @@ use super::format::{
 use super::{
     chunk_payload_from_record, collect_expired_segment_dirs, load_segment_index_with_series,
     load_segment_indexes_from_dirs_strict_with_series, load_segment_series_metadata, load_segments,
-    load_segments_for_level, load_segments_runtime_strict, read_segment_manifest,
-    read_segment_manifest_fingerprint, verify_segment_fingerprint, SegmentWriter, WalHighWatermark,
-    CHUNK_FLAG_PAYLOAD_ZSTD,
+    load_segments_for_level, read_segment_manifest, read_segment_manifest_fingerprint,
+    verify_segment_fingerprint, SegmentWriter, WalHighWatermark, CHUNK_FLAG_PAYLOAD_ZSTD,
 };
 use crate::engine::chunk::{
     Chunk, ChunkHeader, ChunkPoint, TimestampCodecId, ValueCodecId, ValueLane,
@@ -19,6 +18,54 @@ use crate::engine::chunk::{
 use crate::engine::encoder::Encoder;
 use crate::engine::series::{SeriesRegistry, SeriesValueFamily};
 use crate::{Label, TsinkError, Value};
+
+#[test]
+fn single_and_shared_labels_keep_the_portable_postings_representation() {
+    use crate::engine::binio::decode_optional_zstd_framed_file;
+    use crate::engine::series::LabelPairId;
+    use roaring::RoaringTreemap;
+
+    let first = [LabelPairId {
+        name_id: 0,
+        value_id: 0,
+    }];
+    let second = [LabelPairId {
+        name_id: 0,
+        value_id: 1,
+    }];
+    let ids = [1_u64, 65_537, (1 << 32) + 1];
+    let encoded = super::format::postings_for(
+        [
+            (ids[0], 0, first.as_slice()),
+            (ids[1], 0, second.as_slice()),
+            (ids[2], 0, second.as_slice()),
+        ]
+        .into_iter(),
+    )
+    .unwrap()
+    .unwrap();
+    let decoded = decode_optional_zstd_framed_file(&encoded, *b"PST2", 2, "test").unwrap();
+    let mut expected = b"PST2\x02\0\0\0".to_vec();
+    expected.extend_from_slice(&4_u64.to_le_bytes());
+    for (kind, value, members) in [
+        (1, 0_u32, &ids[..]),
+        (2, 0, &ids[..]),
+        (3, 0, &ids[..1]),
+        (3, 1, &ids[1..]),
+    ] {
+        let mut bitmap = RoaringTreemap::new();
+        for &id in members {
+            bitmap.insert(id);
+        }
+        expected.extend_from_slice(&[kind, 0, 0, 0]);
+        expected.extend_from_slice(&0_u32.to_le_bytes());
+        expected.extend_from_slice(&value.to_le_bytes());
+        expected.extend_from_slice(&(members.len() as u32).to_le_bytes());
+        expected.extend_from_slice(&(bitmap.serialized_size() as u32).to_le_bytes());
+        bitmap.serialize_into(&mut expected).unwrap();
+    }
+    assert_eq!(decoded.as_ref(), expected.as_slice());
+}
 
 #[test]
 fn segment_roundtrip_preserves_series_and_chunks() {
@@ -49,7 +96,7 @@ fn segment_writer_defers_final_dir_creation_until_publish() {
 }
 
 #[test]
-fn segment_writer_replaces_stale_root_missing_manifest() {
+fn segment_writer_preserves_existing_root_missing_manifest() {
     let tmp = TempDir::new().unwrap();
     let writer = SegmentWriter::new(tmp.path(), 0, 1).unwrap();
     fs::create_dir_all(&writer.layout().root).unwrap();
@@ -58,12 +105,13 @@ fn segment_writer_replaces_stale_root_missing_manifest() {
     assert!(!writer.layout().manifest_path.exists());
 
     let (registry, chunks_by_series) = sample_segment_input();
-    writer.write_segment(&registry, &chunks_by_series).unwrap();
-
-    assert!(!stale_file.exists());
-    assert!(writer.layout().manifest_path.exists());
-    let loaded = load_segments(tmp.path()).unwrap();
-    assert_eq!(loaded.next_segment_id, 2);
+    assert!(matches!(
+        writer.write_segment(&registry, &chunks_by_series),
+        Err(TsinkError::InvalidConfiguration(_))
+    ));
+    assert_eq!(fs::read(stale_file).unwrap(), b"partial");
+    assert!(!writer.layout().manifest_path.exists());
+    assert!(!writer.staging_layout.root.exists());
 }
 
 #[test]
@@ -116,7 +164,7 @@ fn segment_publish_returns_error_and_rolls_back_when_parent_sync_fails() {
 }
 
 #[test]
-fn runtime_strict_load_rejects_invalid_segment_that_skip_policy_ignores() {
+fn both_level_and_full_loads_reject_invalid_segments() {
     let tmp = TempDir::new().unwrap();
     let (registry, chunks_by_series) = sample_segment_input();
 
@@ -124,12 +172,8 @@ fn runtime_strict_load_rejects_invalid_segment_that_skip_policy_ignores() {
     writer.write_segment(&registry, &chunks_by_series).unwrap();
     fs::remove_file(writer.layout().postings_path.clone()).unwrap();
 
-    let loaded = load_segments(tmp.path()).unwrap();
-    assert!(loaded.series.is_empty());
-    assert!(loaded.chunks_by_series.is_empty());
-    assert_eq!(loaded.next_segment_id, 1);
-
-    let err = load_segments_runtime_strict(tmp.path()).unwrap_err();
+    assert!(load_segments_for_level(tmp.path(), 0).is_err());
+    let err = load_segments(tmp.path()).unwrap_err();
     match err {
         TsinkError::DataCorruption(message) => {
             assert!(message.contains("failed compaction validation"));
@@ -185,7 +229,6 @@ fn segment_writer_compresses_chunk_payloads_with_zstd() {
         },
         points: Vec::new(),
         encoded_payload: original_payload.clone(),
-        wal_highwater: WalHighWatermark::default(),
     };
 
     let mut chunks_by_series = HashMap::new();
@@ -205,7 +248,7 @@ fn segment_writer_compresses_chunk_payloads_with_zstd() {
     let parsed_series = parse_series_file(&series_bytes).unwrap();
     assert_eq!(
         parsed_series.entries[0].value_family,
-        Some(SeriesValueFamily::F64)
+        SeriesValueFamily::F64
     );
 
     let loaded = load_segments(tmp.path()).unwrap();
@@ -217,7 +260,7 @@ fn segment_writer_compresses_chunk_payloads_with_zstd() {
             .series
             .iter()
             .find(|persisted| persisted.series_id == series.series_id)
-            .and_then(|persisted| persisted.value_family),
+            .map(|persisted| persisted.value_family),
         Some(SeriesValueFamily::F64)
     );
 }
@@ -241,7 +284,7 @@ fn segment_writer_rewrites_loaded_chunks_without_decoding_payload_family() {
                 .series
                 .iter()
                 .find(|persisted| persisted.series_id == series_id)
-                .and_then(|persisted| persisted.value_family)
+                .map(|persisted| persisted.value_family)
                 .unwrap(),
         )
         .unwrap();
@@ -263,7 +306,7 @@ fn segment_writer_rewrites_loaded_chunks_without_decoding_payload_family() {
             .series
             .iter()
             .find(|persisted| persisted.series_id == series_id)
-            .and_then(|persisted| persisted.value_family),
+            .map(|persisted| persisted.value_family),
         Some(SeriesValueFamily::F64)
     );
 }
@@ -365,7 +408,7 @@ fn collect_expired_segment_dirs_finds_all_levels() {
 }
 
 #[test]
-fn strict_index_load_skips_segment_root_that_disappeared_after_inventory() {
+fn strict_index_load_rejects_segment_root_that_disappeared_after_inventory() {
     let tmp = TempDir::new().unwrap();
     let (registry, chunks_by_series) = sample_segment_input();
 
@@ -375,10 +418,10 @@ fn strict_index_load_skips_segment_root_that_disappeared_after_inventory() {
 
     fs::remove_dir_all(&segment_root).unwrap();
 
-    let loaded =
-        load_segment_indexes_from_dirs_strict_with_series(vec![segment_root], true).unwrap();
-    assert!(loaded.indexed_segments.is_empty());
-    assert_eq!(loaded.next_segment_id, 1);
+    let err = load_segment_indexes_from_dirs_strict_with_series(vec![segment_root], true)
+        .err()
+        .unwrap();
+    assert!(matches!(err,TsinkError::DataCorruption(msg) if msg.contains("disappeared")));
 }
 
 #[test]
@@ -463,7 +506,6 @@ fn sample_segment_input() -> (SeriesRegistry, HashMap<u64, Vec<Chunk>>) {
         },
         points,
         encoded_payload: encoded.payload,
-        wal_highwater: WalHighWatermark::default(),
     };
 
     let mut chunks_by_series = HashMap::new();
@@ -494,6 +536,168 @@ fn make_numeric_chunk(series_id: u64, points: &[(i64, f64)]) -> Chunk {
         },
         points,
         encoded_payload: encoded.payload,
-        wal_highwater: WalHighWatermark::default(),
     }
+}
+
+#[test]
+fn allocation_never_wraps_at_the_last_id() {
+    let ids = std::sync::atomic::AtomicU64::new(u64::MAX - 1);
+    assert_eq!(super::allocate_id(&ids).unwrap(), u64::MAX - 1);
+    assert!(super::allocate_id(&ids).is_err());
+    assert!(super::allocate_id(&ids).is_err());
+}
+
+#[test]
+fn manifest_must_match_directory_and_actual_chunk_counts_even_with_valid_crc() {
+    let temp = TempDir::new().unwrap();
+    let writer = SegmentWriter::new(temp.path(), 0, 5).unwrap();
+    let (registry, chunks) = sample_segment_input();
+    writer.write_segment(&registry, &chunks).unwrap();
+    let layout = writer.layout();
+    let original = fs::read(&layout.manifest_path).unwrap();
+    for (offset, value) in [
+        (6, 1),
+        (8, 3),
+        (16, 2),
+        (17, 1),
+        (24, 6),
+        (56, 9),
+        (64, 20),
+        (92, 1),
+        (96, 2),
+        (99, 1),
+    ] {
+        let mut bytes = original.clone();
+        bytes[offset] = value;
+        let end = bytes.len() - 4;
+        let checksum = crate::engine::binio::checksum32(&bytes[..end]);
+        bytes[end..].copy_from_slice(&checksum.to_le_bytes());
+        fs::write(&layout.manifest_path, bytes).unwrap();
+        for series in [true, false] {
+            assert!(
+                load_segment_index_with_series(&layout.root, series).is_err(),
+                "offset {offset}"
+            );
+        }
+        assert!(load_segments(temp.path()).is_err(), "offset {offset}");
+    }
+    fs::write(&layout.manifest_path, original).unwrap();
+    assert_eq!(load_segments(temp.path()).unwrap().series.len(), 1);
+    let wrong_path = layout.root.with_file_name("seg-0000000000000004");
+    fs::rename(&layout.root, &wrong_path).unwrap();
+    assert!(matches!(
+        read_segment_manifest(&wrong_path),
+        Err(TsinkError::DataCorruption(_))
+    ));
+}
+
+#[test]
+fn registry_fast_path_rejects_corrupted_metadata_instead_of_masking_it() {
+    let temp = TempDir::new().unwrap();
+    let writer = SegmentWriter::new(temp.path(), 0, 5).unwrap();
+    let (registry, chunks) = sample_segment_input();
+    writer.write_segment(&registry, &chunks).unwrap();
+    let layout = writer.layout();
+    for path in [&layout.series_path, &layout.postings_path] {
+        let mut bytes = fs::read(path).unwrap();
+        bytes[0] ^= 1;
+        fs::write(path, &bytes).unwrap();
+        assert!(matches!(
+            load_segment_index_with_series(&layout.root, false),
+            Err(TsinkError::DataCorruption(_))
+        ));
+        bytes[0] ^= 1;
+        fs::write(path, bytes).unwrap();
+    }
+}
+
+#[test]
+fn hostile_counts_offsets_and_duplicate_posting_containers_fail_closed() {
+    use crate::engine::binio::{decode_optional_zstd_framed_file, write_u32_at, write_u64_at};
+    let tmp = TempDir::new().unwrap();
+    let (registry, chunks) = sample_segment_input();
+    let writer = SegmentWriter::new(tmp.path(), 0, 1).unwrap();
+    writer.write_segment(&registry, &chunks).unwrap();
+    let layout = writer.layout();
+    let logical = |path: &std::path::Path, magic| {
+        decode_optional_zstd_framed_file(&fs::read(path).unwrap(), magic, 2, "test")
+            .unwrap()
+            .into_owned()
+    };
+    let series = logical(&layout.series_path, *b"SRS2");
+    let parsed = parse_series_file(&series).unwrap();
+    let postings = logical(&layout.postings_path, *b"PST2");
+    parse_postings_file(&postings, &parsed).unwrap();
+    let mut missing_family_flag = series.clone();
+    missing_family_flag[6..8].fill(0);
+    assert!(matches!(
+        parse_series_file(&missing_family_flag),
+        Err(TsinkError::DataCorruption(_))
+    ));
+    for i in 0..series.len() {
+        assert!(parse_series_file(&series[..i]).is_err(), "cut {i}");
+    }
+    // One table entry and one trailing label pair.
+    let stub = series.len() - 32;
+    for offset in [8, 12, 16, stub + 12, series.len() - 4] {
+        let mut changed = series.clone();
+        write_u32_at(&mut changed, offset, u32::MAX).unwrap();
+        assert!(parse_series_file(&changed).is_err());
+    }
+    for offset in [20, stub, stub + 16] {
+        let mut changed = series.clone();
+        write_u64_at(&mut changed, offset, u64::MAX).unwrap();
+        assert!(parse_series_file(&changed).is_err());
+    }
+    for offset in 6..postings.len() {
+        let mut changed = postings.clone();
+        changed[offset] ^= 0x40;
+        assert!(
+            parse_postings_file(&changed, &parsed).is_err(),
+            "posting byte {offset}"
+        );
+    }
+    let mut extra = postings.clone();
+    extra.extend_from_slice(&postings[16..]);
+    assert!(parse_postings_file(&extra, &parsed).is_err());
+}
+
+#[test]
+fn payload_compression_must_save_space_including_the_length_prefix() {
+    use super::format::{decompress_chunk_payload_zstd, encode_chunk_payload_for_storage};
+    use std::borrow::Cow;
+
+    for len in 1..=64 {
+        let raw = vec![42_u8; len];
+        let compressed = zstd::bulk::compress(&raw, 1).unwrap();
+        let (flags, payload) = encode_chunk_payload_for_storage(&raw).unwrap();
+        if compressed.len() + 4 >= len {
+            assert_eq!(flags, 0);
+            assert_eq!(payload, Cow::Borrowed(&raw[..]));
+            assert_eq!(payload.as_ptr(), raw.as_ptr());
+        } else {
+            assert_eq!(flags, CHUNK_FLAG_PAYLOAD_ZSTD);
+            assert_eq!(&payload[..4], &(len as u32).to_le_bytes());
+            assert_eq!(&payload[4..], &compressed);
+            assert_eq!(decompress_chunk_payload_zstd(&payload).unwrap(), raw);
+        }
+    }
+}
+
+#[test]
+fn chunk_decompression_rejects_length_lies_truncation_and_extra_frames() {
+    use super::format::decompress_chunk_payload_zstd;
+    let raw = vec![42; 8192];
+    let compressed = zstd::bulk::compress(&raw, 1).unwrap();
+    let mut frame = (raw.len() as u32).to_le_bytes().to_vec();
+    frame.extend_from_slice(&compressed);
+    assert_eq!(decompress_chunk_payload_zstd(&frame).unwrap(), raw);
+    for end in 0..frame.len() {
+        assert!(decompress_chunk_payload_zstd(&frame[..end]).is_err());
+    }
+    let mut bad = frame.clone();
+    bad[..4].fill(255);
+    assert!(decompress_chunk_payload_zstd(&bad).is_err());
+    frame.extend_from_slice(&compressed);
+    assert!(decompress_chunk_payload_zstd(&frame).is_err());
 }

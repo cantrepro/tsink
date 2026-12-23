@@ -1,7 +1,98 @@
+use std::borrow::Cow;
 use std::collections::{btree_map::Entry as BTreeEntry, BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 
 use super::*;
+
+/// Unique label values are common. Holding one ID inline avoids a tree and
+/// its containers for each such value. Disk encoding always uses Roaring.
+#[derive(Clone, Debug, Default)]
+pub(in crate::engine) enum PostingList {
+    #[default]
+    Empty,
+    Single(SeriesId),
+    Bitmap(RoaringTreemap),
+}
+
+impl PostingList {
+    pub(in crate::engine) fn insert(&mut self, id: SeriesId) {
+        match self {
+            Self::Empty => *self = Self::Single(id),
+            Self::Single(first) if *first != id => {
+                *self = Self::Bitmap([*first, id].into_iter().collect());
+            }
+            Self::Single(_) => {}
+            Self::Bitmap(ids) => {
+                ids.insert(id);
+            }
+        }
+    }
+
+    pub(in crate::engine) fn remove(&mut self, id: SeriesId) {
+        match self {
+            Self::Single(first) if *first == id => *self = Self::Empty,
+            Self::Bitmap(ids) => {
+                if ids.remove(id) && ids.len() <= 1 {
+                    *self = ids.min().map_or(Self::Empty, Self::Single);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(in crate::engine) fn len(&self) -> u64 {
+        match self {
+            Self::Empty => 0,
+            Self::Single(_) => 1,
+            Self::Bitmap(ids) => ids.len(),
+        }
+    }
+
+    pub(in crate::engine) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(in crate::engine) fn estimated_bytes(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Single(_) => std::mem::size_of::<Self>(),
+            Self::Bitmap(ids) => std::mem::size_of::<Self>().saturating_add(ids.serialized_size()),
+        }
+    }
+
+    pub(in crate::engine) fn bitmap(&self) -> Cow<'_, RoaringTreemap> {
+        match self {
+            Self::Empty => Cow::Owned(RoaringTreemap::new()),
+            Self::Single(id) => Cow::Owned([*id].into_iter().collect()),
+            Self::Bitmap(ids) => Cow::Borrowed(ids),
+        }
+    }
+
+    pub(in crate::engine) fn into_bitmap(self) -> RoaringTreemap {
+        match self {
+            Self::Bitmap(ids) => ids,
+            _ => self.bitmap().into_owned(),
+        }
+    }
+
+    pub(in crate::engine) fn union_into(&self, out: &mut RoaringTreemap) {
+        match self {
+            Self::Empty => {}
+            Self::Single(id) => {
+                out.insert(*id);
+            }
+            Self::Bitmap(ids) => *out |= ids,
+        }
+    }
+
+    pub(in crate::engine) fn intersection(&self, filter: &RoaringTreemap) -> Self {
+        match self {
+            Self::Single(id) if filter.contains(*id) => Self::Single(*id),
+            Self::Bitmap(ids) => Self::Bitmap(ids & filter),
+            _ => Self::Empty,
+        }
+    }
+}
 
 impl SeriesRegistry {
     pub fn series_ids_for_metric(&self, metric: &str) -> Vec<SeriesId> {
@@ -46,7 +137,7 @@ impl SeriesRegistry {
             .read()
             .postings
             .get(&pair)
-            .cloned()
+            .map(|list| list.bitmap().into_owned())
     }
 
     pub fn postings_for_label(
@@ -61,99 +152,27 @@ impl SeriesRegistry {
         self.postings_for_ids(LabelPairId { name_id, value_id })
     }
 
-    pub fn metric_postings_count(&self) -> usize {
-        self.metric_postings_shards
-            .iter()
-            .map(|shard| shard.read().metric_postings.len())
-            .sum()
-    }
-
-    pub fn label_name_postings_count(&self) -> usize {
-        self.label_postings_shards
-            .iter()
-            .map(|shard| {
-                shard
-                    .read()
-                    .label_name_states
-                    .values()
-                    .filter(|state| !state.present.is_empty())
-                    .count()
-            })
-            .sum()
-    }
-
-    pub fn metric_postings_entries(&self) -> Vec<(String, RoaringTreemap)> {
-        let metric_dict = self.metric_dict.read();
-        let mut entries = Vec::new();
-        for shard in &self.metric_postings_shards {
-            for (metric_id, series_ids) in &shard.read().metric_postings {
-                if let Some(metric) = metric_dict.get_value(*metric_id) {
-                    entries.push((metric.to_string(), series_ids.clone()));
-                }
-            }
-        }
-        entries
-    }
-
-    pub fn for_each_metric_postings(&self, mut visit: impl FnMut(&str, &RoaringTreemap)) {
-        let metric_dict = self.metric_dict.read();
-        for shard in &self.metric_postings_shards {
-            for (metric_id, series_ids) in &shard.read().metric_postings {
-                let Some(metric) = metric_dict.get_value(*metric_id) else {
-                    continue;
-                };
-                visit(metric, series_ids);
-            }
-        }
-    }
-
-    pub fn postings_entries(&self) -> Vec<(LabelPairId, RoaringTreemap)> {
-        let mut entries = Vec::new();
-        for shard in &self.label_postings_shards {
-            entries.extend(
-                shard
-                    .read()
-                    .postings
-                    .iter()
-                    .map(|(pair, ids)| (*pair, ids.clone())),
-            );
-        }
-        entries
-    }
-
-    pub fn postings_entries_for_label_name_id(
+    pub(in crate::engine) fn for_each_postings_for_label_name_id(
         &self,
         name_id: DictionaryId,
-    ) -> Vec<(DictionaryId, RoaringTreemap)> {
-        let start = LabelPairId {
-            name_id,
-            value_id: DictionaryId::MIN,
-        };
-        self.label_postings_shards[Self::label_postings_shard_idx(name_id)]
-            .read()
-            .postings
-            .range(start..)
-            .take_while(move |(pair, _)| pair.name_id == name_id)
-            .map(|(pair, ids)| (pair.value_id, ids.clone()))
-            .collect()
-    }
-
-    pub fn for_each_postings_for_label_name_id(
-        &self,
-        name_id: DictionaryId,
-        mut visit: impl FnMut(DictionaryId, &RoaringTreemap),
+        mut visit: impl FnMut(&str, &PostingList),
     ) {
         let start = LabelPairId {
             name_id,
             value_id: DictionaryId::MIN,
         };
+        // Exact lookups also take the dictionary before the shard. Acquiring
+        // them in opposite orders can deadlock readers when writers queue.
+        let values = self.label_value_dict.read();
         let shard = self.label_postings_shards[Self::label_postings_shard_idx(name_id)].read();
         for (pair, ids) in shard
             .postings
             .range(start..)
             .take_while(move |(pair, _)| pair.name_id == name_id)
         {
-            visit(pair.value_id, ids);
+            if let Some(value) = values.get_value(pair.value_id) {
+                visit(value, ids);
+            }
         }
     }
 
@@ -226,22 +245,6 @@ impl SeriesRegistry {
             }
             return missing;
         }
-    }
-
-    pub fn postings_bucket_count_for_label_name_id(&self, name_id: DictionaryId) -> usize {
-        self.label_postings_shards[Self::label_postings_shard_idx(name_id)]
-            .read()
-            .label_name_states
-            .get(&name_id)
-            .map(|state| state.bucket_count)
-            .unwrap_or(0)
-    }
-
-    pub fn postings_count(&self) -> usize {
-        self.label_postings_shards
-            .iter()
-            .map(|shard| shard.read().postings.len())
-            .sum()
     }
 
     pub(super) fn index_series_locked(
@@ -319,29 +322,18 @@ impl SeriesRegistry {
                 .saturating_add(label_name_added);
             added_bytes = added_bytes.saturating_add(label_name_added);
 
-            let posting_before = postings
-                .postings
-                .get(pair)
-                .map(Self::bitmap_memory_usage_bytes)
-                .unwrap_or(0);
-            let created_bucket = match postings.postings.entry(*pair) {
+            let (posting_added, created_bucket) = match postings.postings.entry(*pair) {
                 BTreeEntry::Occupied(mut entry) => {
-                    entry.get_mut().insert(series_id);
-                    false
+                    let ids = entry.get_mut();
+                    let before = ids.estimated_bytes();
+                    ids.insert(series_id);
+                    (ids.estimated_bytes().saturating_sub(before), false)
                 }
                 BTreeEntry::Vacant(entry) => {
-                    let mut series_ids = RoaringTreemap::new();
-                    series_ids.insert(series_id);
-                    entry.insert(series_ids);
-                    true
+                    let ids = entry.insert(PostingList::Single(series_id));
+                    (ids.estimated_bytes(), true)
                 }
             };
-            let posting_after = postings
-                .postings
-                .get(pair)
-                .map(Self::bitmap_memory_usage_bytes)
-                .unwrap_or(0);
-            let posting_added = posting_after.saturating_sub(posting_before);
             postings.estimated_postings_bytes = postings
                 .estimated_postings_bytes
                 .saturating_add(posting_added);
@@ -475,9 +467,9 @@ impl SeriesRegistry {
             touched_label_names.insert(pair.name_id);
             let (posting_removed_bytes, remove_posting) =
                 if let Some(series_ids) = postings.postings.get_mut(pair) {
-                    let before = Self::bitmap_memory_usage_bytes(series_ids);
+                    let before = series_ids.estimated_bytes();
                     series_ids.remove(series_id);
-                    let after = Self::bitmap_memory_usage_bytes(series_ids);
+                    let after = series_ids.estimated_bytes();
                     (before.saturating_sub(after), series_ids.is_empty())
                 } else {
                     (0, false)
@@ -503,28 +495,26 @@ impl SeriesRegistry {
             }
         }
 
-        let mut empty_states = Vec::new();
         for name_id in touched_label_names {
-            let mut remove_state = false;
-            if let Some(state) = postings.label_name_states.get_mut(&name_id) {
-                let before = Self::bitmap_memory_usage_bytes(&state.present);
-                state.present.remove(series_id);
-                let after = Self::bitmap_memory_usage_bytes(&state.present);
-                let label_name_removed = before.saturating_sub(after);
-                postings.estimated_postings_bytes = postings
-                    .estimated_postings_bytes
-                    .saturating_sub(label_name_removed);
-                removed_bytes = removed_bytes.saturating_add(label_name_removed);
-                remove_state = state.present.is_empty()
-                    && state.bucket_count == 0
-                    && state.missing_cache.is_none();
+            let Some(state) = postings.label_name_states.get_mut(&name_id) else {
+                continue;
+            };
+            let before = Self::bitmap_memory_usage_bytes(&state.present);
+            state.present.remove(series_id);
+            let mut released =
+                before.saturating_sub(Self::bitmap_memory_usage_bytes(&state.present));
+            if state.present.is_empty() && state.bucket_count == 0 {
+                // A selector may have cached this name while it was reserved.
+                // Drop its complement before reclaiming the dictionary ID.
+                if let Some(cache) = &state.missing_cache {
+                    released =
+                        released.saturating_add(Self::bitmap_memory_usage_bytes(&cache.bitmap));
+                }
+                postings.label_name_states.remove(&name_id);
             }
-            if remove_state {
-                empty_states.push(name_id);
-            }
-        }
-        for name_id in empty_states {
-            postings.label_name_states.remove(&name_id);
+            postings.estimated_postings_bytes =
+                postings.estimated_postings_bytes.saturating_sub(released);
+            removed_bytes = removed_bytes.saturating_add(released);
         }
         removed_bytes
     }

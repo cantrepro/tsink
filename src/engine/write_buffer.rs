@@ -46,6 +46,7 @@ impl ChunkStorage {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn append_finalized_chunks_to_sealed_shard<I>(&self, shard_idx: usize, finalized: I)
     where
         I: IntoIterator<Item = (SeriesId, Chunk)>,
@@ -61,11 +62,11 @@ impl ChunkStorage {
         );
         drop(sealed);
         if account_memory {
-            self.account_memory_delta(shard_idx, memory_delta);
+            self.memory.account_chunks(memory_delta);
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn append_sealed_chunk(&self, series_id: SeriesId, chunk: Chunk) {
         let shard_idx = Self::series_shard_idx(series_id);
         self.append_finalized_chunks_to_sealed_shard(
@@ -77,116 +78,85 @@ impl ChunkStorage {
         if !inserted_series_ids.is_empty() {
             self.runtime_metadata_delta_write_context()
                 .reconcile_series_ids(inserted_series_ids.iter().copied());
-            self.metadata_shard_publication_context()
-                .publish_materialized_series_ids(inserted_series_ids.iter().copied());
         }
     }
 
-    pub(super) fn flush_all_active(&self) -> Result<()> {
+    pub(super) fn flush_all_active(&self) -> Result<WalHighWatermark> {
         self.flush_active_with_policy(ActiveFlushPolicy::All)
     }
 
-    pub(super) fn flush_background_eligible_active(&self) -> Result<()> {
+    pub(super) fn flush_background_eligible_active(&self) -> Result<WalHighWatermark> {
         self.flush_active_with_policy(ActiveFlushPolicy::BackgroundEligible)
     }
 
-    pub(super) fn flush_background_bounded_active(&self) -> Result<()> {
+    pub(super) fn flush_background_bounded_active(&self) -> Result<WalHighWatermark> {
         self.flush_active_with_policy(ActiveFlushPolicy::BackgroundBounded)
     }
 
-    fn flush_active_with_policy(&self, policy: ActiveFlushPolicy) -> Result<()> {
-        self.observability
-            .flush
-            .active_flush_runs_total
-            .fetch_add(1, Ordering::Relaxed);
-
-        let mut flushed_series = 0usize;
-        let mut flushed_chunks = 0usize;
-        let mut flushed_points = 0usize;
-
-        let result = (|| -> Result<()> {
-            let account_memory = self.memory.accounting_enabled;
-            for (shard_idx, shard) in self.chunks.active_builders.iter().enumerate() {
-                let mut active = shard.write();
-                let mut shard_delta = MemoryDeltaBytes::default();
-                for (series_id, state) in active.iter_mut() {
-                    let mut flushed_any_for_series = false;
-                    loop {
-                        let state_bytes_before = if account_memory {
-                            Self::active_state_memory_usage_bytes(state)
-                        } else {
-                            0
-                        };
-                        let chunk = match policy {
-                            ActiveFlushPolicy::All => state.flush_partial()?,
-                            ActiveFlushPolicy::BackgroundEligible => {
-                                state.flush_background_eligible_partial()?
-                            }
-                            ActiveFlushPolicy::BackgroundBounded => {
-                                let chunk = state.flush_background_eligible_partial()?;
+    fn flush_active_with_policy(&self, policy: ActiveFlushPolicy) -> Result<WalHighWatermark> {
+        let _batches = self.chunks.batch_gate.write();
+        let account_memory = self.memory.accounting_enabled;
+        for (shard_idx, shard) in self.chunks.active_builders.iter().enumerate() {
+            let mut active = shard.write();
+            for (series_id, state) in active.iter_mut() {
+                loop {
+                    let state_bytes_before = if account_memory {
+                        Self::active_state_memory_usage_bytes(state)
+                    } else {
+                        0
+                    };
+                    let result = match policy {
+                        ActiveFlushPolicy::All => state.flush_partial(),
+                        ActiveFlushPolicy::BackgroundEligible => {
+                            state.flush_background_eligible_partial()
+                        }
+                        ActiveFlushPolicy::BackgroundBounded => {
+                            state.flush_background_eligible_partial().and_then(|chunk| {
                                 if chunk.is_some() {
-                                    chunk
+                                    Ok(chunk)
                                 } else {
-                                    state.flush_current_partial()?
+                                    state.flush_current_partial()
                                 }
-                            }
-                        };
-                        let Some(chunk) = chunk else {
-                            break;
-                        };
-                        if account_memory {
-                            let state_bytes_after = Self::active_state_memory_usage_bytes(state);
-                            shard_delta.record_change(state_bytes_before, state_bytes_after);
+                            })
                         }
-
-                        if !flushed_any_for_series {
-                            flushed_series = flushed_series.saturating_add(1);
-                            flushed_any_for_series = true;
-                        }
-                        flushed_chunks = flushed_chunks.saturating_add(1);
-                        flushed_points =
-                            flushed_points.saturating_add(chunk.header.point_count as usize);
-
-                        let mut sealed = self.chunks.sealed_chunks[shard_idx].write();
-                        self.append_finalized_chunks_to_sealed_locked(
-                            &mut sealed,
-                            std::iter::once((*series_id, chunk)),
-                            account_memory,
-                            &mut shard_delta,
+                    };
+                    // An empty head left by an exact chunk boundary
+                    // can disappear even when there is no chunk to emit.
+                    let mut delta = MemoryDeltaBytes::default();
+                    if account_memory {
+                        delta.record_change(
+                            state_bytes_before,
+                            Self::active_state_memory_usage_bytes(state),
                         );
                     }
-                }
-                if account_memory {
-                    self.account_memory_delta(shard_idx, shard_delta);
-                }
-            }
+                    let chunk = match result {
+                        Ok(Some(chunk)) => chunk,
+                        other => {
+                            self.memory.account_chunks(delta);
+                            other?;
+                            break;
+                        }
+                    };
 
-            Ok(())
-        })();
-
-        match result {
-            Ok(()) => {
-                self.observability
-                    .flush
-                    .active_flushed_series_total
-                    .fetch_add(saturating_u64_from_usize(flushed_series), Ordering::Relaxed);
-                self.observability
-                    .flush
-                    .active_flushed_chunks_total
-                    .fetch_add(saturating_u64_from_usize(flushed_chunks), Ordering::Relaxed);
-                self.observability
-                    .flush
-                    .active_flushed_points_total
-                    .fetch_add(saturating_u64_from_usize(flushed_points), Ordering::Relaxed);
-                Ok(())
-            }
-            Err(err) => {
-                self.observability
-                    .flush
-                    .active_flush_errors_total
-                    .fetch_add(1, Ordering::Relaxed);
-                Err(err)
+                    let mut sealed = self.chunks.sealed_chunks[shard_idx].write();
+                    self.append_finalized_chunks_to_sealed_locked(
+                        &mut sealed,
+                        std::iter::once((*series_id, chunk)),
+                        account_memory,
+                        &mut delta,
+                    );
+                    self.memory.account_chunks(delta);
+                }
             }
         }
+
+        // Publication and installation of a batch both hold the shared gate.
+        // Record the last fully sealed batch before writers refill the heads.
+        Ok(match (&self.persisted.wal, policy) {
+            (Some(wal), ActiveFlushPolicy::All | ActiveFlushPolicy::BackgroundBounded) => {
+                wal.current_published_highwater()
+            }
+            _ => WalHighWatermark::default(),
+        })
     }
 }

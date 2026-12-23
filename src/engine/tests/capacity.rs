@@ -13,7 +13,6 @@ fn new_memory_budget_test_storage(temp_dir: &TempDir, memory_budget_bytes: u64) 
             retention_window: i64::MAX,
             future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -26,10 +25,6 @@ fn new_memory_budget_test_storage(temp_dir: &TempDir, memory_budget_bytes: u64) 
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: false,
             background_fail_fast: false,
-            metadata_shard_count: None,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             #[cfg(test)]
             current_time_override: None,
         },
@@ -135,7 +130,7 @@ fn memory_budget_spills_to_l0_and_preserves_query_results() {
 }
 
 #[test]
-fn reduced_hot_chunk_state_fits_previous_spill_budget() {
+fn encoded_sealed_chunks_fit_the_memory_budget() {
     let temp_dir = TempDir::new().unwrap();
     let labels = vec![Label::new("host", "a")];
     let storage = new_memory_budget_test_storage(&temp_dir, 64 * 1024);
@@ -155,7 +150,7 @@ fn reduced_hot_chunk_state_fits_previous_spill_budget() {
     let l0_segments = load_segments_for_level(&lane_path, 0).unwrap();
     assert!(
         l0_segments.is_empty(),
-        "encoded-only sealed chunks should keep this workload under the previous spill budget"
+        "encoded-only sealed chunks should keep this workload under the configured memory budget"
     );
 
     assert_eq!(
@@ -175,23 +170,50 @@ fn reduced_hot_chunk_state_fits_previous_spill_budget() {
 }
 
 #[test]
-fn memory_budget_stats_reflect_builder_configuration() {
-    let storage = StorageBuilder::new()
-        .with_memory_limit(1234)
+fn sparse_series_can_share_a_budget_smaller_than_their_combined_chunk_limits() {
+    let budget = 4 * 1024 * 1024;
+    let db = Config::new()
+        .with_memory_budget(budget)
+        .with_chunk_points(usize::from(u16::MAX))
+        .with_write_timeout(Duration::ZERO)
         .build()
         .unwrap();
+    let rows: Vec<_> = (0..128)
+        .map(|id| {
+            Row::with_labels(
+                "load",
+                vec![Label::new("host", id.to_string())],
+                DataPoint::new(0, 0.25),
+            )
+        })
+        .collect();
+    db.insert_rows(&rows).unwrap();
+    assert_engine_memory_usage_reconciled(&db);
+    assert!(db.memory_used() < budget);
+    assert_eq!(db.list_metrics().unwrap().len(), rows.len());
+    for row in rows {
+        assert_eq!(
+            db.select(row.metric(), row.labels(), 0, 1).unwrap(),
+            [row.data_point().clone()]
+        );
+    }
+    db.close().unwrap();
+}
+
+#[test]
+fn memory_budget_stats_reflect_builder_configuration() {
+    let storage = Config::new().with_memory_budget(1234).build().unwrap();
     let snapshot = storage.observability_snapshot();
 
     assert_eq!(storage.memory_budget(), 1234);
     assert_eq!(storage.memory_used(), snapshot.memory.budgeted_bytes);
-    assert_eq!(snapshot.memory.excluded_bytes, 0);
 }
 
 #[test]
 fn memory_budget_guard_rejects_writes_when_in_memory_budget_cannot_be_relaxed() {
-    let storage = StorageBuilder::new()
-        .with_wal_enabled(false)
-        .with_memory_limit(1)
+    let storage = Config::new()
+        .with_durability(crate::Durability::NoWal)
+        .with_memory_budget(1)
         .with_write_timeout(Duration::ZERO)
         .with_current_time_override_for_tests(0)
         .build()
@@ -227,7 +249,6 @@ fn memory_budget_rejects_registry_heavy_new_series_before_mutating_registry() {
             retention_window: i64::MAX,
             future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -240,10 +261,6 @@ fn memory_budget_rejects_registry_heavy_new_series_before_mutating_registry() {
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: false,
             background_fail_fast: false,
-            metadata_shard_count: None,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             ..ChunkStorageOptions::default()
         },
     )
@@ -374,10 +391,10 @@ fn restart_memory_reconciliation_counts_persisted_registry_and_index_state() {
     let temp_dir = TempDir::new().unwrap();
 
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(temp_dir.path())
             .with_chunk_points(1)
-            .with_wal_enabled(false)
+            .with_durability(crate::Durability::NoWal)
             .with_current_time_override_for_tests(0)
             .build()
             .unwrap();
@@ -398,10 +415,10 @@ fn restart_memory_reconciliation_counts_persisted_registry_and_index_state() {
         storage.close().unwrap();
     }
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
-        .with_wal_enabled(false)
-        .with_memory_limit(1_000_000)
+        .with_durability(crate::Durability::NoWal)
+        .with_memory_budget(1_000_000)
         .with_current_time_override_for_tests(0)
         .build()
         .unwrap();
@@ -421,16 +438,14 @@ fn restart_memory_reconciliation_counts_persisted_registry_and_index_state() {
         snapshot.memory.persisted_mmap_bytes > 0,
         "reopened storage should budget persisted mmap-backed segment state"
     );
-    assert_eq!(snapshot.memory.excluded_bytes, 0);
-    assert_eq!(snapshot.memory.excluded_persisted_mmap_bytes, 0);
 
     let tightened_budget = 1;
     reopened.close().unwrap();
 
-    let over_budget = StorageBuilder::new()
+    let over_budget = Config::new()
         .with_data_path(temp_dir.path())
-        .with_wal_enabled(false)
-        .with_memory_limit(tightened_budget)
+        .with_durability(crate::Durability::NoWal)
+        .with_memory_budget(tightened_budget)
         .with_current_time_override_for_tests(0)
         .build()
         .unwrap();
@@ -447,10 +462,10 @@ fn restart_query_budget_counts_persisted_mmap_and_rejects_new_writes() {
     let labels = vec![Label::new("host", "a")];
 
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(temp_dir.path())
             .with_chunk_points(1)
-            .with_wal_enabled(false)
+            .with_durability(crate::Durability::NoWal)
             .with_current_time_override_for_tests(0)
             .build()
             .unwrap();
@@ -473,10 +488,10 @@ fn restart_query_budget_counts_persisted_mmap_and_rejects_new_writes() {
         storage.close().unwrap();
     }
 
-    let baseline = StorageBuilder::new()
+    let baseline = Config::new()
         .with_data_path(temp_dir.path())
-        .with_wal_enabled(false)
-        .with_memory_limit(1_000_000)
+        .with_durability(crate::Durability::NoWal)
+        .with_memory_budget(1_000_000)
         .with_current_time_override_for_tests(0)
         .build()
         .unwrap();
@@ -488,10 +503,10 @@ fn restart_query_budget_counts_persisted_mmap_and_rejects_new_writes() {
     let tightened_budget = baseline.memory_used().saturating_sub(1).max(1);
     baseline.close().unwrap();
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
-        .with_wal_enabled(false)
-        .with_memory_limit(tightened_budget)
+        .with_durability(crate::Durability::NoWal)
+        .with_memory_budget(tightened_budget)
         .with_write_timeout(Duration::ZERO)
         .with_current_time_override_for_tests(0)
         .build()
@@ -539,10 +554,10 @@ fn runtime_persisted_segment_load_updates_memory_budget_accounting() {
     let temp_dir = TempDir::new().unwrap();
 
     {
-        let storage = StorageBuilder::new()
+        let storage = Config::new()
             .with_data_path(temp_dir.path())
             .with_chunk_points(1)
-            .with_wal_enabled(false)
+            .with_durability(crate::Durability::NoWal)
             .with_current_time_override_for_tests(0)
             .build()
             .unwrap();
@@ -591,8 +606,6 @@ fn runtime_persisted_segment_load_updates_memory_budget_accounting() {
         snapshot.memory.persisted_mmap_bytes > 0,
         "runtime persisted refresh should budget mmap-backed bytes"
     );
-    assert_eq!(snapshot.memory.excluded_bytes, 0);
-    assert_eq!(snapshot.memory.excluded_persisted_mmap_bytes, 0);
 
     let tightened_budget = storage.memory_used().saturating_sub(1).max(1);
     storage.memory.budget_bytes.store(
@@ -651,7 +664,7 @@ fn delete_series_tombstone_accounting_reconciles_with_full_refresh() {
 
 #[test]
 fn cardinality_limit_rejects_new_series_beyond_limit() {
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_cardinality_limit(1)
         .with_current_time_override_for_tests(0)
         .build()
@@ -709,7 +722,6 @@ fn cardinality_limit_rejection_does_not_grow_string_dictionaries() {
             retention_window: i64::MAX,
             future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
-            runtime_mode: StorageRuntimeMode::ReadWrite,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -722,10 +734,6 @@ fn cardinality_limit_rejection_does_not_grow_string_dictionaries() {
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
             background_threads_enabled: false,
             background_fail_fast: false,
-            metadata_shard_count: None,
-            remote_segment_cache_policy: RemoteSegmentCachePolicy::MetadataOnly,
-            remote_segment_refresh_interval: Duration::from_secs(5),
-            tiered_storage: None,
             #[cfg(test)]
             current_time_override: None,
         },
@@ -780,5 +788,82 @@ fn cardinality_limit_rejection_does_not_grow_string_dictionaries() {
     assert_eq!(label_name_len, baseline_label_name_len);
     assert_eq!(label_value_len, baseline_label_value_len);
 
+    storage.close().unwrap();
+}
+
+#[test]
+fn memory_budget_reconciles_after_concurrent_ingest_flush_and_queries() {
+    const BUDGET: u64 = 64 << 20;
+    let temp = TempDir::new().unwrap();
+    let storage = Arc::new(new_memory_budget_test_storage(&temp, BUDGET));
+    let start = Arc::new(std::sync::Barrier::new(4));
+    let (finished, outcomes) = std::sync::mpsc::channel();
+    let mut workers = Vec::new();
+    for role in 0..4 {
+        let storage = Arc::clone(&storage);
+        let start = Arc::clone(&start);
+        let finished = finished.clone();
+        workers.push(std::thread::spawn(move || {
+            start.wait();
+            match role {
+                0 | 1 => {
+                    for ts in 1..=100 {
+                        storage
+                            .insert_rows(&[Row::with_labels(
+                                "cpu",
+                                vec![Label::new("id", format!("{role}-{}", ts % 8))],
+                                DataPoint::new(ts, ts),
+                            )])
+                            .unwrap();
+                    }
+                }
+                2 => {
+                    for _ in 0..12 {
+                        storage.background_flush_pipeline_once().unwrap();
+                    }
+                }
+                _ => {
+                    for _ in 0..100 {
+                        let memory = storage.memory_observability_snapshot();
+                        assert!(memory.budgeted_bytes < BUDGET as usize);
+                        assert_eq!(
+                            memory.budgeted_bytes,
+                            memory.active_and_sealed_bytes
+                                + memory.registry_bytes
+                                + memory.metadata_cache_bytes
+                                + memory.persisted_index_bytes
+                                + memory.persisted_mmap_bytes
+                                + memory.tombstone_bytes
+                        );
+                    }
+                }
+            }
+            finished.send(role).unwrap();
+        }));
+    }
+    drop(finished);
+    let mut done = Vec::new();
+    while done.len() < workers.len() {
+        done.push(
+            outcomes
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap_or_else(|err| panic!("workers completed {done:?}: {err}")),
+        );
+    }
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    assert_engine_memory_usage_reconciled(&storage);
+    storage.flush().unwrap();
+    assert_engine_memory_usage_reconciled(&storage);
+    let id = storage.catalog.registry.read().label_name_id("id").unwrap();
+    assert!(storage
+        .catalog
+        .registry
+        .read()
+        .missing_label_postings_for_id(id)
+        .is_empty());
+    assert_engine_memory_usage_reconciled(&storage);
+    assert_eq!(storage.stats().series, 16);
     storage.close().unwrap();
 }

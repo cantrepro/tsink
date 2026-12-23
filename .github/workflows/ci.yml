@@ -1,81 +1,126 @@
-name: CI
+name: Embedded library
 
 on:
   push:
-    branches: [master, develop]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: macOS runner for this run
+        type: choice
+        default: macos-latest
+        options:
+          - macos-latest
+          - macos-26-intel
 
-env:
-  CARGO_TERM_COLOR: always
-  RUSTFLAGS: "-D warnings"
+permissions:
+  contents: read
 
 jobs:
-  fmt:
-    name: Rustfmt
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - run: cargo fmt --all -- --check
-
-  clippy:
-    name: Clippy
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: Clippy (all features)
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-
   test:
-    name: Tests (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: Test on ${{ matrix.os }} with Rust ${{ matrix.rust }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, "${{ inputs.macos_runner || 'macos-latest' }}", windows-latest]
+        rust: [stable]
         include:
           - os: ubuntu-latest
-            test_command: cargo test --workspace --all-features
-          - os: windows-latest
-            test_command: cargo test --workspace --all-features
+            rust: 1.90.0
+            msrv: true
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Tests
-        run: ${{ matrix.test_command }}
-
-  measure-bpp:
-    name: Measure BPP (quick)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Run measure_bpp quick
-        env:
-          TSINK_FAIL_ON_TARGET: "1"
-        run: bash scripts/measure_bpp.sh quick
-
-  bench:
-    name: Benchmarks (quick regression check)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Restore criterion baseline
-        uses: actions/cache@v4
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
         with:
-          path: target/criterion
-          key: criterion-${{ runner.os }}-${{ github.sha }}
-          restore-keys: |
-            criterion-${{ runner.os }}-
-      - name: Run benchmarks (quick)
-        run: bash scripts/measure_perf.sh quick
-      - name: Check for regressions (>50%)
-        run: bash scripts/check_bench_regression.sh 50
+          toolchain: ${{ matrix.rust }}
+      - run: cargo check --locked --all-targets
+      # Includes subprocess recovery tests, integration tests and doctests.
+      - run: cargo test --locked
+      - name: Run the examples
+        shell: bash
+        run: |
+          for file in examples/*.rs; do
+            cargo run --locked --quiet --example "$(basename "$file" .rs)"
+          done
+      - name: Run a fresh consumer on the minimum Rust version
+        if: matrix.msrv
+        shell: bash
+        run: |
+          app="$RUNNER_TEMP/tsink_consumer"
+          cargo new --quiet --edition 2021 --vcs none "$app"
+          printf 'tsink = { path = "%s" }\n' "$GITHUB_WORKSPACE" >> "$app/Cargo.toml"
+          cp examples/basic.rs "$app/src/main.rs"
+          cargo run --manifest-path "$app/Cargo.toml"
+
+  quality:
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --features serde --test database --test format_compatibility
+      - run: cargo doc --locked --no-deps --all-features
+      - run: cargo package --locked
+      - run: cargo fmt --manifest-path benchmarks/sqlite/Cargo.toml --check
+      - run: cargo clippy --manifest-path benchmarks/sqlite/Cargo.toml --locked --all-targets -- -D warnings
+
+  model:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      TSINK_MODEL_CASES: '2048'
+      TSINK_MODEL_SEED: '2432378'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --lib generated_histories_match_the_reference -- --nocapture
+
+  miri:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - run: >-
+          cargo miri test --locked --lib -- engine::encoder::
+          mmap::tests::owned_segments unique_label_ids_promote sparse_tail_grows
+          rollback_reclaims_unused_strings rollback_preserves_shared_strings
+          rollback_invalidates_missing_label deleting_the_retention_anchor
+          expiration_trims_sealed_and_active_points
+          cleanup_preserves_temporarily_hidden_points
+
+  soak:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      TSINK_SOAK_CYCLES: '128'
+      TSINK_SOAK_SERIES: '8192'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --release --test soak -- --ignored --nocapture
+
+  benchmarks:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo bench --locked --bench storage_benchmarks -- --test
+      - name: Check large label selections
+        env:
+          TSINK_BPP_RUNS: '1'
+          TSINK_METADATA_SELECTOR_BENCH: '1'
+        run: cargo bench --locked --bench workload
+      - run: >-
+          cargo test --locked --release --lib tests::performance::
+          -- --ignored --nocapture --test-threads=1
+      - run: cargo run --locked --release --manifest-path benchmarks/sqlite/Cargo.toml

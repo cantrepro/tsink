@@ -3,15 +3,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 
 use super::super::super::{
-    ActiveSeriesState, Chunk, ChunkStorage, MemoryDeltaBytes, Result, SeriesId, SeriesRegistry,
-    SeriesResolution, SeriesValueFamily, TsinkError, Value, ValueLane, WalHighWatermark,
-    WriteApplyContext, WriteApplyMemoryAccountingContext, WriteApplyPublicationContext,
-    WriteApplyRegistryContext, WriteApplyShardMutationContext, WriteApplyWalContext,
+    ActiveSeriesState, Chunk, ChunkStorage, MemoryAccountingState, MemoryDeltaBytes, Result,
+    SeriesId, SeriesRegistry, SeriesResolution, SeriesValueFamily, TsinkError, ValueLane,
+    WriteApplyPublicationContext, WriteApplyShardMutationContext, WriteApplyWalContext,
     WriteCommitStageContext, WriteCommitWalCompletionContext, WriteSeriesValidationContext,
     IN_MEMORY_SHARD_COUNT,
 };
 use super::super::lane_name;
-use super::phases::{PendingPoint, PreparedWalWrite, StagedWalWrite};
+use super::phases::{PendingPoint, PreparedShard, PreparedWalWrite, StagedWalWrite};
 use crate::WriteAcknowledgement;
 
 fn collect_pending_series_lanes(points: &[PendingPoint]) -> Result<BTreeMap<SeriesId, ValueLane>> {
@@ -34,34 +33,6 @@ fn collect_pending_series_lanes(points: &[PendingPoint]) -> Result<BTreeMap<Seri
 }
 
 impl<'a> WriteSeriesValidationContext<'a> {
-    fn validate_series_family_from_registry(
-        self,
-        series_id: SeriesId,
-        family: SeriesValueFamily,
-        actual_kind: &str,
-    ) -> Result<bool> {
-        self.with_registry(|registry| {
-            if registry.get_by_id(series_id).is_none() {
-                return Err(TsinkError::DataCorruption(format!(
-                    "series id {} missing from registry during family validation",
-                    series_id
-                )));
-            }
-
-            if let Some(existing_family) = registry.series_value_family(series_id) {
-                if existing_family != family {
-                    return Err(TsinkError::ValueTypeMismatch {
-                        expected: existing_family.name().to_string(),
-                        actual: actual_kind.to_string(),
-                    });
-                }
-                return Ok(false);
-            }
-
-            Ok(true)
-        })
-    }
-
     pub(super) fn active_lane(self, series_id: SeriesId) -> Option<ValueLane> {
         self.chunks
             .active_shard(series_id)
@@ -101,17 +72,15 @@ impl<'a> WriteSeriesValidationContext<'a> {
         let registry = self.registry.read();
         f(&registry)
     }
-}
 
-impl<'a> WriteApplyRegistryContext<'a> {
     pub(super) fn rollback_created_series(self, created_series: &[SeriesResolution]) {
         if created_series.is_empty() {
             return;
         }
 
-        self.series_validation
-            .with_registry(|registry| registry.rollback_created_series(created_series));
-        self.registry_memory.sync_registry_memory_usage();
+        self.registry
+            .write()
+            .rollback_created_series(created_series);
     }
 
     pub(super) fn reserve_series_value_families(
@@ -122,27 +91,22 @@ impl<'a> WriteApplyRegistryContext<'a> {
             return Ok(Vec::new());
         }
 
-        let assigned =
-            self.series_validation
-                .with_registry(|registry| -> Result<Vec<SeriesId>> {
-                    let mut assigned = Vec::new();
-                    for (series_id, family) in pending_series_families {
-                        match registry.assign_series_value_family_if_missing(*series_id, *family) {
-                            Ok(true) => assigned.push(*series_id),
-                            Ok(false) => {}
-                            Err(err) => {
-                                for assigned_series_id in &assigned {
-                                    registry.clear_series_value_family(*assigned_series_id);
-                                }
-                                return Err(err);
-                            }
+        self.with_registry(|registry| -> Result<Vec<SeriesId>> {
+            let mut assigned = Vec::new();
+            for (series_id, family) in pending_series_families {
+                match registry.assign_series_value_family_if_missing(*series_id, *family) {
+                    Ok(true) => assigned.push(*series_id),
+                    Ok(false) => {}
+                    Err(err) => {
+                        for assigned_series_id in &assigned {
+                            registry.clear_series_value_family(*assigned_series_id);
                         }
+                        return Err(err);
                     }
-                    Ok(assigned)
-                })?;
-        self.registry_memory.sync_registry_memory_usage();
-
-        Ok(assigned)
+                }
+            }
+            Ok(assigned)
+        })
     }
 
     pub(super) fn rollback_series_value_family_reservations(self, series_ids: &[SeriesId]) {
@@ -150,12 +114,11 @@ impl<'a> WriteApplyRegistryContext<'a> {
             return;
         }
 
-        self.series_validation.with_registry(|registry| {
+        self.with_registry(|registry| {
             for series_id in series_ids {
                 registry.clear_series_value_family(*series_id);
             }
         });
-        self.registry_memory.sync_registry_memory_usage();
     }
 }
 
@@ -182,24 +145,20 @@ impl<'a> WriteApplyWalContext<'a> {
         self.test_hooks.invoke_post_samples_append_hook();
         if self.crash_after_samples_persisted.load(Ordering::SeqCst) {
             if let Some(staged_wal) = staged_wal.take() {
-                std::mem::forget(staged_wal.wal_write);
+                staged_wal.wal_write.abandon();
             }
             panic!("simulated crash after WAL persistence before in-memory ingest");
         }
     }
 }
 
-impl<'a> WriteApplyMemoryAccountingContext<'a> {
-    fn active_state_bytes(self, state: &ActiveSeriesState) -> usize {
-        if self.shards.accounting_enabled {
+impl MemoryAccountingState {
+    fn active_state_bytes(&self, state: &ActiveSeriesState) -> usize {
+        if self.accounting_enabled {
             ChunkStorage::active_state_memory_usage_bytes(state)
         } else {
             0
         }
-    }
-
-    fn account_shard_delta(self, shard_idx: usize, delta: MemoryDeltaBytes) {
-        self.shards.account_memory_delta(shard_idx, delta);
     }
 }
 
@@ -214,8 +173,6 @@ impl<'a> WriteApplyPublicationContext<'a> {
 
         self.runtime_metadata_delta
             .reconcile_series_ids(inserted_series_ids.iter().copied());
-        self.metadata_shards
-            .publish_materialized_series_ids(inserted_series_ids.iter().copied());
     }
 
     fn publish_finalized_chunks(self, shard_idx: usize, finalized: Vec<(SeriesId, Chunk)>) {
@@ -238,7 +195,7 @@ impl<'a> WriteApplyPublicationContext<'a> {
 impl<'a> WriteApplyShardMutationContext<'a> {
     pub(super) fn reserve_series_lanes(
         self,
-        memory: WriteApplyMemoryAccountingContext<'a>,
+        memory: &'a MemoryAccountingState,
         points: &[PendingPoint],
     ) -> Result<Vec<SeriesId>> {
         let series_lanes = collect_pending_series_lanes(points)?;
@@ -252,14 +209,10 @@ impl<'a> WriteApplyShardMutationContext<'a> {
 
         let mut shard_guards = Vec::with_capacity(lanes_by_shard.len());
         for (shard_idx, entries) in lanes_by_shard {
-            shard_guards.push((
-                shard_idx,
-                entries,
-                self.chunks.active_builders[shard_idx].write(),
-            ));
+            shard_guards.push((entries, self.chunks.active_builders[shard_idx].write()));
         }
 
-        for (_, entries, active) in &shard_guards {
+        for (entries, active) in &shard_guards {
             for (series_id, lane) in entries {
                 if let Some(state) = active.get(series_id) {
                     if state.lane != *lane {
@@ -273,7 +226,7 @@ impl<'a> WriteApplyShardMutationContext<'a> {
         }
 
         let mut reserved = Vec::new();
-        for (shard_idx, entries, active) in &mut shard_guards {
+        for (entries, active) in &mut shard_guards {
             let mut shard_delta = MemoryDeltaBytes::default();
             for (series_id, lane) in entries {
                 if active.contains_key(series_id) {
@@ -284,7 +237,7 @@ impl<'a> WriteApplyShardMutationContext<'a> {
                 active.insert(*series_id, state);
                 reserved.push(*series_id);
             }
-            memory.account_shard_delta(*shard_idx, shard_delta);
+            memory.account_chunks(shard_delta);
         }
 
         Ok(reserved)
@@ -292,7 +245,7 @@ impl<'a> WriteApplyShardMutationContext<'a> {
 
     pub(super) fn rollback_empty_series_lane_reservations(
         self,
-        memory: WriteApplyMemoryAccountingContext<'a>,
+        memory: &'a MemoryAccountingState,
         series_ids: &[SeriesId],
     ) {
         if series_ids.is_empty() {
@@ -320,142 +273,105 @@ impl<'a> WriteApplyShardMutationContext<'a> {
                     }
                 }
             }
-            memory.account_shard_delta(shard_idx, shard_delta);
+            memory.account_chunks(shard_delta);
         }
     }
 
-    pub(super) fn ingest_pending_points(
+    // Finish all fallible rotations and encodes on private copies. Frozen
+    // blocks are Arc-backed. No reader, flush or failed marker write can
+    // expose a prefix of this batch. The caller holds the batch gate.
+    pub(super) fn prepare_changes(
         self,
-        memory: WriteApplyMemoryAccountingContext<'a>,
-        publication: WriteApplyPublicationContext<'a>,
         points: Vec<PendingPoint>,
-    ) -> Result<()> {
-        if points.is_empty() {
-            return Ok(());
-        }
-
-        let mut points_by_shard: [Vec<PendingPoint>; IN_MEMORY_SHARD_COUNT] =
+        replay: bool,
+    ) -> Result<Vec<PreparedShard>> {
+        let mut by_shard: [Vec<PendingPoint>; IN_MEMORY_SHARD_COUNT] =
             std::array::from_fn(|_| Vec::new());
         for point in points {
-            let shard_idx = ChunkStorage::series_shard_idx(point.series_id);
-            points_by_shard[shard_idx].push(point);
+            by_shard[ChunkStorage::series_shard_idx(point.series_id)].push(point);
         }
-
-        for (shard_idx, shard_points) in points_by_shard.into_iter().enumerate() {
-            if shard_points.is_empty() {
+        let mut changes = Vec::new();
+        for (index, points) in by_shard.into_iter().enumerate() {
+            if points.is_empty() {
                 continue;
             }
-            self.ingest_pending_points_for_shard(memory, publication, shard_idx, shard_points)?;
-        }
-
-        Ok(())
-    }
-
-    fn ingest_pending_points_for_shard(
-        self,
-        memory: WriteApplyMemoryAccountingContext<'a>,
-        publication: WriteApplyPublicationContext<'a>,
-        shard_idx: usize,
-        shard_points: Vec<PendingPoint>,
-    ) -> Result<()> {
-        if shard_points.is_empty() {
-            return Ok(());
-        }
-
-        let mut finalized = Vec::<(SeriesId, Chunk)>::new();
-        let mut materialized_series_ids = BTreeSet::new();
-        let mut observed_series_timestamps =
-            Vec::<(SeriesId, i64)>::with_capacity(shard_points.len());
-        let mut active_delta = MemoryDeltaBytes::default();
-        {
-            let mut active = self.chunks.active_builders[shard_idx].write();
-
-            for point in shard_points {
-                let state_bytes_before = active
-                    .get(&point.series_id)
-                    .map(|state| memory.active_state_bytes(state))
-                    .unwrap_or(0);
-                let state = active.entry(point.series_id).or_insert_with(|| {
-                    ActiveSeriesState::new(point.series_id, point.lane, self.chunk_point_cap)
+            let active = self.chunks.active_builders[index].read();
+            let mut states = BTreeMap::new();
+            let mut finalized = Vec::new();
+            let mut timestamps = Vec::with_capacity(points.len());
+            for point in points {
+                let id = point.series_id;
+                let state = states.entry(id).or_insert_with(|| {
+                    active.get(&id).cloned().unwrap_or_else(|| {
+                        ActiveSeriesState::new(id, point.lane, self.chunk_point_cap)
+                    })
                 });
-
                 if state.lane != point.lane {
                     return Err(TsinkError::ValueTypeMismatch {
                         expected: lane_name(state.lane).to_string(),
                         actual: lane_name(point.lane).to_string(),
                     });
                 }
-                materialized_series_ids.insert(point.series_id);
-                observed_series_timestamps.push((point.series_id, point.ts));
-
-                if let Some(chunk) = state.rotate_partition_if_needed(
+                if let Some(chunk) = state.append_point(
                     point.ts,
+                    point.value,
                     self.partition_window,
                     self.max_active_partition_heads_per_series,
+                    replay,
                 )? {
-                    finalized.push((point.series_id, chunk));
+                    finalized.push((id, chunk));
                 }
-
-                state.append_point(point.ts, point.value, point.wal_highwater);
-                self.timestamps.record_ingested_timestamp(point.ts);
-
+                timestamps.push((id, point.ts));
                 if let Some(chunk) = state.rotate_full_if_needed()? {
-                    finalized.push((point.series_id, chunk));
+                    finalized.push((id, chunk));
                 }
-
-                active_delta.record_change(state_bytes_before, memory.active_state_bytes(state));
             }
-
-            // Keep the active shard locked until finalized chunks are visible in sealed
-            // storage so readers never observe a committed handoff gap.
-            publication.publish_finalized_chunks(shard_idx, finalized);
+            changes.push(PreparedShard {
+                index,
+                states,
+                finalized,
+                timestamps,
+            });
         }
-        memory.account_shard_delta(shard_idx, active_delta);
-
-        self.timestamps
-            .note_series_timestamps(observed_series_timestamps);
-        publication.publish_materialized_series_ids(materialized_series_ids);
-        Ok(())
+        Ok(changes)
     }
-}
 
-impl<'a> WriteApplyContext<'a> {
-    pub(in crate::engine::storage_engine) fn append_legacy_point_to_series(
+    pub(super) fn install_changes(
         self,
-        series_id: SeriesId,
-        lane: ValueLane,
-        ts: i64,
-        value: Value,
-    ) -> Result<()> {
-        let family = SeriesValueFamily::from_value(&value, lane)?;
-        let family_missing = self
-            .series_validation
-            .validate_series_family_from_registry(series_id, family, value.kind())?;
-        let assigned_series_families = if family_missing {
-            self.registry
-                .reserve_series_value_families(&BTreeMap::from([(series_id, family)]))?
-        } else {
-            Vec::new()
-        };
-
-        let append_result = self.shard_mutation.ingest_pending_points(
-            self.memory,
-            self.publication,
-            vec![PendingPoint {
-                series_id,
-                lane,
-                ts,
-                value,
-                wal_highwater: WalHighWatermark::default(),
-            }],
-        );
-        if let Err(err) = append_result {
-            self.registry
-                .rollback_series_value_family_reservations(&assigned_series_families);
-            return Err(err);
+        memory: &'a MemoryAccountingState,
+        publication: WriteApplyPublicationContext<'a>,
+        changes: Vec<PreparedShard>,
+    ) {
+        let _visibility = self.chunks.visibility.write();
+        let mut ids = BTreeSet::new();
+        for PreparedShard {
+            index,
+            states,
+            finalized,
+            timestamps,
+        } in changes
+        {
+            let mut delta = MemoryDeltaBytes::default();
+            {
+                let mut active = self.chunks.active_builders[index].write();
+                for (id, state) in states {
+                    let after = memory.active_state_bytes(&state);
+                    let before = active
+                        .insert(id, state)
+                        .as_ref()
+                        .map_or(0, |state| memory.active_state_bytes(state));
+                    delta.record_change(before, after);
+                    ids.insert(id);
+                }
+                publication.publish_finalized_chunks(index, finalized);
+            }
+            memory.account_chunks(delta);
+            for (_, ts) in &timestamps {
+                self.timestamps.record_ingested_timestamp(*ts);
+            }
+            self.timestamps.note_series_timestamps(timestamps);
         }
-
-        Ok(())
+        publication.publish_materialized_series_ids(ids);
     }
 }
 
@@ -497,7 +413,7 @@ impl<'a> WriteCommitStageContext<'a> {
 
     pub(super) fn stage_wal_write(
         self,
-        points: &mut [PendingPoint],
+        points: &[PendingPoint],
         prepared_wal: Option<&PreparedWalWrite>,
     ) -> Result<Option<StagedWalWrite<'a>>> {
         let Some(prepared_wal) = prepared_wal else {
@@ -509,50 +425,21 @@ impl<'a> WriteCommitStageContext<'a> {
 
         self.synchronize_series_lanes_before_wal_stage(points)?;
 
-        let mut wal_write = match wal.begin_logical_write(prepared_wal.encoded_bytes) {
-            Ok(wal_write) => wal_write,
-            Err(err) => {
-                self.wal_metrics.record_append_error();
-                return Err(err);
-            }
-        };
-
+        let mut wal_write =
+            wal.begin_write(prepared_wal.encoded_bytes, self.wal_size_limit_bytes)?;
         for payload in &prepared_wal.encoded_series_definition_payloads {
-            if let Err(err) = wal_write.append_series_definition_payload(payload) {
-                self.wal_metrics.record_append_error();
-                return Err(err);
-            }
+            wal_write.append_series_definition_payload(payload)?;
         }
         #[cfg(test)]
         if !prepared_wal.encoded_series_definition_payloads.is_empty() {
-            if let Err(err) = wal_write.flush_pending() {
-                self.wal_metrics.record_append_error();
-                return Err(err);
-            }
+            wal_write.flush_pending()?;
             self.test_hooks.invoke_post_series_definitions_append_hook();
         }
 
-        if let Some(samples_payload) = prepared_wal.encoded_samples_payload.as_deref() {
-            if let Err(err) = wal_write.append_samples_payload(samples_payload) {
-                self.wal_metrics.record_append_error();
-                return Err(err);
-            }
+        if let Some(payload) = prepared_wal.encoded_samples_payload.as_deref() {
+            wal_write.append_samples_payload(payload)?;
         }
-
-        let committed_highwater = match wal_write.persist_pending() {
-            Ok(highwater) => highwater,
-            Err(err) => {
-                self.wal_metrics.record_append_error();
-                return Err(err);
-            }
-        };
-
-        if committed_highwater > WalHighWatermark::default() {
-            for point in points {
-                point.wal_highwater = committed_highwater;
-            }
-        }
-
+        let committed_highwater = wal_write.persist_pending()?;
         Ok(Some(StagedWalWrite {
             wal_write,
             committed_highwater,
@@ -563,56 +450,24 @@ impl<'a> WriteCommitStageContext<'a> {
 impl<'a> WriteCommitWalCompletionContext<'a> {
     pub(super) fn publish_wal_write(
         self,
-        prepared_wal: Option<&PreparedWalWrite>,
-        staged_wal: Option<StagedWalWrite<'a>>,
-    ) -> WriteAcknowledgement {
-        let mut acknowledgement = WriteAcknowledgement::Volatile;
+        staged_wal: &mut Option<StagedWalWrite<'a>>,
+    ) -> Result<WriteAcknowledgement> {
         #[cfg(test)]
-        let mut staged_wal = staged_wal;
-        #[cfg(not(test))]
-        let staged_wal = staged_wal;
-
-        #[cfg(test)]
-        {
-            if self.crash_before_publish_persisted.load(Ordering::SeqCst) {
-                if let Some(staged_wal) = staged_wal.take() {
-                    std::mem::forget(staged_wal.wal_write);
-                }
-                panic!("simulated crash after in-memory ingest before WAL publish");
+        if self.crash_before_publish_persisted.load(Ordering::SeqCst) {
+            if let Some(staged) = staged_wal.take() {
+                staged.wal_write.abandon();
             }
+            panic!("simulated crash after staging before WAL publish");
         }
-
-        if let (Some(wal), Some(prepared_wal), Some(staged_wal)) =
-            (self.wal, prepared_wal, staged_wal)
-        {
-            self.wal_metrics.record_committed_append(
-                prepared_wal.encoded_series_definition_payloads.len(),
-                prepared_wal.sample_batch_count,
-                prepared_wal.sample_point_count,
-                prepared_wal.encoded_bytes,
-            );
-
-            match staged_wal.wal_write.publish_persisted() {
-                Ok(published_highwater) => {
-                    debug_assert_eq!(published_highwater, staged_wal.committed_highwater);
-                    acknowledgement =
-                        if wal.current_durable_highwater() >= staged_wal.committed_highwater {
-                            WriteAcknowledgement::Durable
-                        } else {
-                            WriteAcknowledgement::Appended
-                        };
-                }
-                Err(err) => {
-                    self.observability
-                        .record_maintenance_error("publish logical WAL write", &err);
-                    tracing::warn!(
-                        error = %err,
-                        "Committed write failed to advance the WAL publish boundary; returning a volatile acknowledgement"
-                    );
-                }
-            }
-        }
-
-        acknowledgement
+        let (Some(wal), Some(staged)) = (self.wal, staged_wal) else {
+            return Ok(WriteAcknowledgement::Volatile);
+        };
+        let published = staged.wal_write.publish()?;
+        debug_assert_eq!(published, staged.committed_highwater);
+        Ok(if wal.current_durable_highwater() >= published {
+            WriteAcknowledgement::Durable
+        } else {
+            WriteAcknowledgement::Appended
+        })
     }
 }

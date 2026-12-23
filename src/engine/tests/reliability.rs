@@ -120,51 +120,22 @@ fn write_numeric_segment_to_path(
     writer.layout().root.clone()
 }
 
-fn staged_dir_prefix(purpose: &str) -> String {
-    format!(".tmp-tsink-{purpose}-")
-}
-
-fn quarantined_segment_paths(level_root: &Path, purpose: &str) -> Vec<PathBuf> {
-    let prefix = staged_dir_prefix(purpose);
-    let mut roots = match std::fs::read_dir(level_root) {
-        Ok(entries) => entries
-            .filter_map(|entry| {
-                let entry = entry.ok()?;
-                let file_type = entry.file_type().ok()?;
-                if !file_type.is_dir() {
-                    return None;
-                }
-                let name = entry.file_name();
-                let name = name.to_str()?;
-                name.starts_with(&prefix).then_some(entry.path())
-            })
-            .collect::<Vec<_>>(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(err) => panic!("failed to list {level_root:?}: {err}"),
-    };
-    roots.sort();
-    roots
-}
-
 #[test]
 fn data_path_lock_rejects_second_open_while_first_is_alive() {
     let temp_dir = TempDir::new().unwrap();
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();
 
-    let err = match StorageBuilder::new()
-        .with_data_path(temp_dir.path())
-        .build()
-    {
+    let err = match Config::new().with_data_path(temp_dir.path()).build() {
         Ok(_) => panic!("expected second open to fail due to held data-path lock"),
         Err(err) => err,
     };
     assert!(matches!(
         err,
-        TsinkError::InvalidConfiguration(message) if message.contains("already locked")
+        TsinkError::DatabaseLocked(path) if path == temp_dir.path().canonicalize().unwrap()
     ));
 
     storage.close().unwrap();
@@ -174,13 +145,13 @@ fn data_path_lock_rejects_second_open_while_first_is_alive() {
 fn data_path_lock_releases_on_close_and_allows_reopen() {
     let temp_dir = TempDir::new().unwrap();
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();
     storage.close().unwrap();
 
-    let reopened = StorageBuilder::new()
+    let reopened = Config::new()
         .with_data_path(temp_dir.path())
         .build()
         .unwrap();
@@ -214,7 +185,7 @@ fn background_flush_failures_only_degrade_when_fail_fast_is_opted_out() {
     let temp_dir = TempDir::new().unwrap();
     let numeric_root = temp_dir.path().join(NUMERIC_LANE_ROOT);
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .with_chunk_points(1)
         .with_background_fail_fast(false)
@@ -254,7 +225,7 @@ fn background_flush_failures_fence_new_work_by_default() {
     let temp_dir = TempDir::new().unwrap();
     let numeric_root = temp_dir.path().join(NUMERIC_LANE_ROOT);
 
-    let storage = StorageBuilder::new()
+    let storage = Config::new()
         .with_data_path(temp_dir.path())
         .with_chunk_points(1)
         .build()
@@ -429,9 +400,8 @@ fn background_persisted_refresh_failures_fence_new_work_by_default() {
 #[test]
 fn startup_defers_retention_maintenance_failures_to_background_worker() {
     let data_dir = TempDir::new().unwrap();
-    let object_store_dir = TempDir::new().unwrap();
+    super::identify_fixture(data_dir.path(), TimestampPrecision::Seconds);
     let lane_path = data_dir.path().join(NUMERIC_LANE_ROOT);
-    let warm_numeric_path = object_store_dir.path().join("warm").join(NUMERIC_LANE_ROOT);
     let metric = "startup_deferred_retention_failure";
     let labels = vec![Label::new("host", "startup")];
     let registry = SeriesRegistry::new();
@@ -440,20 +410,18 @@ fn startup_defers_retention_maintenance_failures_to_background_worker() {
         .unwrap()
         .series_id;
 
-    write_numeric_segment_to_path(
+    let root = write_numeric_segment_to_path(
         &lane_path,
         &registry,
         series_id,
         2,
         1,
-        &[(40, 40.0), (41, 41.0)],
+        &[(1, 1.0), (40, 40.0), (41, 41.0)],
     );
 
     let storage = builder_at_time(65)
         .with_data_path(data_dir.path())
-        .with_object_store_path(object_store_dir.path())
-        .with_tiered_retention_policy(Duration::from_secs(10), Duration::from_secs(50))
-        .with_retention(Duration::from_secs(100))
+        .with_retention(Duration::from_secs(30))
         .with_background_fail_fast(false)
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_chunk_points(2)
@@ -465,7 +433,8 @@ fn startup_defers_retention_maintenance_failures_to_background_worker() {
         vec![DataPoint::new(40, 40.0), DataPoint::new(41, 41.0)],
     );
 
-    replace_path_with_file(&warm_numeric_path);
+    let manifest = root.join("manifest.bin");
+    flip_first_byte(&manifest);
     let observed = wait_for_condition(Duration::from_secs(3), Duration::from_millis(25), || {
         let snapshot = storage.observability_snapshot();
         snapshot.health.background_errors_total > 0
@@ -485,14 +454,14 @@ fn startup_defers_retention_maintenance_failures_to_background_worker() {
     assert!(!health.fail_fast_enabled);
     assert!(!health.fail_fast_triggered);
 
-    std::fs::remove_file(&warm_numeric_path).unwrap();
-    std::fs::create_dir_all(&warm_numeric_path).unwrap();
+    flip_first_byte(&manifest);
     storage.close().unwrap();
 }
 
 #[test]
 fn startup_repair_reconciles_expired_segments_in_background() {
     let data_dir = TempDir::new().unwrap();
+    super::identify_fixture(data_dir.path(), TimestampPrecision::Seconds);
     let lane_path = data_dir.path().join(NUMERIC_LANE_ROOT);
     let labels = vec![Label::new("host", "startup")];
     let expired_metric = "startup_background_expired";
@@ -563,12 +532,11 @@ fn startup_repair_reconciles_expired_segments_in_background() {
 }
 
 #[test]
-fn startup_tiering_runs_synchronously_when_background_fail_fast_is_enabled() {
+fn startup_retention_runs_synchronously_when_background_fail_fast_is_enabled() {
     let data_dir = TempDir::new().unwrap();
-    let object_store_dir = TempDir::new().unwrap();
+    super::identify_fixture(data_dir.path(), TimestampPrecision::Seconds);
     let lane_path = data_dir.path().join(NUMERIC_LANE_ROOT);
-    let warm_lane = object_store_dir.path().join("warm").join(NUMERIC_LANE_ROOT);
-    let metric = "startup_fail_fast_tiering";
+    let metric = "startup_fail_fast_retention";
     let labels = vec![Label::new("host", "startup")];
     let registry = SeriesRegistry::new();
     let series_id = registry
@@ -576,23 +544,21 @@ fn startup_tiering_runs_synchronously_when_background_fail_fast_is_enabled() {
         .unwrap()
         .series_id;
 
-    write_numeric_segment_to_path(
+    let old_root = write_numeric_segment_to_path(
         &lane_path,
         &registry,
         series_id,
         2,
         1,
-        &[(95, 95.0), (96, 96.0)],
+        &[(1, 1.0), (95, 95.0), (96, 96.0)],
     );
 
     let storage = builder_at_time(110)
         .with_data_path(data_dir.path())
-        .with_object_store_path(object_store_dir.path())
-        .with_tiered_retention_policy(Duration::from_secs(10), Duration::from_secs(50))
-        .with_retention(Duration::from_secs(100))
+        .with_retention(Duration::from_secs(20))
         .with_background_fail_fast(true)
         .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .build()
         .unwrap();
 
@@ -609,15 +575,15 @@ fn startup_tiering_runs_synchronously_when_background_fail_fast_is_enabled() {
     assert_eq!(visible[0].labels, labels);
 
     assert!(
-        load_segments_for_level(&lane_path, 2).unwrap().is_empty(),
-        "fail-fast startup should tier segments before build returns instead of waiting for deferred maintenance",
+        !old_root.exists(),
+        "fail-fast startup should rewrite mixed segments before build returns instead of waiting for deferred maintenance",
     );
-    assert_eq!(load_segments_for_level(&warm_lane, 2).unwrap().len(), 1);
 
     let snapshot = storage.observability_snapshot();
-    assert_eq!(snapshot.flush.hot_segments_visible, 0);
-    assert_eq!(snapshot.flush.warm_segments_visible, 1);
-    assert_eq!(snapshot.flush.cold_segments_visible, 0);
+    assert_eq!(snapshot.flush.segments_visible, 1);
+    let segments = load_segments_for_level(&lane_path, 2).unwrap();
+    assert_eq!(segments.len(), 1);
+    assert_eq!(segments[0].manifest.min_ts, Some(95));
 
     storage.close().unwrap();
 }
@@ -753,11 +719,9 @@ fn background_persisted_refresh_retries_after_repair_when_fail_fast_is_disabled(
 }
 
 #[test]
-fn retention_maintenance_rejects_corrupt_runtime_inventory_before_tiering_other_segments() {
+fn retention_maintenance_rejects_corrupt_runtime_inventory_before_rewriting_other_segments() {
     let data_dir = TempDir::new().unwrap();
-    let object_store_dir = TempDir::new().unwrap();
-    let hot_lane = data_dir.path().join(NUMERIC_LANE_ROOT);
-    let warm_lane = object_store_dir.path().join("warm").join(NUMERIC_LANE_ROOT);
+    let numeric_lane = data_dir.path().join(NUMERIC_LANE_ROOT);
     let metric = "runtime_maintenance_manifest_corrupt";
     let labels = vec![Label::new("host", "maintenance")];
     let registry = SeriesRegistry::new();
@@ -766,7 +730,7 @@ fn retention_maintenance_rejects_corrupt_runtime_inventory_before_tiering_other_
         .unwrap()
         .series_id;
     let corrupt_root = write_numeric_segment_to_path(
-        &hot_lane,
+        &numeric_lane,
         &registry,
         series_id,
         2,
@@ -774,18 +738,18 @@ fn retention_maintenance_rejects_corrupt_runtime_inventory_before_tiering_other_
         &[(60, 60.0), (61, 61.0)],
     );
     let movable_root = write_numeric_segment_to_path(
-        &hot_lane,
+        &numeric_lane,
         &registry,
         series_id,
         2,
         2,
-        &[(62, 62.0), (63, 63.0)],
+        &[(-1, -1.0), (62, 62.0), (63, 63.0)],
     );
-    let loaded_segments = load_segment_indexes(&hot_lane).unwrap();
+    let loaded_segments = load_segment_indexes(&numeric_lane).unwrap();
     let storage = ChunkStorage::new_with_data_path_and_options(
         2,
         None,
-        Some(hot_lane.clone()),
+        Some(numeric_lane.clone()),
         None,
         loaded_segments.next_segment_id,
         ChunkStorageOptions {
@@ -794,13 +758,6 @@ fn retention_maintenance_rejects_corrupt_runtime_inventory_before_tiering_other_
             future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
             retention_enforced: true,
             background_threads_enabled: false,
-            tiered_storage: Some(super::super::config::TieredStorageConfig {
-                object_store_root: object_store_dir.path().to_path_buf(),
-                segment_catalog_path: None,
-                mirror_hot_segments: false,
-                hot_retention_window: 10,
-                warm_retention_window: 50,
-            }),
             #[cfg(test)]
             current_time_override: Some(65),
             ..ChunkStorageOptions::default()
@@ -810,7 +767,6 @@ fn retention_maintenance_rejects_corrupt_runtime_inventory_before_tiering_other_
     storage
         .apply_loaded_segment_indexes(loaded_segments, false)
         .unwrap();
-    storage.refresh_segment_catalog_and_observability().unwrap();
 
     flip_first_byte(&corrupt_root.join("manifest.bin"));
     storage.set_current_time_override(100);
@@ -834,14 +790,6 @@ fn retention_maintenance_rejects_corrupt_runtime_inventory_before_tiering_other_
         "unexpected error: {message}"
     );
 
-    let warm_root = warm_lane
-        .join("segments")
-        .join("L2")
-        .join("seg-0000000000000002");
-    assert!(
-        !warm_root.exists(),
-        "maintenance must not tier a healthy segment while a scanned peer is corrupt"
-    );
     assert!(
         corrupt_root.exists(),
         "corrupt root should remain visible on disk"
@@ -859,120 +807,6 @@ fn retention_maintenance_rejects_corrupt_runtime_inventory_before_tiering_other_
             DataPoint::new(63, 63.0),
         ]
     );
-}
-
-#[test]
-fn tier_move_staging_sync_failure_keeps_source_visible_and_avoids_destination_publish() {
-    let hot_dir = TempDir::new().unwrap();
-    let warm_dir = TempDir::new().unwrap();
-    let hot_lane = hot_dir.path().join(NUMERIC_LANE_ROOT);
-    let warm_lane = warm_dir.path().join(NUMERIC_LANE_ROOT);
-    let labels = vec![Label::new("host", "tier-copy")];
-    let registry = SeriesRegistry::new();
-    let series_id = registry
-        .resolve_or_insert("tier_copy_failure_metric", &labels)
-        .unwrap()
-        .series_id;
-    let source_root = write_numeric_segment_to_path(
-        &hot_lane,
-        &registry,
-        series_id,
-        2,
-        1,
-        &[(60, 60.0), (61, 61.0)],
-    );
-    let destination_root = warm_lane
-        .join("segments")
-        .join("L2")
-        .join("seg-0000000000000001");
-    let destination_parent = destination_root.parent().unwrap().to_path_buf();
-    let staging_prefix = staged_dir_prefix("tier-segment");
-    let _guard = crate::engine::fs_utils::fail_directory_sync_matching_once(
-        move |candidate| {
-            candidate.parent() == Some(destination_parent.as_path())
-                && candidate
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with(&staging_prefix))
-        },
-        "injected tier destination staging sync failure",
-    );
-
-    let err =
-        super::super::tiering::move_segment_to_tier(&source_root, &destination_root).unwrap_err();
-    let message = err.to_string();
-    assert!(
-        message.contains("injected tier destination staging sync failure"),
-        "unexpected error: {message}"
-    );
-    assert!(source_root.exists(), "source segment must remain visible");
-    assert!(
-        load_segments_for_level(&warm_lane, 2).unwrap().is_empty(),
-        "destination tier must not publish a partially copied segment"
-    );
-}
-
-#[test]
-fn tier_move_quarantines_source_after_destination_publish_when_cleanup_sync_fails() {
-    let data_dir = TempDir::new().unwrap();
-    let object_store_dir = TempDir::new().unwrap();
-    let hot_lane = data_dir.path().join(NUMERIC_LANE_ROOT);
-    let warm_lane = object_store_dir.path().join("warm").join(NUMERIC_LANE_ROOT);
-    let labels = vec![Label::new("host", "tier-quarantine")];
-    let metric = "tier_cleanup_quarantine_metric";
-    let registry = SeriesRegistry::new();
-    let series_id = registry
-        .resolve_or_insert(metric, &labels)
-        .unwrap()
-        .series_id;
-    let source_root = write_numeric_segment_to_path(
-        &hot_lane,
-        &registry,
-        series_id,
-        2,
-        1,
-        &[(60, 60.0), (61, 61.0)],
-    );
-    let hot_level_root = source_root.parent().unwrap().to_path_buf();
-    let warm_root = warm_lane
-        .join("segments")
-        .join("L2")
-        .join("seg-0000000000000001");
-    super::super::tiering::move_segment_to_tier(&source_root, &warm_root).unwrap();
-    let guard = crate::engine::fs_utils::fail_directory_sync_once(
-        hot_level_root.clone(),
-        "injected tier source cleanup sync failure",
-    );
-
-    let quarantined =
-        crate::engine::segment::quarantine_segment_root(&source_root, "tier-source-cleanup")
-            .unwrap();
-    assert!(quarantined.sync_failed);
-    assert!(!source_root.exists(), "source root should have been hidden");
-    assert!(
-        warm_root.exists(),
-        "verified destination should remain published"
-    );
-
-    let quarantined_paths = quarantined_segment_paths(&hot_level_root, "tier-source-cleanup");
-    assert_eq!(quarantined_paths, vec![quarantined.path.clone()]);
-
-    drop(guard);
-
-    let reopened = builder_at_time(100)
-        .with_data_path(data_dir.path())
-        .with_object_store_path(object_store_dir.path())
-        .with_tiered_retention_policy(Duration::from_secs(10), Duration::from_secs(50))
-        .with_retention(Duration::from_secs(100))
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
-        .build()
-        .unwrap();
-    assert_eq!(
-        reopened.select(metric, &labels, 0, 200).unwrap(),
-        vec![DataPoint::new(60, 60.0), DataPoint::new(61, 61.0)]
-    );
-    reopened.close().unwrap();
 }
 
 #[test]
@@ -1032,4 +866,312 @@ fn flush_worker_shutdown_skips_self_join_panics() {
         .lifecycle
         .store(super::super::STORAGE_CLOSED, Ordering::SeqCst);
     std::thread::sleep(Duration::from_millis(25));
+}
+
+#[test]
+fn final_handle_stops_engine_even_when_a_worker_holds_a_reference() {
+    let dir = TempDir::new().unwrap();
+    let engine = Config::new().with_data_path(dir.path()).build().unwrap();
+    let db = crate::Database::from_storage(engine.clone());
+    let last = db.clone();
+    db.insert("test", 1, 2_i64).unwrap();
+    drop(db);
+    assert_eq!(
+        engine.coordination.lifecycle.load(Ordering::Acquire),
+        super::super::STORAGE_OPEN
+    );
+    drop(last);
+    assert_eq!(
+        engine.coordination.lifecycle.load(Ordering::Acquire),
+        super::super::STORAGE_CLOSED
+    );
+    assert!(engine.background.flush_thread.lock().is_none());
+    assert!(engine.background.persisted_refresh_thread.lock().is_none());
+    assert!(engine.background.compaction_thread.lock().is_none());
+    assert!(engine.persisted.wal.as_ref().unwrap().sync().is_err());
+    let other = crate::Database::open(dir.path()).unwrap();
+    assert_eq!(
+        other.query("test").collect().unwrap(),
+        [DataPoint::new(1, 2_i64)]
+    );
+    other.close().unwrap();
+}
+
+#[test]
+fn worker_panic_does_not_skip_later_joins_or_unlock_early() {
+    let dir = TempDir::new().unwrap();
+    let storage =
+        super::super::bootstrap::open(Config::new().with_data_path(dir.path()), false).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(
+            dir.path()
+                .join(super::super::process_lock::DATA_PATH_LOCK_FILE_NAME),
+        )
+        .unwrap();
+    let (release, wait) = mpsc::channel();
+    *storage.background.compaction_thread.lock() =
+        Some(std::thread::spawn(|| panic!("compaction fault")));
+    *storage.background.flush_thread.lock() = Some(std::thread::spawn(move || {
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    }));
+    let db = crate::Database::from_storage(storage.clone());
+    let closing = std::thread::spawn(move || db.close());
+    assert!(wait_for_condition(
+        Duration::from_secs(2),
+        Duration::from_millis(10),
+        || storage.background.flush_thread.lock().is_none()
+    ));
+    assert!(matches!(
+        lock.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    release.send(()).unwrap();
+    let error = closing.join().unwrap().unwrap_err();
+    assert!(matches!(
+        error,
+        TsinkError::WorkerPanicked {
+            worker: "compaction",
+            ..
+        }
+    ));
+    lock.try_lock().unwrap();
+}
+
+#[test]
+fn final_drop_contains_panics_during_best_effort_flush() {
+    let dir = TempDir::new().unwrap();
+    let storage =
+        super::super::bootstrap::open(Config::new().with_data_path(dir.path()), false).unwrap();
+    let db = crate::Database::from_storage(storage.clone());
+    db.insert("test", 1, 2_i64).unwrap();
+    storage.set_persist_post_publish_hook(|_| panic!("fault during shutdown"));
+    drop(db);
+    assert_eq!(
+        storage.coordination.lifecycle.load(Ordering::Acquire),
+        super::super::STORAGE_CLOSED
+    );
+    let other = crate::Database::open(dir.path()).unwrap();
+    assert_eq!(
+        other.query("test").collect().unwrap(),
+        [DataPoint::new(1, 2_i64)]
+    );
+    other.close().unwrap();
+}
+
+#[test]
+fn close_can_retry_dirty_refresh_after_repair() {
+    let dir = TempDir::new().unwrap();
+    let config = Config::new().with_data_path(dir.path());
+    let db = super::super::bootstrap::open(config, false).unwrap();
+    let root = write_runtime_refresh_segment(dir.path(), "external");
+    let manifest = root.join("manifest.bin");
+    flip_first_byte(&manifest);
+    db.persisted
+        .persisted_index_dirty
+        .store(true, Ordering::Release);
+    assert!(matches!(db.close(), Err(TsinkError::DataCorruption(_))));
+    assert!(db.coordination.data_path_process_lock.lock().is_some());
+    assert!(db.persisted.persisted_index_dirty.load(Ordering::Acquire));
+    flip_first_byte(&manifest);
+    db.close().unwrap();
+    let reopened = crate::Database::open(dir.path()).unwrap();
+    assert_eq!(reopened.read_metric("external", 0..10).unwrap().len(), 1);
+    reopened.close().unwrap();
+}
+
+#[test]
+fn background_panic_fences_writes_and_is_reported_on_close() {
+    let dir = TempDir::new().unwrap();
+    let storage =
+        super::super::bootstrap::open(Config::new().with_data_path(dir.path()), false).unwrap();
+    storage.set_persist_post_publish_hook(|_| panic!("injected flush failure"));
+    let db = crate::Database::from_storage(storage.clone());
+    db.insert("test", 1, 2_i64).unwrap();
+    storage
+        .start_background_flush_thread(Duration::from_millis(10))
+        .unwrap();
+    assert!(wait_for_condition(
+        Duration::from_secs(5),
+        Duration::from_millis(10),
+        || storage
+            .observability
+            .health
+            .fail_fast_triggered
+            .load(Ordering::Acquire)
+    ));
+    storage.clear_persist_post_publish_hook();
+    assert!(db
+        .stats()
+        .background_error
+        .unwrap()
+        .contains("injected flush failure"));
+    assert!(matches!(
+        db.insert("test", 2, 3_i64),
+        Err(TsinkError::StorageShuttingDown)
+    ));
+    assert!(matches!(
+        db.close(),
+        Err(TsinkError::WorkerPanicked {
+            worker: "flush",
+            ..
+        })
+    ));
+    let reopened = crate::Database::open(dir.path()).unwrap();
+    assert_eq!(
+        reopened.query("test").collect().unwrap(),
+        [DataPoint::new(1, 2_i64)]
+    );
+    reopened.close().unwrap();
+}
+
+#[test]
+fn exclusive_flush_leaves_maintenance_available_while_waiting_for_writers() {
+    let storage = Config::new()
+        .with_max_writers(2)
+        .with_write_timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let permits = &storage.runtime.write_limiter;
+    let writer = permits.acquire();
+    let db = storage.clone();
+    let flushing = std::thread::spawn(move || db.flush());
+    assert!(wait_for_condition(
+        Duration::from_secs(2),
+        Duration::from_millis(5),
+        || permits.try_acquire().is_none()
+    ));
+    assert!(storage
+        .coordination
+        .background_maintenance_lock
+        .try_lock()
+        .is_some());
+    drop(writer);
+    flushing.join().unwrap().unwrap();
+}
+
+#[test]
+fn pressure_relief_keeps_the_write_permit_through_disk_publication() {
+    use std::sync::atomic::AtomicBool;
+    let dir = TempDir::new().unwrap();
+    let db = super::super::bootstrap::open(
+        Config::new()
+            .with_max_writers(1)
+            .with_memory_budget(1_000_000)
+            .with_data_path(dir.path()),
+        false,
+    )
+    .unwrap();
+    let storage = Arc::downgrade(&db);
+    db.set_ingest_post_samples_hook(move || {
+        storage
+            .upgrade()
+            .unwrap()
+            .memory
+            .budget_bytes
+            .store(1, Ordering::Release);
+    });
+    let checked = Arc::new(AtomicBool::new(false));
+    let storage = Arc::downgrade(&db);
+    let entered = checked.clone();
+    db.set_persist_post_publish_hook(move |_| {
+        assert_eq!(
+            storage
+                .upgrade()
+                .unwrap()
+                .runtime
+                .write_limiter
+                .available_permits(),
+            0
+        );
+        entered.store(true, Ordering::Release);
+    });
+    db.insert_rows(&[Row::new("pressure", DataPoint::new(1, 1.0))])
+        .unwrap();
+    assert!(checked.load(Ordering::Acquire));
+    db.clear_ingest_post_samples_hook();
+    db.clear_persist_post_publish_hook();
+    db.close().unwrap();
+}
+
+#[test]
+fn a_missing_segment_cannot_become_an_implicit_retirement() {
+    let dir = TempDir::new().unwrap();
+    let storage =
+        super::super::bootstrap::open(Config::new().with_data_path(dir.path()), false).unwrap();
+    storage
+        .insert_rows(&[Row::new("metric", DataPoint::new(10, 100_i64))])
+        .unwrap();
+    storage.flush().unwrap();
+    let lane = dir.path().join(NUMERIC_LANE_ROOT);
+    let inventory = lane.join(crate::engine::segment::set::FILE_NAME);
+    let segment = crate::engine::segment::list_segment_dirs(&lane)
+        .unwrap()
+        .pop()
+        .unwrap();
+    for path in [segment, inventory.clone()] {
+        let parked = dir.path().join("parked");
+        std::fs::rename(&path, &parked).unwrap();
+        storage
+            .persisted
+            .persisted_index_dirty
+            .store(true, Ordering::Release);
+        let error = storage
+            .sync_persisted_segments_from_disk_if_dirty()
+            .unwrap_err();
+        assert!(matches!(error, TsinkError::DataCorruption(_)), "{error}");
+        assert!(error.to_string().contains(&path.display().to_string()));
+        assert!(!path.exists());
+        assert_eq!(
+            storage.select("metric", &[], 0, 20).unwrap(),
+            [DataPoint::new(10, 100_i64)]
+        );
+        assert!(storage
+            .persisted
+            .persisted_index_dirty
+            .load(Ordering::Acquire));
+        std::fs::rename(&parked, path).unwrap();
+        storage
+            .sync_persisted_segments_from_disk_if_dirty()
+            .unwrap();
+        assert!(!storage
+            .persisted
+            .persisted_index_dirty
+            .load(Ordering::Acquire));
+    }
+    storage.close().unwrap();
+}
+
+#[test]
+fn losing_the_deletion_manifest_cannot_replace_earlier_deletes() {
+    let dir = TempDir::new().unwrap();
+    let storage =
+        super::super::bootstrap::open(Config::new().with_data_path(dir.path()), false).unwrap();
+    storage
+        .insert_rows(&[
+            Row::new("a", DataPoint::new(10, 1_i64)),
+            Row::new("b", DataPoint::new(11, 2_i64)),
+        ])
+        .unwrap();
+    storage
+        .delete_series(&SeriesSelection::new().with_metric("a"))
+        .unwrap();
+    let path = storage.tombstone_path().unwrap();
+    let parked = dir.path().join("parked");
+    std::fs::rename(&path, &parked).unwrap();
+    let err = storage
+        .delete_series(&SeriesSelection::new().with_metric("b"))
+        .unwrap_err();
+    assert!(matches!(err, TsinkError::DataCorruption(_)), "{err}");
+    assert!(!path.exists());
+    std::fs::rename(parked, &path).unwrap();
+    storage.close().unwrap();
+    let db = crate::Database::open(dir.path()).unwrap();
+    assert!(db.query("a").collect().unwrap().is_empty());
+    assert_eq!(
+        db.query("b").collect().unwrap(),
+        [DataPoint::new(11, 2_i64)]
+    );
+    db.close().unwrap();
 }

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use parking_lot::RwLock;
 use roaring::RoaringTreemap;
@@ -9,8 +10,14 @@ use crate::Label;
 
 mod dictionary;
 mod identity;
+mod key;
+pub(super) use key::{read_key, write_key};
+pub(super) use value_family::{
+    decode_optional_series_value_family, encode_optional_series_value_family,
+};
 mod persistence;
 mod postings;
+pub(super) use postings::PostingList;
 #[cfg(test)]
 mod tests;
 mod value_family;
@@ -19,13 +26,11 @@ pub type SeriesId = u64;
 pub type DictionaryId = u32;
 
 const REGISTRY_INDEX_MAGIC: [u8; 4] = *b"RIDX";
-const REGISTRY_INDEX_VERSION: u16 = 2;
+const REGISTRY_INDEX_VERSION: u16 = 3;
 const REGISTRY_SECTION_VALUE_FAMILY: u64 = 0b0000_0001;
-pub const REGISTRY_INCREMENTAL_FILE_NAME: &str = "series_index.delta.bin";
 pub const REGISTRY_INCREMENTAL_DIR_NAME: &str = "series_index.delta.d";
 const REGISTRY_INCREMENTAL_SEGMENT_PREFIX: &str = "delta-";
 const REGISTRY_INCREMENTAL_SEGMENT_SUFFIX: &str = ".bin";
-static REGISTRY_INCREMENTAL_SEGMENT_COUNTER: AtomicU64 = AtomicU64::new(1);
 const SERIES_REGISTRY_SHARD_COUNT: usize = 64;
 
 #[derive(Debug)]
@@ -41,7 +46,6 @@ pub enum SeriesValueFamily {
     U64,
     Bool,
     Blob,
-    Histogram,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -61,6 +65,9 @@ pub struct SeriesDefinition {
     pub series_id: SeriesId,
     pub metric_id: DictionaryId,
     pub label_pairs: Vec<LabelPairId>,
+    // A live writer needs the key to encode its WAL batch before it commits.
+    // Checkpoints must omit that binding while rollback is still possible.
+    provisional: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,24 +132,34 @@ struct MetricPostingsShard {
 #[derive(Debug, Default)]
 struct LabelPostingsShard {
     label_name_states: HashMap<DictionaryId, LabelNamePostingsState>,
-    postings: BTreeMap<LabelPairId, RoaringTreemap>,
+    postings: BTreeMap<LabelPairId, PostingList>,
     estimated_postings_bytes: usize,
+}
+
+// Recovery passes registries through several Result and Option values.
+// Keep the shard storage off the caller's stack even in unoptimized builds.
+fn registry_shards<T: Default>() -> Box<[RwLock<T>]> {
+    std::iter::repeat_with(RwLock::default)
+        .take(SERIES_REGISTRY_SHARD_COUNT)
+        .collect()
 }
 
 #[derive(Debug)]
 pub struct SeriesRegistry {
     next_series_id: AtomicU64,
-    pending_series_reservations: AtomicUsize,
-    estimated_total_bytes: AtomicUsize,
+    // Counts registered identities plus unfilled batch reservations.
+    // Only the former belong in series_count (queries and stats).
+    occupied_slots: AtomicUsize,
+    estimated_total_bytes: Arc<AtomicUsize>,
     postings_generation: AtomicU64,
     metric_dict: RwLock<StringDictionary>,
     label_name_dict: RwLock<StringDictionary>,
     label_value_dict: RwLock<StringDictionary>,
-    series_shards: [RwLock<SeriesRegistryShard>; SERIES_REGISTRY_SHARD_COUNT],
-    series_id_shards: [RwLock<SeriesIdShardIndex>; SERIES_REGISTRY_SHARD_COUNT],
-    all_series_shards: [RwLock<AllSeriesPostingsShard>; SERIES_REGISTRY_SHARD_COUNT],
-    metric_postings_shards: [RwLock<MetricPostingsShard>; SERIES_REGISTRY_SHARD_COUNT],
-    label_postings_shards: [RwLock<LabelPostingsShard>; SERIES_REGISTRY_SHARD_COUNT],
+    series_shards: Box<[RwLock<SeriesRegistryShard>]>,
+    series_id_shards: Box<[RwLock<SeriesIdShardIndex>]>,
+    all_series_shards: Box<[RwLock<AllSeriesPostingsShard>]>,
+    metric_postings_shards: Box<[RwLock<MetricPostingsShard>]>,
+    label_postings_shards: Box<[RwLock<LabelPostingsShard>]>,
     series_count: AtomicUsize,
 }
 
@@ -156,23 +173,17 @@ impl SeriesRegistry {
     pub fn new() -> Self {
         Self {
             next_series_id: AtomicU64::new(1),
-            pending_series_reservations: AtomicUsize::new(0),
-            estimated_total_bytes: AtomicUsize::new(0),
+            occupied_slots: AtomicUsize::new(0),
+            estimated_total_bytes: Arc::new(AtomicUsize::new(0)),
             postings_generation: AtomicU64::new(0),
             metric_dict: RwLock::new(StringDictionary::default()),
             label_name_dict: RwLock::new(StringDictionary::default()),
             label_value_dict: RwLock::new(StringDictionary::default()),
-            series_shards: std::array::from_fn(|_| RwLock::new(SeriesRegistryShard::default())),
-            series_id_shards: std::array::from_fn(|_| RwLock::new(SeriesIdShardIndex::default())),
-            all_series_shards: std::array::from_fn(|_| {
-                RwLock::new(AllSeriesPostingsShard::default())
-            }),
-            metric_postings_shards: std::array::from_fn(|_| {
-                RwLock::new(MetricPostingsShard::default())
-            }),
-            label_postings_shards: std::array::from_fn(|_| {
-                RwLock::new(LabelPostingsShard::default())
-            }),
+            series_shards: registry_shards(),
+            series_id_shards: registry_shards(),
+            all_series_shards: registry_shards(),
+            metric_postings_shards: registry_shards(),
+            label_postings_shards: registry_shards(),
             series_count: AtomicUsize::new(0),
         }
     }
@@ -259,6 +270,19 @@ impl SeriesRegistry {
             .series_id_to_registry_shard
             .get(&series_id)
             .copied()
+    }
+
+    // Admission checks read the registry's own estimate. In particular
+    // a read can grow cached postings without going through ingestion.
+    pub(super) fn memory_counter(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.estimated_total_bytes)
+    }
+
+    pub(super) fn install(&mut self, mut loaded: Self) {
+        self.estimated_total_bytes
+            .store(loaded.memory_usage_bytes(), Ordering::Release);
+        loaded.estimated_total_bytes = self.memory_counter();
+        *self = loaded;
     }
 
     pub fn memory_usage_bytes(&self) -> usize {

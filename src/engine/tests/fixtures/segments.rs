@@ -27,6 +27,5 @@ pub(in crate::engine::storage_engine::tests) fn make_persisted_numeric_chunk(
         },
         points: chunk_points,
         encoded_payload: encoded.payload,
-        wal_highwater: WalHighWatermark::default(),
     }
 }

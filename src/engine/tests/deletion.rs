@@ -1,56 +1,21 @@
 use std::path::Path;
-use std::sync::Arc;
 
 use super::*;
 use crate::engine::tombstone::{
-    referenced_tombstone_shard_files, tombstone_store_sidecar_path, TombstoneRange,
-    TOMBSTONES_FILE_NAME,
+    referenced_tombstone_shard_files, TombstoneRange, TOMBSTONES_FILE_NAME,
 };
-use crate::label::stable_series_identity_hash;
-use crate::storage::MetadataShardScope;
-use crate::{Aggregation, QueryOptions};
-
-fn labels_for_shard(metric: &str, shard_count: u32, target_shard: u32, prefix: &str) -> Vec<Label> {
-    (0..4096u32)
-        .map(|idx| vec![Label::new("host", format!("{prefix}-{idx}"))])
-        .find(|labels| {
-            (stable_series_identity_hash(metric, labels) % u64::from(shard_count)) as u32
-                == target_shard
-        })
-        .unwrap()
-}
 
 fn clear_persisted_segments_but_keep_tombstones(data_path: &Path) {
-    for lane_root in [NUMERIC_LANE_ROOT, BLOB_LANE_ROOT] {
-        let lane_path = data_path.join(lane_root);
-        let tombstone_store_name =
-            tombstone_store_sidecar_path(&lane_path.join(TOMBSTONES_FILE_NAME))
-                .file_name()
-                .unwrap()
-                .to_os_string();
-        let Ok(entries) = std::fs::read_dir(&lane_path) else {
-            continue;
-        };
-        for entry in entries {
-            let entry = entry.unwrap();
-            if entry.file_name() == std::ffi::OsStr::new(TOMBSTONES_FILE_NAME)
-                || entry.file_name() == tombstone_store_name
-            {
-                continue;
-            }
-            let path = entry.path();
-            if path.is_dir() {
-                std::fs::remove_dir_all(path).unwrap();
-            } else {
-                std::fs::remove_file(path).unwrap();
-            }
+    // Model a successful physical purge. A missing committed segment or
+    // inventory is now corruption and is tested separately on public open.
+    for lane in [NUMERIC_LANE_ROOT, BLOB_LANE_ROOT] {
+        let base = data_path.join(lane);
+        let roots = crate::engine::segment::list_segment_dirs(&base).unwrap();
+        crate::engine::segment::set::publish(&base, &[], &roots).unwrap();
+        for root in roots {
+            crate::engine::segment::retire_segment(&root).unwrap();
         }
     }
-}
-
-fn read_rollup_state_file(data_path: &Path) -> serde_json::Value {
-    serde_json::from_slice(&std::fs::read(data_path.join(".rollups").join("state.json")).unwrap())
-        .unwrap()
 }
 
 fn current_unix_seconds() -> i64 {
@@ -93,7 +58,7 @@ fn delete_series_tombstones_selected_time_range() {
     let selection = SeriesSelection::new()
         .with_metric("cpu_usage")
         .with_matcher(SeriesMatcher::equal("host", "a"))
-        .with_time_range(2, 4);
+        .with_range(2..4);
     let result = storage
         .delete_series(&selection)
         .expect("delete_series should succeed");
@@ -144,7 +109,7 @@ fn concurrent_deletes_merge_tombstones_at_the_visibility_boundary() {
         first_storage.delete_series(
             &SeriesSelection::new()
                 .with_metric("concurrent_delete_metric")
-                .with_time_range(1, 2),
+                .with_range(1..2),
         )
     });
     let second_storage = Arc::clone(&storage);
@@ -152,7 +117,7 @@ fn concurrent_deletes_merge_tombstones_at_the_visibility_boundary() {
         second_storage.delete_series(
             &SeriesSelection::new()
                 .with_metric("concurrent_delete_metric")
-                .with_time_range(3, 4),
+                .with_range(3..4),
         )
     });
 
@@ -356,7 +321,7 @@ fn deleting_newest_bounded_sample_repairs_recency_reference() {
         .delete_series(
             &SeriesSelection::new()
                 .with_metric("delete_recency_metric")
-                .with_time_range(current, current + 1),
+                .with_range(current..current + 1),
         )
         .unwrap();
 
@@ -400,7 +365,7 @@ fn delete_series_tombstones_persist_across_restart() {
                 &SeriesSelection::new()
                     .with_metric("restart_metric")
                     .with_matcher(SeriesMatcher::equal("host", "a"))
-                    .with_time_range(1, 2),
+                    .with_range(1..2),
             )
             .unwrap();
         storage.close().unwrap();
@@ -409,7 +374,7 @@ fn delete_series_tombstones_persist_across_restart() {
     let numeric_tombstones_path = data_path.join(NUMERIC_LANE_ROOT).join(TOMBSTONES_FILE_NAME);
     let blob_tombstones_path = data_path.join(BLOB_LANE_ROOT).join(TOMBSTONES_FILE_NAME);
     assert!(numeric_tombstones_path.exists());
-    assert!(blob_tombstones_path.exists());
+    assert!(!blob_tombstones_path.exists());
     let reopened = builder_at_time(2)
         .with_data_path(&data_path)
         .with_timestamp_precision(TimestampPrecision::Milliseconds)
@@ -464,7 +429,7 @@ fn repeated_deletes_rewrite_only_changed_tombstone_shards_and_survive_restart() 
                 &SeriesSelection::new()
                     .with_metric("repeat_delete_metric")
                     .with_matcher(SeriesMatcher::equal("host", "a"))
-                    .with_time_range(0, 3),
+                    .with_range(0..3),
             )
             .unwrap();
 
@@ -485,7 +450,7 @@ fn repeated_deletes_rewrite_only_changed_tombstone_shards_and_survive_restart() 
                 &SeriesSelection::new()
                     .with_metric("repeat_delete_metric")
                     .with_matcher(SeriesMatcher::equal("host", "b"))
-                    .with_time_range(2, 3),
+                    .with_range(2..3),
             )
             .unwrap();
 
@@ -518,7 +483,7 @@ fn repeated_deletes_rewrite_only_changed_tombstone_shards_and_survive_restart() 
                 &SeriesSelection::new()
                     .with_metric("repeat_delete_metric")
                     .with_matcher(SeriesMatcher::equal("host", "b"))
-                    .with_time_range(2, 3),
+                    .with_range(2..3),
             )
             .unwrap();
         assert_eq!(repeated.matched_series, 0);
@@ -550,124 +515,6 @@ fn repeated_deletes_rewrite_only_changed_tombstone_shards_and_survive_restart() 
 }
 
 #[test]
-fn delete_series_persists_object_store_tombstones_for_compute_only_restart() {
-    let data_dir = TempDir::new().unwrap();
-    let object_store_dir = TempDir::new().unwrap();
-    let labels = vec![Label::new("host", "a")];
-    let expected_series = MetricSeries {
-        name: "remote_delete_metric".to_string(),
-        labels: labels.clone(),
-    };
-
-    {
-        let storage = builder_at_time(3)
-            .with_data_path(data_dir.path())
-            .with_object_store_path(object_store_dir.path())
-            .with_mirror_hot_segments_to_object_store(true)
-            .with_tiered_retention_policy(Duration::from_secs(10), Duration::from_secs(50))
-            .with_retention(Duration::from_secs(100))
-            .with_timestamp_precision(TimestampPrecision::Seconds)
-            .with_wal_enabled(false)
-            .build()
-            .unwrap();
-
-        storage
-            .insert_rows(&[
-                Row::with_labels(
-                    "remote_delete_metric",
-                    labels.clone(),
-                    DataPoint::new(1, 1.0),
-                ),
-                Row::with_labels(
-                    "remote_delete_metric",
-                    labels.clone(),
-                    DataPoint::new(2, 2.0),
-                ),
-                Row::with_labels(
-                    "remote_delete_metric",
-                    labels.clone(),
-                    DataPoint::new(3, 3.0),
-                ),
-            ])
-            .unwrap();
-        storage.close().unwrap();
-    }
-
-    {
-        let storage = builder_at_time(3)
-            .with_data_path(data_dir.path())
-            .with_object_store_path(object_store_dir.path())
-            .with_mirror_hot_segments_to_object_store(true)
-            .with_tiered_retention_policy(Duration::from_secs(10), Duration::from_secs(50))
-            .with_retention(Duration::from_secs(100))
-            .with_timestamp_precision(TimestampPrecision::Seconds)
-            .with_wal_enabled(false)
-            .build()
-            .unwrap();
-
-        storage
-            .delete_series(
-                &SeriesSelection::new()
-                    .with_metric("remote_delete_metric")
-                    .with_matcher(SeriesMatcher::equal("host", "a"))
-                    .with_time_range(2, 4),
-            )
-            .unwrap();
-
-        assert!(object_store_dir
-            .path()
-            .join("hot")
-            .join(NUMERIC_LANE_ROOT)
-            .join(TOMBSTONES_FILE_NAME)
-            .exists());
-
-        storage.close().unwrap();
-    }
-
-    for _ in 0..2 {
-        let storage = builder_at_time(3)
-            .with_object_store_path(object_store_dir.path())
-            .with_runtime_mode(StorageRuntimeMode::ComputeOnly)
-            .with_tiered_retention_policy(Duration::from_secs(10), Duration::from_secs(50))
-            .with_retention(Duration::from_secs(100))
-            .with_timestamp_precision(TimestampPrecision::Seconds)
-            .with_wal_enabled(false)
-            .build()
-            .unwrap();
-
-        assert_eq!(
-            storage
-                .select("remote_delete_metric", &labels, 0, 10)
-                .unwrap(),
-            vec![DataPoint::new(1, 1.0)]
-        );
-        assert_eq!(
-            storage.list_metrics().unwrap(),
-            vec![expected_series.clone()]
-        );
-        assert_eq!(
-            storage
-                .select_series(
-                    &SeriesSelection::new()
-                        .with_metric("remote_delete_metric")
-                        .with_time_range(0, 2),
-                )
-                .unwrap(),
-            vec![expected_series.clone()]
-        );
-        assert!(storage
-            .select_series(
-                &SeriesSelection::new()
-                    .with_metric("remote_delete_metric")
-                    .with_time_range(2, 10),
-            )
-            .unwrap()
-            .is_empty());
-        storage.close().unwrap();
-    }
-}
-
-#[test]
 fn restart_without_registry_snapshot_keeps_tombstoned_series_ids_reserved() {
     let temp_dir = TempDir::new().unwrap();
     let data_path = temp_dir.path().join("data");
@@ -678,7 +525,7 @@ fn restart_without_registry_snapshot_keeps_tombstoned_series_ids_reserved() {
         let storage = builder_at_time(10)
             .with_data_path(&data_path)
             .with_timestamp_precision(TimestampPrecision::Seconds)
-            .with_wal_enabled(false)
+            .with_durability(crate::Durability::NoWal)
             .build()
             .unwrap();
 
@@ -703,18 +550,28 @@ fn restart_without_registry_snapshot_keeps_tombstoned_series_ids_reserved() {
     assert!(numeric_tombstones_path.exists());
     clear_persisted_segments_but_keep_tombstones(&data_path);
     let checkpoint_path = data_path.join(SERIES_INDEX_FILE_NAME);
-    let delta_path = SeriesRegistry::incremental_path(&checkpoint_path);
     let delta_dir = SeriesRegistry::incremental_dir(&checkpoint_path);
     let _ = std::fs::remove_file(&checkpoint_path);
-    let _ = std::fs::remove_file(&delta_path);
     let _ = std::fs::remove_dir_all(&delta_dir);
 
+    let replacement = deleted_labels.clone();
     let reopened = builder_at_time(11)
         .with_data_path(&data_path)
         .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
+        .with_durability(crate::Durability::NoWal)
         .build()
         .unwrap();
+    reopened
+        .insert_rows(&[Row::with_labels(
+            "deleted_identity_metric",
+            replacement.clone(),
+            DataPoint::new(10, 3.0),
+        )])
+        .unwrap();
+    assert!(reopened
+        .select("deleted_identity_metric", &replacement, 0, 20)
+        .unwrap()
+        .is_empty());
     reopened
         .insert_rows(&[Row::with_labels(
             "replacement_identity_metric",
@@ -733,111 +590,9 @@ fn restart_without_registry_snapshot_keeps_tombstoned_series_ids_reserved() {
 }
 
 #[test]
-fn compute_only_delete_series_is_rejected_without_mutating_remote_state() {
-    let data_dir = TempDir::new().unwrap();
-    let object_store_dir = TempDir::new().unwrap();
-    let labels = vec![Label::new("host", "a")];
-    let expected_points = vec![
-        DataPoint::new(1, 1.0),
-        DataPoint::new(2, 2.0),
-        DataPoint::new(3, 3.0),
-    ];
-
-    {
-        let storage = builder_at_time(3)
-            .with_data_path(data_dir.path())
-            .with_object_store_path(object_store_dir.path())
-            .with_mirror_hot_segments_to_object_store(true)
-            .with_tiered_retention_policy(Duration::from_secs(10), Duration::from_secs(50))
-            .with_retention(Duration::from_secs(100))
-            .with_timestamp_precision(TimestampPrecision::Seconds)
-            .with_wal_enabled(false)
-            .build()
-            .unwrap();
-
-        storage
-            .insert_rows(&[
-                Row::with_labels(
-                    "remote_delete_metric",
-                    labels.clone(),
-                    DataPoint::new(1, 1.0),
-                ),
-                Row::with_labels(
-                    "remote_delete_metric",
-                    labels.clone(),
-                    DataPoint::new(2, 2.0),
-                ),
-                Row::with_labels(
-                    "remote_delete_metric",
-                    labels.clone(),
-                    DataPoint::new(3, 3.0),
-                ),
-            ])
-            .unwrap();
-        storage.close().unwrap();
-    }
-
-    let storage = builder_at_time(3)
-        .with_object_store_path(object_store_dir.path())
-        .with_runtime_mode(StorageRuntimeMode::ComputeOnly)
-        .with_tiered_retention_policy(Duration::from_secs(10), Duration::from_secs(50))
-        .with_retention(Duration::from_secs(100))
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
-        .build()
-        .unwrap();
-
-    assert_eq!(
-        storage
-            .select("remote_delete_metric", &labels, 0, 10)
-            .unwrap(),
-        expected_points
-    );
-
-    let err = storage
-        .delete_series(
-            &SeriesSelection::new()
-                .with_metric("remote_delete_metric")
-                .with_matcher(SeriesMatcher::equal("host", "a"))
-                .with_time_range(2, 4),
-        )
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        TsinkError::UnsupportedOperation {
-            operation: "delete_series",
-            reason,
-        } if reason.contains("compute-only storage mode")
-    ));
-    assert_eq!(
-        storage
-            .select("remote_delete_metric", &labels, 0, 10)
-            .unwrap(),
-        expected_points
-    );
-    storage.close().unwrap();
-
-    let reopened = builder_at_time(3)
-        .with_object_store_path(object_store_dir.path())
-        .with_runtime_mode(StorageRuntimeMode::ComputeOnly)
-        .with_tiered_retention_policy(Duration::from_secs(10), Duration::from_secs(50))
-        .with_retention(Duration::from_secs(100))
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_wal_enabled(false)
-        .build()
-        .unwrap();
-    assert_eq!(
-        reopened
-            .select("remote_delete_metric", &labels, 0, 10)
-            .unwrap(),
-        expected_points
-    );
-    reopened.close().unwrap();
-}
-
-#[test]
 fn deleted_bounded_anchor_rebuilds_recency_across_restart() {
     let temp_dir = TempDir::new().unwrap();
+    super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let now = current_unix_seconds();
     let older = now - 16;
     let current = now;
@@ -870,7 +625,7 @@ fn deleted_bounded_anchor_rebuilds_recency_across_restart() {
             .delete_series(
                 &SeriesSelection::new()
                     .with_metric("restart_delete_recency_metric")
-                    .with_time_range(current, current + 1),
+                    .with_range(current..current + 1),
             )
             .unwrap();
 
@@ -925,14 +680,14 @@ fn metadata_queries_reuse_cached_tombstone_liveness_without_persisted_payloads()
         ])
         .unwrap();
     storage.flush_all_active().unwrap();
-    assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+    assert!(storage.persist_segment().unwrap());
 
     storage
         .delete_series(
             &SeriesSelection::new()
                 .with_metric("cpu_usage")
                 .with_matcher(SeriesMatcher::equal("host", "a"))
-                .with_time_range(2, 4),
+                .with_range(2..4),
         )
         .unwrap();
 
@@ -979,14 +734,14 @@ fn metadata_queries_rebuild_tombstone_liveness_cache_across_restart() {
             ])
             .unwrap();
         storage.flush_all_active().unwrap();
-        assert!(storage.persist_segment_with_outcome().unwrap().persisted);
+        assert!(storage.persist_segment().unwrap());
 
         storage
             .delete_series(
                 &SeriesSelection::new()
                     .with_metric("cpu_usage")
                     .with_matcher(SeriesMatcher::equal("host", "a"))
-                    .with_time_range(2, 4),
+                    .with_range(2..4),
             )
             .unwrap();
         storage.close().unwrap();
@@ -1129,435 +884,14 @@ fn delete_series_blocks_point_queries_until_visibility_refresh_commits() {
 }
 
 #[test]
-fn shard_scoped_metadata_keeps_last_visibility_snapshot_until_delete_commits() {
-    use std::sync::mpsc;
-    use std::sync::{Arc, Mutex};
-    use std::thread;
-
-    let shard_count = 8;
-    let target_shard = 3;
-    let labels = labels_for_shard("cpu_usage", shard_count, target_shard, "blocked");
-    let expected_series = MetricSeries {
-        name: "cpu_usage".to_string(),
-        labels: labels.clone(),
-    };
-    let scope = MetadataShardScope::new(shard_count, vec![target_shard]);
-    let storage = Arc::new(
-        ChunkStorage::new_with_data_path_and_options(
-            2,
-            None,
-            None,
-            None,
-            1,
-            ChunkStorageOptions {
-                timestamp_precision: TimestampPrecision::Milliseconds,
-                retention_enforced: false,
-                background_threads_enabled: false,
-                metadata_shard_count: Some(shard_count),
-                ..ChunkStorageOptions::default()
-            },
-        )
-        .unwrap(),
-    );
-
-    storage
-        .insert_rows(&[Row::with_labels(
-            "cpu_usage",
-            labels.clone(),
-            DataPoint::new(1_000, 1.0),
-        )])
-        .unwrap();
-
-    let (delete_entered_tx, delete_entered_rx) = mpsc::channel();
-    let (delete_release_tx, delete_release_rx) = mpsc::channel();
-    let delete_release_rx = Arc::new(Mutex::new(delete_release_rx));
-    storage.set_tombstone_post_swap_pre_visibility_hook(move || {
-        delete_entered_tx.send(()).unwrap();
-        delete_release_rx.lock().unwrap().recv().unwrap();
-    });
-
-    let delete_storage = Arc::clone(&storage);
-    let delete_thread = thread::spawn(move || {
-        delete_storage.delete_series(
-            &SeriesSelection::new()
-                .with_metric("cpu_usage")
-                .with_matcher(SeriesMatcher::equal("host", labels[0].value.clone())),
-        )
-    });
-
-    delete_entered_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("delete did not reach the tombstone publication hook");
-
-    assert_eq!(
-        storage.list_metrics_in_shards(&scope).unwrap(),
-        vec![expected_series.clone()],
-        "shard-scoped metadata should keep serving the last published snapshot until delete commits",
-    );
-    assert_eq!(
-        storage
-            .select_series_in_shards(&SeriesSelection::new().with_metric("cpu_usage"), &scope)
-            .unwrap(),
-        vec![expected_series],
-        "shard-scoped series selection should stay on the last published snapshot until delete commits",
-    );
-
-    delete_release_tx.send(()).unwrap();
-
-    let delete_result = delete_thread.join().unwrap().unwrap();
-    assert_eq!(delete_result.matched_series, 1);
-    assert_eq!(delete_result.tombstones_applied, 1);
-    assert!(storage.list_metrics_in_shards(&scope).unwrap().is_empty());
-    assert!(storage
-        .select_series_in_shards(&SeriesSelection::new().with_metric("cpu_usage"), &scope)
-        .unwrap()
-        .is_empty());
-    storage.clear_tombstone_post_swap_pre_visibility_hook();
-}
-
-#[test]
-fn delete_series_blocks_rollup_queries_until_delete_visibility_commits() {
-    use std::sync::mpsc;
-    use std::sync::{Arc, Mutex};
-    use std::thread;
-
+fn delete_series_reconciles_metadata_before_and_after_restart() {
     let temp_dir = TempDir::new().unwrap();
-    let labels = vec![Label::new("host", "a")];
-    let storage = persistent_rollup_storage(temp_dir.path());
-
-    storage
-        .insert_rows(&[
-            Row::with_labels("cpu_usage", labels.clone(), DataPoint::new(0, 1.0)),
-            Row::with_labels("cpu_usage", labels.clone(), DataPoint::new(1_000, 3.0)),
-            Row::with_labels("cpu_usage", labels.clone(), DataPoint::new(2_000, 5.0)),
-            Row::with_labels("cpu_usage", labels.clone(), DataPoint::new(3_000, 7.0)),
-            Row::with_labels("cpu_usage", labels.clone(), DataPoint::new(4_000, 9.0)),
-        ])
-        .unwrap();
-
-    storage
-        .apply_rollup_policies(vec![crate::storage::RollupPolicy {
-            id: "cpu_2s_avg".to_string(),
-            metric: "cpu_usage".to_string(),
-            match_labels: Vec::new(),
-            interval: 2_000,
-            aggregation: Aggregation::Avg,
-            bucket_origin: 0,
-        }])
-        .unwrap();
-
-    let query = QueryOptions::new(0, 5_000)
-        .with_labels(labels.clone())
-        .with_downsample(2_000, Aggregation::Avg);
-    assert_eq!(
-        storage
-            .select_with_options("cpu_usage", query.clone())
-            .unwrap(),
-        vec![
-            DataPoint::new(0, 2.0),
-            DataPoint::new(2_000, 6.0),
-            DataPoint::new(4_000, 9.0),
-        ]
-    );
-    assert_eq!(
-        storage
-            .observability_snapshot()
-            .query
-            .rollup_query_plans_total,
-        1
-    );
-
-    let (delete_entered_tx, delete_entered_rx) = mpsc::channel();
-    let (delete_release_tx, delete_release_rx) = mpsc::channel();
-    let delete_release_rx = Arc::new(Mutex::new(delete_release_rx));
-    storage.set_tombstone_post_swap_pre_visibility_hook(move || {
-        delete_entered_tx.send(()).unwrap();
-        delete_release_rx.lock().unwrap().recv().unwrap();
-    });
-
-    let delete_storage = Arc::clone(&storage);
-    let delete_thread = thread::spawn(move || {
-        delete_storage.delete_series(
-            &SeriesSelection::new()
-                .with_metric("cpu_usage")
-                .with_matcher(SeriesMatcher::equal("host", "a"))
-                .with_time_range(1_000, 2_000),
-        )
-    });
-
-    delete_entered_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("delete did not reach the tombstone publication hook");
-
-    let query_storage = Arc::clone(&storage);
-    let query_clone = query.clone();
-    let (query_tx, query_rx) = mpsc::channel();
-    let query_thread = thread::spawn(move || {
-        let result = query_storage.select_with_options("cpu_usage", query_clone);
-        query_tx.send(result).unwrap();
-    });
-
-    assert!(
-        query_rx.recv_timeout(Duration::from_millis(200)).is_err(),
-        "rollup-backed query should wait for delete visibility publication",
-    );
-
-    delete_release_tx.send(()).unwrap();
-
-    let delete_result = delete_thread.join().unwrap().unwrap();
-    assert_eq!(delete_result.matched_series, 1);
-    assert_eq!(delete_result.tombstones_applied, 1);
-    assert_eq!(
-        query_rx
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap()
-            .unwrap(),
-        vec![
-            DataPoint::new(0, 1.0),
-            DataPoint::new(2_000, 6.0),
-            DataPoint::new(4_000, 9.0),
-        ]
-    );
-    query_thread.join().unwrap();
-
-    assert_eq!(
-        storage
-            .observability_snapshot()
-            .query
-            .rollup_query_plans_total,
-        1
-    );
-    storage.clear_tombstone_post_swap_pre_visibility_hook();
-}
-
-#[test]
-fn full_series_delete_removes_rollup_backed_results() {
-    let temp_dir = TempDir::new().unwrap();
-    let labels = vec![Label::new("host", "a")];
-    let storage = builder_at_time(3_000)
-        .with_data_path(temp_dir.path())
-        .with_timestamp_precision(TimestampPrecision::Milliseconds)
-        .build()
-        .unwrap();
-
-    storage
-        .insert_rows(&[
-            Row::with_labels("cpu_usage", labels.clone(), DataPoint::new(0, 1.0)),
-            Row::with_labels("cpu_usage", labels.clone(), DataPoint::new(1_000, 3.0)),
-            Row::with_labels("cpu_usage", labels.clone(), DataPoint::new(2_000, 5.0)),
-            Row::with_labels("cpu_usage", labels.clone(), DataPoint::new(3_000, 7.0)),
-        ])
-        .unwrap();
-
-    storage
-        .apply_rollup_policies(vec![crate::storage::RollupPolicy {
-            id: "cpu_2s_avg".to_string(),
-            metric: "cpu_usage".to_string(),
-            match_labels: Vec::new(),
-            interval: 2_000,
-            aggregation: Aggregation::Avg,
-            bucket_origin: 0,
-        }])
-        .unwrap();
-
-    let query = QueryOptions::new(0, 4_000)
-        .with_labels(labels.clone())
-        .with_downsample(2_000, Aggregation::Avg);
-    assert_eq!(
-        storage
-            .select_with_options("cpu_usage", query.clone())
-            .unwrap(),
-        vec![DataPoint::new(0, 2.0), DataPoint::new(2_000, 6.0)]
-    );
-
-    storage
-        .delete_series(
-            &SeriesSelection::new()
-                .with_metric("cpu_usage")
-                .with_matcher(SeriesMatcher::equal("host", "a")),
-        )
-        .unwrap();
-
-    assert!(storage
-        .select_with_options("cpu_usage", query.clone())
-        .unwrap()
-        .is_empty());
-
-    storage.trigger_rollup_run().unwrap();
-    assert!(storage
-        .select_with_options("cpu_usage", query)
-        .unwrap()
-        .is_empty());
-    storage.close().unwrap();
-}
-
-#[test]
-fn delete_series_repairs_pending_rollup_invalidation_after_restart() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let temp_dir = TempDir::new().unwrap();
-    let labels = vec![Label::new("host", "a")];
-    let storage = persistent_rollup_storage(temp_dir.path());
-
-    storage
-        .insert_rows(&[
-            Row::with_labels("cpu_usage", labels.clone(), DataPoint::new(0, 1.0)),
-            Row::with_labels("cpu_usage", labels.clone(), DataPoint::new(1_000, 3.0)),
-            Row::with_labels("cpu_usage", labels.clone(), DataPoint::new(2_000, 5.0)),
-            Row::with_labels("cpu_usage", labels.clone(), DataPoint::new(3_000, 7.0)),
-            Row::with_labels("cpu_usage", labels.clone(), DataPoint::new(4_000, 9.0)),
-        ])
-        .unwrap();
-
-    storage
-        .apply_rollup_policies(vec![crate::storage::RollupPolicy {
-            id: "cpu_2s_avg".to_string(),
-            metric: "cpu_usage".to_string(),
-            match_labels: Vec::new(),
-            interval: 2_000,
-            aggregation: Aggregation::Avg,
-            bucket_origin: 0,
-        }])
-        .unwrap();
-
-    let query = QueryOptions::new(0, 5_000)
-        .with_labels(labels.clone())
-        .with_downsample(2_000, Aggregation::Avg);
-    assert_eq!(
-        storage
-            .select_with_options("cpu_usage", query.clone())
-            .unwrap(),
-        vec![
-            DataPoint::new(0, 2.0),
-            DataPoint::new(2_000, 6.0),
-            DataPoint::new(4_000, 9.0),
-        ]
-    );
-    assert_eq!(
-        storage
-            .observability_snapshot()
-            .query
-            .rollup_query_plans_total,
-        1
-    );
-
-    let persist_calls = Arc::new(AtomicUsize::new(0));
-    storage.set_rollup_state_persist_hook({
-        let persist_calls = Arc::clone(&persist_calls);
-        move || {
-            let call = persist_calls.fetch_add(1, Ordering::SeqCst);
-            if call == 1 {
-                return Err(TsinkError::Other(
-                    "injected post-tombstone rollup state persist failure".to_string(),
-                ));
-            }
-            Ok(())
-        }
-    });
-
-    let result = storage
-        .delete_series(
-            &SeriesSelection::new()
-                .with_metric("cpu_usage")
-                .with_matcher(SeriesMatcher::equal("host", "a"))
-                .with_time_range(1_000, 2_000),
-        )
-        .unwrap();
-    storage.clear_rollup_state_persist_hook();
-
-    assert_eq!(result.matched_series, 1);
-    assert_eq!(result.tombstones_applied, 1);
-    assert_eq!(persist_calls.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        storage
-            .select_with_options("cpu_usage", query.clone())
-            .unwrap(),
-        vec![
-            DataPoint::new(0, 1.0),
-            DataPoint::new(2_000, 6.0),
-            DataPoint::new(4_000, 9.0),
-        ]
-    );
-    assert_eq!(
-        storage
-            .observability_snapshot()
-            .query
-            .rollup_query_plans_total,
-        1
-    );
-
-    let pending_state = read_rollup_state_file(temp_dir.path());
-    assert_eq!(
-        pending_state["pending_delete_invalidations"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    assert!(pending_state["checkpoints"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|entry| entry["policy_id"] == "cpu_2s_avg"));
-
-    storage.close().unwrap();
-
-    let reopened = builder_at_time(4_000)
-        .with_data_path(temp_dir.path())
-        .with_timestamp_precision(TimestampPrecision::Milliseconds)
-        .build()
-        .unwrap();
-
-    assert_eq!(
-        reopened
-            .select_with_options("cpu_usage", query.clone())
-            .unwrap(),
-        vec![
-            DataPoint::new(0, 1.0),
-            DataPoint::new(2_000, 6.0),
-            DataPoint::new(4_000, 9.0),
-        ]
-    );
-    assert_eq!(
-        reopened
-            .observability_snapshot()
-            .query
-            .rollup_query_plans_total,
-        0
-    );
-    assert_eq!(reopened.observability_snapshot().rollups.policies.len(), 1);
-    assert_eq!(
-        reopened.observability_snapshot().rollups.policies[0].materialized_series,
-        0
-    );
-    assert_eq!(
-        reopened.observability_snapshot().rollups.policies[0].materialized_through,
-        None
-    );
-
-    let repaired_state = read_rollup_state_file(temp_dir.path());
-    assert!(repaired_state["pending_delete_invalidations"]
-        .as_array()
-        .unwrap()
-        .is_empty());
-    assert!(repaired_state["checkpoints"].as_array().unwrap().is_empty());
-
-    reopened.close().unwrap();
-}
-
-#[test]
-fn delete_series_reconciles_metadata_and_rollup_sources_before_and_after_restart() {
-    let temp_dir = TempDir::new().unwrap();
-    let shard_count = 8;
-    let target_shard = 3;
-    let deleted_labels = labels_for_shard("cpu_usage", shard_count, target_shard, "deleted");
-    let retained_labels = labels_for_shard("memory_usage", shard_count, target_shard, "retained");
-    let scope = MetadataShardScope::new(shard_count, vec![target_shard]);
+    let deleted_labels = vec![Label::new("host", "deleted")];
+    let retained_labels = vec![Label::new("host", "retained")];
 
     {
         let storage = builder_at_time(1_000)
             .with_data_path(temp_dir.path())
-            .with_metadata_shard_count(shard_count)
             .with_timestamp_precision(TimestampPrecision::Milliseconds)
             .build()
             .unwrap();
@@ -1576,17 +910,6 @@ fn delete_series_reconciles_metadata_and_rollup_sources_before_and_after_restart
                     DataPoint::new(0, 5.0),
                 ),
             ])
-            .unwrap();
-
-        storage
-            .apply_rollup_policies(vec![crate::storage::RollupPolicy {
-                id: "cpu_1s_avg".to_string(),
-                metric: "cpu_usage".to_string(),
-                match_labels: Vec::new(),
-                interval: 1_000,
-                aggregation: Aggregation::Avg,
-                bucket_origin: 0,
-            }])
             .unwrap();
 
         storage
@@ -1611,28 +934,12 @@ fn delete_series_reconciles_metadata_and_rollup_sources_before_and_after_restart
             .select_series(&SeriesSelection::new().with_metric("cpu_usage"))
             .unwrap()
             .is_empty());
-        assert_eq!(
-            storage.list_metrics_in_shards(&scope).unwrap(),
-            vec![MetricSeries {
-                name: "memory_usage".to_string(),
-                labels: retained_labels.clone(),
-            }]
-        );
-        assert!(storage
-            .select_series_in_shards(&SeriesSelection::new().with_metric("cpu_usage"), &scope)
-            .unwrap()
-            .is_empty());
-
-        let rollup_snapshot = storage.trigger_rollup_run().unwrap();
-        assert_eq!(rollup_snapshot.policies[0].matched_series, 0);
-        assert_eq!(rollup_snapshot.policies[0].materialized_series, 0);
 
         storage.close().unwrap();
     }
 
     let reopened = builder_at_time(1_000)
         .with_data_path(temp_dir.path())
-        .with_metadata_shard_count(shard_count)
         .with_timestamp_precision(TimestampPrecision::Milliseconds)
         .build()
         .unwrap();
@@ -1648,20 +955,96 @@ fn delete_series_reconciles_metadata_and_rollup_sources_before_and_after_restart
         .select_series(&SeriesSelection::new().with_metric("cpu_usage"))
         .unwrap()
         .is_empty());
-    assert_eq!(
-        reopened.list_metrics_in_shards(&scope).unwrap(),
-        vec![MetricSeries {
-            name: "memory_usage".to_string(),
-            labels: retained_labels,
-        }]
-    );
-    assert!(reopened
-        .select_series_in_shards(&SeriesSelection::new().with_metric("cpu_usage"), &scope)
-        .unwrap()
-        .is_empty());
 
-    let reopened_rollup_snapshot = reopened.trigger_rollup_run().unwrap();
-    assert_eq!(reopened_rollup_snapshot.policies[0].matched_series, 0);
-    assert_eq!(reopened_rollup_snapshot.policies[0].materialized_series, 0);
+    reopened.close().unwrap();
+}
+
+#[test]
+fn mixed_lane_delete_remains_atomic_after_marker_sync_failure() {
+    let dir = TempDir::new().unwrap();
+    let open = || {
+        builder_at_time(2)
+            .with_data_path(dir.path())
+            .build()
+            .unwrap()
+    };
+    let storage = open();
+    storage
+        .insert_rows(&[
+            Row::new("amount", DataPoint::new(1, 1.0)),
+            Row::new("status", DataPoint::new(1, "a")),
+            Row::new("amount", DataPoint::new(2, 2.0)),
+            Row::new("status", DataPoint::new(2, "b")),
+        ])
+        .unwrap();
+    let lane = dir.path().canonicalize().unwrap().join(NUMERIC_LANE_ROOT);
+    let shards = lane.join("tombstones.bin.store/shards");
+    crate::engine::fs_utils::create_dir_all_synced(&shards).unwrap();
+    let selection = SeriesSelection::new().with_range(1..2);
+    {
+        let _guard = crate::engine::fs_utils::fail_directory_sync_once(shards, "pre-publication");
+        assert!(storage.delete_series(&selection).is_err());
+    }
+    for metric in ["amount", "status"] {
+        assert_eq!(storage.select(metric, &[], 0, 3).unwrap().len(), 2);
+    }
+    {
+        let _guard = crate::engine::fs_utils::fail_directory_sync_once(lane, "post-publication");
+        assert!(matches!(
+            storage.delete_series(&selection),
+            Err(TsinkError::CommitUncertain { .. })
+        ));
+    }
+    let check = |db: &ChunkStorage| {
+        assert_eq!(
+            db.select("amount", &[], 0, 3).unwrap(),
+            [DataPoint::new(2, 2.0)]
+        );
+        assert_eq!(
+            db.select("status", &[], 0, 3).unwrap(),
+            [DataPoint::new(2, "b")]
+        );
+    };
+    check(&storage);
+    storage.sync().unwrap();
+    storage.close().unwrap();
+    let reopened = open();
+    check(&reopened);
+    reopened.close().unwrap();
+}
+
+#[test]
+fn missing_or_damaged_delete_state_does_not_resurrect_points() {
+    let dir = TempDir::new().unwrap();
+    let open = || builder_at_time(2).with_data_path(dir.path()).build();
+    let storage = open().unwrap();
+    storage
+        .insert_rows(&[Row::new("hidden", DataPoint::new(1, 1u64))])
+        .unwrap();
+    storage.delete_series(&SeriesSelection::new()).unwrap();
+    storage.close().unwrap();
+    let lane = dir.path().join(NUMERIC_LANE_ROOT);
+    let path = lane.join(TOMBSTONES_FILE_NAME);
+    let name = referenced_tombstone_shard_files(&path)
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .next()
+        .unwrap();
+    let shard = lane.join("tombstones.bin.store/shards").join(name);
+    for part in [path, shard] {
+        let mut bytes = std::fs::read(&part).unwrap();
+        std::fs::remove_file(&part).unwrap();
+        assert!(open().is_err());
+        assert!(!part.exists());
+        bytes[8] ^= 1;
+        std::fs::write(&part, &bytes).unwrap();
+        assert!(open().is_err());
+        assert_eq!(std::fs::read(&part).unwrap(), bytes);
+        bytes[8] ^= 1;
+        std::fs::write(&part, &bytes).unwrap();
+    }
+    let reopened = open().unwrap();
+    assert!(reopened.select("hidden", &[], 0, 5).unwrap().is_empty());
     reopened.close().unwrap();
 }
