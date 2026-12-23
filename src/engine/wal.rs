@@ -152,6 +152,11 @@ struct Writer {
     // mutex lets us keep a writable file positioned at the next frame instead.
     file: Option<BufWriter<File>>,
     last_sync: Instant,
+    // A second checksum starting at a rotation lets a flush retire older
+    // files without rescanning the log or blocking appends during the flush.
+    suffix: Option<Boundary>,
+    // Periodic appends can extend the visible range past the last data sync.
+    synced_suffix: Option<Boundary>,
 }
 
 impl Writer {
@@ -170,7 +175,7 @@ struct Progress {
     durable: WalHighWatermark,
 }
 
-/// The frames retained since the last completed reset. Each header includes a
+/// A contiguous range of retained WAL files. Each header includes a
 /// CRC of its payload. Chaining the headers also covers their type and sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Boundary {

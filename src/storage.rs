@@ -52,6 +52,7 @@ pub enum SeriesMatcherOp {
 
 /// A predicate on one label. Missing labels compare as empty strings.
 /// Label names are literal. Use [`SeriesSelection::with_metric`] for the metric.
+/// Names and exact values have the same byte limits as [`Label`] fields.
 /// Regular expressions match the complete value and are validated on execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

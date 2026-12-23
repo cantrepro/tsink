@@ -185,3 +185,61 @@ fn full_match_preserves_a_trailing_verbose_mode_comment() -> Result<()> {
     }
     db.close()
 }
+
+#[test]
+fn invalid_matcher_lengths_cannot_mask_existing_or_future_points() -> Result<()> {
+    use tsink::SeriesMatcher;
+    let dir = tempdir()?;
+    let db = Database::open(dir.path())?;
+    for metric in ["pump", "valve"] {
+        db.insert(metric, 1, 1_i64)?;
+    }
+    let name = format!("{}x", "é".repeat(128));
+    let value = format!("{}x", "é".repeat(8192));
+    for matcher in [
+        SeriesMatcher::equal(&name, ""),
+        SeriesMatcher::not_equal(&name, "a"),
+        SeriesMatcher::regex_match(&name, ".*"),
+        SeriesMatcher::regex_no_match(&name, "a"),
+        SeriesMatcher::equal("room", &value),
+        SeriesMatcher::not_equal("room", &value),
+    ] {
+        let selection = SeriesSelection::new().with_matcher(matcher);
+        assert!(matches!(
+            db.series(&selection),
+            Err(TsinkError::InvalidLabel(_))
+        ));
+        assert!(matches!(
+            db.delete(&selection),
+            Err(TsinkError::InvalidLabel(_))
+        ));
+    }
+    db.close()?;
+    let db = Database::open(dir.path())?;
+    for metric in ["pump", "valve"] {
+        db.insert(metric, 2, 2_i64)?;
+        assert_eq!(db.query(metric).collect()?.len(), 2);
+    }
+    db.close()
+}
+
+#[test]
+fn matcher_limits_allow_boundary_literals_and_long_regex_patterns() -> Result<()> {
+    use tsink::SeriesMatcher;
+    let db = Database::in_memory()?;
+    let name = "é".repeat(128);
+    let value = "é".repeat(8192);
+    db.insert_labeled("temp", &[Label::new(&name, &value)], 1, 1_i64)?;
+    for matcher in [
+        SeriesMatcher::equal(&name, &value),
+        SeriesMatcher::not_equal("missing", "a"),
+        SeriesMatcher::regex_match(&name, format!("(?x) .+ # {}", "a".repeat(16385))),
+    ] {
+        assert_eq!(
+            db.series(&SeriesSelection::new().with_matcher(matcher))?
+                .len(),
+            1
+        );
+    }
+    db.close()
+}

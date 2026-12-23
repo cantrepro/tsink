@@ -52,8 +52,12 @@ boundary before truncating an unpublished tail.
 The 44-byte `wal.published` starts with `TSW2`. Four u64s record the last
 segment, last frame, first retained segment and total committed frame
 bytes. Two u32s hold the running CRC32 of frame headers and the CRC32 of
-the first 40 marker bytes. An empty checkpoint has zero bytes and zero
-header CRC. A missing marker is valid only during initialization,
+the first 40 marker bytes. The byte count and header CRC cover the range
+from the first retained file through the last published frame. A flush
+can advance the first retained segment without changing the last frame.
+The marker is synchronized before any older files are removed.
+An empty checkpoint has zero bytes and zero header CRC. A missing marker
+is valid only during initialization,
 before the first segment contains any data.
 See [durability](durability.md) for the distinction between a visible
 batch and a synchronized boundary.

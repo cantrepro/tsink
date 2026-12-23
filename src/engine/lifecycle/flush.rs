@@ -40,6 +40,7 @@ struct FlushSnapshotContext<'a> {
     numeric_lane_path: Option<&'a Path>,
     blob_lane_path: Option<&'a Path>,
     wal: Option<&'a crate::engine::wal::FramedWal>,
+    sealed_through: WalHighWatermark,
 }
 
 impl ChunkStorage {
@@ -50,8 +51,8 @@ impl ChunkStorage {
         let persisted = snapshot_ctx.persisted_chunk_watermarks.read();
         // A replay position is always a complete logical write. Deriving it
         // from the largest sealed sample could skip an older active partition
-        // or land between series definitions and their samples. Partial
-        // flushes can persist useful chunks but retain the entire WAL group.
+        // or land between series definitions and their samples. Newly active
+        // heads cannot invalidate a complete boundary captured while sealing.
         let wal_highwater = snapshot_ctx
             .wal
             .filter(|_| {
@@ -61,7 +62,7 @@ impl ChunkStorage {
                     .iter()
                     .all(|shard| shard.read().values().all(|series| !series.has_points()))
             })
-            .map_or_else(WalHighWatermark::default, |wal| {
+            .map_or(snapshot_ctx.sealed_through, |wal| {
                 wal.current_published_highwater()
             });
         let mut snapshot = FlushPersistSnapshot {
@@ -172,7 +173,7 @@ impl ChunkStorage {
             // A previous reset could have failed after installing the segment
             // view. Retry retirement even when no new chunks have arrived.
             if flush_snapshot.wal_highwater != WalHighWatermark::default() {
-                self.reset_flush_wal_stage(snapshot_ctx, flush_snapshot.wal_highwater)?;
+                Self::retire_flush_wal_stage(snapshot_ctx, flush_snapshot.wal_highwater)?;
             }
             return Ok(None);
         }
@@ -370,23 +371,25 @@ impl ChunkStorage {
         Ok(wal_highwater)
     }
 
-    fn reset_flush_wal_stage(
-        &self,
+    fn retire_flush_wal_stage(
         snapshot_ctx: FlushSnapshotContext<'_>,
         wal_highwater: WalHighWatermark,
     ) -> Result<()> {
-        let Some(wal) = snapshot_ctx.wal else {
-            return Ok(());
-        };
-
-        // Only reset the WAL while holding the WAL writer lock and only if no newer
-        // committed write has appeared since the flush snapshot was taken. This keeps
-        // background and memory-pressure persists off the global writer permit hot path.
-        wal.reset_if_current_highwater_at_most(wal_highwater)?;
+        if let Some(wal) = snapshot_ctx.wal {
+            wal.retire_through(wal_highwater)?;
+        }
         Ok(())
     }
 
+    #[cfg(test)]
     pub(in super::super) fn persist_segment(&self) -> Result<bool> {
+        self.persist_segment_through(WalHighWatermark::default())
+    }
+
+    pub(in super::super) fn persist_segment_through(
+        &self,
+        sealed_through: WalHighWatermark,
+    ) -> Result<bool> {
         // Keep the compactor away from newly renamed roots until the
         // entire group has been verified and accepted or rolled back.
         let _compaction_guard = self.compaction_gate();
@@ -398,6 +401,7 @@ impl ChunkStorage {
             numeric_lane_path: self.persisted.numeric_lane_path.as_deref(),
             blob_lane_path: self.persisted.blob_lane_path.as_deref(),
             wal: self.persisted.wal.as_ref(),
+            sealed_through,
         };
         self.apply_known_dirty_persisted_refresh_if_pending()?;
         #[cfg(test)]
@@ -414,7 +418,7 @@ impl ChunkStorage {
         let wal_highwater = self.publish_verified_flush_visibility_stage(verified_flush)?;
         #[cfg(test)]
         crate::engine::interruption::hit("flush.installed");
-        self.reset_flush_wal_stage(snapshot_ctx, wal_highwater)?;
+        Self::retire_flush_wal_stage(snapshot_ctx, wal_highwater)?;
         #[cfg(test)]
         self.observability
             .flush

@@ -119,10 +119,18 @@ A flush writes staged segment files and their manifest, synchronizes
 them and publishes the directory. Each lane's inventory identifies
 required and retired segment generations. If a flush must split a lane
 across segments to fit the expanded series keys, only its final segment
-carries the new log checkpoint. Log reset can advance only
-after the data it covers has been published. A new empty log boundary
-is published before older files are removed. Concurrent writes beyond
-the flush boundary prevent a reset from discarding the newer records.
+carries the new log checkpoint.
+
+A full flush records the last complete batch while it holds the batch
+lock and all heads are drained. Writers can refill the heads while the
+flush publishes and verifies the segments. Once both lanes are durable,
+the engine resets the WAL if no newer batch has committed. Otherwise it
+can retire whole files before a rotation covered by the checkpoint.
+It keeps the file containing the checkpoint and every later file.
+The writer tracks a second checksum from the rotation and saves it at
+each data sync. This lets it publish the shorter range without rereading
+files or forcing a sync of later periodic writes. Once the marker is
+durable, the writer lock is released before removing retired files.
 
 The flush worker checks sealed chunks and older partitions every 250 ms.
 For a small WAL it leaves the current head open for up to 20 ticks,

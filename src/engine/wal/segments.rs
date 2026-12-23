@@ -198,7 +198,9 @@ pub(super) fn create_segment(dir: &Path, id: u64) -> Result<(WalSegmentFile, Fil
     Ok((WalSegmentFile { id, path }, file))
 }
 
-fn validate_prefix(segments: &[WalSegmentFile], marker: Boundary) -> Result<u64> {
+// When reopening several files, also rebuild the active file's own
+// boundary. The first full flush can then reclaim all the older files.
+fn validate_prefix(segments: &[WalSegmentFile], marker: Boundary) -> Result<Option<Boundary>> {
     let Some(first) = segments.first() else {
         return Err(TsinkError::DataCorruption(
             "missing committed WAL segment".into(),
@@ -208,8 +210,8 @@ fn validate_prefix(segments: &[WalSegmentFile], marker: Boundary) -> Result<u64>
         segment: first.id,
         frame: 0,
     });
+    let mut suffix = None;
     let mut payload = Vec::new();
-    let mut active_len = 0;
     let mut expected_segment = Some(first.id);
     for segment in segments {
         let id = segment.id;
@@ -227,7 +229,9 @@ fn validate_prefix(segments: &[WalSegmentFile], marker: Boundary) -> Result<u64>
             boundary.last = marker.last;
             break;
         }
-        active_len = 0;
+        if end.is_some() && id != first.id {
+            suffix = Some(Boundary::empty(marker.last));
+        }
         let mut seq = 0_u64;
         while end.is_none_or(|hw| hw.frame > seq) {
             let Some((frame, _, header)) = read_frame(&mut reader, id, &mut payload)? else {
@@ -245,7 +249,9 @@ fn validate_prefix(segments: &[WalSegmentFile], marker: Boundary) -> Result<u64>
             }
             let size = FramedWal::frame_size_bytes_for_payload_len(payload.len());
             boundary.add(id, frame, &header, size)?;
-            active_len += size;
+            if let Some(active) = &mut suffix {
+                active.add(id, frame, &header, size)?;
+            }
             seq = frame;
         }
         if end.is_some_and(|hw| hw.frame != seq) {
@@ -262,7 +268,7 @@ fn validate_prefix(segments: &[WalSegmentFile], marker: Boundary) -> Result<u64>
             "WAL does not match its published boundary".into(),
         ));
     }
-    Ok(active_len)
+    Ok(suffix)
 }
 
 impl FramedWal {
@@ -307,7 +313,8 @@ impl FramedWal {
         let start = files.partition_point(|s| s.id < published.first_segment);
         let end = files.partition_point(|s| s.id <= published.last.segment);
         let retained = files.get(start..end).unwrap_or_default();
-        let active_bytes = validate_prefix(retained, published)?;
+        let suffix = validate_prefix(retained, published)?;
+        let active_bytes = suffix.unwrap_or(published).bytes;
         let active = retained
             .last()
             .ok_or_else(|| TsinkError::DataCorruption("missing active WAL segment".into()))?
@@ -337,6 +344,8 @@ impl FramedWal {
             writer: Mutex::new(Writer {
                 file: Some(BufWriter::with_capacity(buffer_size.max(1), file)),
                 last_sync: Instant::now(),
+                suffix,
+                synced_suffix: suffix,
             }),
             progress: Mutex::new(Progress {
                 active,
@@ -404,6 +413,8 @@ impl FramedWal {
         }
         writer.file = Some(BufWriter::with_capacity(capacity, file));
         writer.last_sync = Instant::now();
+        writer.suffix = None;
+        writer.synced_suffix = None;
         *self.progress.lock() = Progress {
             active,
             active_bytes: 0,
@@ -411,8 +422,12 @@ impl FramedWal {
             durable: at,
         };
         result?;
+        self.remove_retired_segments(at.segment)
+    }
+
+    fn remove_retired_segments(&self, first_retained: u64) -> Result<()> {
         for segment in collect_wal_segment_files(&self.dir)? {
-            if segment.id < at.segment {
+            if segment.id < first_retained {
                 remove_file_if_exists(&segment.path)?;
                 #[cfg(test)]
                 crate::engine::interruption::hit("reset.unlinked");
@@ -423,23 +438,47 @@ impl FramedWal {
 
     #[cfg(test)]
     pub fn reset(&self) -> Result<()> {
-        self.reset_if_current_highwater_at_most(self.current_highwater())?;
-        Ok(())
+        self.retire_through(self.current_highwater())
     }
 
-    pub(crate) fn reset_if_current_highwater_at_most(
-        &self,
-        max_highwater: WalHighWatermark,
-    ) -> Result<bool> {
+    pub(crate) fn retire_through(&self, checkpoint: WalHighWatermark) -> Result<()> {
         let mut writer = self.writer.lock();
         let p = self.progress.lock();
-        if p.published.bytes == 0 || p.published.last > max_highwater {
-            return Ok(false);
+        if p.published.bytes == 0 {
+            return Ok(());
         }
-        let segment = next_segment_id(p.active.id)?;
+        if p.published.last <= checkpoint {
+            let segment = next_segment_id(p.active.id)?;
+            drop(p);
+            return self.reset_locked(&mut writer, WalHighWatermark { segment, frame: 0 });
+        }
+
+        // Writers advanced during the flush. A checkpoint inside the suffix
+        // covers every preceding file, but its own file may contain new writes.
+        let (Some(suffix), Some(synced)) = (writer.suffix, writer.synced_suffix) else {
+            return Ok(());
+        };
+        debug_assert_eq!(suffix.last, p.published.last);
+        debug_assert_eq!(suffix.first_segment, synced.first_segment);
+        // A data sync can succeed while marker publication fails. Wait for
+        // a confirmed marker covering the checkpoint before shortening it.
+        if synced.last != p.durable
+            || checkpoint > synced.last
+            || checkpoint.segment < suffix.first_segment
+        {
+            return Ok(());
+        }
         drop(p);
-        self.reset_locked(&mut writer, WalHighWatermark { segment, frame: 0 })?;
-        Ok(true)
+
+        // Preserve the existing durable position. Later periodic appends
+        // stay visible in memory and join the next normal synchronization.
+        publish_marker(&self.dir, synced)?;
+        writer.suffix = None;
+        writer.synced_suffix = None;
+        self.progress.lock().published = suffix;
+        // File numbers only increase. No append can touch retired files.
+        drop(writer);
+        self.remove_retired_segments(suffix.first_segment)
     }
 
     pub fn ensure_min_highwater(&self, min: WalHighWatermark) -> Result<()> {

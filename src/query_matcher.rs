@@ -3,6 +3,7 @@ use regex_syntax::ast::parse::Parser;
 use regex_syntax::hir::{literal::Extractor, translate::Translator, Hir};
 
 use crate::storage::{SeriesMatcher, SeriesMatcherOp};
+use crate::validation::{validate_label_name, validate_label_value};
 use crate::{Label, Result, TsinkError};
 
 const MATCHER_LITERAL_SET_LIMIT: usize = 64;
@@ -71,11 +72,9 @@ pub(crate) fn compile_series_matchers(
 ) -> Result<Vec<CompiledSeriesMatcher>> {
     let mut compiled = Vec::with_capacity(matchers.len());
     for matcher in matchers {
-        if matcher.name.is_empty() {
-            return Err(TsinkError::InvalidLabel(
-                "series matcher label name cannot be empty".to_string(),
-            ));
-        }
+        // An impossible key would behave as a missing label on every series,
+        // including when this selection is used for deletion.
+        validate_label_name(&matcher.name)?;
 
         let (regex, finite_literal_values) = match matcher.op {
             SeriesMatcherOp::RegexMatch | SeriesMatcherOp::RegexNoMatch => {
@@ -106,7 +105,10 @@ pub(crate) fn compile_series_matchers(
                 let literals = finite_values(&hir, &regex);
                 (Some(regex), literals)
             }
-            SeriesMatcherOp::Equal | SeriesMatcherOp::NotEqual => (None, None),
+            SeriesMatcherOp::Equal | SeriesMatcherOp::NotEqual => {
+                validate_label_value(&matcher.value)?;
+                (None, None)
+            }
         };
 
         let matches_empty = match matcher.op {

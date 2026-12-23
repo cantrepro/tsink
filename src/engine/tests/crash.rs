@@ -32,7 +32,11 @@ fn config(root: &Path, point: &str, recovering: bool) -> Config {
 
 fn open(root: &Path, point: &str, recovering: bool) -> Result<(Arc<ChunkStorage>, Database)> {
     let mut engine = super::super::bootstrap::open(config(root, point, recovering), false)?;
-    if !recovering && (point.starts_with("wal.rotate") || point.starts_with("reset.")) {
+    if !recovering
+        && (point.starts_with("wal.rotate")
+            || point.starts_with("reset.")
+            || point.starts_with("prefix."))
+    {
         Arc::get_mut(&mut engine)
             .unwrap()
             .persisted
@@ -63,7 +67,12 @@ fn child(root: &Path, point: &str) -> Result<()> {
         acks.sync_all()?;
         Ok(())
     };
-    let arm_here = || arm(point.into(), root.join("ready"));
+    let arm_here = || {
+        arm(
+            point.strip_prefix("prefix.").unwrap_or(point).into(),
+            root.join("ready"),
+        )
+    };
     let (operation, _) = point.split_once('.').unwrap();
     match operation {
         "wal" => {
@@ -86,6 +95,16 @@ fn child(root: &Path, point: &str) -> Result<()> {
             write(2)?;
             arm_here();
             db.flush()?;
+        }
+        "prefix" => {
+            write(1)?;
+            write(2)?;
+            let sealed_through = engine.flush_background_bounded_active()?;
+            // Refill both lanes before the snapshot. Only the first two
+            // batches are covered by the checkpoint in the flushed segments.
+            write(3)?;
+            arm_here();
+            engine.persist_segment_through(sealed_through)?;
         }
         "compact" | "retire" => {
             for n in 1..=4 {
@@ -176,6 +195,7 @@ fn recover(point: &str) -> Result<()> {
     let mut want = fs::read(root.join("ack"))?;
     let acknowledged = match point.split_once('.').unwrap().0 {
         "wal" if point != "wal.acknowledged" => 1,
+        "prefix" => 3,
         "compact" | "retire" | "retention" | "delete" | "snapshot" => 4,
         _ => 2,
     };
@@ -253,6 +273,9 @@ fn process_crashes_recover_complete_batches() {
         "reset.created",
         "reset.marker",
         "reset.unlinked",
+        "prefix.wal.marker_synced",
+        "prefix.wal.marker_renamed",
+        "prefix.reset.unlinked",
         "compact.outputs",
         "compact.committed",
         "retire.renamed",

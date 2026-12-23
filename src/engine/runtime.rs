@@ -450,12 +450,12 @@ impl ChunkStorage {
                 .memory_retention()
                 .map_or(Ok(()), |retention| retention.reclaim_now());
         }
-        match policy {
+        let sealed_through = match policy {
             FlushPipelinePolicy::Foreground => self.flush_all_active(),
             FlushPipelinePolicy::BackgroundEligibleOnly => self.flush_background_eligible_active(),
             FlushPipelinePolicy::BackgroundBounded => self.flush_background_bounded_active(),
         }?;
-        if self.persist_segment()?
+        if self.persist_segment_through(sealed_through)?
             && self.persisted.persisted_index.read().segments_by_root.len()
                 >= crate::engine::compactor::DEFAULT_L0_TRIGGER
         {

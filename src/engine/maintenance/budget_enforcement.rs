@@ -22,13 +22,13 @@ impl ChunkStorage {
             return Ok(());
         }
 
-        self.flush_all_active()?;
+        let sealed_through = self.flush_all_active()?;
         self.prune_empty_active_series();
         if self.memory.used_bytes_value() <= budget {
             return Ok(());
         }
 
-        self.persist_segment()?;
+        self.persist_segment_through(sealed_through)?;
 
         if self.memory.used_bytes_value() > budget {
             budget_enforcement.evict_persisted_sealed_chunks_to_budget_locked(budget);

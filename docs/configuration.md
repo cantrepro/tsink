@@ -42,6 +42,12 @@ need space. Use `stats().memory_bytes`, `mapped_bytes` and `wal_bytes`
 alongside OS measurements. Disk usage also includes indexes, checkpoints,
 temporary outputs and compaction inputs.
 
+During sustained writes, background flushes can reclaim complete WAL
+files as newer batches arrive. The 64 MiB rotation target applies to
+each file. Total log size can exceed it while a flush is in progress
+or the engine is catching up. Use `with_wal_size_limit` to bound active
+log bytes.
+
 If an encoded batch alone exceeds the WAL limit, the write returns
 `WalSizeLimitExceeded` without waiting for a flush. A batch whose estimated
 growth alone exceeds the memory budget likewise fails immediately with

@@ -81,19 +81,19 @@ impl ChunkStorage {
         }
     }
 
-    pub(super) fn flush_all_active(&self) -> Result<()> {
+    pub(super) fn flush_all_active(&self) -> Result<WalHighWatermark> {
         self.flush_active_with_policy(ActiveFlushPolicy::All)
     }
 
-    pub(super) fn flush_background_eligible_active(&self) -> Result<()> {
+    pub(super) fn flush_background_eligible_active(&self) -> Result<WalHighWatermark> {
         self.flush_active_with_policy(ActiveFlushPolicy::BackgroundEligible)
     }
 
-    pub(super) fn flush_background_bounded_active(&self) -> Result<()> {
+    pub(super) fn flush_background_bounded_active(&self) -> Result<WalHighWatermark> {
         self.flush_active_with_policy(ActiveFlushPolicy::BackgroundBounded)
     }
 
-    fn flush_active_with_policy(&self, policy: ActiveFlushPolicy) -> Result<()> {
+    fn flush_active_with_policy(&self, policy: ActiveFlushPolicy) -> Result<WalHighWatermark> {
         let _batches = self.chunks.batch_gate.write();
         let account_memory = self.memory.accounting_enabled;
         for (shard_idx, shard) in self.chunks.active_builders.iter().enumerate() {
@@ -150,6 +150,13 @@ impl ChunkStorage {
             }
         }
 
-        Ok(())
+        // Publication and installation of a batch both hold the shared gate.
+        // Record the last fully sealed batch before writers refill the heads.
+        Ok(match (&self.persisted.wal, policy) {
+            (Some(wal), ActiveFlushPolicy::All | ActiveFlushPolicy::BackgroundBounded) => {
+                wal.current_published_highwater()
+            }
+            _ => WalHighWatermark::default(),
+        })
     }
 }

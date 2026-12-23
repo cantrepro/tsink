@@ -22,6 +22,10 @@ and API reference. Run them separately with `cargo test --locked --doc`.
 The database integration tests also open, write and reopen a database on
 a 1 MiB thread stack to catch regressions in the Windows examples.
 
+Pushes and pull requests run on Linux, Windows and Apple Silicon.
+If no Apple Silicon runner is available, a manual run of the Embedded
+library workflow can select `macos-26-intel` for an Intel macOS check.
+
 ## Reproduce a history
 
 The reference model stores distinct samples in ordered sets and applies
@@ -60,6 +64,11 @@ multiple segments and registry pages. They check the final WAL checkpoint,
 rollback on failure, page order, replay and snapshot restore. The registry
 reader also checks a frozen, independently encoded three-page index in
 `src/engine/series/tests/fixtures/ridx-v4.bin`.
+
+The crash suite forces WAL rotation between batches and refills both
+lanes after sealing. It kills the writer before and after the shorter
+log marker is installed and after an old file is removed. Recovery
+must preserve both the flushed data and the later batch.
 
 ```sh
 cargo test --locked --lib process_crashes_recover_complete_batches -- --nocapture

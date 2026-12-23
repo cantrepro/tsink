@@ -9,6 +9,7 @@ pub(in crate::engine) struct LogicalWalWrite<'a> {
     wal: &'a FramedWal,
     writer: MutexGuard<'a, Writer>,
     pending: Boundary,
+    pending_suffix: Option<Boundary>,
     segment: u64,
     start_len: u64,
     len: u64,
@@ -81,6 +82,9 @@ impl LogicalWalWrite<'_> {
         write_u32_at(&mut header, 20, checksum32(payload))?;
         let size = FramedWal::frame_size_bytes_for_payload_len(payload.len());
         self.pending.add(self.segment, frame, &header, size)?;
+        if let Some(suffix) = &mut self.pending_suffix {
+            suffix.add(self.segment, frame, &header, size)?;
+        }
         self.len = self
             .len
             .checked_add(size)
@@ -166,12 +170,16 @@ impl LogicalWalWrite<'_> {
 
     fn finish_publication(&mut self, result: Result<()>) -> Result<WalHighWatermark> {
         self.closed = true;
+        self.writer.suffix = self.pending_suffix;
         let mut p = self.wal.progress.lock();
         p.published = self.pending;
         p.active_bytes = self.len;
-        if self.synced && result.is_ok() {
-            p.durable = self.pending.last;
-            self.writer.last_sync = Instant::now();
+        if self.synced {
+            self.writer.synced_suffix = self.pending_suffix;
+            if result.is_ok() {
+                p.durable = self.pending.last;
+                self.writer.last_sync = Instant::now();
+            }
         }
         result.map(|()| self.pending.last)
     }
@@ -322,10 +330,17 @@ impl FramedWal {
             len = 0;
         }
 
+        // Keep the first rotation even if more files fill during a flush.
+        // A previous rollback may have left the new file empty.
+        let mut pending_suffix = writer.suffix;
+        if segment != pending.last.segment && pending_suffix.is_none() {
+            pending_suffix = Some(Boundary::empty(WalHighWatermark { segment, frame: 0 }));
+        }
         Ok(LogicalWalWrite {
             wal: self,
             writer,
             pending,
+            pending_suffix,
             segment,
             start_len: len,
             len,
@@ -353,6 +368,7 @@ impl FramedWal {
         let boundary = p.published;
         drop(p);
         self.sync_data(writer)?;
+        writer.synced_suffix = writer.suffix;
         publish_marker(&self.dir, boundary)?;
         self.progress.lock().durable = boundary.last;
         writer.last_sync = Instant::now();

@@ -50,8 +50,8 @@ impl ChunkStorage {
 
     fn execute_close_pipeline(&self) -> Result<()> {
         let _drain = self.drain_writers_and_maintenance()?;
-        self.flush_all_active()?;
-        self.persist_segment()?;
+        let sealed_through = self.flush_all_active()?;
+        self.persist_segment_through(sealed_through)?;
         self.sweep_expired_persisted_segments()?;
         if self.memory_budget_value() != usize::MAX {
             self.refresh_memory_usage();

@@ -1387,6 +1387,165 @@ fn definition(id: u64) -> SeriesDefinitionFrame {
 }
 
 #[test]
+fn retirement_retains_the_whole_checkpoint_file_and_later_rotations() -> crate::Result<()> {
+    let root = TempDir::new()?;
+    let dir = root.path();
+    let frame_bytes = FramedWal::estimate_series_definition_frame_bytes(&definition(1))?;
+    let wal = FramedWal::open_with_options(dir, WalSyncMode::PerAppend, 128, 2 * frame_bytes)?;
+    wal.append_series_definition(&definition(1))?;
+    let partial = wal.current_highwater();
+    wal.append_series_definition(&definition(2))?;
+    // An aborted first write leaves an empty rotated file for the retry.
+    let payload = encode_series_definition(&definition(9))?;
+    let mut rejected = wal.begin_logical_write(frame_bytes)?;
+    rejected.append_series_definition_payload(&payload)?;
+    rejected.abort()?;
+    wal.append_series_definition(&definition(3))?;
+    let checkpoint = wal.current_highwater();
+    for id in 4..=7 {
+        wal.append_series_definition(&definition(id))?;
+    }
+    let latest = wal.current_highwater();
+    wal.retire_through(partial)?;
+    assert_eq!(wal.total_size_bytes(), 7 * frame_bytes);
+    wal.retire_through(checkpoint)?;
+    assert_eq!(wal.total_size_bytes(), 5 * frame_bytes);
+    assert_runtime_accounting_matches_disk(&wal, dir);
+    drop(wal);
+
+    let wal = FramedWal::open(dir, WalSyncMode::PerAppend)?;
+    assert_eq!(wal.current_durable_highwater(), latest);
+    let ids: Vec<_> = wal
+        .replay_frames()?
+        .into_iter()
+        .map(|frame| match frame {
+            ReplayFrame::SeriesDefinition(def) => def.series_id,
+            _ => panic!("expected series definition frame"),
+        })
+        .collect();
+    assert_eq!(ids, [3, 4, 5, 6, 7]);
+    wal.append_series_definition(&definition(8))?;
+    assert!(wal.current_highwater() > latest);
+    // Recovery also rebuilt the suffix, so another retirement can proceed
+    // without waiting for a fresh rotation.
+    wal.retire_through(latest)?;
+    assert_eq!(wal.total_size_bytes(), 2 * frame_bytes);
+    assert_runtime_accounting_matches_disk(&wal, dir);
+    wal.reset()?;
+    assert_runtime_accounting_matches_disk(&wal, dir);
+    Ok(())
+}
+
+#[test]
+fn uncertain_retirement_leaves_both_wal_ranges_recoverable() -> crate::Result<()> {
+    let root = TempDir::new()?;
+    let dir = root.path();
+    let wal = FramedWal::open_with_options(dir, WalSyncMode::PerAppend, 128, 1)?;
+    wal.append_series_definition(&definition(1))?;
+    let first = wal.path();
+    wal.append_series_definition(&definition(2))?;
+    let checkpoint = wal.current_highwater();
+    wal.append_series_definition(&definition(3))?;
+    let latest = wal.current_highwater();
+    let fault = crate::engine::fs_utils::fail_directory_sync_once(
+        dir.to_owned(),
+        "injected retirement sync failure",
+    );
+    assert!(matches!(
+        wal.retire_through(checkpoint),
+        Err(TsinkError::CommitUncertain { .. })
+    ));
+    drop(fault);
+    assert!(first.exists());
+    assert_runtime_accounting_matches_disk(&wal, dir);
+    drop(wal);
+
+    // The rename survived. Reopening confirms it before removing old files.
+    let reopened = FramedWal::open(dir, WalSyncMode::PerAppend)?;
+    assert!(!first.exists());
+    assert_eq!(reopened.current_highwater(), latest);
+    assert_eq!(reopened.replay_frames()?.len(), 2);
+    assert_runtime_accounting_matches_disk(&reopened, dir);
+    Ok(())
+}
+
+#[test]
+fn retirement_preserves_the_sync_boundary_of_a_new_periodic_tail() -> crate::Result<()> {
+    let mode = WalSyncMode::Periodic(std::time::Duration::from_secs(3600));
+    let frame = FramedWal::estimate_series_definition_frame_bytes(&definition(1))?;
+    for (per_file, sync_tail) in [(1, false), (1, true), (2, false), (2, true)] {
+        let root = TempDir::new()?;
+        let dir = root.path();
+        let wal = FramedWal::open_with_options(dir, mode, 128, per_file * frame)?;
+        for _ in 0..per_file {
+            wal.append_series_definition(&definition(1))?;
+        }
+        wal.append_series_definition(&definition(2))?;
+        wal.sync_before_flush()?;
+        let checkpoint = wal.current_highwater();
+        wal.append_series_definition(&definition(3))?;
+        let latest = wal.current_highwater();
+        assert_eq!(latest.segment == checkpoint.segment, per_file == 2);
+        let bytes = wal.total_size_bytes();
+
+        // The new batch may share the checkpoint file or start a new file.
+        // Trimming must neither force a sync nor publish unsynchronized data.
+        wal.set_append_sync_hook(|| Err(TsinkError::Other("unexpected data sync".into())));
+        wal.retire_through(checkpoint)?;
+        assert_eq!(wal.current_durable_highwater(), checkpoint);
+        assert_eq!(wal.current_highwater(), latest);
+        assert!(wal.total_size_bytes() < bytes);
+        assert_runtime_accounting_matches_disk(&wal, dir);
+        assert!(wal.sync().is_err());
+        wal.clear_append_sync_hook();
+        if sync_tail {
+            wal.sync()?;
+        }
+        drop(wal);
+
+        let wal = FramedWal::open(dir, mode)?;
+        assert_eq!(
+            wal.current_highwater(),
+            if sync_tail { latest } else { checkpoint }
+        );
+        assert_eq!(wal.replay_frames()?.len(), if sync_tail { 2 } else { 1 });
+        assert_runtime_accounting_matches_disk(&wal, dir);
+    }
+    Ok(())
+}
+
+#[test]
+fn retirement_does_not_rewind_an_uncertain_periodic_marker() -> crate::Result<()> {
+    let root = TempDir::new()?;
+    let dir = root.path();
+    let mode = WalSyncMode::Periodic(std::time::Duration::from_secs(3600));
+    let wal = FramedWal::open_with_options(dir, mode, 128, 1)?;
+    wal.append_series_definition(&definition(1))?;
+    wal.append_series_definition(&definition(2))?;
+    let checkpoint = wal.current_highwater();
+    wal.append_series_definition(&definition(3))?;
+    let latest = wal.current_highwater();
+    let fault = crate::engine::fs_utils::fail_directory_sync_once(
+        dir.to_owned(),
+        "injected periodic sync failure",
+    );
+    assert!(matches!(
+        wal.sync(),
+        Err(TsinkError::CommitUncertain { .. })
+    ));
+    drop(fault);
+    assert_eq!(wal.current_durable_highwater(), checkpoint);
+    wal.retire_through(checkpoint)?;
+    assert_eq!(wal.segment_count(), 3);
+    drop(wal);
+
+    let reopened = FramedWal::open(dir, mode)?;
+    assert_eq!(reopened.current_highwater(), latest);
+    assert_eq!(reopened.replay_frames()?.len(), 3);
+    Ok(())
+}
+
+#[test]
 fn open_rejects_every_shorter_committed_prefix_without_repairing_it() {
     let root = TempDir::new().unwrap();
     let dir = root.path();

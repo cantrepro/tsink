@@ -1,4 +1,4 @@
-use std::sync::{Arc, Barrier};
+use std::sync::{mpsc, Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -63,56 +63,60 @@ fn readers_observe_complete_batches_during_concurrent_flushes() {
     let temp_dir = TempDir::new().unwrap();
     let storage = Database::open(temp_dir.path()).unwrap();
 
-    let (ready, observed) = std::sync::mpsc::channel();
-    let mut readers = vec![];
-    let mut starts = Vec::new();
-    let timeout = Duration::from_secs(30);
-    // Each reader takes a view after every 50 batches.
-    // Read those views while the writer flushes, compacts and adds more.
-    for id in 0..5 {
-        let db = storage.clone();
-        let (send, recv) = std::sync::mpsc::channel();
-        starts.push(send);
-        let ready = ready.clone();
-        readers.push(thread::spawn(move || {
-            for round in 1..=20 {
-                recv.recv_timeout(timeout).expect("batches ready");
-                let view = db.query("concurrent_metric").iter().unwrap();
-                ready.send((round, id)).unwrap();
-                let points = view.collect::<tsink::Result<Vec<_>>>().unwrap();
-                assert_eq!(points.len(), round * 50 * 2, "reader {id}, round {round}");
-                let live = db.query("concurrent_metric").collect().unwrap();
-                assert!(live.starts_with(&points), "reader {id}, round {round}");
-                assert_eq!(live.len() % 2, 0, "partial batch in live view");
-                for (n, pair) in live.as_chunks::<2>().0.iter().enumerate() {
-                    let ts = n as i64 + 1;
-                    assert_eq!(*pair, [DataPoint::new(ts, -ts), DataPoint::new(ts, ts)]);
+    const BATCHES_PER_ROUND: usize = 50;
+    const ROUNDS: usize = 20;
+
+    thread::scope(|scope| {
+        let mut readers = Vec::new();
+        for id in 0..5 {
+            let db = &storage;
+            let (start, rounds) = mpsc::channel::<usize>();
+            let (captured, ready) = mpsc::channel();
+            readers.push((start, ready));
+            scope.spawn(move || {
+                for round in rounds {
+                    let view = db.query("concurrent_metric").iter().unwrap();
+                    captured.send(()).unwrap();
+                    let points = view.collect::<tsink::Result<Vec<_>>>().unwrap();
+                    assert_eq!(
+                        points.len(),
+                        round * BATCHES_PER_ROUND * 2,
+                        "reader {id}, round {round}"
+                    );
+                    let live = db.query("concurrent_metric").collect().unwrap();
+                    assert!(live.starts_with(&points), "reader {id}, round {round}");
+                    assert_eq!(live.len() % 2, 0, "partial batch in live view");
+                    for (n, pair) in live.as_chunks::<2>().0.iter().enumerate() {
+                        let ts = n as i64 + 1;
+                        assert_eq!(*pair, [DataPoint::new(ts, -ts), DataPoint::new(ts, ts)]);
+                    }
                 }
+            });
+        }
+
+        for round in 1..=ROUNDS {
+            for offset in 1..=BATCHES_PER_ROUND {
+                let ts = ((round - 1) * BATCHES_PER_ROUND + offset) as i64;
+                storage
+                    .insert_batch(
+                        &[ts, -ts].map(|v| Row::new("concurrent_metric", DataPoint::new(ts, v))),
+                    )
+                    .unwrap();
             }
-        }));
-    }
-    drop(ready);
-    for round in 1..=20 {
-        for offset in 1..=50 {
-            let ts = ((round - 1) * 50 + offset) as i64;
-            storage
-                .insert_batch(
-                    &[ts, -ts].map(|v| Row::new("concurrent_metric", DataPoint::new(ts, v))),
-                )
-                .unwrap();
+            // A round includes synchronous disk writes of unbounded duration.
+            // Wait for each reader to capture its view, then let decoding race
+            // the flush and the next round. A failed peer drops its channel.
+            for (start, _) in &readers {
+                start.send(round).unwrap();
+            }
+            for (_, ready) in &readers {
+                ready
+                    .recv()
+                    .expect("reader exited before capturing its view");
+            }
+            storage.flush().unwrap();
         }
-        for start in &starts {
-            start.send(()).unwrap();
-        }
-        for _ in 0..readers.len() {
-            let (seen, _) = observed.recv_timeout(timeout).expect("reader took a view");
-            assert_eq!(seen, round);
-        }
-        storage.flush().unwrap();
-    }
-    for reader in readers {
-        reader.join().unwrap();
-    }
+    });
     storage.close().unwrap();
 }
 

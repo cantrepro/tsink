@@ -2384,6 +2384,59 @@ fn snapshot_fences_background_flush_before_copying_wal_state() {
 }
 
 #[test]
+fn background_flush_reclaims_old_wal_files_even_when_every_publish_races_a_write(
+) -> crate::Result<()> {
+    let dir = TempDir::new()?;
+    let mut storage =
+        super::super::bootstrap::open(Config::new().with_data_path(dir.path().join("db")), false)?;
+    Arc::get_mut(&mut storage)
+        .unwrap()
+        .persisted
+        .wal
+        .as_mut()
+        .unwrap()
+        .rotate_each_batch();
+
+    let row = |ts: i64| Row::new("counter", DataPoint::new(ts, ts));
+    storage.insert_rows(&[row(0)])?;
+    for ts in (1..=15).step_by(2) {
+        storage.insert_rows(&[row(ts)])?;
+        let writer = Arc::downgrade(&storage);
+        storage.set_persist_post_publish_hook(move |_| {
+            writer
+                .upgrade()
+                .unwrap()
+                .insert_rows(&[row(ts + 1)])
+                .unwrap();
+        });
+        storage.background_flush_pipeline_once()?;
+        storage.clear_persist_post_publish_hook();
+        let wal = storage.persisted.wal.as_ref().unwrap();
+        assert!(wal.segment_count() <= 2, "WAL grew at batch {ts}");
+        assert!(
+            wal.total_size_bytes() > 0,
+            "newest write still needs replay"
+        );
+    }
+
+    // The live database has never had a quiet flush. Its last write exists
+    // only in the log copied into the snapshot.
+    let snapshot = dir.path().join("snapshot");
+    storage.snapshot(&snapshot)?;
+    storage.close()?;
+    let restored = dir.path().join("restored");
+    Config::restore_from_snapshot(&snapshot, &restored)?;
+    let reopened = Config::new().with_data_path(restored).build()?;
+    assert_eq!(
+        reopened.select("counter", &[], 0, 17)?,
+        (0_i64..=16)
+            .map(|ts| DataPoint::new(ts, ts))
+            .collect::<Vec<_>>()
+    );
+    reopened.close()
+}
+
+#[test]
 fn flush_pipeline_skips_wal_reset_when_a_new_write_commits_after_publish() {
     use std::sync::Arc;
 

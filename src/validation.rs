@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use crate::label::{MAX_LABEL_NAME_LEN, MAX_LABEL_VALUE_LEN};
 use crate::{Label, Result, TsinkError};
 
 pub(crate) fn validate_metric(metric: &str) -> Result<()> {
@@ -16,6 +17,29 @@ pub(crate) fn validate_metric(metric: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn validate_label_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(TsinkError::InvalidLabel(
+            "label name must be non-empty".into(),
+        ));
+    }
+    if name.len() > MAX_LABEL_NAME_LEN {
+        return Err(TsinkError::InvalidLabel(format!(
+            "label name exceeds {MAX_LABEL_NAME_LEN} bytes"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_label_value(value: &str) -> Result<()> {
+    if value.len() > MAX_LABEL_VALUE_LEN {
+        return Err(TsinkError::InvalidLabel(format!(
+            "label value exceeds {MAX_LABEL_VALUE_LEN} bytes"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_labels(labels: &[Label]) -> Result<()> {
     if labels.len() > u16::MAX as usize {
         return Err(TsinkError::InvalidLabel(
@@ -24,20 +48,8 @@ pub(crate) fn validate_labels(labels: &[Label]) -> Result<()> {
     }
     let mut seen_names = (labels.len() > 8).then(|| HashSet::with_capacity(labels.len()));
     for (index, label) in labels.iter().enumerate() {
-        if label.name.is_empty() {
-            return Err(TsinkError::InvalidLabel(
-                "label name must be non-empty".to_string(),
-            ));
-        }
-        if label.name.len() > crate::label::MAX_LABEL_NAME_LEN
-            || label.value.len() > crate::label::MAX_LABEL_VALUE_LEN
-        {
-            return Err(TsinkError::InvalidLabel(format!(
-                "label name/value must be within limits (name <= {}, value <= {})",
-                crate::label::MAX_LABEL_NAME_LEN,
-                crate::label::MAX_LABEL_VALUE_LEN
-            )));
-        }
+        validate_label_name(&label.name)?;
+        validate_label_value(&label.value)?;
         let duplicate = match &mut seen_names {
             Some(seen) => !seen.insert(label.name.as_str()),
             None => labels[..index].iter().any(|other| other.name == label.name),

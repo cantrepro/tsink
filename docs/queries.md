@@ -23,6 +23,8 @@ types. An incompatible write rejects the entire batch.
 All predicates must match. A missing label compares as an empty string.
 Regular expressions match the entire value. Label names are literal,
 including `__name__`. Use `with_metric` to restrict the metric name.
+Matcher names and exact values follow the [label size limits](configuration.md#write-limits).
+Regex source can be longer than a stored label value.
 
 ```rust
 use tsink::{Database, Label, Result, SeriesMatcher, SeriesSelection};
