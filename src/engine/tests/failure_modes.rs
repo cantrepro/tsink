@@ -101,6 +101,9 @@ fn snapshot_failure_leaves_no_partial_destination_or_discards_a_completed_one() 
 }
 
 fn failure_fixture(root: &Path) -> (Arc<ChunkStorage>, crate::Database) {
+    // We bypass Config::build to keep workers stopped. Resolve parent links
+    // as it does so sync hooks match even when TMPDIR contains a symlink.
+    let root = crate::engine::fs_utils::absolute_root(root).unwrap();
     let config = Config::new().with_data_path(root);
     let engine = super::super::bootstrap::open(config, false).unwrap();
     let db = crate::Database::from_storage(engine.clone());
@@ -417,10 +420,11 @@ fn uncertain_edit_fences_writes_and_recovery_checks_the_whole_decision() -> crat
             Row::new("count", DataPoint::new(3, 20)),
             Row::new("new", DataPoint::new(3, "replacement")),
         ];
-        assert!(matches!(
-            db.replace_range(&SeriesSelection::new(), &rows),
-            Err(TsinkError::CommitUncertain { .. })
-        ));
+        let result = db.replace_range(&SeriesSelection::new(), &rows);
+        assert!(
+            matches!(result, Err(TsinkError::CommitUncertain { .. })),
+            "{result:?}"
+        );
     }
     assert!(matches!(
         db.insert("x", 4, 8),
