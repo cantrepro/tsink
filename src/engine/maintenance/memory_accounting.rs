@@ -60,7 +60,7 @@ impl ChunkStorage {
     fn active_state_memory_usage_bytes_reconciled(state: &ActiveSeriesState) -> usize {
         Self::active_state_bytes_with(state, |head| {
             head.builder.iter_points().fold(0usize, |bytes, point| {
-                bytes.saturating_add(value_heap_bytes(&point.value))
+                bytes.saturating_add(point.value.heap_bytes())
             })
         })
     }
@@ -91,7 +91,7 @@ impl ChunkStorage {
             .saturating_add(chunk.encoded_payload.capacity());
 
         for point in &chunk.points {
-            bytes = bytes.saturating_add(value_heap_bytes(&point.value));
+            bytes = bytes.saturating_add(point.value.heap_bytes());
         }
 
         bytes
@@ -99,6 +99,26 @@ impl ChunkStorage {
 
     pub(in super::super) fn hash_map_memory_usage_bytes<K, V>(map: &HashMap<K, V>) -> usize {
         map.capacity().saturating_mul(std::mem::size_of::<(K, V)>())
+    }
+
+    // A single addition can trigger a resize. Estimate the whole extra
+    // allocation, allowing for vacant buckets as in the standard hash map.
+    pub(in super::super) fn hash_map_growth_bytes<K, V>(
+        map: &HashMap<K, V>,
+        extra: usize,
+    ) -> usize {
+        let required = map.len().saturating_add(extra);
+        if required <= map.capacity() {
+            return 0;
+        }
+        let buckets = required
+            .saturating_add(required.div_ceil(7))
+            .max(4)
+            .checked_next_power_of_two()
+            .unwrap_or(usize::MAX);
+        buckets
+            .saturating_sub(map.capacity())
+            .saturating_mul(size_of::<(K, V)>())
     }
 
     pub(in super::super) fn btree_set_series_id_memory_usage_bytes(
@@ -131,7 +151,7 @@ impl ChunkStorage {
         bytes
     }
 
-    fn persisted_segment_state_memory_usage_bytes(
+    pub(in super::super) fn persisted_segment_state_memory_usage_bytes(
         root: &std::path::Path,
         state: &super::super::state::PersistedSegmentState,
     ) -> usize {

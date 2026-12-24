@@ -413,6 +413,7 @@ fn too_late_writes_reject_new_partition_heads_below_the_active_window() {
         8,
         ChunkStorageOptions {
             partition_window: 10,
+            reject_late_writes: true,
             max_active_partition_heads_per_series: 2,
             ..ChunkStorageOptions::default()
         },
@@ -481,6 +482,7 @@ fn too_late_write_overflow_rejects_entire_batch_before_materializing_series() {
         8,
         ChunkStorageOptions {
             partition_window: 10,
+            reject_late_writes: true,
             max_active_partition_heads_per_series: 2,
             ..ChunkStorageOptions::default()
         },

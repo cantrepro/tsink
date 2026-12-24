@@ -50,6 +50,15 @@ impl ChunkStorage {
 
     fn execute_close_pipeline(&self) -> Result<()> {
         let _drain = self.drain_writers_and_maintenance()?;
+        // Once a paired inventory has been renamed, recovery owns the
+        // output roots. Do not overwrite that decision during shutdown.
+        if self
+            .coordination
+            .edit_recovery_required
+            .load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
         let sealed_through = self.flush_all_active()?;
         self.persist_segment_through(sealed_through)?;
         self.sweep_expired_persisted_segments()?;

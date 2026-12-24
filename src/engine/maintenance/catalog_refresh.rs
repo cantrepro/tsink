@@ -63,7 +63,7 @@ impl ChunkStorage {
         Ok(true)
     }
 
-    pub(super) fn refresh_inventory_under_gate(
+    pub(in super::super) fn refresh_inventory_under_gate(
         &self,
         context: SegmentValidationContext,
     ) -> Result<bool> {

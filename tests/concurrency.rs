@@ -2,7 +2,7 @@ use std::sync::{mpsc, Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 use tempfile::TempDir;
-use tsink::{Config, DataPoint, Database, Label, Row};
+use tsink::{Config, DataPoint, Database, Label, MetricSeries, Row, SeriesSelection};
 
 #[test]
 fn writers_share_a_bounded_pool_of_permits() {
@@ -268,4 +268,71 @@ fn concurrent_creators_respect_the_last_cardinality_slot() -> tsink::Result<()> 
     assert_eq!(accepted, 1);
     assert_eq!(db.stats().series, 2);
     db.close()
+}
+
+#[test]
+fn readers_see_complete_replacements_while_series_identities_change() -> tsink::Result<()> {
+    let dir = TempDir::new()?;
+    // Each replacement frees both identities and creates a different pair,
+    // spanning both storage lanes. The keys are reused on every other edit.
+    let config = Config::new().with_cardinality_limit(2);
+    let keys = ["a", "b", "c", "d"].map(|id| MetricSeries {
+        name: "state".to_owned(),
+        labels: vec![Label::new("id", id)],
+    });
+    let rows = |version: i64| {
+        let offset = (version as usize % 2) * 2;
+        [
+            Row::with_labels(
+                "state",
+                keys[offset].labels.clone(),
+                DataPoint::new(1, version),
+            ),
+            Row::with_labels(
+                "state",
+                keys[offset + 1].labels.clone(),
+                DataPoint::new(1, version.to_string()),
+            ),
+        ]
+    };
+    let all = SeriesSelection::new();
+    let timed = all.clone().with_range(1..2);
+    for (db, rounds) in [
+        (config.clone().in_memory()?, 128),
+        (config.open(dir.path())?, 8),
+    ] {
+        db.insert_batch(&rows(0))?;
+        thread::scope(|scope| -> tsink::Result<()> {
+            let writer = scope.spawn(|| -> tsink::Result<()> {
+                for version in 1..=rounds {
+                    assert_eq!(db.replace_range(&timed, &rows(version))?.matched_series, 2);
+                }
+                Ok(())
+            });
+            loop {
+                for selection in [&all, &timed] {
+                    let mut found = db.series(selection)?;
+                    found.sort_by(|a, b| a.labels.cmp(&b.labels));
+                    assert!(found == keys[..2] || found == keys[2..], "{found:?}");
+                }
+                let mut many = db.read_many(&keys, 1..2)?;
+                many.retain(|s| !s.points.is_empty());
+                for series in [many, db.read_metric("state", 1..2)?] {
+                    assert_eq!(series.len(), 2);
+                    let version = series[0].points[0].value_as_f64().unwrap() as i64;
+                    for (actual, expected) in series.iter().zip(rows(version)) {
+                        assert_eq!(actual.series.labels, expected.labels());
+                        assert_eq!(actual.points, [expected.data_point().clone()]);
+                    }
+                }
+                if writer.is_finished() {
+                    break;
+                }
+                thread::yield_now();
+            }
+            writer.join().unwrap()
+        })?;
+        db.close()?;
+    }
+    Ok(())
 }

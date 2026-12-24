@@ -624,7 +624,7 @@ impl SeriesRegistry {
         Ok(())
     }
 
-    // Startup owns the registry exclusively. If pruning is necessary,
+    // Startup or a drained edit owns the registry exclusively. If pruning is necessary,
     // rebuild from retained keys so expired names and label values can
     // leave the dictionaries too. Keep the allocator above all prior IDs.
     pub(in crate::engine) fn retain_series_ids(

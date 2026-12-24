@@ -552,17 +552,20 @@ fn missing_committed_roots_and_damaged_inventories_cannot_reopen_as_empty() -> R
 }
 
 #[test]
-fn deletion_ranges_survive_a_reopen_and_hide_later_writes() -> Result<()> {
+fn permanent_masks_survive_a_reopen_and_reject_later_writes() -> Result<()> {
     let dir = closed_database()?;
     let db = Database::open(dir.path())?;
-    db.delete(
+    db.mask(
         &SeriesSelection::new()
             .with_metric("counter")
             .with_range(-5..0),
     )?;
     db.close()?;
     let db = Database::open(dir.path())?;
-    db.insert("counter", -4, 12_u64)?;
+    assert!(matches!(
+        db.insert("counter", -4, 12_u64),
+        Err(TsinkError::RangeMasked { timestamp: -4 })
+    ));
     assert_eq!(db.query("counter").collect()?, [DataPoint::new(0, 1_u64)]);
     db.close()
 }
@@ -572,7 +575,7 @@ fn an_incomplete_deletion_store_cannot_resurrect_hidden_samples() -> Result<()> 
     for remove_manifest in [true, false] {
         let dir = closed_database()?;
         let db = Database::open(dir.path())?;
-        db.delete(&SeriesSelection::new().with_metric("counter"))?;
+        db.mask(&SeriesSelection::new().with_metric("counter"))?;
         db.close()?;
         let lane = dir.path().join("lane_numeric");
         if remove_manifest {
@@ -598,7 +601,7 @@ fn invalid_deletion_records_leave_the_committed_store_untouched() -> Result<()> 
     let root = dir.path();
     let db = Database::open(root)?;
     db.insert("counter", 1, 42)?;
-    db.delete(&SeriesSelection::new().with_range(0..2))?;
+    db.mask(&SeriesSelection::new().with_range(0..2))?;
     db.close()?;
 
     let shards = root.join("lane_numeric/tombstones.bin.store/shards");
@@ -782,7 +785,7 @@ fn deletion_shards_can_exceed_the_write_budget() -> Result<()> {
         drop(db);
 
         let db = Database::open(&root)?;
-        let delete = |metric| db.delete(&SeriesSelection::new().with_metric(metric));
+        let delete = |metric| db.mask(&SeriesSelection::new().with_metric(metric));
         assert_eq!(delete("a")?.tombstones_applied, 1);
         if count == 2048 {
             assert_eq!(delete("b")?.tombstones_applied, 1);
@@ -795,7 +798,10 @@ fn deletion_shards_can_exceed_the_write_budget() -> Result<()> {
         Database::restore(&backup, &restored)?;
         for path in [root, restored] {
             let db = Database::open(path)?;
-            db.insert_labeled("a", &labels, 1, 43)?;
+            assert!(matches!(
+                db.insert_labeled("a", &labels, 1, 43),
+                Err(TsinkError::RangeMasked { timestamp: 1 })
+            ));
             assert!(db.query("a").labels(&labels).latest()?.is_none());
             if count == 2048 {
                 assert!(db.query("b").labels(&labels).latest()?.is_none());

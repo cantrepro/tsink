@@ -102,6 +102,7 @@ impl ChunkStorage {
             runtime: Self::build_runtime_config_state(&options),
             memory,
             coordination: CoordinationState {
+                edit_recovery_required: AtomicBool::new(false),
                 post_flush_maintenance_pending: AtomicBool::new(false),
                 startup_metadata_reconcile_pending: AtomicBool::new(false),
                 lifecycle: Arc::new(AtomicU8::new(STORAGE_OPEN)),
@@ -133,6 +134,7 @@ impl ChunkStorage {
 
     fn build_catalog_state() -> CatalogState {
         CatalogState {
+            edit_publication: RwLock::new(()),
             registry: RwLock::new(SeriesRegistry::new()),
             pending_series_ids: RwLock::new(BTreeSet::new()),
             delta_series_count: AtomicU64::new(0),
@@ -159,6 +161,7 @@ impl ChunkStorage {
             future_skew_window: options.future_skew_window.max(0),
             retention_enforced: options.retention_enforced,
             partition_window: options.partition_window.max(1),
+            reject_late_writes: options.reject_late_writes,
             max_active_partition_heads_per_series: options
                 .max_active_partition_heads_per_series
                 .max(1),
@@ -183,6 +186,8 @@ impl ChunkStorage {
             persisted_mmap_used_bytes: AtomicU64::new(0),
             tombstone_used_bytes: AtomicU64::new(0),
             budget_bytes: AtomicU64::new(options.memory_budget_bytes),
+            write_reservations: Arc::new(Mutex::new(0)),
+            queries: Default::default(),
             backpressure_lock: Mutex::new(()),
             admission_backpressure_lock: Mutex::new(()),
         }
@@ -194,6 +199,7 @@ impl ChunkStorage {
         BackgroundWorkerSupervisorState {
             compaction_thread: Mutex::new(None),
             flush_thread: Mutex::new(None),
+            wal_sync_thread: Mutex::new(None),
             flush_request: Mutex::new(None),
             persisted_refresh_thread: Mutex::new(None),
             fail_fast_enabled: background_fail_fast,

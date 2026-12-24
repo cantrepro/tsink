@@ -230,13 +230,15 @@ pub(crate) enum WriteAcknowledgement {
     Durable,
 }
 
-/// Counts of series affected by [`crate::Database::delete`].
+/// Counts of existing series affected by a deletion, replacement or mask.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DeleteSeriesResult {
     /// Series matched by the selection before applying deletion ranges.
     pub matched_series: u64,
-    /// Matched series for which the hidden time ranges changed.
+    /// Series from which points were removed, or whose permanent mask changed.
+    /// The field keeps its historical name for compatibility. Only
+    /// [`crate::Database::mask`] creates a permanent tombstone.
     pub tombstones_applied: u64,
 }
 

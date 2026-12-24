@@ -102,12 +102,61 @@ fn admission_reclaims_heads_before_the_periodic_sweep_is_due() -> crate::Result<
 }
 
 #[test]
-fn cleanup_preserves_temporarily_hidden_points_and_delete_ranges() -> crate::Result<()> {
+fn correction_only_writes_reclaim_expired_chunks_and_preserve_snapshots() -> crate::Result<()> {
+    let storage = rolling(100, 8, 64)
+        .with_retention_future_skew(Duration::ZERO)
+        .build()?;
+    let db = crate::Database::from_storage(Arc::clone(&storage));
+    db.upsert("s", 100, 1)?;
+    let before = db.query("s").iter()?;
+    for now in [109, 118, 127] {
+        storage.set_current_time_override(now);
+        db.upsert("s", now, now)?;
+    }
+    storage.set_current_time_override(100);
+    // Rolling back the test clock distinguishes reclamation from read filtering.
+    assert_eq!(db.query("s").collect()?, [DataPoint::new(127, 127)]);
+    assert_eq!(
+        before.collect::<crate::Result<Vec<_>>>()?,
+        [DataPoint::new(100, 1)]
+    );
+    assert_engine_memory_usage_reconciled(&storage);
+    db.close()
+}
+
+#[test]
+fn correction_admission_reclaims_before_the_next_scheduled_sweep() -> crate::Result<()> {
+    let storage = rolling(100, 80, 64)
+        .with_retention_future_skew(Duration::ZERO)
+        .with_memory_budget(96 * 1024)
+        .build()?;
+    let db = crate::Database::from_storage(Arc::clone(&storage));
+    db.insert("anchor", 100, 0)?;
+    db.upsert("s", 20, vec![1u8; 56 * 1024])?;
+    // The initial plan keeps the large chunk and replaces this active
+    // sample. A retry must use the state after the pressure sweep.
+    db.insert("s", 101, vec![3u8])?;
+    storage.set_current_time_override(101);
+    let point = DataPoint::new(101, vec![2u8; 56 * 1024]);
+    let replaced = db.replace_range(
+        &SeriesSelection::new().with_metric("s").with_range(101..102),
+        &[Row::new("s", point.clone())],
+    )?;
+    assert_eq!(replaced.matched_series, 1);
+    storage.set_current_time_override(100);
+    assert_eq!(db.query("s").collect()?, [point]);
+    assert!(db.stats().memory_bytes < 96 * 1024);
+    assert_engine_memory_usage_reconciled(&storage);
+    db.close()
+}
+
+#[test]
+fn cleanup_preserves_temporarily_hidden_points_and_permanent_masks() -> crate::Result<()> {
     let storage = rolling(100, 10, 2).build()?;
     let db = crate::Database::from_storage(Arc::clone(&storage));
     db.insert("a", 90, 1)?;
     db.insert("a", 100, 2)?;
-    db.delete(&SeriesSelection::new().with_metric("a").with_range(90..91))?;
+    db.mask(&SeriesSelection::new().with_metric("a").with_range(90..91))?;
     db.insert("ahead", 120, 3)?;
     storage.set_current_time_override(101);
     db.flush()?;
@@ -117,7 +166,10 @@ fn cleanup_preserves_temporarily_hidden_points_and_delete_ranges() -> crate::Res
     storage.set_current_time_override(111);
     db.sync()?;
     storage.set_current_time_override(100);
-    db.insert("a", 90, 4)?;
+    assert!(matches!(
+        db.insert("a", 90, 4),
+        Err(TsinkError::RangeMasked { timestamp: 90 })
+    ));
     assert!(db.query("a").collect()?.is_empty());
     assert!(db.series(&SeriesSelection::new())?.is_empty());
     assert_engine_memory_usage_reconciled(&storage);

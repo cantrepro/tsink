@@ -18,6 +18,10 @@
 //! }
 //! ```
 //!
+//! [`Database::delete`] removes existing points and allows later backfills.
+//! Use [`Database::replace_range`] for an atomic correction, [`Database::upsert`]
+//! to replace a single timestamp and [`Database::mask`] to exclude future writes.
+//!
 //! [`Database::open`] uses synchronized writes and nanosecond timestamps.
 //! [`Config`] sets other units, retention, resource limits and [`Durability`].
 //! All operations are synchronous. Share the database by cloning the handle
@@ -48,6 +52,7 @@ mod label;
 pub(crate) mod mmap;
 pub(crate) mod query_aggregation;
 pub(crate) mod query_matcher;
+mod query_memory;
 mod storage;
 pub(crate) mod validation;
 mod value;

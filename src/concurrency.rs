@@ -1,4 +1,4 @@
-//! Limits simultaneous writers and gives flush, snapshot and close a way to drain them.
+//! Limits simultaneous writers and lets edits, flush, snapshot and close drain them.
 
 use parking_lot::{Condvar, Mutex};
 use std::time::{Duration, Instant};

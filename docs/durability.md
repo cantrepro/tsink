@@ -7,13 +7,15 @@ reconstruct recent samples. The table covers completed calls to `insert`,
 | Policy | Before a successful return | After a process crash |
 | --- | --- | --- |
 | `Sync` (default) | Write the full batch to the WAL, synchronize its data, publish a synchronized commit marker, then install the batch in memory. | Recover the batch from the published log or immutable segments. |
-| `Periodic(d)` | Flush log bytes to the OS. Synchronize and advance the durable marker on the first append after the interval elapses or on an explicit durability boundary. | Acknowledged writes beyond the last durable marker can disappear, even if the OS kept their bytes. |
+| `Periodic(d)` | Flush log bytes to the OS. A timer synchronizes the log and advances the durable marker even if writes stop. An append or an explicit durability boundary can also trigger synchronization. | Acknowledged writes beyond the last durable marker can disappear, even if the OS kept their bytes. |
 | `NoWal` | Install the batch in memory without logging. | Buffered points can disappear. Wait for a successful explicit flush, sync or close for a disk boundary. |
 | In memory | Install the batch without creating files. | The entire database disappears. |
 
-Periodic synchronization is driven by writes. There is no idle timer and
-the interval is **not** a maximum loss window. Flushes, snapshots and
-shutdown can force synchronization earlier. To switch off logging after
+A periodic interval is a scheduling target. I/O delays and worker
+scheduling can extend the loss window. `stats().wal_sync_pending` reports
+whether the published log extends beyond its durable marker. Call `sync()`
+when a producer needs to wait. Flushes, snapshots and shutdown can force
+synchronization earlier. To switch off logging after
 an interruption, first open with `Sync` and close successfully. Opening
 with `NoWal` refuses an outstanding log.
 
@@ -53,16 +55,26 @@ reopen and compare the saved samples. An unacknowledged operation can have
 committed. Retrying the same timestamp and **identical stored value** is
 safe for query deduplication. Changing the value stores a second sample.
 
-Rotation and deletion can require a sync of earlier periodic writes.
-If this fails before the current operation starts, the error concerns
-those earlier writes. After repairing the problem, call `sync()` and
-issue the attempted insert or delete again.
+Rotation, masks and edits can require synchronization of earlier periodic
+writes. A failure during this preparation can concern earlier writes.
+Check their state before retrying the operation.
 
-A deletion publishes a separate synchronized manifest for the selected
-series, including when sample logging is disabled. Its ranges also hide
-later writes for those series. A post-rename directory error can likewise
-leave a deletion, snapshot or restore visible. For a copy, inspect and
-verify the destination before retrying in another fresh directory.
+`delete`, `replace_range` and the `upsert` methods pause writers and
+flush existing buffers before publishing a disk edit. A successful disk
+edit synchronizes its replacement segments and the decision for both
+lanes even in `Periodic` and `NoWal` mode. A process interruption before
+the decision leaves the original samples. After publication the next
+open completes the decision. Earlier captured readers retain their views.
+
+**If an edit returns `CommitUncertain`**, stop writes, repair the storage
+problem, close and reopen the database. The handle refuses further work
+when the decision needs recovery. Check the affected ranges before retrying.
+Repeated deletion could remove a backfill written by another producer.
+
+`mask` publishes a separate synchronized manifest. After a post-rename
+directory error the mask can already be visible. Call `sync()` to retry
+the pending metadata synchronization. A snapshot or restore can likewise
+leave a published copy. Verify the destination before retrying elsewhere.
 
 When a background durability worker fails, new operations can be refused.
 Inspect the error, `stats().background_error` and

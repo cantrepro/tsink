@@ -13,14 +13,14 @@ little-endian. Lengths count bytes unless a field specifies records.
 | `tsink.meta` | Directory identity, unit and required-file flags. |
 | `wal/` | Log segments and the published boundary, when enabled. |
 | `lane_numeric/`, `lane_blob/` | Independent inventories and immutable segments. |
-| `lane_numeric/tombstones.bin` | The deletion manifest for **both** lanes. |
+| `lane_numeric/tombstones.bin` | The permanent mask manifest for **both** lanes. |
 | `series_index.bin`, `series_index.delta.d/`, `series_index.catalog` | Checkpoint, incremental definitions and consistency cache. |
 
 The 12-byte identity contains `TSDB`, version 1 (u16), a precision byte
 (0 seconds, 1 milliseconds, 2 microseconds, 3 nanoseconds), a flags
 byte and CRC32 of the preceding eight bytes. Bit 0 requires the
 log marker, bit 1 requires both inventories and bit 2 requires the
-deletion manifest. Flags distinguish initial creation from subsequent
+mask manifest. Flags distinguish initial creation from subsequent
 loss of committed files. Unknown versions, units or flags fail to open.
 Changing the configured precision does not rescale the stored data.
 
@@ -64,13 +64,30 @@ batch and a synchronized boundary.
 
 ## Segment inventory and contents
 
-Each `segments.current` has magic `TSLS`, version 1 (u16), a zero u16,
+In steady state each `segments.current` has magic `TSLS`, version 1 (u16), a zero u16,
 up to one million 20-byte entries and a trailing CRC32. An entry is a
 level (0–2), state (0 live, 1 retired), two reserved zero bytes, a u64
 segment ID and a u64 manifest fingerprint. Paths derive from the level
 and ID. An absent live segment fails validation. The engine checks a
 complete output left by an interrupted publication before incorporating
 it. Only explicitly retired inputs can be discarded during reconciliation.
+
+A deletion, replacement or upsert may change both inventories. The
+writer synchronizes all private outputs and their parent directories,
+then atomically replaces `lane_numeric/segments.current` with an edit
+record. It contains `TSE1`, the byte length of the numeric inventory
+(u32), two complete `TSLS` inventories in numeric and blob order and
+a trailing CRC32 of the preceding bytes. Both inner checksums and the
+usual entry limits apply.
+
+After synchronizing the decision directory, the writer promotes the
+staged roots and synchronizes their parents. It installs the ordinary
+blob inventory first and the numeric one last. An interrupted open can
+repeat these steps after verifying the required live or staged roots
+against their manifest fingerprints. A damaged decision or required
+output fails recovery. Retired inputs remain until both lanes have
+published. This protocol leaves the steady-state sample, log and
+inventory formats unchanged.
 
 Segments live under `segments/L0`, `L1` or `L2` in each lane, in
 directories named `seg-` plus 16 lowercase hex digits. A private
@@ -112,11 +129,14 @@ of a split flush advances the lane's log checkpoint.
 
 ## Deletions and derived files
 
+Only permanent masks, including deletion ranges from earlier v1 builds,
+use the tombstone store. Ordinary edits rewrite the selected samples.
+
 `TSINKTM3` identifies a checksummed manifest with 256 u64 generation
 numbers. Referenced `TSINKTS3` shards live under
 `tombstones.bin.store/shards/`. A changed shard is written to a new
 generation before the manifest is replaced. Keys, family information and
-half-open deletion ranges allow filtering to survive physical reclamation.
+half-open mask ranges preserve exclusions through physical reclamation.
 
 Series ID modulo 256 selects the shard. Its 24-byte header contains the
 magic, slot (u16), a zero u16, generation (u64) and series count (u32).

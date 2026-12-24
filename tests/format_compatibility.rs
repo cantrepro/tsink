@@ -121,7 +121,10 @@ fn restore_v1_segments_tombstones_and_unflushed_log() -> Result<()> {
     assert_eq!(db.series(&SeriesSelection::new())?.len(), 6);
     check_snapshot(&db)?;
     // The old deletion must also mask a new write at this timestamp.
-    db.insert("offset", 2, 99_i64)?;
+    assert!(matches!(
+        db.insert("offset", 2, 99_i64),
+        Err(tsink::TsinkError::RangeMasked { timestamp: 2 })
+    ));
     db.insert("new", 4, true)?;
     db.close()?;
 

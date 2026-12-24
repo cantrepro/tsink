@@ -28,14 +28,14 @@ library workflow can select `macos-26-intel` for an Intel macOS check.
 
 ## Reproduce a history
 
-The reference model stores distinct samples in ordered sets and applies
-deletion ranges and an explicit clock. It generates samples near the clock
-and on both sides of the 15-minute skew limit. Advancing the clock can
-make a future sample eligible to move the cutoff. Deleting that sample
-can bring older samples back into view. The test compares public reads
-with the model after writes, retries, expiry, deletes, flushes, compactions and
-reopens. Each history also runs in memory with cleanup in place of disk
-maintenance and a check of the memory counters after each operation.
+The reference model stores distinct samples in ordered sets. It checks
+deletions, atomic range replacements, last-row-wins upserts and permanent
+masks. Each history runs four ways, combining memory and disk storage with
+wall-clock retention and the earlier 15-minute skew policy. It compares
+public reads after writes, retries, expiry, edits, masks, flushes,
+compactions and reopens. It also reconciles the storage memory counters
+after each step. In memory, cleanup takes the place of disk maintenance.
+
 The default run uses 24 cases with a fixed seed. To extend a run
 or reproduce a failure, keep both the seed and case count.
 
@@ -75,6 +75,7 @@ cargo test --locked --lib process_crashes_recover_complete_batches -- --nocaptur
 cargo test --locked --lib tests::ingest_failures
 cargo test --locked --lib tests::failure_modes
 cargo test --locked --test recovery --test backup --test ordered_reads
+cargo test --locked --test edits --test resources --test concurrency
 ```
 
 The full-size registry regression uses several GiB of RAM. It writes
@@ -85,9 +86,9 @@ The full-size registry regression uses several GiB of RAM. It writes
 cargo test --locked --release --test recovery registry_crosses_metadata_limit -- --ignored
 ```
 
-The full-size deletion test uses a 64 MiB key and then two 32 MiB keys
-in the same shard. It verifies that the deletion ranges still hide later
-writes after reopening the database and restoring its snapshot.
+The full-size mask test uses a 64 MiB key and then two 32 MiB keys
+in the same shard. It verifies that permanent masks still reject writes
+after reopening the database and restoring its snapshot.
 
 ```sh
 cargo test --locked --release --test recovery deletion_shards_can_exceed_the_write_budget -- --ignored
@@ -95,7 +96,10 @@ cargo test --locked --release --test recovery deletion_shards_can_exceed_the_wri
 
 The crash test starts a writer in a child process. The parent kills it at
 boundaries in log publication and rotation, flush, compaction,
-retention, deletion and backup. A separate acknowledgement file records
+idle WAL synchronization, retention, masking, edits and backup. The
+mixed-lane edit cases stop before and after the paired inventory rename,
+during output promotion, between lane installations and during cleanup.
+A separate acknowledgement file records
 completed calls. Recovery allows an in-flight batch to be present as a
 whole or absent where appropriate. The parent checks a second recovery
 and another write and reopen. Test-only I/O hooks exercise failed writes,
@@ -150,7 +154,7 @@ and benchmarks from the repository.
 ```sh
 cargo package --locked --list
 cargo package --locked
-cargo test --locked --manifest-path target/package/tsink-1.0.0/Cargo.toml
+cargo test --locked --manifest-path target/package/tsink-1.1.0/Cargo.toml
 ```
 
 For measurement commands, datasets and limitations see

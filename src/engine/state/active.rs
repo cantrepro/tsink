@@ -25,7 +25,7 @@ pub(in crate::engine::storage_engine) fn partition_to_evict<T>(
     next_partition: i64,
     ts: i64,
     max_partition_heads: usize,
-    replay: bool,
+    allow_older: bool,
 ) -> Result<Option<i64>> {
     if partition_heads.len() < max_partition_heads.max(1)
         || partition_heads.contains_key(&next_partition)
@@ -36,13 +36,10 @@ pub(in crate::engine::storage_engine) fn partition_to_evict<T>(
         return Ok(None);
     };
 
-    // Once the fanout limit is full, keep a sliding window of the newest active
-    // partitions. Existing heads remain writable, and mildly late partitions can
-    // displace the oldest active head. Only writes older than the current active
-    // window are rejected.
-    // Recovery replays already admitted writes, possibly with a new
-    // partition duration or a smaller head limit.
-    if !replay && next_partition < oldest_active_partition_id {
+    // Seal the oldest open partition even for backwards imports. Only
+    // strict live admission can reject a write. Recovery must reproduce
+    // committed batches with any partition width or head limit.
+    if !allow_older && next_partition < oldest_active_partition_id {
         let newest_active_partition_id = partition_heads
             .keys()
             .next_back()
@@ -110,13 +107,14 @@ impl ActiveSeriesState {
         value: Value,
         partition_window: i64,
         max_heads: usize,
-        replay: bool,
+        allow_older: bool,
     ) -> Result<Option<Chunk>> {
         let id = super::super::partition_id_for_timestamp(ts, partition_window);
-        let evicted = match partition_to_evict(&self.partition_heads, id, ts, max_heads, replay)? {
-            Some(oldest) => self.finalize_partition_head(oldest)?,
-            None => None,
-        };
+        let evicted =
+            match partition_to_evict(&self.partition_heads, id, ts, max_heads, allow_older)? {
+                Some(oldest) => self.finalize_partition_head(oldest)?,
+                None => None,
+            };
         self.current_partition_id = Some(id);
         let head = self.partition_heads.entry(id).or_insert_with(|| {
             Box::new(ActivePartitionHead::new(
@@ -127,7 +125,7 @@ impl ActiveSeriesState {
         });
         head.builder_value_heap_bytes = head
             .builder_value_heap_bytes
-            .saturating_add(super::super::value_heap_bytes(&value));
+            .saturating_add(value.heap_bytes());
         head.builder.append(ts, value);
         Ok(evicted)
     }
@@ -156,7 +154,7 @@ impl ActiveSeriesState {
                 head.builder_value_heap_bytes = head
                     .builder
                     .iter_points()
-                    .map(|point| value_heap_bytes(&point.value))
+                    .map(|point| point.value.heap_bytes())
                     .sum();
             }
             !head.builder.is_empty()

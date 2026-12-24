@@ -209,11 +209,29 @@ impl ChunkStorage {
         if persisted_index.segments_by_root.contains_key(&root) {
             return (Vec::new(), None);
         }
-        let segment_manifest = indexed_segment.manifest;
-        let segment_level = segment_manifest.level;
-        let chunk_map = Arc::new(indexed_segment.chunks_mmap);
-        let chunk_entries = indexed_segment.chunk_index.entries;
+        persisted_index.segment_maps.insert(
+            persisted_index.next_segment_slot,
+            Arc::new(indexed_segment.chunks_mmap),
+        );
+        Self::index_segment_references(
+            segment_lane,
+            persisted_index,
+            root,
+            indexed_segment.manifest,
+            &indexed_segment.chunk_index.entries,
+        )
+    }
 
+    // The same index construction is used to measure a proposed disk edit.
+    // Borrow the descriptors without copying or remapping payload files.
+    fn index_segment_references(
+        segment_lane: SegmentLaneFamily,
+        persisted_index: &mut PersistedIndexState,
+        root: PathBuf,
+        segment_manifest: crate::engine::segment::SegmentManifest,
+        chunk_entries: &[crate::engine::index::ChunkIndexEntry],
+    ) -> (Vec<SeriesId>, Option<i64>) {
+        let segment_level = segment_manifest.level;
         let segment_slot = persisted_index.next_segment_slot;
         let mut refs_by_series = HashMap::<SeriesId, Vec<PersistedChunkRef>>::new();
         let mut time_bucket_postings = segment_manifest
@@ -273,9 +291,6 @@ impl ChunkStorage {
 
         persisted_index.next_segment_slot = persisted_index.next_segment_slot.saturating_add(1);
         persisted_index.next_chunk_sequence = next_chunk_sequence;
-        persisted_index
-            .segment_maps
-            .insert(segment_slot, Arc::clone(&chunk_map));
 
         for refs in refs_by_series.values_mut() {
             Self::sort_persisted_chunk_refs(refs.as_mut_slice());
@@ -300,6 +315,86 @@ impl ChunkStorage {
         (affected_series.into_iter().collect(), loaded_max_timestamp)
     }
 
+    // Estimate net growth across the whole edit, including survivor
+    // segments. Existing series keep their global postings. Per-segment
+    // indexes and slots are replaced under the same visibility fence.
+    pub(in crate::engine::storage_engine) fn edit_index_growth(
+        &self,
+        outputs: &[IndexedSegment],
+        removed: &[PathBuf],
+    ) -> Result<usize> {
+        if !self.memory.accounting_enabled {
+            return Ok(0);
+        }
+        let live = self.persisted.persisted_index.read();
+        let mut staged = PersistedIndexState::default();
+        for output in outputs {
+            Self::index_segment_references(
+                self.persisted_segment_location_for_root(&output.root)?,
+                &mut staged,
+                output.root.clone(),
+                output.manifest.clone(),
+                &output.chunk_index.entries,
+            );
+            for series in &output.series {
+                if !live.chunk_refs.contains_key(&series.series_id) {
+                    Self::insert_series_into_merged_postings(
+                        &mut staged.merged_postings,
+                        series.series_id,
+                        &series.metric,
+                        &series.labels,
+                    );
+                }
+            }
+        }
+        let mut released = 0usize;
+        let mut removed_searches = 0usize;
+        for root in removed {
+            let Some(segment) = live.segments_by_root.get(root) else {
+                continue;
+            };
+            released = released.saturating_add(Self::persisted_segment_state_memory_usage_bytes(
+                root, segment,
+            ));
+            for refs in segment.chunk_refs_by_series.values() {
+                // Each reference also occupies a slot in the global per-series list.
+                released = released.saturating_add(std::mem::size_of_val(refs.as_slice()));
+                removed_searches += refs.iter().filter(|r| r.min_ts < r.max_ts).count();
+            }
+            #[cfg(windows)]
+            if let Some(buffer) = live.segment_maps.get(&segment.segment_slot) {
+                released = released.saturating_add(buffer.len());
+            }
+        }
+        let new_ids = staged
+            .chunk_refs
+            .keys()
+            .filter(|id| !live.chunk_refs.contains_key(id))
+            .count();
+        let growth = Self::persisted_index_included_memory_usage_bytes(&staged)
+            .saturating_sub(Self::hash_map_memory_usage_bytes(&staged.chunk_refs))
+            .saturating_sub(Self::hash_map_memory_usage_bytes(
+                &staged.chunk_timestamp_indexes,
+            ))
+            .saturating_add(Self::hash_map_growth_bytes(&live.chunk_refs, new_ids))
+            .saturating_add(Self::hash_map_growth_bytes(
+                &live.chunk_timestamp_indexes,
+                staged
+                    .chunk_timestamp_indexes
+                    .len()
+                    .saturating_sub(removed_searches),
+            ))
+            .saturating_add(Self::hash_map_growth_bytes(
+                &live.segment_maps,
+                outputs.len().saturating_sub(removed.len()),
+            ));
+        #[cfg(windows)]
+        let growth = outputs.iter().fold(growth, |n, output| {
+            n.saturating_add(output.chunks_mmap.len())
+        });
+        Ok(growth.saturating_sub(released))
+    }
+
     fn remove_segment_root_from_state(
         persisted_index: &mut PersistedIndexState,
         root: &Path,
@@ -322,8 +417,10 @@ impl ChunkStorage {
             }
             let mut remove_series = false;
             if let Some(existing_refs) = persisted_index.chunk_refs.get_mut(&series_id) {
+                // A slot identifies one root. Scan the list once even when
+                // the retired segment contained many chunks of this series.
                 existing_refs
-                    .retain(|candidate| !removed_refs.iter().any(|removed| removed == candidate));
+                    .retain(|candidate| candidate.segment_slot != removed_segment.segment_slot);
                 remove_series = existing_refs.is_empty();
             }
             if remove_series {

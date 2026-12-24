@@ -17,11 +17,12 @@ mkdir -p target/bench-tmp
 export TMPDIR="$PWD/target/bench-tmp"
 ```
 
-The measurements below are from tsink 1.0.0 on x86-64 Linux with an Intel
-Core 7 240H, 16 logical CPUs, 31 GiB of RAM and local ext4 storage. Rust
-1.100.1 built the optimized profiles with LTO and one code generation
-unit. Each workload ran separately. Use the numbers to size an experiment
-on your own hardware.
+The [SQLite comparison](#synchronized-writes) uses tsink 1.1.0. The other
+measurements are from tsink 1.0.0. All workloads ran separately on x86-64
+Linux with an Intel Core 7 240H, 16 logical CPUs, 31 GiB of RAM and local
+ext4 storage. Rust 1.100.1 built the optimized profiles with LTO and one
+code generation unit. Use the numbers to size an experiment on your own
+hardware.
 
 ## Inserts and queries
 
@@ -67,28 +68,33 @@ SQLite stores a `WITHOUT ROWID` table keyed by metric, timestamp and value.
 This driver puts its temporary databases under `./target`.
 
 ```sh
-cargo run --release --locked --manifest-path benchmarks/sqlite/Cargo.toml
+for run in 1 2 3 4 5 6 7 8; do
+  cargo run --release --locked --manifest-path benchmarks/sqlite/Cargo.toml
+done
 ```
 
-Each of four rounds alternates the engine order. Disk databases close and
-reopen after writing. The driver verifies every point to warm the caches,
-then times 512 single-series queries of 256 points each and checks their
-contents. The reported rates exclude setup, verification, close and reopen.
-Write latencies are per batch. The comparison covers one writer, integer
-values and exact metric lookups.
+Each invocation runs four rounds, alternating which engine goes first.
+The driver closes and reopens disk databases after writing. It verifies
+every point to warm the caches, then times 512 single-series queries of
+256 points each. It checks each result outside the timed interval.
+The rates exclude setup, verification, close and reopen.
+
+Each entry is the median of 32 rounds across eight invocations. The p95
+columns show the median of each round's 95th percentile for a batch write
+or a range read.
 
 | Engine | Storage | Points written/s | Batch p95 | Ranges read/s | Range p95 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| tsink | Memory | 3,473,851 | 311 µs | 78,288 | 16.2 µs |
-| SQLite 3.50.2 | Memory | 1,809,578 | 644 µs | 57,796 | 20.4 µs |
-| tsink | Synchronized disk | 443,653 | 2,917 µs | 72,356 | 17.8 µs |
-| SQLite 3.50.2 | Synchronized disk | 534,213 | 3,114 µs | 51,572 | 23.1 µs |
+| tsink 1.1.0 | Memory | 3,436,277 | 401 µs | 163,710 | 9.8 µs |
+| SQLite 3.50.2 | Memory | 1,656,146 | 864 µs | 52,038 | 25.8 µs |
+| tsink 1.1.0 | Synchronized disk | 430,467 | 3,053 µs | 112,950 | 14.6 µs |
+| SQLite 3.50.2 | Synchronized disk | 478,096 | 3,458 µs | 46,329 | 30.0 µs |
 
-Each entry is the median of four per-round results, including the p95
-columns. SQLite wrote more synchronized points per second in this test.
-tsink served more warm range queries per second in both modes. Changing
-the batch size, schema, cache residency or storage device can change the
-result.
+In this single-writer test, SQLite wrote about 11% more points per second
+with synchronized writes. For warm range reads by exact metric name,
+tsink handled 3.15 times as many queries per second in memory and 2.44
+times as many on disk. Changing the batch size, schema, cache residency
+or storage device can change the result.
 
 ## Storage and memory
 
@@ -129,7 +135,14 @@ rows per run under its default settings. Start with `quick` or set
 On Linux, `measure_workload.py` samples process memory, open file
 descriptors and I/O via `/proc`. Peak resident memory can differ from
 `db.stats().memory_bytes`. The [admission budget](configuration.md)
-charges whole mapped files and excludes allocations such as query results.
+reports virtual mapped lengths separately and charges owned segment
+buffers on Windows. Track `reserved_write_bytes` for in-flight write growth
+and `query_memory_bytes` when a shared read budget is configured.
+
+Use `insert_batch` for bulk ingestion. A disk `delete`, `replace_range` or
+`upsert_batch` pauses writers and rewrites overlapping segments. Group
+corrections into one operation to avoid repeated rewrites. Measure edit
+latency and spare disk space using representative segment overlap.
 
 ```sh
 python3 scripts/measure_workload.py footprint --series 1000

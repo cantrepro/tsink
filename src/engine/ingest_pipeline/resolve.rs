@@ -1,8 +1,7 @@
 use std::collections::HashMap;
 
 use super::super::super::{
-    lane_for_value, Label, Result, Row, SeriesRegistry, SeriesResolution, TsinkError,
-    WriteResolveContext,
+    lane_for_value, Label, Result, Row, SeriesRegistry, SeriesResolution, WriteResolveContext,
 };
 use super::phases::{PendingPoint, ResolvedWrite};
 use crate::engine::series::SeriesKey;
@@ -22,14 +21,6 @@ impl<'a> WriteResolveContext<'a> {
             .registry
             .write()
             .rollback_created_series(created);
-    }
-
-    fn enforce_new_series_admission(self, estimated_registry_growth: usize) -> Result<()> {
-        if let Some((budget, required)) = self.memory.shortfall(estimated_registry_growth) {
-            return Err(TsinkError::MemoryBudgetExceeded { budget, required });
-        }
-
-        Ok(())
     }
 }
 
@@ -90,15 +81,17 @@ impl<'a> WriteResolver<'a> {
             }
         });
 
-        if !pending_new_series_plans.is_empty() && self.engine.memory.budget() != usize::MAX {
-            let estimated_registry_growth = self.engine.with_registry(|registry| {
-                registry.estimate_new_series_memory_growth_bytes(&pending_new_series_plans)
-            })?;
-            self.engine
-                .enforce_new_series_admission(estimated_registry_growth)?;
-        }
-
         if !pending_new_series_plans.is_empty() {
+            // Once registered, the provisional keys are charged directly
+            // to the registry counter until publication or rollback.
+            let _registry_growth = if self.engine.memory.budget() == usize::MAX {
+                None
+            } else {
+                let growth = self.engine.with_registry(|registry| {
+                    registry.estimate_new_series_memory_growth_bytes(&pending_new_series_plans)
+                })?;
+                self.engine.memory.reserve_write(growth)?
+            };
             let mut pending_plan_series_ids = vec![0; pending_new_series_plans.len()];
             let mut newly_created_series = Vec::<SeriesResolution>::new();
 

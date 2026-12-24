@@ -16,10 +16,10 @@ pub enum Durability {
     /// Synchronize each batch and its commit marker before returning success.
     #[default]
     Sync,
-    /// Flush to the operating system and request synchronization on the first
-    /// append after this interval. There is no timer during idle periods.
-    /// A crash can lose recently acknowledged points. Call [`Database::sync`]
-    /// to wait for synchronization.
+    /// Flush to the operating system and group writes for synchronization.
+    /// A timer synchronizes outstanding writes even if no further writes arrive.
+    /// Scheduling and I/O can delay completion. A crash can lose writes since
+    /// the last completed sync. Call [`Database::sync`] to wait explicitly.
     Periodic(Duration),
     /// Skip logging. Points remain vulnerable until a successful [`Database::flush`],
     /// [`Database::sync`] or [`Database::close`].
@@ -45,6 +45,8 @@ pub enum Durability {
 pub struct Config {
     data_path: Option<PathBuf>,
     pub(crate) retention: Option<Duration>,
+    pub(crate) retention_future_skew: Duration,
+    pub(crate) reject_late_writes: bool,
     pub(crate) timestamp_precision: TimestampPrecision,
     pub(crate) chunk_points: usize,
     pub(crate) max_writers: usize,
@@ -52,6 +54,7 @@ pub struct Config {
     pub(crate) partition_duration: Duration,
     pub(crate) max_active_partition_heads_per_series: usize,
     pub(crate) memory_budget_bytes: usize,
+    pub(crate) query_memory_budget_bytes: usize,
     pub(crate) cardinality_limit: usize,
     durability: Durability,
     pub(crate) wal_size_limit_bytes: usize,
@@ -66,6 +69,8 @@ impl Default for Config {
         Self {
             data_path: None,
             retention: None,
+            retention_future_skew: Duration::ZERO,
+            reject_late_writes: false,
             timestamp_precision: TimestampPrecision::Nanoseconds,
             chunk_points: DEFAULT_CHUNK_POINTS,
             max_writers: std::thread::available_parallelism().map_or(1, usize::from),
@@ -73,6 +78,7 @@ impl Default for Config {
             partition_duration: Duration::from_secs(3600),
             max_active_partition_heads_per_series: DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
             memory_budget_bytes: usize::MAX,
+            query_memory_budget_bytes: usize::MAX,
             cardinality_limit: usize::MAX,
             durability: Durability::Sync,
             wal_size_limit_bytes: usize::MAX,
@@ -118,18 +124,24 @@ impl Config {
     }
 
     /// Hide points older than this duration and reject writes before the cutoff.
-    /// The cutoff includes its lower endpoint. It tracks the later of wall time
-    /// and the newest unmasked sample at most 15 minutes ahead of the clock.
-    /// A sample farther ahead becomes eligible when the clock catches up,
-    /// even if the database stays open.
-    ///
-    /// Physical cleanup uses wall time alone so deleting a future sample
-    /// can reveal earlier data. An in-memory database runs cleanup during
+    /// The cutoff is inclusive and uses wall time by default. A sensor with
+    /// a fast clock cannot expire other sensors' samples. Physical cleanup
+    /// always uses wall time. An in-memory database runs cleanup during
     /// writes and on [flush](crate::Database::flush) or [sync](crate::Database::sync).
     /// The duration must contain at least one whole timestamp unit.
     #[must_use]
     pub fn with_retention(mut self, retention: Duration) -> Self {
         self.retention = Some(retention);
+        self
+    }
+
+    /// Let visible future samples advance the retention cutoff by at most
+    /// this duration. Zero (the default) uses wall time alone. Applications
+    /// that need the earlier data-dependent policy can set 15 minutes.
+    /// With a nonzero allowance, removing a future sample may reveal older data.
+    #[must_use]
+    pub fn with_retention_future_skew(mut self, allowance: Duration) -> Self {
+        self.retention_future_skew = allowance;
         self
     }
 
@@ -183,32 +195,56 @@ impl Config {
     ///
     /// The engine keeps a bounded set of open partition heads per series. When a write
     /// advances into a newer partition and the bound is full, the oldest open partition
-    /// head is sealed to make room. When a write would open a new older partition after
-    /// the bound is already full, the write is rejected instead of force-sealing another
-    /// active head.
+    /// head is sealed to make room. The same rule applies to older partitions
+    /// by default, allowing out-of-order backfills at bounded fanout.
     #[must_use]
     pub fn with_max_active_partition_heads_per_series(mut self, max_heads: usize) -> Self {
         self.max_active_partition_heads_per_series = max_heads;
         self
     }
 
+    /// Reject writes that require a partition older than every open head
+    /// when the head limit is full. By default the engine seals the oldest
+    /// head so a historical write can proceed. This never changes WAL replay.
+    #[must_use]
+    pub fn with_reject_late_writes(mut self, reject: bool) -> Self {
+        self.reject_late_writes = reject;
+        self
+    }
+
     /// Set an estimated storage budget in bytes. The default is unlimited.
     ///
     /// The budget includes active and sealed chunks, series and label indexes,
-    /// visibility metadata, tombstones and the **full lengths** of all loaded
-    /// segment mappings. Mapping length can greatly exceed resident memory.
-    /// Allow headroom for the data retained on disk and its indexes.
+    /// visibility metadata and masks. Virtual segment mappings are reported
+    /// separately by [`crate::Stats::mapped_bytes`]. On Windows the segment
+    /// buffers are heap allocations and count toward this budget.
     ///
     /// This controls write admission. A write may trigger a flush, wait for
     /// space or fail with [`crate::TsinkError::MemoryBudgetExceeded`]. If the
     /// batch's estimated growth alone exceeds the budget, admission rejects
     /// it without waiting for a flush. A database larger than this budget
-    /// can still open for reads. Concurrent writes can overshoot. Query
-    /// results, detached iterators, temporary buffers, allocator overhead
-    /// and the host application's memory are outside this estimate.
+    /// can still open for reads. Writers reserve estimated growth before
+    /// publication. Cache growth, allocator overhead, temporary buffers,
+    /// concurrent maintenance and differences between estimated and actual
+    /// usage can still take process memory above this setting.
     #[must_use]
     pub fn with_memory_budget(mut self, bytes: usize) -> Self {
         self.memory_budget_bytes = bytes;
+        self
+    }
+
+    /// Limit estimated memory held by simultaneous point reads and iterators.
+    /// Separate from the storage budget and unlimited by default. A query
+    /// that would exceed the limit fails with
+    /// [`crate::TsinkError::QueryMemoryBudgetExceeded`].
+    ///
+    /// This includes snapshots, decoded runs, exact median buffers and
+    /// results during collection. Shared inputs may be counted by multiple
+    /// readers. The budget excludes virtual mappings, allocator overhead,
+    /// metadata-only searches and results once returned to the caller.
+    #[must_use]
+    pub fn with_query_memory_budget(mut self, bytes: usize) -> Self {
+        self.query_memory_budget_bytes = bytes;
         self
     }
 
@@ -280,6 +316,11 @@ impl Config {
         {
             return Err(TsinkError::InvalidConfiguration(
                 "retention must fit in 1..=i64::MAX timestamp units".into(),
+            ));
+        }
+        if units(self.retention_future_skew) > i64::MAX as u128 {
+            return Err(TsinkError::InvalidConfiguration(
+                "retention future skew exceeds i64::MAX timestamp units".into(),
             ));
         }
         if !(1..=u16::MAX as usize).contains(&self.chunk_points) {

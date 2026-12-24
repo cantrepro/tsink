@@ -39,6 +39,8 @@ mod core_impl;
 mod deletion;
 #[path = "directory.rs"]
 mod directory;
+#[path = "edits.rs"]
+mod edits;
 #[path = "ingest.rs"]
 mod ingest;
 #[path = "inventory.rs"]
@@ -78,12 +80,12 @@ use config::ChunkStorageOptions;
 pub(in crate::engine::storage_engine) use construction::PendingPersistedSegmentDiff;
 pub(in crate::engine::storage_engine) use core_impl::{
     duration_to_timestamp_units, lane_for_value, partition_id_for_timestamp,
-    persisted_chunk_payload, saturating_u64_from_usize, value_heap_bytes, CatalogContext,
-    ChunkContext, LifecyclePublicationContext, MemoryDeltaBytes, WriteAdmissionControlContext,
-    WriteApplyContext, WriteApplyPublicationContext, WriteApplyShardMutationContext,
-    WriteApplyWalContext, WriteCommitContext, WriteCommitStageContext,
-    WriteCommitWalCompletionContext, WritePrepareContext, WritePrepareVisibilityContext,
-    WritePrepareWalContext, WriteResolveContext, WriteSeriesValidationContext,
+    persisted_chunk_payload, saturating_u64_from_usize, CatalogContext, ChunkContext,
+    LifecyclePublicationContext, MemoryDeltaBytes, WriteAdmissionControlContext, WriteApplyContext,
+    WriteApplyPublicationContext, WriteApplyShardMutationContext, WriteApplyWalContext,
+    WriteCommitContext, WriteCommitStageContext, WriteCommitWalCompletionContext,
+    WritePrepareContext, WritePrepareVisibilityContext, WritePrepareWalContext,
+    WriteResolveContext, WriteSeriesValidationContext,
 };
 use maintenance::MemoryRetention;
 use metrics::EngineMetrics;
@@ -91,7 +93,7 @@ use process_lock::DataPathProcessLock;
 use state::{
     ActiveSeriesState, PersistedChunkRef, PersistedIndexState, SealedChunkKey,
     SeriesVisibilityRangeSummary, SeriesVisibilitySummary, BLOB_LANE_ROOT, NUMERIC_LANE_ROOT,
-    SERIES_INDEX_FILE_NAME, SERIES_VISIBILITY_SUMMARY_MAX_RANGES, WAL_DIR_NAME,
+    SERIES_INDEX_FILE_NAME, WAL_DIR_NAME,
 };
 #[cfg(test)]
 use test_hooks::{IngestCommitHook, PersistTestHooks};
@@ -100,7 +102,8 @@ use visibility::Retention;
 const STORAGE_OPEN: u8 = 0;
 const STORAGE_CLOSING: u8 = 1;
 const STORAGE_CLOSED: u8 = 2;
-const DEFAULT_FUTURE_SKEW_ALLOWANCE: Duration = Duration::from_secs(15 * 60);
+#[cfg(test)]
+const LEGACY_FUTURE_SKEW_ALLOWANCE: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_COMPACTION_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 const DEFAULT_ADMISSION_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -129,6 +132,9 @@ type SealedChunkShard = RwLock<HashMap<SeriesId, SealedChunkSeriesMap>>;
 
 /// Catalog, registry, and registry-persistence coordination state.
 struct CatalogState {
+    // A metadata query walks several indexes and can need its own
+    // visibility fences. Exclude only edits that can replace key bindings.
+    edit_publication: RwLock<()>,
     registry: RwLock<SeriesRegistry>,
     pending_series_ids: RwLock<BTreeSet<SeriesId>>,
     delta_series_count: AtomicU64,
@@ -195,6 +201,7 @@ struct RuntimeConfigState {
     future_skew_window: i64,
     retention_enforced: bool,
     partition_window: i64,
+    reject_late_writes: bool,
     max_active_partition_heads_per_series: usize,
     write_limiter: Semaphore,
     write_timeout: Duration,
@@ -213,12 +220,28 @@ struct MemoryAccountingState {
     persisted_mmap_used_bytes: AtomicU64,
     tombstone_used_bytes: AtomicU64,
     budget_bytes: AtomicU64,
+    // Estimated growth admitted but not yet reflected by the running counters.
+    write_reservations: Arc<Mutex<usize>>,
+    queries: crate::query_memory::QueryBudget,
     backpressure_lock: Mutex<()>,
     admission_backpressure_lock: Mutex<()>,
 }
 
+#[derive(Debug)]
+struct WriteReservation {
+    total: Arc<Mutex<usize>>,
+    bytes: usize,
+}
+
+impl Drop for WriteReservation {
+    fn drop(&mut self) {
+        *self.total.lock() -= self.bytes;
+    }
+}
+
 /// Storage lifecycle, process-lock ownership, and outer coordination locks.
 struct CoordinationState {
+    edit_recovery_required: AtomicBool,
     post_flush_maintenance_pending: AtomicBool,
     startup_metadata_reconcile_pending: AtomicBool,
     lifecycle: Arc<AtomicU8>,
@@ -239,6 +262,7 @@ enum FlushRequest {
 struct BackgroundWorkerSupervisorState {
     compaction_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     flush_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    wal_sync_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     flush_request: Mutex<Option<FlushRequest>>,
     persisted_refresh_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     fail_fast_enabled: bool,

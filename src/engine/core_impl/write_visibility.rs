@@ -75,6 +75,35 @@ pub(in crate::engine::storage_engine) struct VisibilityCacheReadContext<'a> {
 }
 
 impl<'a> VisibilityCacheReadContext<'a> {
+    // Plan hash table resizes as well as the per-series range vectors.
+    // A rebuild (edits) also records a bounded maximum for future-only series.
+    pub(in crate::engine::storage_engine) fn growth_bytes(
+        self,
+        additions: impl Iterator<Item = (SeriesId, usize, bool)>,
+    ) -> usize {
+        self.with_visibility_cache_state(|summaries, latest, bounded| {
+            let mut new_summaries = 0;
+            let mut new_latest = 0;
+            let mut new_bounded = 0;
+            let mut bytes = 0usize;
+            for (id, count, needs_bounded) in additions {
+                let summary = summaries.get(&id);
+                new_summaries += usize::from(summary.is_none());
+                new_latest += usize::from(!latest.contains_key(&id));
+                new_bounded += usize::from(needs_bounded && !bounded.contains_key(&id));
+                bytes = bytes
+                    .saturating_add(SeriesVisibilitySummary::range_growth_bytes(summary, count));
+            }
+            bytes
+                .saturating_add(ChunkStorage::hash_map_growth_bytes(
+                    summaries,
+                    new_summaries,
+                ))
+                .saturating_add(ChunkStorage::hash_map_growth_bytes(latest, new_latest))
+                .saturating_add(ChunkStorage::hash_map_growth_bytes(bounded, new_bounded))
+        })
+    }
+
     pub(in crate::engine::storage_engine) fn with_visibility_cache_state<R>(
         self,
         f: impl FnOnce(
@@ -144,26 +173,6 @@ impl<'a> SeriesTimestampWriteContext<'a> {
         result
     }
 
-    fn normalize_series_visibility_ranges(ranges: &mut Vec<SeriesVisibilityRangeSummary>) {
-        if ranges.len() <= 1 {
-            return;
-        }
-
-        ranges.sort_by_key(|range| (range.min_ts, range.max_ts, !range.exact));
-        let mut merged = Vec::<SeriesVisibilityRangeSummary>::with_capacity(ranges.len());
-        for range in ranges.drain(..) {
-            if let Some(current) = merged.last_mut() {
-                if range.min_ts <= current.max_ts.saturating_add(1) {
-                    current.max_ts = current.max_ts.max(range.max_ts);
-                    current.exact &= range.exact;
-                    continue;
-                }
-            }
-            merged.push(range);
-        }
-        *ranges = merged;
-    }
-
     fn merge_ranges_into_visibility_summary(
         summary: &mut SeriesVisibilitySummary,
         new_ranges: Vec<SeriesVisibilityRangeSummary>,
@@ -173,10 +182,7 @@ impl<'a> SeriesTimestampWriteContext<'a> {
         }
 
         summary.ranges.extend(new_ranges);
-        Self::normalize_series_visibility_ranges(&mut summary.ranges);
-        if summary.ranges.len() > SERIES_VISIBILITY_SUMMARY_MAX_RANGES {
-            let drop_count = summary.ranges.len() - SERIES_VISIBILITY_SUMMARY_MAX_RANGES;
-            summary.ranges.drain(..drop_count);
+        if SeriesVisibilitySummary::normalize_ranges(&mut summary.ranges) {
             // Backfill can merge retained ranges and make room for older ones.
             // Only a full rebuild can recover ranges discarded by an earlier trim.
             let first_retained = summary.ranges.first().map(|range| range.min_ts);
@@ -282,14 +288,21 @@ impl<'a> SeriesTimestampWriteContext<'a> {
 
             let entry = visible_timestamps.entry(series_id).or_insert(timestamp);
             *entry = (*entry).max(timestamp);
-            summary_ranges
-                .entry(series_id)
-                .or_default()
-                .push(SeriesVisibilityRangeSummary {
+            // Dense batches only need one interval per contiguous run.
+            // Preserve gaps exactly, including for descending backfills.
+            let ranges = summary_ranges.entry(series_id).or_default();
+            if let Some(last) = ranges.last_mut().filter(|r| {
+                timestamp >= r.min_ts.saturating_sub(1) && timestamp <= r.max_ts.saturating_add(1)
+            }) {
+                last.min_ts = last.min_ts.min(timestamp);
+                last.max_ts = last.max_ts.max(timestamp);
+            } else {
+                ranges.push(SeriesVisibilityRangeSummary {
                     min_ts: timestamp,
                     max_ts: timestamp,
                     exact: true,
                 });
+            }
             if timestamp <= bounded_cutoff {
                 let entry = bounded_timestamps.entry(series_id).or_insert(timestamp);
                 *entry = (*entry).max(timestamp);

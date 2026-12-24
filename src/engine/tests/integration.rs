@@ -416,6 +416,7 @@ fn test_far_future_write_does_not_reject_current_data_or_hide_history() {
 #[test]
 fn test_full_delete_recomputes_retention_reference_across_series() {
     let storage = Config::new()
+        .with_retention_future_skew(Duration::from_secs(900))
         .with_retention(Duration::from_secs(60))
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .build()
@@ -463,7 +464,7 @@ fn test_full_delete_recomputes_retention_reference_across_series() {
     );
 
     storage
-        .delete_series(
+        .mask_series(
             &SeriesSelection::new()
                 .with_metric("delete_retention_metric")
                 .with_matcher(SeriesMatcher::equal("host", "anchor")),
@@ -1174,4 +1175,107 @@ fn test_close_persists_partitions_with_same_time_bounds_without_overwrite() {
     assert!(points
         .iter()
         .any(|p| (p.value_as_f64().unwrap_or(f64::NAN) - 2.0).abs() < 1e-12));
+}
+
+#[test]
+fn read_many_and_read_metric_capture_before_decoding_any_series() -> crate::Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for by_metric in [false, true] {
+        let dir = TempDir::new()?;
+        let storage = Config::new().with_data_path(dir.path()).build()?;
+        let pair = |t: i64| {
+            ["a", "b"].map(|room| {
+                Row::with_labels(
+                    "temperature",
+                    vec![Label::new("room", room)],
+                    DataPoint::new(t, t),
+                )
+            })
+        };
+        storage.insert_rows(&pair(1))?;
+        storage.flush()?;
+        let keys = storage.list_metrics()?;
+        let writer = Arc::downgrade(&storage);
+        let fired = Arc::new(AtomicBool::new(false));
+        let once = Arc::clone(&fired);
+        storage.set_query_persisted_chunk_decode_hook(move || {
+            if !once.swap(true, Ordering::SeqCst) {
+                writer.upgrade().unwrap().insert_rows(&pair(2)).unwrap();
+            }
+        });
+        let results: Vec<_> = if by_metric {
+            storage
+                .select_all("temperature", 0, 3)?
+                .into_iter()
+                .map(|s| s.points)
+                .collect()
+        } else {
+            storage
+                .select_many(&keys, 0, 3)?
+                .into_iter()
+                .map(|s| s.points)
+                .collect()
+        };
+        storage.clear_query_persisted_chunk_decode_hook();
+        assert!(fired.load(Ordering::SeqCst));
+        assert_eq!(results, vec![vec![DataPoint::new(1, 1_i64)]; 2]);
+        assert!(storage
+            .select_many(&keys, 0, 3)?
+            .iter()
+            .all(|s| s.points.len() == 2));
+        storage.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn default_retention_ignores_a_fast_sensor_even_in_the_same_batch() -> crate::Result<()> {
+    let db = Config::new()
+        .with_timestamp_precision(TimestampPrecision::Seconds)
+        .with_current_time_override_for_tests(1000)
+        .with_retention(Duration::from_secs(60))
+        .in_memory()?;
+    assert_eq!(db.stats().retention_cutoff, Some(940));
+    db.insert_batch(&[
+        Row::new("lab", DataPoint::new(940, 20.0)),
+        Row::new("hall", DataPoint::new(1120, 21.0)),
+    ])?;
+    assert_eq!(db.stats().retention_cutoff, Some(940));
+    assert_eq!(db.series(&SeriesSelection::new())?.len(), 2);
+    assert_eq!(db.delete(&SeriesSelection::new())?.matched_series, 2);
+    assert!(db.series(&SeriesSelection::new())?.is_empty());
+    db.close()
+}
+
+#[test]
+fn periodic_wal_sync_commits_idle_writes_before_a_head_flush() -> crate::Result<()> {
+    use std::time::Instant;
+    let dir = TempDir::new()?;
+    let db = Config::new()
+        .with_durability(crate::Durability::Periodic(Duration::from_millis(100)))
+        .with_data_path(dir.path())
+        .build()?;
+    for n in 1..=2_i64 {
+        db.insert_rows(&[Row::new("sensor", DataPoint::new(n, n))])?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while db.stats().wal_sync_pending {
+            assert!(Instant::now() < deadline, "idle write was not synchronized");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let wal = db.persisted.wal.as_ref().unwrap();
+        assert_eq!(
+            wal.current_durable_highwater(),
+            wal.current_published_highwater()
+        );
+        assert_eq!(db.stats().segments, 0);
+    }
+    // Do not let normal close or a later append be the durability boundary.
+    db.stop_workers_and_release()?;
+    let reopened = crate::Database::open(dir.path())?;
+    assert_eq!(
+        reopened.query("sensor").collect()?,
+        [DataPoint::new(1, 1_i64), DataPoint::new(2, 2_i64)]
+    );
+    reopened.close()
 }

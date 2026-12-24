@@ -96,7 +96,7 @@ pub struct ChunkPoint {
     pub value: Value,
 }
 
-pub(in crate::engine) const ACTIVE_POINT_SNAPSHOT_BLOCK_POINTS: usize = 64;
+const ACTIVE_POINT_SNAPSHOT_BLOCK_POINTS: usize = 64;
 
 #[derive(Debug)]
 pub struct Chunk {

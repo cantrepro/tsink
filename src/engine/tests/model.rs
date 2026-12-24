@@ -43,9 +43,23 @@ struct Sample {
     reversed: bool,
 }
 
+#[derive(Clone, Copy)]
+enum WriteKind {
+    Insert,
+    Upsert,
+    Replace,
+}
+
 #[derive(Debug, Clone)]
 enum Op {
     Write(Vec<Sample>),
+    Upsert(Vec<Sample>),
+    Replace(Vec<Sample>),
+    Mask {
+        east: bool,
+        age: i16,
+        width: u8,
+    },
     Retry,
     Read {
         key: u8,
@@ -81,6 +95,9 @@ fn operation() -> impl Strategy<Value = Op> {
         });
     prop_oneof![
         10=>proptest::collection::vec(sample.clone(),1..=5).prop_map(Op::Write),
+        3=>proptest::collection::vec(sample.clone(),1..=4).prop_map(Op::Upsert),
+        3=>proptest::collection::vec(sample.clone(),1..=5).prop_map(Op::Replace),
+        2=>(any::<bool>(),-18i16..=21,1..=18u8).prop_map(|(east,age,width)| Op::Mask{east,age,width}),
         3=>sample.prop_map(|s|Op::Write(vec![s.clone(),s.clone(),Sample{value:s.value+1,..s}])),
         2=>Just(Op::Retry),
         5=>(0..SERIES,-18i16..=22,1..=24u8,0..=4u8).prop_map(|(key,age,width,offset)|Op::Read{key,age,width,offset}),
@@ -99,6 +116,7 @@ fn operation() -> impl Strategy<Value = Op> {
 #[derive(Default)]
 struct Reference {
     now: i64,
+    skew: i64,
     samples: BTreeMap<u8, BTreeSet<(i64, i8)>>,
     deleted: BTreeMap<u8, Vec<Range<i64>>>,
 }
@@ -123,7 +141,7 @@ impl Reference {
             .iter()
             .flat_map(|(&key, samples)| {
                 samples.iter().filter_map(move |&(ts, _)| {
-                    (ts <= self.now + SKEW && self.unmasked(key, ts)).then_some(ts)
+                    (ts <= self.now + self.skew && self.unmasked(key, ts)).then_some(ts)
                 })
             })
             .fold(self.now, i64::max)
@@ -140,7 +158,7 @@ impl Reference {
             .collect()
     }
 
-    fn write(&mut self, db: &Database, samples: &[Sample]) -> Result<()> {
+    fn write(&mut self, db: &Database, samples: &[Sample], kind: WriteKind) -> Result<()> {
         let mut rows = Vec::new();
         for s in samples {
             let mut identity = series(s.key);
@@ -153,57 +171,101 @@ impl Reference {
                 DataPoint::new(self.now - i64::from(s.age), value(s.key, s.value)),
             ));
         }
-        let result = if let [row] = &rows[..] {
-            db.insert_labeled(
-                row.metric(),
-                row.labels(),
-                row.data_point().timestamp,
-                row.data_point().value.clone(),
-            )
-        } else {
-            db.insert_batch(&rows)
+        // Pick the smallest range that contains this replacement batch.
+        let timestamps = rows.iter().map(|row| row.data_point().timestamp);
+        let range = timestamps.clone().min().unwrap()..timestamps.max().unwrap() + 1;
+        let result = match kind {
+            WriteKind::Replace => db
+                .replace_range(&SeriesSelection::new().with_range(range.clone()), &rows)
+                .map(Some),
+            WriteKind::Upsert => db.upsert_batch(&rows).map(|_| None),
+            WriteKind::Insert if rows.len() == 1 => {
+                let row = &rows[0];
+                db.insert_labeled(
+                    row.metric(),
+                    row.labels(),
+                    row.data_point().timestamp,
+                    row.data_point().value.clone(),
+                )
+                .map(|_| None)
+            }
+            WriteKind::Insert => db.insert_batch(&rows).map(|_| None),
         };
         let cutoff = samples
             .iter()
             .filter_map(|s| {
                 let ts = self.now - i64::from(s.age);
-                (ts <= self.now + SKEW && self.unmasked(s.key, ts)).then_some(ts)
+                (ts <= self.now + self.skew && self.unmasked(s.key, ts)).then_some(ts)
             })
             .fold(self.reference(), i64::max)
             - KEEP;
-        if samples.iter().any(|s| self.now - i64::from(s.age) < cutoff) {
+        if samples
+            .iter()
+            .any(|s| !self.unmasked(s.key, self.now - i64::from(s.age)))
+        {
+            assert!(
+                matches!(result, Err(TsinkError::RangeMasked { .. })),
+                "{result:?}"
+            );
+        } else if samples.iter().any(|s| self.now - i64::from(s.age) < cutoff) {
             assert!(
                 matches!(result, Err(TsinkError::OutOfRetention { .. })),
                 "{result:?}"
             );
         } else {
-            result?;
+            if let Some(removed) = result? {
+                let matching = self.matching_keys(false, &range);
+                assert_eq!(removed.matched_series, matching.len() as u64);
+                for key in matching {
+                    self.samples
+                        .get_mut(&key)
+                        .unwrap()
+                        .retain(|(ts, _)| !range.contains(ts));
+                }
+            }
             for s in samples {
-                self.samples
-                    .entry(s.key)
-                    .or_default()
-                    .insert((self.now - i64::from(s.age), s.value));
+                let ts = self.now - i64::from(s.age);
+                let points = self.samples.entry(s.key).or_default();
+                if matches!(kind, WriteKind::Upsert) {
+                    points.retain(|&(t, _)| t != ts);
+                }
+                points.insert((ts, s.value));
             }
         }
         Ok(())
     }
 
-    fn delete(&mut self, db: &Database, east: bool, range: Range<i64>) -> Result<()> {
+    fn matching_keys(&self, east: bool, range: &Range<i64>) -> Vec<u8> {
+        (0..SERIES)
+            .filter(|&key| {
+                (!east || matches!(key, 2 | 5)) && !self.points(key, range.clone()).is_empty()
+            })
+            .collect()
+    }
+
+    fn delete(&mut self, db: &Database, east: bool, range: Range<i64>, mask: bool) -> Result<()> {
         let mut selector = SeriesSelection::new().with_range(range.clone());
         if east {
             selector = selector.with_matcher(SeriesMatcher::equal("zone", "east"));
         }
         // A single selection is made before any of its ranges take effect.
-        let matching: Vec<_> = (0..SERIES)
-            .filter(|&key| {
-                (!east || matches!(key, 2 | 5)) && !self.points(key, range.clone()).is_empty()
-            })
-            .collect();
+        let matching = self.matching_keys(east, &range);
         let n = matching.len() as u64;
         for key in matching {
-            self.deleted.entry(key).or_default().push(range.clone());
+            if mask {
+                self.deleted.entry(key).or_default().push(range.clone());
+            } else {
+                self.samples
+                    .get_mut(&key)
+                    .unwrap()
+                    .retain(|(ts, _)| !range.contains(ts));
+            }
         }
-        let result = db.delete(&selector)?;
+        let result = if mask {
+            db.mask(&selector)?
+        } else {
+            db.delete(&selector)?
+        };
         assert_eq!((result.matched_series, result.tombstones_applied), (n, n));
         Ok(())
     }
@@ -277,8 +339,12 @@ impl Reference {
     }
 }
 
-fn open(root: Option<&Path>, now: i64) -> Result<(Arc<ChunkStorage>, Database)> {
-    let mut config = builder_at_time(now)
+fn open(root: Option<&Path>, model: &Reference) -> Result<(Arc<ChunkStorage>, Database)> {
+    let mut config = Config::new()
+        .with_current_time_override_for_tests(model.now)
+        .with_retention_future_skew(Duration::from_secs(model.skew as u64))
+        .with_max_active_partition_heads_per_series(2)
+        .with_memory_budget(4 * 1024 * 1024)
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_retention(Duration::from_secs(KEEP as u64))
         .with_chunk_points(3)
@@ -292,25 +358,39 @@ fn open(root: Option<&Path>, now: i64) -> Result<(Arc<ChunkStorage>, Database)> 
 }
 
 fn history(ops: &[Op]) -> Result<u64> {
-    run_history(ops, None)?;
-    let dir = TempDir::new()?;
-    run_history(ops, Some(dir.path()))
+    let mut compactions = 0;
+    for skew in [0, SKEW] {
+        run_history(ops, None, skew)?;
+        let dir = TempDir::new()?;
+        compactions += run_history(ops, Some(dir.path()), skew)?;
+    }
+    Ok(compactions)
 }
 
-fn run_history(ops: &[Op], root: Option<&Path>) -> Result<u64> {
-    let mut model = Reference::default();
+fn run_history(ops: &[Op], root: Option<&Path>, skew: i64) -> Result<u64> {
+    let mut model = Reference {
+        skew,
+        ..Reference::default()
+    };
     let mut last = Vec::new();
     let mut compactions = 0;
-    let (mut storage, mut db) = open(root, model.now)?;
+    let (mut storage, mut db) = open(root, &model)?;
     for (step, op) in ops.iter().enumerate() {
         match op {
             Op::Write(rows) => {
-                model.write(&db, rows)?;
+                model.write(&db, rows, WriteKind::Insert)?;
                 last.clone_from(rows);
             }
-            Op::Retry if !last.is_empty() => model.write(&db, &last)?,
+            Op::Upsert(rows) => model.write(&db, rows, WriteKind::Upsert)?,
+            Op::Replace(rows) => model.write(&db, rows, WriteKind::Replace)?,
+            Op::Retry if !last.is_empty() => model.write(&db, &last, WriteKind::Insert)?,
             Op::Retry => {}
-            &Op::Delete { east, age, width } => model.delete(&db, east, model.range(age, width))?,
+            &Op::Delete { east, age, width } => {
+                model.delete(&db, east, model.range(age, width), false)?
+            }
+            &Op::Mask { east, age, width } => {
+                model.delete(&db, east, model.range(age, width), true)?
+            }
             &Op::Read {
                 key,
                 age,
@@ -342,17 +422,15 @@ fn run_history(ops: &[Op], root: Option<&Path>) -> Result<u64> {
                 } else {
                     storage.stop_workers_and_release()?;
                 }
-                (storage, db) = open(root, model.now)?;
+                (storage, db) = open(root, &model)?;
             }
         }
         model.check_all(&db, step)?;
-        if root.is_none() {
-            assert_engine_memory_usage_reconciled(&storage);
-        }
+        assert_engine_memory_usage_reconciled(&storage);
     }
     db.close()?;
     if root.is_some() {
-        let (_engine, reopened) = open(root, model.now)?;
+        let (_engine, reopened) = open(root, &model)?;
         model.check_all(&reopened, ops.len())?;
         reopened.close()?;
     }

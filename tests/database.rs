@@ -13,7 +13,8 @@ fn open_and_recover_on_a_one_mib_stack() -> Result<()> {
         .spawn(|| -> Result<()> {
             let root = tempdir()?;
             let db = Database::open(root.path())?;
-            db.insert("sample", 1, 42_u64)?;
+            db.insert("sample", 1, 99_u64)?;
+            db.upsert("sample", 1, 42_u64)?;
             db.close()?;
             let db = Database::open(root.path())?;
             assert_eq!(
@@ -531,4 +532,34 @@ fn serde_supports_samples_and_series_selection() {
     assert_serde::<SeriesMatcher>();
     assert_serde::<SeriesSelection>();
     assert_serde::<tsink::DeleteSeriesResult>();
+}
+
+#[test]
+fn reverse_chronological_backfills_respect_the_head_limit() -> tsink::Result<()> {
+    let rows = (0..32_i64)
+        .rev()
+        .map(|hour| Row::new("temperature", DataPoint::new(hour * 3600, hour)))
+        .collect::<Vec<_>>();
+    let config = Config::new()
+        .with_timestamp_precision(tsink::TimestampPrecision::Seconds)
+        .with_max_active_partition_heads_per_series(2);
+    let strict = config.clone().with_reject_late_writes(true).in_memory()?;
+    assert!(matches!(
+        strict.insert_batch(&rows),
+        Err(TsinkError::LateWritePartitionFanoutExceeded { .. })
+    ));
+    assert!(strict.query("temperature").collect()?.is_empty());
+    strict.close()?;
+    let root = tempfile::tempdir()?;
+    let db = config.clone().open(root.path())?;
+    db.insert_batch(&rows)?;
+    db.insert("temperature", -3600, -1_i64)?;
+    let expected = (-1..32_i64)
+        .map(|n| DataPoint::new(n * 3600, n))
+        .collect::<Vec<_>>();
+    assert_eq!(db.query("temperature").collect()?, expected);
+    db.close()?;
+    let db = config.open(root.path())?;
+    assert_eq!(db.query("temperature").collect()?, expected);
+    db.close()
 }

@@ -40,6 +40,7 @@ fn timestamp_precision_changes_retention_unit_conversion() {
     seconds_storage
         .insert_rows(&[Row::new("seconds", DataPoint::new(2, 2.0))])
         .unwrap();
+    seconds_storage.set_current_time_override(2);
     let seconds_points = seconds_storage.select("seconds", &[], 0, 10).unwrap();
     assert_eq!(seconds_points, vec![DataPoint::new(2, 2.0)]);
 
@@ -55,6 +56,7 @@ fn timestamp_precision_changes_retention_unit_conversion() {
     millis_storage
         .insert_rows(&[Row::new("millis", DataPoint::new(2, 2.0))])
         .unwrap();
+    millis_storage.set_current_time_override(2);
     let millis_points = millis_storage.select("millis", &[], 0, 10).unwrap();
     assert_eq!(millis_points.len(), 2);
 }
@@ -75,6 +77,7 @@ fn write_limiter_respects_configured_timeout() {
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+            reject_late_writes: false,
             max_writers: 1,
             write_timeout: Duration::ZERO,
             memory_budget_bytes: u64::MAX,
@@ -121,6 +124,7 @@ fn wal_pressure_with_busy_writer_permit_returns_limit_error_not_timeout() {
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+            reject_late_writes: false,
             max_writers: 2,
             write_timeout: Duration::from_millis(100),
             memory_budget_bytes: u64::MAX,
@@ -206,6 +210,7 @@ fn close_cancels_writer_waiting_for_admission_pressure() {
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+                reject_late_writes: false,
                 max_writers: 1,
                 write_timeout: Duration::from_secs(2),
                 memory_budget_bytes: u64::MAX,
@@ -286,6 +291,7 @@ fn memory_pressure_relief_completes_with_busy_writer_permit() {
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+            reject_late_writes: false,
             max_writers: 2,
             write_timeout: Duration::from_millis(100),
             memory_budget_bytes: u64::MAX,
@@ -346,6 +352,7 @@ fn memory_admission_backpressure_uses_background_flush_without_sealing_current_h
                 partition_window: 10,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+                reject_late_writes: false,
                 max_writers: 1,
                 write_timeout,
                 memory_budget_bytes: 1_000_000,
@@ -520,6 +527,7 @@ fn wal_admission_backpressure_rejects_without_flushing_current_head() {
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+            reject_late_writes: false,
             max_writers: 1,
             write_timeout: Duration::from_millis(25),
             memory_budget_bytes: u64::MAX,
@@ -641,6 +649,7 @@ fn wal_size_limit_rejects_writes_against_many_segment_wals() {
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+            reject_late_writes: false,
             max_writers: 1,
             write_timeout: Duration::ZERO,
             memory_budget_bytes: u64::MAX,
@@ -694,6 +703,7 @@ fn close_blocks_until_in_flight_writer_releases_permit() {
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+                reject_late_writes: false,
                 max_writers: 1,
                 write_timeout: Duration::from_secs(2),
                 memory_budget_bytes: u64::MAX,
@@ -771,4 +781,85 @@ fn wal_pressure_can_flush_the_current_head_without_waiting_for_the_timer() -> cr
     let reopened = crate::Database::open(dir.path())?;
     assert_eq!(reopened.query("payload").collect()?, [row(1), row(2)]);
     reopened.close()
+}
+
+#[test]
+fn concurrent_writers_cannot_spend_the_same_memory_reservation() -> crate::Result<()> {
+    use std::sync::{mpsc, Mutex};
+    let dir = TempDir::new()?;
+    let storage = super::super::bootstrap::open(
+        Config::new()
+            .with_memory_budget(100 * 1024)
+            .with_write_timeout(Duration::from_millis(100))
+            .with_max_writers(2)
+            .with_data_path(dir.path()),
+        false,
+    )?;
+    let first = "first";
+    // Pick a disjoint registry transaction shard so the second writer
+    // reaches admission while the first writer is paused inside the WAL.
+    let second = (0..)
+        .map(|n| format!("second-{n}"))
+        .find(|metric| {
+            ChunkStorage::registry_series_shard_idx(first, &[])
+                != ChunkStorage::registry_series_shard_idx(metric, &[])
+        })
+        .unwrap();
+    let (arrived, pending) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    storage.set_ingest_post_samples_hook(move || {
+        arrived.send(()).unwrap();
+        wait.lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+    });
+    let row = |metric: &str| Row::new(metric, DataPoint::new(0, vec![42u8; 64 * 1024]));
+    let writer = storage.clone();
+    let first_write = std::thread::spawn(move || writer.insert_rows(&[row(first)]));
+    pending.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(storage.stats().reserved_write_bytes >= 64 * 1024);
+    let result = storage.insert_rows(&[row(&second)]);
+    resume.send(()).unwrap();
+    first_write.join().unwrap()?;
+    storage.clear_ingest_post_samples_hook();
+    assert!(matches!(
+        result,
+        Err(TsinkError::MemoryBudgetExceeded { .. })
+    ));
+    assert_eq!(storage.stats().reserved_write_bytes, 0);
+    assert_eq!(storage.stats().series, 1);
+    assert!(storage.stats().memory_bytes <= storage.memory_budget());
+    assert_engine_memory_usage_reconciled(&storage);
+    storage.close()
+}
+
+#[test]
+fn many_one_point_partitions_recheck_encoded_growth_before_commit() -> crate::Result<()> {
+    let dir = TempDir::new()?;
+    let storage = super::super::bootstrap::open(
+        Config::new()
+            .with_memory_budget(80 * 1024)
+            .with_write_timeout(Duration::ZERO)
+            .with_chunk_points(1)
+            .with_data_path(dir.path()),
+        false,
+    )?;
+    let rows = (0..1500i64)
+        .map(|ts| Row::new("s", DataPoint::new(ts, ts)))
+        .collect::<Vec<_>>();
+    assert!(matches!(
+        storage.insert_rows(&rows),
+        Err(TsinkError::MemoryBudgetExceeded { .. })
+    ));
+    assert_eq!(storage.stats().reserved_write_bytes, 0);
+    assert_eq!(storage.stats().wal_bytes, 0);
+    assert_eq!(storage.stats().series, 0);
+    storage.insert_rows(&rows[..1])?;
+    assert_eq!(storage.stats().reserved_write_bytes, 0);
+    storage.close()?;
+    let db = crate::Database::open(dir.path())?;
+    assert_eq!(db.query("s").collect()?, [DataPoint::new(0, 0i64)]);
+    db.close()
 }

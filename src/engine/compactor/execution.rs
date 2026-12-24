@@ -1,8 +1,12 @@
 use super::*;
 
-fn rollback_output_segments(output_segments: &[PathBuf]) -> Result<()> {
+fn rollback_output_segments(output_segments: &[PathBuf], staged: bool) -> Result<()> {
     for root in output_segments.iter().rev() {
-        crate::engine::segment::retire_segment(root)?
+        if staged {
+            crate::engine::segment::set::edit::discard(root)?;
+        } else {
+            crate::engine::segment::retire_segment(root)?;
+        }
     }
     Ok(())
 }
@@ -19,6 +23,22 @@ pub(super) fn record_replacement(
 }
 
 impl Compactor {
+    pub(in crate::engine) fn stage_edit(
+        &self,
+        segment: &IndexedSegment,
+        ranges: &TombstoneMap,
+    ) -> Result<CompactionOutcome> {
+        let mut writer = self.clone();
+        writer.stage_only = true;
+        writer.rewrite_segments(
+            segment.manifest.level,
+            std::slice::from_ref(segment),
+            ranges,
+            None,
+            false,
+        )
+    }
+
     pub(in crate::engine) fn stage_segment_rewrite_with_retention(
         &self,
         segment: &IndexedSegment,
@@ -50,11 +70,27 @@ impl Compactor {
             .iter()
             .map(|segment| segment.root.clone())
             .collect::<Vec<_>>();
-        let grouped = collect_inputs(segments)?;
+        let mut grouped = collect_inputs(segments)?;
         if grouped.is_empty() {
             return Err(TsinkError::DataCorruption(
                 "compaction input has no series".into(),
             ));
+        }
+        if self.stage_only {
+            // The edit loaded and verified each segment and its index. Drop
+            // covered chunks before building a registry or expanding values.
+            grouped.retain(|id, inputs| {
+                if let Some(ranges) = tombstones.get(id) {
+                    inputs.chunks.retain(|chunk| {
+                        !crate::engine::tombstone::interval_fully_tombstoned(
+                            chunk.entry.min_ts,
+                            chunk.entry.max_ts,
+                            ranges,
+                        )
+                    });
+                }
+                !inputs.chunks.is_empty()
+            });
         }
         let registry = SeriesRegistry::new();
         for inputs in grouped.values() {
@@ -139,7 +175,7 @@ impl Compactor {
             Ok(())
         })();
         if let Err(err) = write_outputs_result {
-            if let Err(rollback_err) = rollback_output_segments(&output_roots) {
+            if let Err(rollback_err) = rollback_output_segments(&output_roots, self.stage_only) {
                 return Err(TsinkError::Other(format!(
                     "compaction output write failed and rollback failed: write={err}, rollback={rollback_err}"
                 )));
@@ -179,7 +215,14 @@ impl Compactor {
         SegmentWriter::write_parts(registry, chunks_by_series, published, |_| {
             let id = crate::engine::segment::allocate_id(&self.next_segment_id)?;
             let writer = SegmentWriter::new(&self.data_path, target_level, id)?;
-            Ok((writer, wal_highwater))
+            Ok((
+                if self.stage_only {
+                    writer.stage_only()
+                } else {
+                    writer
+                },
+                wal_highwater,
+            ))
         })
     }
 }
@@ -312,7 +355,7 @@ where
     Ok(())
 }
 
-fn encode_compacted_chunk(
+pub(in crate::engine) fn encode_compacted_chunk(
     series_id: SeriesId,
     lane: ValueLane,
     points: Vec<ChunkPoint>,

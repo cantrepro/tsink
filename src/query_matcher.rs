@@ -2,11 +2,39 @@ use regex::Regex;
 use regex_syntax::ast::parse::Parser;
 use regex_syntax::hir::{literal::Extractor, translate::Translator, Hir};
 
-use crate::storage::{SeriesMatcher, SeriesMatcherOp};
-use crate::validation::{validate_label_name, validate_label_value};
+use crate::storage::{SeriesMatcher, SeriesMatcherOp, SeriesSelection};
+use crate::validation::{validate_label_name, validate_label_value, validate_metric};
 use crate::{Label, Result, TsinkError};
 
 const MATCHER_LITERAL_SET_LIMIT: usize = 64;
+
+/// Discovery, removal and replacement must agree on how a key matches.
+/// Validate and compile even if the database has no candidate keys.
+pub(crate) struct CompiledSelection<'a> {
+    pub(crate) selection: &'a SeriesSelection,
+    pub(crate) range: Option<(i64, i64)>,
+    pub(crate) matchers: Vec<CompiledSeriesMatcher>,
+}
+
+impl SeriesSelection {
+    pub(crate) fn compile(&self) -> Result<CompiledSelection<'_>> {
+        if let Some(metric) = &self.metric {
+            validate_metric(metric)?;
+        }
+        Ok(CompiledSelection {
+            selection: self,
+            range: self.normalized_time_range()?,
+            matchers: compile_series_matchers(&self.matchers)?,
+        })
+    }
+}
+
+impl CompiledSelection<'_> {
+    pub(crate) fn matches_key(&self, metric: &str, labels: &[Label]) -> bool {
+        self.selection.metric.as_ref().is_none_or(|m| m == metric)
+            && self.matchers.iter().all(|matcher| matcher.matches(labels))
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct CompiledSeriesMatcher {

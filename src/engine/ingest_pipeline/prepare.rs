@@ -3,11 +3,10 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use super::super::super::{
-    partition_id_for_timestamp, state, value_heap_bytes, ActiveSeriesState, ChunkPoint,
-    FlushRequest, FramedWal, MemoryAccountingState, Result, SeriesDefinitionFrame, SeriesId,
-    SeriesRegistry, SeriesResolution, SeriesValueFamily, SeriesVisibilitySummary, TsinkError,
-    ValueLane, WriteAdmissionControlContext, WritePrepareContext, WritePrepareVisibilityContext,
-    WritePrepareWalContext, STORAGE_OPEN,
+    partition_id_for_timestamp, state, ActiveSeriesState, ChunkPoint, FlushRequest, FramedWal,
+    MemoryAccountingState, Result, SeriesDefinitionFrame, SeriesId, SeriesRegistry,
+    SeriesResolution, SeriesValueFamily, TsinkError, ValueLane, WriteAdmissionControlContext,
+    WritePrepareContext, WritePrepareVisibilityContext, WritePrepareWalContext, STORAGE_OPEN,
 };
 use super::apply::WriteApplier;
 use super::phases::{
@@ -40,41 +39,16 @@ impl<'a> WritePrepareVisibilityContext<'a> {
         let registry_pending = self.pending_series_ids.read();
         let bounded_cutoff = self.clock.current_future_skew_cutoff();
 
-        let mut metadata_bytes =
-            self.materialized_series
-                .with_materialized_series(|materialized_series| {
-                    self.visibility_cache.with_visibility_cache_state(
-                        |visibility_summaries, visible_cache, bounded_visible_cache| {
-                            let mut metadata_bytes = 0usize;
-                            for (series_id, (_, indexes)) in grouped {
-                                if !materialized_series.contains(series_id) {
-                                    metadata_bytes = metadata_bytes
-                                        .saturating_add(std::mem::size_of::<SeriesId>());
-                                }
-                                if !visible_cache.contains_key(series_id) {
-                                    metadata_bytes = metadata_bytes.saturating_add(
-                                        std::mem::size_of::<(SeriesId, Option<i64>)>(),
-                                    );
-                                }
-                                if !visibility_summaries.contains_key(series_id) {
-                                    metadata_bytes = metadata_bytes.saturating_add(
-                                        std::mem::size_of::<(SeriesId, SeriesVisibilitySummary)>(),
-                                    );
-                                }
-                                let needs_bounded_entry =
-                                    indexes.iter().any(|idx| points[*idx].ts <= bounded_cutoff);
-                                if needs_bounded_entry
-                                    && !bounded_visible_cache.contains_key(series_id)
-                                {
-                                    metadata_bytes = metadata_bytes.saturating_add(
-                                        std::mem::size_of::<(SeriesId, Option<i64>)>(),
-                                    );
-                                }
-                            }
-                            metadata_bytes
-                        },
-                    )
-                });
+        let new_live = self.materialized_series.with_materialized_series(|live| {
+            grouped.keys().filter(|id| !live.contains(id)).count()
+        });
+        let mut metadata_bytes = self
+            .visibility_cache
+            .growth_bytes(grouped.iter().map(|(&id, (_, indexes))| {
+                let bounded = indexes.iter().any(|&idx| points[idx].ts <= bounded_cutoff);
+                (id, indexes.len(), bounded)
+            }))
+            .saturating_add(new_live.saturating_mul(size_of::<SeriesId>()));
         for series in created_series {
             if !registry_pending.contains(&series.series_id) {
                 metadata_bytes = metadata_bytes.saturating_add(std::mem::size_of::<SeriesId>());
@@ -208,7 +182,7 @@ impl<'a> WriteAdmissionControlContext<'a> {
         wal: WritePrepareWalContext<'a>,
         estimated_memory_growth_bytes: usize,
         estimated_wal_growth_bytes: u64,
-    ) -> Result<()> {
+    ) -> Result<Option<super::super::super::WriteReservation>> {
         let deadline = Instant::now()
             .checked_add(self.write_timeout)
             .ok_or_else(|| {
@@ -268,6 +242,13 @@ impl<'a> WriteAdmissionControlContext<'a> {
                 continue;
             }
 
+            let reservation = match memory_budget.reserve_write(estimated_memory_growth_bytes) {
+                Ok(reservation) => reservation,
+                // A competing writer may have reserved the remaining bytes.
+                Err(_) if Instant::now() < deadline => continue,
+                Err(error) => return Err(error),
+            };
+
             #[cfg(test)]
             if relief_requested.is_some() {
                 self.observability
@@ -275,7 +256,7 @@ impl<'a> WriteAdmissionControlContext<'a> {
                     .admission_pressure_relief_observed_total
                     .fetch_add(1, Ordering::Relaxed);
             }
-            return Ok(());
+            return Ok(reservation);
         }
     }
 }
@@ -382,7 +363,7 @@ impl<'a> WritePreparer<'a> {
             Ok(prepared_wal) => prepared_wal,
             Err(err) => return Err(Box::new((resolved, err))),
         };
-        let estimated_memory_growth = self.estimate_write_memory_growth_bytes(
+        let (estimated_memory_growth, metadata_growth) = self.estimate_write_memory_growth_bytes(
             &resolved.pending_points,
             &grouped_points,
             &resolved.created_series,
@@ -392,16 +373,19 @@ impl<'a> WritePreparer<'a> {
             .as_ref()
             .map(|prepared| prepared.encoded_bytes)
             .unwrap_or(0);
-        if let Err(err) = self.engine.admission.enforce_admission_controls(
+        let reservation = match self.engine.admission.enforce_admission_controls(
             self.engine.memory_budget,
             self.engine.wal,
             estimated_memory_growth,
             estimated_wal_growth,
         ) {
-            return Err(Box::new((resolved, err)));
-        }
+            Ok(reservation) => reservation,
+            Err(err) => return Err(Box::new((resolved, err))),
+        };
 
         Ok(PreparedWrite {
+            reservation,
+            metadata_growth,
             resolved,
             prepared_wal,
             pending_series_families,
@@ -413,6 +397,9 @@ impl<'a> WritePreparer<'a> {
         points: &[PendingPoint],
         grouped: &BTreeMap<SeriesId, (ValueLane, Vec<usize>)>,
     ) -> Result<()> {
+        if !self.engine.config.reject_late_writes {
+            return Ok(());
+        }
         for (series_id, (_, indexes)) in grouped {
             // Full builders roll within their existing partition. Only
             // partition membership can affect admission of a later row.
@@ -450,25 +437,21 @@ impl<'a> WritePreparer<'a> {
         grouped: &BTreeMap<SeriesId, (ValueLane, Vec<usize>)>,
         created_series: &[SeriesResolution],
         pending_series_families: &BTreeMap<SeriesId, SeriesValueFamily>,
-    ) -> usize {
+    ) -> (usize, usize) {
         if self.engine.memory_budget.budget() == usize::MAX {
-            return 0;
+            return (0, 0);
         }
         let per_point_bytes = std::mem::size_of::<ChunkPoint>();
         let point_storage_bytes = points.len().saturating_mul(per_point_bytes);
         let heap_bytes = points.iter().fold(0usize, |acc, point| {
-            acc.saturating_add(value_heap_bytes(&point.value))
+            acc.saturating_add(point.value.heap_bytes())
         });
 
-        // Incoming points are already charged above. Only the tail block can
-        // have spare slots, even for a series with a very large chunk limit.
-        let per_new_partition_head = state::ActivePartitionHead::ENTRY_BYTES.saturating_add(
-            self.engine
-                .config
-                .chunk_point_cap
-                .min(crate::engine::chunk::ACTIVE_POINT_SNAPSHOT_BLOCK_POINTS)
-                .saturating_mul(std::mem::size_of::<ChunkPoint>()),
-        );
+        // A new Vec<ChunkPoint> typically allocates four slots on the first
+        // push, even with a smaller chunk limit. We already charged one.
+        // Staging rechecks actual capacities, frozen blocks and encoded chunks.
+        let per_new_partition_head =
+            state::ActivePartitionHead::ENTRY_BYTES.saturating_add(3 * per_point_bytes);
         let mut new_active_series = 0usize;
         let mut new_partition_heads = 0usize;
         for (series_id, (_, indexes)) in grouped {
@@ -499,11 +482,14 @@ impl<'a> WritePreparer<'a> {
                 .visibility
                 .estimate_metadata_growth_bytes(points, grouped, created_series);
 
-        point_storage_bytes
-            .saturating_add(heap_bytes)
-            .saturating_add(active_state_bytes)
-            .saturating_add(partition_head_bytes)
-            .saturating_add(value_family_bytes)
-            .saturating_add(metadata_bytes)
+        (
+            point_storage_bytes
+                .saturating_add(heap_bytes)
+                .saturating_add(active_state_bytes)
+                .saturating_add(partition_head_bytes)
+                .saturating_add(value_family_bytes)
+                .saturating_add(metadata_bytes),
+            metadata_bytes,
+        )
     }
 }

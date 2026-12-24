@@ -111,14 +111,6 @@ pub(in crate::engine::storage_engine) fn partition_id_for_timestamp(
     timestamp.div_euclid(partition_window.max(1))
 }
 
-pub(in crate::engine::storage_engine) fn value_heap_bytes(value: &Value) -> usize {
-    match value {
-        Value::Bytes(bytes) => bytes.capacity(),
-        Value::String(text) => text.capacity(),
-        _ => 0,
-    }
-}
-
 pub(in crate::engine::storage_engine) fn lane_for_value(value: &Value) -> ValueLane {
     match value {
         Value::Bytes(_) | Value::String(_) => ValueLane::Blob,
@@ -130,16 +122,25 @@ pub(in crate::engine::storage_engine) fn persisted_chunk_payload<'a>(
     persisted_segment_maps: &'a HashMap<usize, Arc<PlatformMmap>>,
     chunk_ref: &PersistedChunkRef,
 ) -> Result<Cow<'a, [u8]>> {
+    persisted_payload_for_read(persisted_segment_maps, chunk_ref, &mut Default::default())
+}
+
+pub(in crate::engine::storage_engine) fn persisted_payload_for_read<'a>(
+    persisted_segment_maps: &'a HashMap<usize, Arc<PlatformMmap>>,
+    chunk_ref: &PersistedChunkRef,
+    scratch: &mut crate::query_memory::ReadCharge,
+) -> Result<Cow<'a, [u8]>> {
     let Some(mapped_segment) = persisted_segment_maps.get(&chunk_ref.segment_slot) else {
         return Err(TsinkError::DataCorruption(format!(
             "missing mapped segment slot {}",
             chunk_ref.segment_slot
         )));
     };
-    crate::engine::segment::chunk_payload_from_record(
+    crate::engine::segment::chunk_payload_for_read(
         mapped_segment.as_slice(),
         chunk_ref.chunk_offset,
         chunk_ref.chunk_len,
+        scratch,
     )
 }
 

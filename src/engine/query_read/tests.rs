@@ -9,10 +9,7 @@ use super::*;
 use crate::engine::chunk::ChunkHeader;
 
 fn default_future_skew_window(precision: TimestampPrecision) -> i64 {
-    super::super::duration_to_timestamp_units(
-        super::super::DEFAULT_FUTURE_SKEW_ALLOWANCE,
-        precision,
-    )
+    super::super::duration_to_timestamp_units(super::super::LEGACY_FUTURE_SKEW_ALLOWANCE, precision)
 }
 
 fn test_options(current_time_override: Option<i64>) -> ChunkStorageOptions {
@@ -24,6 +21,7 @@ fn test_options(current_time_override: Option<i64>) -> ChunkStorageOptions {
         partition_window: i64::MAX,
         max_active_partition_heads_per_series:
             crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+        reject_late_writes: false,
         max_writers: 2,
         write_timeout: Duration::from_secs(2),
         memory_budget_bytes: u64::MAX,
@@ -218,7 +216,9 @@ fn snapshot_in_memory_series_sources_release_shard_locks_without_select_wrapper(
     let (snapshot_ready_tx, snapshot_ready_rx) = mpsc::channel();
     let (snapshot_release_tx, snapshot_release_rx) = mpsc::channel();
     let snapshot_thread = thread::spawn(move || {
-        let snapshot = snapshot_storage.snapshot_in_memory_series_sources(query_series_id, 0, 256);
+        let snapshot = snapshot_storage
+            .snapshot_in_memory_series_sources(query_series_id, 0, 256, &mut Default::default())
+            .unwrap();
         snapshot_ready_tx
             .send(snapshot.active_point_count())
             .unwrap();
@@ -293,7 +293,11 @@ fn iterated_and_full_reads_match_for_persisted_and_active_exact_duplicates() {
         .unwrap()
         .series_id;
 
-    let merge_points = storage.collect_points_for_series(series_id, 0, 10).unwrap();
+    let mut cursor = storage.series_cursor(series_id, 0, 10).unwrap();
+    let mut merge_points = Vec::new();
+    while let Some(point) = cursor.next_visible().unwrap() {
+        merge_points.push(point);
+    }
     let iterated = storage
         .query_iter("cpu", crate::QueryOptions::new(0, 10).with_labels(labels))
         .unwrap()

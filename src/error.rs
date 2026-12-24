@@ -74,6 +74,17 @@ pub enum TsinkError {
         required: usize,
     },
 
+    /// Concurrent read buffers would exceed the query memory budget.
+    #[error(
+        "Query memory budget exceeded: budget {budget} bytes, required at least {required} bytes"
+    )]
+    QueryMemoryBudgetExceeded {
+        /// Configured read budget in bytes.
+        budget: usize,
+        /// Estimated total including the requested allocation.
+        required: usize,
+    },
+
     /// Creating the requested series would exceed the cardinality limit.
     #[error(
         "Series cardinality limit exceeded: limit {limit}, current {current}, requested {requested}"
@@ -168,6 +179,20 @@ pub enum TsinkError {
     /// Compression or decompression failed.
     #[error("Compression error: {0}")]
     Compression(String),
+
+    /// A write targeted a permanent mask. The entire batch was rejected.
+    #[error("A permanent mask covers timestamp {timestamp}")]
+    RangeMasked {
+        /// Rejected timestamp in the database's units.
+        timestamp: i64,
+    },
+
+    /// A replacement row fell outside the requested metric, labels or time range.
+    #[error("Replacement row {row} does not match the selection")]
+    ReplacementOutsideSelection {
+        /// Zero-based index in the replacement batch.
+        row: usize,
+    },
 
     /// A sample predates the effective retention cutoff.
     #[error("Data point with timestamp {timestamp} is outside the retention window")]

@@ -14,13 +14,16 @@ retention policy can permanently remove data.
 | `with_timestamp_precision` | Nanoseconds | Also accepts microseconds, milliseconds and seconds. All time arguments and downsampling intervals use this unit. |
 | `with_durability` | `Sync` | Selects when disk writes return. Read the [failure guarantees](durability.md) before changing it. |
 | `with_retention` | Disabled | Hides old samples, rejects expired writes and lets the engine reclaim memory or disk space. |
+| `with_retention_future_skew` | Zero | Optionally let visible future samples within this allowance advance the cutoff. |
 | `with_chunk_points` | 2,048 | Accepts 1 through 65,535. Smaller chunks trade more index entries for less decoding on narrow reads. |
 | `with_partition_duration` | One hour | Sets the width of time partitions, aligned to zero. |
 | `with_max_active_partition_heads_per_series` | 8 | Bounds open builders for out-of-order writes. Must be positive. |
+| `with_reject_late_writes` | `false` | Set to `true` for the earlier behavior of rejecting writes older than all open partitions at the head limit. |
 | `with_max_writers` | Available parallelism, at least one | Bounds concurrent write permits. Zero resets the default. Log appends still serialize. |
 | `with_write_timeout` | 30 seconds | Bounds waiting for admission. A running operation can take longer. |
 | `with_memory_budget` | Unlimited | Sets an approximate admission budget in bytes. |
-| `with_cardinality_limit` | Unlimited | Bounds distinct series identities. Hidden series can still consume an identity. |
+| `with_query_memory_budget` | Unlimited | Limits estimated bytes shared by simultaneous point reads and iterators. |
+| `with_cardinality_limit` | Unlimited | Bounds allocated series identities. Expired series and permanent masks can still hold a slot. |
 | `with_wal_size_limit` | Unlimited | Limits active log bytes including repeated series definitions and frame overhead. |
 
 All duration settings use `std::time::Duration`. Retention and partition
@@ -28,19 +31,46 @@ durations truncate to whole database ticks and must fit in
 `1..=i64::MAX` ticks. A periodic sync interval must be positive.
 Invalid settings fail when building the database.
 
-Allow room for each open time partition per series. At the limit, moving
-forward seals the oldest open builder. A late write requiring an older
-partition can fail with `LateWritePartitionFanoutExceeded`. Group backfills
-by time, increase the width, or allow more simultaneous partitions.
+At the head limit the engine seals the oldest active partition to make
+room for a new one, including during reverse-order imports. Sealed chunks
+remain readable. Grouping historical samples by time can reduce the number
+of small chunks and later compaction work. Enable `with_reject_late_writes(true)`
+to receive `LateWritePartitionFanoutExceeded` for a new partition older
+than every open head when all slots are occupied. This option applies to
+ordinary inserts. An explicit flush frees the heads.
 
-The memory budget charges active and sealed chunks, registry and index
-state, tombstones and the **full length** of mapped files. A large
-database can open for reads but have no write headroom. Concurrent
-writers can overshoot the estimate. Query vectors, retained iterators,
-temporary buffers, allocator overhead and other application memory also
-need space. Use `stats().memory_bytes`, `mapped_bytes` and `wal_bytes`
-alongside OS measurements. Disk usage also includes indexes, checkpoints,
-temporary outputs and compaction inputs.
+## Memory and log space
+
+`with_memory_budget` controls write admission. `stats().memory_bytes`
+combines active and sealed data (`buffer_bytes`), registry, indexes, caches
+and masks (`index_bytes`), and Windows segment buffers (`owned_segment_bytes`).
+On platforms using memory mapping, `mapped_bytes` reports the virtual
+length of mapped files separately. The OS controls resident pages.
+Writers reserve estimated growth during admission and recheck encoded
+buffer growth before publication. `reserved_write_bytes` tracks outstanding
+reservations, which may overlap allocations already reflected in the total.
+Edits check replacement data and the estimated net change in segment
+indexes before publication.
+On disk, preparation may have already flushed earlier batches. Deletion
+can release a series even when there is no budget for new writes.
+
+`with_query_memory_budget` is an independent estimate across concurrent
+point reads, including iterators held by callers. It charges captured
+inputs, decoding buffers, overlapping runs, median windows and result
+vectors during collection. A shared input can be charged to several
+readers. A narrow query can still need room to decode a full chunk.
+If the pool is full, reads return `QueryMemoryBudgetExceeded`. A streaming
+iterator can report the error mid-read. Drop unused iterators, reduce
+concurrency or read a smaller range before retrying. `query_memory_bytes`
+reports current reservations when this option is enabled.
+
+Allow extra headroom for temporary work during ingestion, editing and
+maintenance, allocator overhead, metadata searches, cache growth, retained
+file references and results owned by callers. Limits are estimates.
+Compare the counters with process and OS measurements. A database whose
+indexes exceed the storage budget can still open for reads. `wal_bytes`
+tracks active log records. Total disk usage also includes indexes,
+checkpoints, temporary outputs and compaction inputs.
 
 During sustained writes, background flushes can reclaim complete WAL
 files as newer batches arrive. The 64 MiB rotation target applies to
@@ -62,24 +92,23 @@ open-ended query bounds. Ranges require `start < end`. They include
 the start and exclude the end. A valid range with no samples returns
 no points. Negative timestamps are legal.
 
-For retention, write Unix timestamps. The cutoff is the later of wall
-time and the bounded observed data timestamp, minus the retention
-duration. A sample more than 15 minutes ahead of the clock becomes
-eligible as soon as it is within 15 minutes, including exactly at the
-boundary. Reads, writes and deletes use the same rule across restarts.
-Samples hidden by deletion ranges cannot advance the data reference.
-This also applies within a batch. A visible recent point can move the
-cutoff for other rows in that batch. A point at the cutoff survives.
+For retention, write Unix timestamps. The default cutoff is **wall time
+minus the retention duration**. A point exactly at the cutoff survives.
+A future-dated reading cannot expire an older reading on another sensor.
 Check `stats().retention_cutoff` when diagnosing `OutOfRetention`.
 
-Deleting a future-dated sample can lower the cutoff and make older
-samples visible again. The engine reclaims samples only once they are
-older than **wall time minus the retention duration**. Disk maintenance
+To restore the previous policy, set
+`with_retention_future_skew(Duration::from_secs(900))`. With a nonzero
+allowance the reference is the later of wall time and the latest visible
+timestamp at or before wall time plus the allowance. This includes new
+points in the same batch. A future point can become eligible as time
+advances. Removing or masking it can make older samples visible again.
+
+Physical cleanup always uses wall time minus the duration. Disk maintenance
 runs in the background. In memory, writes periodically reclaim expired
 samples. Admission pressure, `flush()` and `sync()` can run cleanup sooner.
-An idle in-memory database has no timer. Series identities and deletion
-ranges can remain allocated, and existing iterators keep their captured
-data until dropped.
+An idle in-memory database has no timer. Expired identities and masks may
+remain allocated. Existing iterators retain captured data until dropped.
 
 Expiry cannot guarantee erasure by a deadline. The [persistence
 example](../examples/persistent.rs) uses the system clock in seconds.

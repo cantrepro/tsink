@@ -6,6 +6,7 @@ pub(super) struct ChunkStorageOptions {
     pub(super) future_skew_window: i64,
     pub(super) retention_enforced: bool,
     pub(super) partition_window: i64,
+    pub(super) reject_late_writes: bool,
     pub(super) max_active_partition_heads_per_series: usize,
     pub(super) max_writers: usize,
     pub(super) write_timeout: Duration,
@@ -59,11 +60,12 @@ impl From<&Config> for ChunkStorageOptions {
                 duration_to_timestamp_units(d, timestamp_precision)
             }),
             future_skew_window: duration_to_timestamp_units(
-                DEFAULT_FUTURE_SKEW_ALLOWANCE,
+                builder.retention_future_skew,
                 timestamp_precision,
             )
             .max(0),
             retention_enforced: builder.retention.is_some(),
+            reject_late_writes: builder.reject_late_writes,
             partition_window: duration_to_timestamp_units(
                 builder.partition_duration,
                 timestamp_precision,

@@ -212,8 +212,8 @@ impl ChunkStorage {
         WritePrepareContext {
             series_validation: self.write_series_validation_context(),
             config: WritePrepareConfigContext {
-                chunk_point_cap: self.chunks.chunk_point_cap,
                 partition_window: self.runtime.partition_window,
+                reject_late_writes: self.runtime.reject_late_writes,
                 max_active_partition_heads_per_series: self
                     .runtime
                     .max_active_partition_heads_per_series,
@@ -262,6 +262,7 @@ impl ChunkStorage {
                 timestamps: self.series_timestamp_write_context(),
                 chunk_point_cap: self.chunks.chunk_point_cap,
                 partition_window: self.runtime.partition_window,
+                reject_late_writes: self.runtime.reject_late_writes,
                 max_active_partition_heads_per_series: self
                     .runtime
                     .max_active_partition_heads_per_series,

@@ -37,6 +37,45 @@ pub(super) struct SeriesVisibilitySummary {
     pub(super) ranges: Vec<SeriesVisibilityRangeSummary>,
 }
 
+impl SeriesVisibilitySummary {
+    // Vec::extend may double the buffer before normalization. Charge at
+    // most the space that can remain in the cache after publication.
+    pub(super) fn range_growth_bytes(summary: Option<&Self>, incoming: usize) -> usize {
+        let (len, cap) = summary.map_or((0, 0), |s| (s.ranges.len(), s.ranges.capacity()));
+        let required = len.saturating_add(incoming);
+        if required <= cap {
+            return 0;
+        }
+        let retained = required
+            .max(cap.saturating_mul(2))
+            .clamp(4, SERIES_VISIBILITY_SUMMARY_MAX_RANGES);
+        retained.saturating_sub(cap) * std::mem::size_of::<SeriesVisibilityRangeSummary>()
+    }
+
+    // Normalize both incremental and rebuilt summaries the same way.
+    // Limit the allocation as well as the number of ranges. A single large
+    // batch may collapse from a million timestamps to just one interval.
+    pub(super) fn normalize_ranges(ranges: &mut Vec<SeriesVisibilityRangeSummary>) -> bool {
+        ranges.sort_unstable_by_key(|range| (range.min_ts, range.max_ts, !range.exact));
+        ranges.dedup_by(|next, previous| {
+            if next.min_ts > previous.max_ts.saturating_add(1) {
+                return false;
+            }
+            previous.max_ts = previous.max_ts.max(next.max_ts);
+            previous.exact &= next.exact;
+            true
+        });
+        let truncated = ranges.len() > SERIES_VISIBILITY_SUMMARY_MAX_RANGES;
+        if truncated {
+            ranges.drain(..ranges.len() - SERIES_VISIBILITY_SUMMARY_MAX_RANGES);
+        }
+        if ranges.capacity() > SERIES_VISIBILITY_SUMMARY_MAX_RANGES {
+            ranges.shrink_to_fit();
+        }
+        truncated
+    }
+}
+
 pub(super) const NUMERIC_LANE_ROOT: &str = "lane_numeric";
 pub(super) const BLOB_LANE_ROOT: &str = "lane_blob";
 pub(super) const WAL_DIR_NAME: &str = "wal";

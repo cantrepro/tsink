@@ -172,6 +172,7 @@ impl LogicalWalWrite<'_> {
         self.closed = true;
         self.writer.suffix = self.pending_suffix;
         let mut p = self.wal.progress.lock();
+        let was_clean = p.durable == p.published.last;
         p.published = self.pending;
         p.active_bytes = self.len;
         if self.synced {
@@ -179,6 +180,11 @@ impl LogicalWalWrite<'_> {
             if result.is_ok() {
                 p.durable = self.pending.last;
                 self.writer.last_sync = Instant::now();
+            }
+        }
+        if was_clean && p.durable != p.published.last {
+            if let Some(worker) = self.wal.sync_worker.get() {
+                worker.unpark();
             }
         }
         result.map(|()| self.pending.last)
@@ -373,6 +379,34 @@ impl FramedWal {
         self.progress.lock().durable = boundary.last;
         writer.last_sync = Instant::now();
         Ok(())
+    }
+
+    pub(in crate::engine) fn periodic(&self) -> bool {
+        matches!(self.sync_mode, WalSyncMode::Periodic(_))
+    }
+
+    pub(in crate::engine) fn sync_pending(&self) -> bool {
+        let p = self.progress.lock();
+        p.durable != p.published.last
+    }
+
+    // Register before checking for pending work so a clean-to-dirty
+    // transition cannot miss the wakeup. The writer serializes timer
+    // sync with appends, rotation and retirement.
+    pub(in crate::engine) fn sync_when_due(&self) -> Result<Option<Duration>> {
+        let WalSyncMode::Periodic(interval) = self.sync_mode else {
+            return Ok(None);
+        };
+        self.sync_worker.get_or_init(std::thread::current);
+        let mut writer = self.writer.lock();
+        if self.sync_pending() {
+            let remaining = interval.saturating_sub(writer.last_sync.elapsed());
+            if !remaining.is_zero() {
+                return Ok(Some(remaining));
+            }
+            self.sync_if_pending_locked(&mut writer)?;
+        }
+        Ok(None)
     }
 
     pub(crate) fn sync(&self) -> Result<()> {

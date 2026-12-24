@@ -1414,6 +1414,15 @@ pub(crate) fn chunk_payload_from_record<'a>(
     chunk_offset: u64,
     chunk_len: u32,
 ) -> Result<Cow<'a, [u8]>> {
+    chunk_payload_for_read(bytes, chunk_offset, chunk_len, &mut Default::default())
+}
+
+pub(crate) fn chunk_payload_for_read<'a>(
+    bytes: &'a [u8],
+    chunk_offset: u64,
+    chunk_len: u32,
+    scratch: &mut crate::query_memory::ReadCharge,
+) -> Result<Cow<'a, [u8]>> {
     let offset = usize::try_from(chunk_offset).map_err(|_| {
         TsinkError::DataCorruption(format!("chunk offset {chunk_offset} exceeds usize"))
     })?;
@@ -1459,6 +1468,9 @@ pub(crate) fn chunk_payload_from_record<'a>(
 
     let payload = &record[payload_start..payload_end];
     if chunk_payload_uses_zstd(chunk_flags)? {
+        if scratch.enabled() {
+            scratch.add(read_u32_at(payload, 0)? as usize)?;
+        }
         return Ok(Cow::Owned(decompress_chunk_payload_zstd(payload)?));
     }
 

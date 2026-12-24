@@ -3,7 +3,9 @@
 A `Database` is a synchronous, cloneable handle to one local engine.
 The process lock is held for the lifetime of the open directory. A disk
 database has workers for flushing, refreshing the persisted index and
-compacting. An in-memory database creates none. Cloning a handle shares
+compacting. Periodic durability adds a worker that sleeps while the WAL
+is clean. The first pending write wakes it to wait for the next sync
+deadline. An in-memory database creates no workers. Cloning a handle shares
 the engine and workers. There is no separate read-only open. A second
 open of the same path, including from another process, can return
 `DatabaseLocked` after a short retry. The OS releases a terminated
@@ -18,7 +20,7 @@ with a database identity. Initialization requires a new or empty directory.
 ## From a batch to visible points
 
 1. Take a writer permit and recheck that the engine is open. Validate
-   metrics, labels, timestamps and batch bounds before locking the
+   metrics, labels, timestamps, batch bounds and masks before locking the
    affected registry shards in ascending order.
    Resolve metric and canonical label sets to integer series IDs. Interned
    strings avoid repeating every label in every in-memory point.
@@ -34,15 +36,17 @@ with a database identity. Initialization requires a new or empty directory.
    rules and errors after a marker rename.
 4. Install the prepared batch under the visibility lock. Failed
    preparation releases reservations. Readers capture either side of a
-   publication without seeing a partially installed batch in one series.
+   publication. All series in one point read see the same committed batches.
 
 Each series can have several active time partitions. A builder grows its
 first point block on demand. Readers share completed blocks that fall
 entirely within the query range. They copy matching points from partially
 covered blocks and the unfinished tail. A full builder seals an ordered
 chunk. Time partitioning limits the work of inserting late samples
-without keeping an unbounded number of builders. Partition and
-memory limits can reject new writes. No external service or async runtime
+without keeping an unbounded number of builders. The oldest active head
+seals to make room for an incoming partition, even on a historical import.
+The optional strict policy can reject a new partition older than all open
+heads at the limit. No external service or async runtime
 is involved.
 
 ## Coordinating writers and maintenance
@@ -62,6 +66,13 @@ batch lock to capture whole batches. After commit, the writer releases
 identity locks before trying to relieve memory pressure. It keeps its
 permit until that work finishes so close cannot release the directory
 lock underneath it.
+
+Writers with a memory budget reserve capacity while creating keys, then
+reserve estimated growth through the batch commit. Before publishing
+the WAL, they check the prepared builders and encoded chunks and request
+any additional space. Rollback and publication both release reservations.
+Physical memory can vary with allocator behavior, cache growth, concurrent
+maintenance, temporary copies and resident pages of mapped files.
 
 A foreground flush [drains writer permits](../src/engine/core_impl/utilities.rs)
 before taking the maintenance lock shared by flush and refresh workers.
@@ -102,9 +113,14 @@ tied there. When it is hidden the search must include earlier points.
 The cursor decodes matching chunks as needed. Peak memory depends on
 overlap, variable payloads and the requested operation. A collecting query
 also owns the result vector. Most reductions maintain running state,
-while exact median buffers a window. Each series in `read_many` can see
-intervening changes. Use a [snapshot](recovery.md) for a common view
-across series.
+while exact median buffers a window. The optional shared query budget
+accounts for snapshots, decoding and results during collection. A cursor
+holds its accounting reference even after the last database handle closes.
+
+`read_many` and `read_metric` take a single shared visibility lock while
+resolving identities and capturing all input references, value families
+and one retention cutoff. Decoding happens after releasing this lock.
+Separate queries can observe intervening changes.
 
 ## From chunks to immutable segments
 
@@ -145,7 +161,7 @@ L0 and L1 compaction select bounded windows, preferring overlap.
 Publication can wake the compactor early. It releases its lock between
 passes and pauses after eight productive passes to let other work run.
 Outputs go to the next level, up to L2. The merge uses the query ordering
-and applies deletion ranges. Once the outputs are durable, the lane
+and applies permanent masks. Once the outputs are durable, the lane
 inventory records which inputs can be retired. After a crash, recovery
 keeps all complete segments until it can verify the inventory. Readers can
 finish with their old references while later readers use the new index.
@@ -160,17 +176,41 @@ file changes during use violate the ownership contract.
 
 ## Deletion, retention and recovery
 
-Deletion matches currently visible series and combines their half-open
-ranges. One manifest publishes changed deletion shards across both lanes.
-A deletion continues to mask later writes in its range. Retaining the
-key alongside the deletion prevents reuse of an identity from reviving
-old samples.
+Ordinary deletion, range replacement and upserts share an
+[edit pipeline](../src/engine/edits.rs). It drains writers and maintenance
+and validates corrections privately. In memory, it filters only the
+selected active heads and sealed chunks. Unrelated heads stay open.
+One visibility lock publishes the replacements. On disk the engine
+first flushes earlier batches and retires their WAL records. Otherwise
+replay could bring back a deleted sample after the edit removes its last
+segment checkpoint.
 
-Retention filters reads and admission using the later of wall time and
-the latest unmasked timestamp within the allowed skew. The engine tracks
-the next timestamp that could enter the window. It refreshes the affected
-series at that boundary or when the clock rolls back far enough to exclude
-the current reference. Deleting a future sample can lower this reference.
+A disk edit holds the compaction lock through publication. It rewrites
+affected segments at their existing level, stages additions at L0 and
+commits [both inventories together](storage-format.md#segment-inventory-and-contents).
+Readers can still use the old mappings. After publication one visibility
+transition removes old index entries and installs the new roots. This
+lets replacements reuse index capacity without exposing a gap to readers.
+Series discovery also holds a shared lock on key bindings while walking
+the metadata indexes. An edit takes the exclusive lock during installation
+so discovery sees a complete set of bindings.
+
+A fully removed series with no mask releases its slot. The registry keeps
+its ID high-water mark and checkpoints removals before writers can reuse
+an old key. Old files can then be reclaimed.
+
+Permanent masks use a separate path. `mask` combines half-open ranges for
+currently visible matches and publishes changed shards in one manifest
+across both lanes. Holding all writer permits through publication prevents
+an insert from passing validation against an outdated mask. The mask keeps
+the key and family even after compaction removes its final point.
+
+Retention uses wall time by default. With future skew enabled the engine
+tracks the next timestamp that could advance the reference, up to the
+configured allowance. It refreshes affected series at that boundary or
+when a clock rollback excludes the current reference. Under that policy
+deleting a future point can reveal older data.
+
 Both storage modes use wall time alone to decide which samples they can
 discard permanently. Disk maintenance retires expired segments and
 rewrites mixed segments, checking for a clock rollback before publication.
