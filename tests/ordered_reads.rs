@@ -143,6 +143,69 @@ fn compression_preserves_signed_zeros_and_nan_payloads_bit_for_bit() -> Result<(
 }
 
 #[test]
+fn disjoint_chunks_keep_stream_order_and_exact_ties_when_collected() -> Result<()> {
+    let temp = tempdir()?;
+    let db = Config::new().with_chunk_points(8).open(temp.path())?;
+    let a = f64::from_bits(0x7ff8_0000_0000_0001);
+    let b = f64::from_bits(0x7ff8_0000_0000_0002);
+    for start in [10, 0] {
+        let rows =
+            [b, -0.0, a, 0.0, b, a, -0.0, 0.0].map(|v| Row::new("ties", DataPoint::new(start, v)));
+        db.insert_batch(&rows)?;
+    }
+    let bits = |points: Vec<DataPoint>| {
+        points
+            .into_iter()
+            .map(|p| (p.timestamp, p.value.as_f64().unwrap().to_bits()))
+            .collect::<Vec<_>>()
+    };
+    let check = |db: &Database, times: &[i64]| -> Result<()> {
+        let expected = times
+            .iter()
+            .flat_map(|&ts| [-0.0, 0.0, a, b].map(|v| (ts, v.to_bits())))
+            .collect::<Vec<_>>();
+        let query = db.query("ties");
+        assert_eq!(
+            bits(query.clone().iter()?.collect::<Result<_>>()?),
+            expected
+        );
+        // Offset three starts at the last distinct value of a chunk.
+        assert_eq!(
+            bits(query.clone().offset(3).limit(2).collect()?),
+            expected[3..expected.len().min(5)]
+        );
+        assert_eq!(
+            query
+                .clone()
+                .aggregate(Aggregation::Count)?
+                .unwrap()
+                .value
+                .as_u64(),
+            Some(2 * times.len() as u64)
+        );
+        assert_eq!(bits(query.collect()?), expected);
+        assert_eq!(
+            bits(db.read_metric("ties", 0..11)?.pop().unwrap().points),
+            expected
+        );
+        assert_eq!(
+            bits(db.query("ties").range(1..11).collect()?),
+            expected[expected.len() - 4..]
+        );
+        Ok(())
+    };
+    check(&db, &[0, 10])?;
+    db.flush()?;
+    check(&db, &[0, 10])?;
+    db.mask(&SeriesSelection::new().with_metric("ties").with_range(0..1))?;
+    check(&db, &[10])?;
+    db.close()?;
+    let db = Database::open(temp.path())?;
+    check(&db, &[10])?;
+    db.close()
+}
+
+#[test]
 fn streaming_skips_absent_series() -> Result<()> {
     let db = Database::in_memory()?;
     db.insert("here", 1, true)?;

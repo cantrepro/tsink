@@ -260,7 +260,7 @@ impl SeriesRegistry {
         (series_id as usize) % SERIES_REGISTRY_SHARD_COUNT
     }
 
-    fn next_series_id_value(&self) -> SeriesId {
+    pub(super) fn next_series_id_value(&self) -> SeriesId {
         self.next_series_id.load(Ordering::Acquire).max(1)
     }
 

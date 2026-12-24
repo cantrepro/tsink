@@ -87,25 +87,6 @@ impl ChunkStorage {
             ))
     }
 
-    fn normalize_series_visibility_ranges(ranges: &mut Vec<SeriesVisibilityRangeSummary>) {
-        if ranges.len() <= 1 {
-            return;
-        }
-        ranges.sort_by_key(|range| (range.min_ts, range.max_ts, !range.exact));
-        let mut merged = Vec::<SeriesVisibilityRangeSummary>::with_capacity(ranges.len());
-        for range in ranges.drain(..) {
-            if let Some(current) = merged.last_mut() {
-                if range.min_ts <= current.max_ts.saturating_add(1) {
-                    current.max_ts = current.max_ts.max(range.max_ts);
-                    current.exact &= range.exact;
-                    continue;
-                }
-            }
-            merged.push(range);
-        }
-        *ranges = merged;
-    }
-
     fn single_timestamp_visibility_range(
         timestamp: i64,
         tombstone_ranges: Option<&[tombstone::TombstoneRange]>,
@@ -245,26 +226,12 @@ impl ChunkStorage {
             }
         }
 
-        Self::normalize_series_visibility_ranges(&mut ranges);
-        if ranges.len() > SERIES_VISIBILITY_SUMMARY_MAX_RANGES {
-            let drop_count = ranges
-                .len()
-                .saturating_sub(SERIES_VISIBILITY_SUMMARY_MAX_RANGES);
-            ranges.drain(..drop_count);
-            return Ok(SeriesVisibilitySummary {
-                latest_visible_timestamp: latest_visible,
-                latest_bounded_visible_timestamp: latest_bounded_visible,
-                exhaustive_floor_inclusive: ranges.first().map(|range| range.min_ts),
-                truncated_before_floor: true,
-                ranges,
-            });
-        }
-
+        let truncated_before_floor = SeriesVisibilitySummary::normalize_ranges(&mut ranges);
         Ok(SeriesVisibilitySummary {
             latest_visible_timestamp: latest_visible,
             latest_bounded_visible_timestamp: latest_bounded_visible,
             exhaustive_floor_inclusive: ranges.first().map(|range| range.min_ts),
-            truncated_before_floor: false,
+            truncated_before_floor,
             ranges,
         })
     }
@@ -294,16 +261,20 @@ impl ChunkStorage {
                 for (series_id, summary) in updates {
                     let latest = summary.latest_visible_timestamp;
                     let latest_bounded = summary.latest_bounded_visible_timestamp;
-                    let previous_bounded = bounded_cache.get(&series_id).copied().flatten();
+                    let bounded = bounded_cache.entry(series_id).or_default();
+                    let previous_bounded = *bounded;
                     if previous_bounded == Some(current_bounded)
                         && latest_bounded.unwrap_or(i64::MIN) < current_bounded
                     {
                         repair_needed = true;
                     }
 
-                    summaries.insert(series_id, summary);
-                    cache.insert(series_id, latest);
-                    bounded_cache.insert(series_id, latest_bounded);
+                    // Replacing an entry in a full HashMap with insert can
+                    // grow the table even when no key was added. Reuse the
+                    // existing slots just as incremental ingestion does.
+                    *summaries.entry(series_id).or_default() = summary;
+                    *cache.entry(series_id).or_default() = latest;
+                    *bounded = latest_bounded;
                     if let Some(latest_bounded) = latest_bounded {
                         next_bounded = next_bounded.max(latest_bounded);
                     }

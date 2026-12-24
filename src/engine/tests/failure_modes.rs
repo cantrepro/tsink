@@ -108,6 +108,53 @@ fn failure_fixture(root: &Path) -> (Arc<ChunkStorage>, crate::Database) {
 }
 
 #[test]
+fn idle_wal_sync_failure_preserves_pending_status_and_fences_writes() -> crate::Result<()> {
+    let dir = TempDir::new()?;
+    let storage = super::super::bootstrap::open(
+        Config::new()
+            .with_data_path(dir.path())
+            .with_durability(crate::Durability::Periodic(Duration::from_millis(100))),
+        false,
+    )?;
+    let db = crate::Database::from_storage(storage.clone());
+    // Keep other workers stopped to isolate the timer. An append that
+    // already synchronized its own batch starts a fresh interval.
+    for _ in 0..3 {
+        db.insert("reading", 1, 12)?;
+        if db.stats().wal_sync_pending {
+            break;
+        }
+    }
+    assert!(db.stats().wal_sync_pending);
+    let wal = storage.persisted.wal.as_ref().unwrap();
+    let failure = crate::engine::fs_utils::fail_directory_sync_once(
+        wal.path().parent().unwrap().to_path_buf(),
+        "timer directory sync",
+    );
+    storage.start_periodic_wal_sync()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while storage.ensure_open().is_ok() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timer failed to report an error"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(failure);
+    let stats = db.stats();
+    assert!(stats.wal_sync_pending);
+    assert!(stats.background_error.unwrap().contains("wal_sync"));
+    assert!(matches!(
+        db.insert("reading", 2, 20),
+        Err(TsinkError::StorageShuttingDown)
+    ));
+    db.close()?;
+    let db = crate::Database::open(dir.path())?;
+    assert_eq!(db.query("reading").collect()?, [DataPoint::new(1, 12)]);
+    db.close()
+}
+
+#[test]
 fn interrupted_appends_restore_data_and_marker_before_retry() {
     use crate::engine::interruption::Fault;
     use std::io::ErrorKind;
@@ -305,4 +352,199 @@ fn paged_registry_survives_interrupted_checkpoint_replay_and_restore() -> crate:
         }
         Ok(())
     })
+}
+
+#[test]
+fn edit_failure_before_publication_preserves_both_lanes_and_allows_retry() -> crate::Result<()> {
+    use crate::engine::interruption::Fault;
+    for fault in [Fault::SegmentFull, Fault::MetadataFull, Fault::RenameDenied] {
+        let root = TempDir::new()?;
+        let (storage, db) = failure_fixture(root.path());
+        db.insert("n", 1, 100)?;
+        db.insert("b", 1, "before")?;
+        db.flush()?;
+        let replacement = [
+            Row::new("n", DataPoint::new(1, 10)),
+            Row::new("b", DataPoint::new(1, "after")),
+            Row::new("extra", DataPoint::new(1, true)),
+        ];
+        let edit = || db.replace_range(&SeriesSelection::new().with_range(1..2), &replacement);
+        let error = fault.during(edit).unwrap_err();
+        assert!(!matches!(error, TsinkError::CommitUncertain { .. }));
+        assert_eq!(db.stats().series, 2);
+        assert_eq!(db.query("n").latest()?, Some(DataPoint::new(1, 100)));
+        assert_eq!(db.query("b").latest()?, Some(DataPoint::new(1, "before")));
+        storage.stop_workers_and_release()?;
+        drop(db);
+        let (_, db) = failure_fixture(root.path());
+        assert_eq!(db.stats().series, 2);
+        assert_eq!(db.query("n").latest()?, Some(DataPoint::new(1, 100)));
+        assert_eq!(db.query("b").latest()?, Some(DataPoint::new(1, "before")));
+        db.replace_range(&SeriesSelection::new().with_range(1..2), &replacement)?;
+        assert_eq!(db.stats().series, 3);
+        db.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn uncertain_edit_fences_writes_and_recovery_checks_the_whole_decision() -> crate::Result<()> {
+    use crate::engine::fs_utils::fail_directory_sync_matching_once;
+    use crate::engine::segment::set::FILE_NAME;
+    use std::fs;
+    let root = TempDir::new()?;
+    let (storage, db) = failure_fixture(root.path());
+    db.insert("count", 3, 200)?;
+    db.insert("text", 3, "old")?;
+    db.flush()?;
+    let numeric = root.path().canonicalize()?.join(NUMERIC_LANE_ROOT);
+    let marker = numeric.join(FILE_NAME);
+    let snapshot = db.query("count").iter()?;
+    // Model a reader that passed the public lifecycle check but hasn't
+    // acquired the visibility fence when the edit fails.
+    storage.ensure_open()?;
+    let resume_read = || storage.cursor_for_metric("count", &[], 0, 4);
+    {
+        let _failure = fail_directory_sync_matching_once(
+            move |candidate| {
+                candidate == numeric
+                    && fs::read(candidate.join(FILE_NAME))
+                        .is_ok_and(|bytes| bytes.starts_with(b"TSE1"))
+            },
+            "interrupted paired inventory sync",
+        );
+        let rows = [
+            Row::new("count", DataPoint::new(3, 20)),
+            Row::new("new", DataPoint::new(3, "replacement")),
+        ];
+        assert!(matches!(
+            db.replace_range(&SeriesSelection::new(), &rows),
+            Err(TsinkError::CommitUncertain { .. })
+        ));
+    }
+    assert!(matches!(
+        db.insert("x", 4, 8),
+        Err(TsinkError::StorageShuttingDown)
+    ));
+    assert!(matches!(db.flush(), Err(TsinkError::StorageShuttingDown)));
+    assert!(matches!(
+        db.query("new").latest(),
+        Err(TsinkError::StorageShuttingDown)
+    ));
+    assert!(matches!(
+        resume_read(),
+        Err(TsinkError::StorageShuttingDown)
+    ));
+    assert_eq!(
+        snapshot.collect::<crate::Result<Vec<_>>>()?,
+        [DataPoint::new(3, 200)]
+    );
+    db.close()?;
+    let committed = fs::read(&marker)?;
+    assert_eq!(&committed[..4], b"TSE1");
+    for offset in [0, 4, 8, committed.len() / 2, committed.len() - 1] {
+        let mut bad = committed.clone();
+        bad[offset] ^= 1;
+        fs::write(&marker, &bad)?;
+        assert!(crate::Database::open(root.path()).is_err());
+        assert_eq!(fs::read(&marker)?, bad);
+    }
+    fs::write(&marker, &committed)?;
+    let staging = fs::read_dir(root.path().join(BLOB_LANE_ROOT).join("segments/L0"))?
+        .map(|entry| entry.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".tmp-seg-")
+        })
+        .unwrap();
+    let data = staging.join("chunks.bin");
+    let bytes = fs::read(&data)?;
+    fs::write(&data, &bytes[..bytes.len() - 1])?;
+    assert!(crate::Database::open(root.path()).is_err());
+    assert_eq!(fs::read(&marker)?, committed);
+    fs::write(&data, bytes)?;
+    for _ in 0..2 {
+        let db = crate::Database::open(root.path())?;
+        assert_eq!(db.query("count").collect()?, [DataPoint::new(3, 20)]);
+        assert_eq!(
+            db.query("new").collect()?,
+            [DataPoint::new(3, "replacement")]
+        );
+        assert!(db.query("text").latest()?.is_none());
+        assert_eq!(db.stats().series, 2);
+        db.close()?;
+    }
+    assert!(!staging.exists());
+    assert_eq!(&fs::read(&marker)?[..4], b"TSLS");
+    Ok(())
+}
+
+#[test]
+fn interrupted_registry_checkpoint_after_deletion_allows_fresh_binding_on_reopen(
+) -> crate::Result<()> {
+    let root = TempDir::new()?;
+    let (_, db) = failure_fixture(root.path());
+    db.insert("load", 1, 12)?;
+    db.flush()?;
+    {
+        // The lane inventories are durable, but the old incremental
+        // registry entry may coexist with the new empty checkpoint.
+        let failure = crate::engine::fs_utils::fail_directory_sync_once(
+            root.path().canonicalize()?,
+            "registry after removal",
+        );
+        let result = db.delete(&SeriesSelection::new());
+        drop(failure);
+        assert!(
+            matches!(result, Err(TsinkError::CommitUncertain { .. })),
+            "{result:?}"
+        );
+        assert_eq!(db.stats().series, 0);
+        assert!(matches!(
+            db.insert("load", 1, 42),
+            Err(TsinkError::StorageShuttingDown)
+        ));
+    }
+    db.close()?;
+    let (storage, db) = failure_fixture(root.path());
+    assert_eq!(db.stats().series, 0);
+    db.insert("load", 1, "backfilled")?;
+    storage.stop_workers_and_release()?;
+    let db = crate::Database::open(root.path())?;
+    assert_eq!(db.stats().series, 1);
+    assert_eq!(
+        db.query("load").collect()?,
+        [DataPoint::new(1, "backfilled")]
+    );
+    db.close()
+}
+
+#[test]
+fn full_delete_then_wal_only_backfill_replays_with_one_key_binding() -> crate::Result<()> {
+    let root = TempDir::new()?;
+    let (storage, db) = failure_fixture(root.path());
+    for i in 0..6 {
+        db.insert("load", i, i)?;
+        db.insert("note", i, "pending")?;
+        db.flush()?;
+    }
+    storage.compact_until_settled()?;
+    let before = db.query("load").iter()?;
+    db.delete(&SeriesSelection::new())?;
+    assert_eq!(db.stats().series, 0);
+    db.insert("load", 1, "corrected type")?;
+    db.insert("note", 1, false)?;
+    assert!(db.stats().wal_bytes > 0);
+    storage.stop_workers_and_release()?;
+    let db = crate::Database::open(root.path())?;
+    assert_eq!(db.stats().series, 2);
+    assert_eq!(
+        db.query("load").collect()?,
+        [DataPoint::new(1, "corrected type")]
+    );
+    assert_eq!(db.query("note").collect()?, [DataPoint::new(1, false)]);
+    assert_eq!(before.collect::<crate::Result<Vec<_>>>()?.len(), 6);
+    db.close()
 }

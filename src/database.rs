@@ -95,7 +95,9 @@ impl Database {
     /// batch is visible but synchronization failed after publication. Check
     /// the storage device and call [`sync`](Self::sync) before relying on it.
     /// Repeating identical samples does not duplicate points in query results.
-    /// Different values at the same timestamp remain distinct.
+    /// Different values at the same timestamp remain distinct. Use
+    /// [`upsert_batch`](Self::upsert_batch) to replace them. A permanent mask
+    /// rejects the entire batch with [`crate::TsinkError::RangeMasked`].
     ///
     /// ```
     /// # fn main() -> tsink::Result<()> {
@@ -130,8 +132,8 @@ impl Database {
     }
 
     /// Read one half-open time range for each supplied series in input order.
-    /// Each series is read independently, so concurrent writes can be visible
-    /// between series. A missing series has an empty points vector.
+    /// All series share a single view and retention cutoff. A missing series
+    /// has an empty points vector.
     /// To stream results, call [`Query::iter`] once per series and consume each
     /// iterator before starting the next series.
     pub fn read_many(
@@ -144,28 +146,23 @@ impl Database {
             .select_many(series, range.start, range.end)
     }
 
-    /// Read every series for one metric, sorted by label set, omitting empty results.
+    /// Read one consistent view of every series for a metric, sorted by label
+    /// set and omitting empty results.
     pub fn read_metric(&self, metric: &str, range: Range<i64>) -> Result<Vec<SeriesPoints>> {
         self.handle
             .storage
             .select_all(metric, range.start, range.end)
-            .map(|series| {
-                series
-                    .into_iter()
-                    .map(|(labels, points)| SeriesPoints {
-                        series: MetricSeries {
-                            name: metric.into(),
-                            labels,
-                        },
-                        points,
-                    })
-                    .collect()
-            })
     }
 
-    /// Hide matching points with deletion ranges, persisted on disk for local
-    /// databases. An unrestricted selection covers every visible series.
-    /// Deletions also hide later writes into a deleted range of the same series.
+    /// Remove existing points selected by metric, labels and a half-open
+    /// range. An unrestricted selection covers every visible series.
+    /// Later inserts in the same range are visible. For a permanent exclusion
+    /// use [`mask`](Self::mask). For an atomic correction use
+    /// [`replace_range`](Self::replace_range).
+    ///
+    /// Edits pause writers and on disk flush pending data and rewrite affected
+    /// segments. On [`CommitUncertain`](crate::TsinkError::CommitUncertain), close and
+    /// reopen the database to finish recovery before checking the result.
     ///
     /// ```
     /// # fn main() -> tsink::Result<()> {
@@ -175,10 +172,64 @@ impl Database {
     /// let bad = SeriesSelection::new().with_metric("speed").with_range(5..6);
     /// assert_eq!(db.delete(&bad)?.tombstones_applied, 1);
     /// assert!(db.query("speed").latest()?.is_none());
+    /// db.insert("speed", 5, 14.0)?;
+    /// assert_eq!(db.query("speed").latest()?.unwrap().value_as_f64(), Some(14.0));
     /// # db.close() }
     /// ```
     pub fn delete(&self, selection: &SeriesSelection) -> Result<DeleteSeriesResult> {
-        self.handle.storage.delete_series(selection)
+        self.handle.storage.edit_rows(Some(selection), &[])
+    }
+
+    /// Permanently hide the selected range for each series with a matching
+    /// visible point. Future writes into those ranges return
+    /// [`crate::TsinkError::RangeMasked`]. Masks do not extend to new series.
+    /// This is the exclusion behavior of earlier versions of [`delete`](Self::delete).
+    pub fn mask(&self, selection: &SeriesSelection) -> Result<DeleteSeriesResult> {
+        self.handle.storage.mask_series(selection)
+    }
+
+    /// Atomically delete the selected points and insert the replacement rows.
+    /// Each row must match the selection, including its half-open range.
+    /// Matching new series are allowed. Omitting a range covers all timestamps.
+    /// Distinct input values at the same timestamp are preserved as for
+    /// [`insert_batch`](Self::insert_batch). See [`delete`](Self::delete) for
+    /// the cost and recovery behavior of edits.
+    pub fn replace_range(
+        &self,
+        selection: &SeriesSelection,
+        rows: &[Row],
+    ) -> Result<DeleteSeriesResult> {
+        self.handle.storage.edit_rows(Some(selection), rows)
+    }
+
+    /// Replace every value at this timestamp for an unlabeled series.
+    /// Inserts a new point if none exists. See [`upsert_batch`](Self::upsert_batch).
+    pub fn upsert(&self, metric: &str, timestamp: i64, value: impl Into<Value>) -> Result<()> {
+        self.upsert_batch(&[Row::new(metric, DataPoint::new(timestamp, value))])
+    }
+
+    /// Replace every value at this timestamp for an exact label set.
+    /// Inserts a new point if none exists. See [`upsert_batch`](Self::upsert_batch).
+    pub fn upsert_labeled(
+        &self,
+        metric: &str,
+        labels: &[Label],
+        timestamp: i64,
+        value: impl Into<Value>,
+    ) -> Result<()> {
+        self.upsert_batch(&[Row::with_labels(
+            metric,
+            labels.to_vec(),
+            DataPoint::new(timestamp, value),
+        )])
+    }
+
+    /// Atomically replace all existing values at each supplied series and
+    /// timestamp. If a key occurs more than once the last row wins.
+    /// Validation covers the entire batch. See [`delete`](Self::delete) for
+    /// the cost and recovery behavior of edits.
+    pub fn upsert_batch(&self, rows: &[Row]) -> Result<()> {
+        self.handle.storage.edit_rows(None, rows).map(|_| ())
     }
 
     /// Finish pending writes and publish their immutable segments.
@@ -326,40 +377,19 @@ impl Query<'_> {
 
     /// Read matching points. No matches produce an empty vector.
     pub fn collect(self) -> Result<Vec<DataPoint>> {
-        if self.options.offset == 0
-            && self.options.limit.is_none()
-            && self.options.aggregation.is_none()
-        {
-            self.db.handle.storage.select(
-                self.metric,
-                &self.options.labels,
-                self.options.start,
-                self.options.end,
-            )
-        } else {
-            self.db
-                .handle
-                .storage
-                .select_with_options(self.metric, self.options)
-        }
+        self.db
+            .handle
+            .storage
+            .select_with_options(self.metric, self.options)
     }
 
-    /// Replace the contents of a reusable output buffer.
+    /// Replace the contents of a reusable output buffer, including for
+    /// paginated reads. The buffer is empty if the read fails.
     pub fn collect_into(self, out: &mut Vec<DataPoint>) -> Result<()> {
-        if self.options.offset == 0 && self.options.limit.is_none() {
-            self.db.handle.storage.select_into(
-                self.metric,
-                &self.options.labels,
-                self.options.start,
-                self.options.end,
-                out,
-            )
-        } else {
-            let points = self.collect()?;
-            out.clear();
-            out.extend(points);
-            Ok(())
-        }
+        self.db
+            .handle
+            .storage
+            .collect_into(self.metric, self.options, out)
     }
 
     /// Read the last point in the range, if any. Ties follow the same
@@ -399,16 +429,30 @@ impl Query<'_> {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Stats {
-    /// Number of allocated series identities, including those hidden by retention.
+    /// Allocated series identities, including those kept for permanent masks or hidden by retention.
     pub series: usize,
     /// Immutable segments currently visible to queries.
     pub segments: usize,
     /// Estimated memory charged to the configured budget, in bytes.
     pub memory_bytes: usize,
-    /// Bytes mapped from segment files. This is virtual size, not resident memory.
+    /// Storage growth reserved by in-flight writers. These reservations are
+    /// released on publication or rollback and can overlap current allocations.
+    pub reserved_write_bytes: usize,
+    /// Bytes reserved against the optional shared query budget. Zero if disabled.
+    pub query_memory_bytes: usize,
+    /// Bytes in active builders and sealed chunks.
+    pub buffer_bytes: usize,
+    /// Estimated bytes for the series registry, indexes, caches and masks.
+    pub index_bytes: usize,
+    /// Virtual length of mapped segment files. Zero on Windows, which
+    /// reads these files into owned buffers instead.
     pub mapped_bytes: usize,
+    /// Segment file buffers charged to the budget on Windows. Zero elsewhere.
+    pub owned_segment_bytes: usize,
     /// Current size of log segments in bytes.
     pub wal_bytes: u64,
+    /// True when a visible batch still awaits a durable WAL marker.
+    pub wal_sync_pending: bool,
     /// Successful compactions since opening this handle.
     pub compactions: u64,
     /// Points older than this timestamp are invisible when retention is enabled.

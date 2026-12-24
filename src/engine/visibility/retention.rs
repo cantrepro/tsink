@@ -23,11 +23,16 @@ impl ChunkStorage {
     pub(in crate::engine::storage_engine) fn visibility_with_retention(
         &self,
     ) -> Result<(RwLockReadGuard<'_, ()>, Option<i64>)> {
-        let Some(retention) = self.retention() else {
-            return Ok((self.visibility_read_fence(), None));
+        let view = if let Some(retention) = self.retention() {
+            let (guard, now) = retention.read_clock()?;
+            (guard, retention.cutoff(now))
+        } else {
+            (self.visibility_read_fence(), None)
         };
-        let (guard, now) = retention.read_clock()?;
-        Ok((guard, retention.cutoff(now)))
+        // An edit may have fenced the database while this read waited
+        // for publication. Only snapshots already captured may outlive it.
+        self.ensure_open()?;
+        Ok(view)
     }
 }
 
@@ -39,6 +44,9 @@ impl<'a> Retention<'a> {
     }
 
     fn needs_refresh(self, ceiling: i64) -> bool {
+        if self.0.runtime.future_skew_window == 0 {
+            return false;
+        }
         let visibility = &self.0.visibility;
         let next = visibility.next_skew_timestamp.load(Ordering::Acquire);
         (next != i64::MAX && next <= ceiling)
@@ -73,6 +81,9 @@ impl<'a> Retention<'a> {
         points: impl Iterator<Item = (SeriesId, i64)>,
     ) -> Result<i64> {
         let (_guard, now) = self.read_clock()?;
+        if self.0.runtime.future_skew_window == 0 {
+            return Ok(now.saturating_sub(self.0.runtime.retention_window));
+        }
         let ceiling = now.saturating_add(self.0.runtime.future_skew_window);
         let mut reference = self.0.retention_reference_at(now).unwrap_or(now);
         // A point masked by a prior delete cannot expire its batch peers.

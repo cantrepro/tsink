@@ -95,6 +95,14 @@ impl<'a> WriteApplier<'a> {
             Ok(changes) => changes,
             Err(err) => return Err(Box::new((staged, err))),
         };
+        if let Some(reservation) = &mut staged.prepared.reservation {
+            let growth = mutation
+                .buffer_growth(&changes)
+                .saturating_add(staged.prepared.metadata_growth);
+            if let Err(error) = self.engine.memory.resize_write(reservation, growth) {
+                return Err(Box::new((staged, error)));
+            }
+        }
         Ok(AppliedWrite {
             staged,
             changes,

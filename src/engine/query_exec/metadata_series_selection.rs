@@ -1,6 +1,7 @@
 use roaring::RoaringTreemap;
 
-use crate::query_matcher::CompiledSeriesMatcher;
+use crate::engine::series::SeriesId;
+use crate::query_matcher::{CompiledSelection, CompiledSeriesMatcher};
 use crate::SeriesSelection;
 
 use super::candidate_planner::{CandidatePlanningResult, MetadataCandidatePlanner};
@@ -86,34 +87,49 @@ impl ChunkStorage {
         }
     }
 
-    pub(in crate::engine) fn select_series_impl(
-        &self,
-        selection: &SeriesSelection,
-    ) -> Result<Vec<MetricSeries>> {
-        if let Some(metric) = &selection.metric {
-            crate::validation::validate_metric(metric)?;
-        }
-        let time_range = selection.normalized_time_range()?;
-        let matchers = crate::query_matcher::compile_series_matchers(&selection.matchers)?;
-        let plan = self.runtime_metadata_candidate_plan(selection, &matchers);
+    fn live_candidates(&self, filter: &CompiledSelection<'_>) -> Result<RoaringTreemap> {
+        let plan = self.runtime_metadata_candidate_plan(filter.selection, &filter.matchers);
         #[cfg(test)]
-        self.record_runtime_metadata_candidate_plan_hooks(&plan, &matchers);
+        self.record_runtime_metadata_candidate_plan_hooks(&plan, &filter.matchers);
         let mut ids = self.live_series_postings(plan.candidate_series_ids, true)?;
-        if let Some((start, end)) = time_range {
+        if let Some((start, end)) = filter.range {
             #[cfg(test)]
             if !ids.is_empty() {
                 self.invoke_metadata_time_range_summary_hook();
             }
             ids = self.series_postings_with_data_in_time_range(ids, start, end)?;
         }
-        let mut series = self.metric_series_for_ids(ids);
-        series.retain(|item| {
-            selection
-                .metric
-                .as_ref()
-                .is_none_or(|name| item.name == *name)
-                && matchers.iter().all(|matcher| matcher.matches(&item.labels))
-        });
+        Ok(ids)
+    }
+
+    // An edit already has the IDs and excludes concurrent writers. Avoid
+    // collecting, sorting and re-resolving every matching metric and label set.
+    pub(in crate::engine::storage_engine) fn matching_series_ids(
+        &self,
+        filter: &CompiledSelection<'_>,
+    ) -> Result<Vec<SeriesId>> {
+        let ids = self.live_candidates(filter)?;
+        if filter.selection.metric.is_none() && filter.matchers.is_empty() {
+            return Ok(ids.into_iter().collect());
+        }
+        let registry = self.catalog.registry.read();
+        Ok(ids
+            .into_iter()
+            .filter(|&id| {
+                registry
+                    .decode_series_key(id)
+                    .is_some_and(|key| filter.matches_key(&key.metric, &key.labels))
+            })
+            .collect())
+    }
+
+    pub(super) fn select_series_impl(
+        &self,
+        selection: &SeriesSelection,
+    ) -> Result<Vec<MetricSeries>> {
+        let filter = selection.compile()?;
+        let mut series = self.metric_series_for_ids(self.live_candidates(&filter)?);
+        series.retain(|item| filter.matches_key(&item.name, &item.labels));
         series.sort();
         Ok(series)
     }

@@ -1,9 +1,27 @@
 # Backup and recovery
 
+## Existing v1 databases
+
+You can open a clean 1.0 directory directly in tsink 1.1. Previously recorded
+deletion ranges remain permanent masks. Change callers that need that behavior to
+`db.mask(&selection)` and handle `TsinkError::RangeMasked` for rejected
+batches. New calls to `db.delete(&selection)` allow backfills. Verify
+corrections using the [editing examples](queries.md#deletion).
+
+The default retention cutoff now uses wall time. To keep the earlier
+15-minute allowance, set `with_retention_future_skew(Duration::from_secs(900))`.
+To preserve rejection of older partitions at the active-head limit, set
+`with_reject_late_writes(true)`. Review the [memory budgets](configuration.md#memory-and-log-space)
+if admission previously depended on virtual mapping lengths.
+
+If an edit was interrupted, reopen with tsink 1.1 to finish recovery
+before using a 1.0 build. Keep the entire directory intact, including
+private staging directories.
+
 ## Upgrade from 0.10.2
 
-Version 1.0 is an embedded Rust library. It refuses a 0.10.2 database
-with `UnsupportedFormat`. There is no in-place upgrade. Snapshot and
+Opening a 0.10.2 database in tsink 1.x returns `UnsupportedFormat`.
+There is no in-place upgrade. Snapshot and
 restore copy a compatible database and cannot convert the old format.
 
 Rebuild any serialized `SeriesSelection` values with the v1 API. The
@@ -23,15 +41,15 @@ For [batched reads](queries.md#order-and-visibility), keep one
    types and distinct values at the same timestamp.
 2. Decide how to represent any native histograms. For example, encode
    them as versioned bytes in your application and store them as
-   `Value::Bytes`. Version 1.0 treats those bytes as opaque.
+   `Value::Bytes`. The database treats those bytes as opaque.
 3. Open a fresh directory with the original timestamp precision and
    retention disabled. Import with `insert_batch` in bounded batches.
    Call `close()` and reopen before comparing series, sample counts,
    time bounds and representative typed values against the export.
-4. Account for deletion ranges separately. An export of visible points
-   omits masks that also hide later writes. If you need those rules,
-   preserve them in the application or reapply them to matching series
-   where possible. Verify backfills before switching over.
+4. Account for permanent masks separately. An export of visible points
+   omits exclusion rules. `mask` needs a matching visible point in the
+   range. Preserve rules in the application when the export contains no
+   such point. Verify backfills before switching over.
 5. Reapply the intended retention, durability and resource limits on
    each open. Keep the original directory until the migration is verified.
 
@@ -70,8 +88,9 @@ cannot be a symlink. Relative paths and links in parent directories are resolved
 open, so a later working directory change does not redirect an open handle.
 
 If there may be a pending WAL, use `Durability::Sync`. Opening checks the
-directory identity, acquires the process lock, verifies the inventories
-and deletion metadata, then validates the published log prefix and
+directory identity, acquires the process lock, finishes any paired edit
+after validating its staged files, verifies the inventories and mask
+metadata, then validates the published log prefix and
 reconciles series definitions. A successful recovery can truncate an
 unpublished log tail, finish recorded retirements, discard known temporary
 files and rebuild a secondary index. Complete overlapping segments are

@@ -2,15 +2,35 @@ use super::*;
 use crate::engine::tombstone::{self, TombstoneMap, TombstoneRange};
 
 impl TombstoneRange {
-    fn from_selection(selection: &SeriesSelection) -> Result<Self> {
-        let (start, end) = selection
-            .normalized_time_range()?
-            .unwrap_or((i64::MIN, i64::MAX));
-        Ok(Self { start, end })
+    pub(super) fn from_selection(filter: &crate::query_matcher::CompiledSelection<'_>) -> Self {
+        let (start, end) = filter.range.unwrap_or((i64::MIN, i64::MAX));
+        Self { start, end }
     }
 }
 
 impl ChunkStorage {
+    // Live writers hold a permit. Mask changes and edits require all permits.
+    // Replay may contain legitimate writes committed before a durable mask.
+    pub(super) fn check_masked_rows(&self, rows: &[Row]) -> Result<()> {
+        if rows.is_empty() || self.visibility.tombstones.read().is_empty() {
+            return Ok(());
+        }
+        let registry = self.catalog.registry.read();
+        let masks = self.visibility.tombstones.read();
+        for row in rows {
+            let timestamp = row.data_point().timestamp;
+            if let Some(series) = registry.resolve_existing(row.metric(), row.labels()) {
+                if !Self::timestamp_survives_tombstones(
+                    timestamp,
+                    masks.get(&series.series_id).map(Vec::as_slice),
+                ) {
+                    return Err(TsinkError::RangeMasked { timestamp });
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn publish_tombstone_delete(
         &self,
         tombstone: TombstoneRange,
@@ -58,27 +78,25 @@ impl ChunkStorage {
         self.notify_compaction_thread();
         Ok(updated_series_ids.len())
     }
-    pub fn delete_series(&self, selection: &SeriesSelection) -> Result<DeleteSeriesResult> {
+    pub fn mask_series(&self, selection: &SeriesSelection) -> Result<DeleteSeriesResult> {
         self.ensure_open()?;
-        let tombstone = TombstoneRange::from_selection(selection)?;
-        let matched_series = self.select_series_impl(selection)?;
-        if matched_series.is_empty() {
-            return Ok(DeleteSeriesResult::default());
-        }
-
-        let series_ids = self.existing_series_ids_for_metric_series(matched_series);
+        let filter = selection.compile()?;
+        let tombstone = TombstoneRange::from_selection(&filter);
+        #[cfg(test)]
+        self.invoke_tombstone_pre_publication_hook();
+        // No insert may validate against the previous mask and then commit
+        // after this one. A destructive edit cannot change IDs mid-selection.
+        let _writers = self
+            .runtime
+            .write_limiter
+            .acquire_all(self.runtime.write_timeout)?;
+        self.ensure_open()?;
+        let series_ids = self.matching_series_ids(&filter)?;
         if series_ids.is_empty() {
             return Ok(DeleteSeriesResult::default());
         }
 
         let matched_series = saturating_u64_from_usize(series_ids.len());
-        #[cfg(test)]
-        self.invoke_tombstone_pre_publication_hook();
-        let _permit = self
-            .runtime
-            .write_limiter
-            .try_acquire_for(self.runtime.write_timeout)?;
-        self.ensure_open()?;
         let tombstones_applied =
             saturating_u64_from_usize(self.publish_tombstone_delete(tombstone, &series_ids)?);
 

@@ -40,7 +40,7 @@ fn retention_storage_at_time(root: Option<&Path>, now: i64, retention_window: i6
 }
 
 #[test]
-fn delete_series_tombstones_selected_time_range() {
+fn mask_series_tombstones_selected_time_range() {
     let storage = builder_at_time(3)
         .with_timestamp_precision(TimestampPrecision::Milliseconds)
         .build()
@@ -60,8 +60,8 @@ fn delete_series_tombstones_selected_time_range() {
         .with_matcher(SeriesMatcher::equal("host", "a"))
         .with_range(2..4);
     let result = storage
-        .delete_series(&selection)
-        .expect("delete_series should succeed");
+        .mask_series(&selection)
+        .expect("mask_series should succeed");
     assert_eq!(result.matched_series, 1);
     assert_eq!(result.tombstones_applied, 1);
 
@@ -70,7 +70,7 @@ fn delete_series_tombstones_selected_time_range() {
 }
 
 #[test]
-fn concurrent_deletes_merge_tombstones_at_the_visibility_boundary() {
+fn concurrent_masks_merge_tombstones_at_the_visibility_boundary() {
     use std::sync::{Arc, Barrier};
     use std::thread;
 
@@ -106,7 +106,7 @@ fn concurrent_deletes_merge_tombstones_at_the_visibility_boundary() {
 
     let first_storage = Arc::clone(&storage);
     let first = thread::spawn(move || {
-        first_storage.delete_series(
+        first_storage.mask_series(
             &SeriesSelection::new()
                 .with_metric("concurrent_delete_metric")
                 .with_range(1..2),
@@ -114,7 +114,7 @@ fn concurrent_deletes_merge_tombstones_at_the_visibility_boundary() {
     });
     let second_storage = Arc::clone(&storage);
     let second = thread::spawn(move || {
-        second_storage.delete_series(
+        second_storage.mask_series(
             &SeriesSelection::new()
                 .with_metric("concurrent_delete_metric")
                 .with_range(3..4),
@@ -135,7 +135,7 @@ fn concurrent_deletes_merge_tombstones_at_the_visibility_boundary() {
 }
 
 #[test]
-fn delete_series_without_time_range_tombstones_all_matching_series() {
+fn mask_series_without_time_range_tombstones_all_matching_series() {
     let storage = builder_at_time(1)
         .with_timestamp_precision(TimestampPrecision::Milliseconds)
         .build()
@@ -161,8 +161,8 @@ fn delete_series_without_time_range_tombstones_all_matching_series() {
 
     let selection = SeriesSelection::new().with_metric("http_requests_total");
     let result = storage
-        .delete_series(&selection)
-        .expect("delete_series should succeed");
+        .mask_series(&selection)
+        .expect("mask_series should succeed");
     assert_eq!(result.matched_series, 2);
 
     assert!(storage
@@ -180,7 +180,7 @@ fn delete_series_without_time_range_tombstones_all_matching_series() {
 }
 
 #[test]
-fn delete_series_reports_zero_tombstones_applied_for_idempotent_matches() {
+fn mask_series_reports_zero_tombstones_applied_for_idempotent_matches() {
     let storage = retention_storage_at_time(None, 1, i64::MAX);
     let labels = vec![Label::new("host", "a")];
 
@@ -214,14 +214,14 @@ fn delete_series_reports_zero_tombstones_applied_for_idempotent_matches() {
     );
 
     let result = storage
-        .delete_series(&SeriesSelection::new().with_metric("idempotent_delete_metric"))
+        .mask_series(&SeriesSelection::new().with_metric("idempotent_delete_metric"))
         .unwrap();
     assert_eq!(result.matched_series, 1);
     assert_eq!(result.tombstones_applied, 0);
 }
 
 #[test]
-fn delete_series_reports_only_changed_tombstones_for_mixed_matches() {
+fn mask_series_reports_only_changed_tombstones_for_mixed_matches() {
     let storage = retention_storage_at_time(None, 1, i64::MAX);
     let labels_a = vec![Label::new("host", "a")];
     let labels_b = vec![Label::new("host", "b")];
@@ -268,7 +268,7 @@ fn delete_series_reports_only_changed_tombstones_for_mixed_matches() {
     );
 
     let result = storage
-        .delete_series(&SeriesSelection::new().with_metric("mixed_delete_metric"))
+        .mask_series(&SeriesSelection::new().with_metric("mixed_delete_metric"))
         .unwrap();
     assert_eq!(result.matched_series, 2);
     assert_eq!(result.tombstones_applied, 1);
@@ -318,7 +318,7 @@ fn deleting_newest_bounded_sample_repairs_recency_reference() {
     );
 
     storage
-        .delete_series(
+        .mask_series(
             &SeriesSelection::new()
                 .with_metric("delete_recency_metric")
                 .with_range(current..current + 1),
@@ -341,7 +341,7 @@ fn deleting_newest_bounded_sample_repairs_recency_reference() {
 }
 
 #[test]
-fn delete_series_tombstones_persist_across_restart() {
+fn mask_series_tombstones_persist_across_restart() {
     let temp_dir = TempDir::new().unwrap();
     let labels = vec![Label::new("host", "a")];
     let data_path = temp_dir.path().join("data");
@@ -361,7 +361,7 @@ fn delete_series_tombstones_persist_across_restart() {
             .unwrap();
 
         storage
-            .delete_series(
+            .mask_series(
                 &SeriesSelection::new()
                     .with_metric("restart_metric")
                     .with_matcher(SeriesMatcher::equal("host", "a"))
@@ -386,7 +386,7 @@ fn delete_series_tombstones_persist_across_restart() {
 }
 
 #[test]
-fn repeated_deletes_rewrite_only_changed_tombstone_shards_and_survive_restart() {
+fn repeated_masks_rewrite_only_changed_tombstone_shards_and_survive_restart() {
     let temp_dir = TempDir::new().unwrap();
     let data_path = temp_dir.path().join("data");
     let labels_a = vec![Label::new("host", "a")];
@@ -425,7 +425,7 @@ fn repeated_deletes_rewrite_only_changed_tombstone_shards_and_survive_restart() 
             .unwrap();
 
         storage
-            .delete_series(
+            .mask_series(
                 &SeriesSelection::new()
                     .with_metric("repeat_delete_metric")
                     .with_matcher(SeriesMatcher::equal("host", "a"))
@@ -446,7 +446,7 @@ fn repeated_deletes_rewrite_only_changed_tombstone_shards_and_survive_restart() 
         );
 
         storage
-            .delete_series(
+            .mask_series(
                 &SeriesSelection::new()
                     .with_metric("repeat_delete_metric")
                     .with_matcher(SeriesMatcher::equal("host", "b"))
@@ -479,7 +479,7 @@ fn repeated_deletes_rewrite_only_changed_tombstone_shards_and_survive_restart() 
         );
 
         let repeated = storage
-            .delete_series(
+            .mask_series(
                 &SeriesSelection::new()
                     .with_metric("repeat_delete_metric")
                     .with_matcher(SeriesMatcher::equal("host", "b"))
@@ -537,7 +537,7 @@ fn restart_without_registry_snapshot_keeps_tombstoned_series_ids_reserved() {
             )])
             .unwrap();
         storage
-            .delete_series(
+            .mask_series(
                 &SeriesSelection::new()
                     .with_metric("deleted_identity_metric")
                     .with_matcher(SeriesMatcher::equal("host", "deleted")),
@@ -561,13 +561,14 @@ fn restart_without_registry_snapshot_keeps_tombstoned_series_ids_reserved() {
         .with_durability(crate::Durability::NoWal)
         .build()
         .unwrap();
-    reopened
-        .insert_rows(&[Row::with_labels(
+    assert!(matches!(
+        reopened.insert_rows(&[Row::with_labels(
             "deleted_identity_metric",
             replacement.clone(),
             DataPoint::new(10, 3.0),
-        )])
-        .unwrap();
+        )]),
+        Err(TsinkError::RangeMasked { timestamp: 10 })
+    ));
     assert!(reopened
         .select("deleted_identity_metric", &replacement, 0, 20)
         .unwrap()
@@ -590,7 +591,7 @@ fn restart_without_registry_snapshot_keeps_tombstoned_series_ids_reserved() {
 }
 
 #[test]
-fn deleted_bounded_anchor_rebuilds_recency_across_restart() {
+fn masked_bounded_anchor_rebuilds_recency_across_restart() {
     let temp_dir = TempDir::new().unwrap();
     super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let now = current_unix_seconds();
@@ -622,7 +623,7 @@ fn deleted_bounded_anchor_rebuilds_recency_across_restart() {
             )])
             .unwrap();
         storage
-            .delete_series(
+            .mask_series(
                 &SeriesSelection::new()
                     .with_metric("restart_delete_recency_metric")
                     .with_range(current..current + 1),
@@ -683,7 +684,7 @@ fn metadata_queries_reuse_cached_tombstone_liveness_without_persisted_payloads()
     assert!(storage.persist_segment().unwrap());
 
     storage
-        .delete_series(
+        .mask_series(
             &SeriesSelection::new()
                 .with_metric("cpu_usage")
                 .with_matcher(SeriesMatcher::equal("host", "a"))
@@ -737,7 +738,7 @@ fn metadata_queries_rebuild_tombstone_liveness_cache_across_restart() {
         assert!(storage.persist_segment().unwrap());
 
         storage
-            .delete_series(
+            .mask_series(
                 &SeriesSelection::new()
                     .with_metric("cpu_usage")
                     .with_matcher(SeriesMatcher::equal("host", "a"))
@@ -773,7 +774,7 @@ fn metadata_queries_rebuild_tombstone_liveness_cache_across_restart() {
 }
 
 #[test]
-fn delete_series_blocks_point_queries_until_visibility_refresh_commits() {
+fn mask_series_blocks_point_queries_until_visibility_refresh_commits() {
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -830,8 +831,7 @@ fn delete_series_blocks_point_queries_until_visibility_refresh_commits() {
 
     let delete_storage = Arc::clone(&storage);
     let delete_thread = thread::spawn(move || {
-        delete_storage
-            .delete_series(&SeriesSelection::new().with_metric("visibility_delete_metric"))
+        delete_storage.mask_series(&SeriesSelection::new().with_metric("visibility_delete_metric"))
     });
 
     delete_entered_rx
@@ -884,7 +884,7 @@ fn delete_series_blocks_point_queries_until_visibility_refresh_commits() {
 }
 
 #[test]
-fn delete_series_reconciles_metadata_before_and_after_restart() {
+fn mask_series_reconciles_metadata_before_and_after_restart() {
     let temp_dir = TempDir::new().unwrap();
     let deleted_labels = vec![Label::new("host", "deleted")];
     let retained_labels = vec![Label::new("host", "retained")];
@@ -913,7 +913,7 @@ fn delete_series_reconciles_metadata_before_and_after_restart() {
             .unwrap();
 
         storage
-            .delete_series(
+            .mask_series(
                 &SeriesSelection::new()
                     .with_metric("cpu_usage")
                     .with_matcher(SeriesMatcher::equal(
@@ -960,7 +960,7 @@ fn delete_series_reconciles_metadata_before_and_after_restart() {
 }
 
 #[test]
-fn mixed_lane_delete_remains_atomic_after_marker_sync_failure() {
+fn mixed_lane_mask_remains_atomic_after_marker_sync_failure() {
     let dir = TempDir::new().unwrap();
     let open = || {
         builder_at_time(2)
@@ -983,7 +983,7 @@ fn mixed_lane_delete_remains_atomic_after_marker_sync_failure() {
     let selection = SeriesSelection::new().with_range(1..2);
     {
         let _guard = crate::engine::fs_utils::fail_directory_sync_once(shards, "pre-publication");
-        assert!(storage.delete_series(&selection).is_err());
+        assert!(storage.mask_series(&selection).is_err());
     }
     for metric in ["amount", "status"] {
         assert_eq!(storage.select(metric, &[], 0, 3).unwrap().len(), 2);
@@ -991,7 +991,7 @@ fn mixed_lane_delete_remains_atomic_after_marker_sync_failure() {
     {
         let _guard = crate::engine::fs_utils::fail_directory_sync_once(lane, "post-publication");
         assert!(matches!(
-            storage.delete_series(&selection),
+            storage.mask_series(&selection),
             Err(TsinkError::CommitUncertain { .. })
         ));
     }
@@ -1014,14 +1014,14 @@ fn mixed_lane_delete_remains_atomic_after_marker_sync_failure() {
 }
 
 #[test]
-fn missing_or_damaged_delete_state_does_not_resurrect_points() {
+fn missing_or_damaged_mask_state_does_not_resurrect_points() {
     let dir = TempDir::new().unwrap();
     let open = || builder_at_time(2).with_data_path(dir.path()).build();
     let storage = open().unwrap();
     storage
         .insert_rows(&[Row::new("hidden", DataPoint::new(1, 1u64))])
         .unwrap();
-    storage.delete_series(&SeriesSelection::new()).unwrap();
+    storage.mask_series(&SeriesSelection::new()).unwrap();
     storage.close().unwrap();
     let lane = dir.path().join(NUMERIC_LANE_ROOT);
     let path = lane.join(TOMBSTONES_FILE_NAME);

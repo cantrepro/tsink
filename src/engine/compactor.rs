@@ -19,6 +19,7 @@ use crate::{Result, TsinkError};
 
 #[path = "compactor/execution.rs"]
 mod execution;
+pub(super) use execution::encode_compacted_chunk;
 #[path = "compactor/planning.rs"]
 mod planning;
 
@@ -36,6 +37,7 @@ pub(super) struct CompactionOutcome {
 #[derive(Debug, Clone)]
 pub struct Compactor {
     data_path: PathBuf,
+    stage_only: bool,
     point_cap: usize,
     l0_trigger: usize,
     l1_trigger: usize,
@@ -72,6 +74,7 @@ impl Compactor {
     ) -> Self {
         Self {
             data_path: data_path.as_ref().to_path_buf(),
+            stage_only: false,
             point_cap: point_cap.clamp(1, u16::MAX as usize),
             l0_trigger: DEFAULT_L0_TRIGGER,
             l1_trigger: DEFAULT_L1_TRIGGER,

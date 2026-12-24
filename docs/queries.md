@@ -68,11 +68,18 @@ sample in storage order regardless of the order of insertion.
 Use `iter` to capture one series and decode its chunks lazily. Each item
 is a `Result<DataPoint>`. Writes and deletions after capture leave that
 iterator unchanged. Drop it when finished to release segment references.
-Use `collect_into` to reuse an output vector across repeated reads.
+Use `collect_into` to reuse an output vector across repeated reads, even
+with pagination. A failed read leaves the output vector empty.
 
-For a large selection, open one iterator per series. Keep it across batches
-to avoid reading earlier points again. Each iterator captures its own
-view. Use a [snapshot](recovery.md) for a consistent view across series.
+Each `read_many` or `read_metric` call captures its full set of series at
+one point in time with a shared retention cutoff. A batch that commits
+during decoding cannot appear in just part of the result. Separate calls
+capture separate views, including a call to `series` followed by `read_many`.
+
+For large results, keep an iterator across batches to avoid rereading
+earlier points. Open one at a time to limit the number of retained
+chunks. Each iterator has its own view. A [snapshot](recovery.md)
+provides a common view across multiple calls.
 
 ```rust
 # fn main() -> tsink::Result<()> {
@@ -125,12 +132,58 @@ prices](../examples/market_data.rs) for complete queries.
 
 ## Deletion
 
-`db.delete(&selection)` hides a half-open time range for each matched
-series. An unrestricted selection covers every visible series. Preview
-the selection with `db.series` and coordinate writers if the set of
-matches must stay fixed between calls.
+Choose the operation by what should happen to existing and future samples.
 
-**A deleted range also hides later writes into that range for the same
-series.** For age-based cleanup, configure [retention](configuration.md)
-instead. Keep an independent [backup](recovery.md) of data you may need
-to recover.
+| Call | Effect |
+| --- | --- |
+| `insert`, `insert_labeled`, `insert_batch` | Keep distinct values, including ties at a timestamp. |
+| `upsert`, `upsert_labeled`, `upsert_batch` | Replace every value at each supplied series and timestamp. Insert missing points. The last input row wins on ties. |
+| `delete(&selection)` | Remove existing samples in the selection. Later backfills are visible. |
+| `replace_range(&selection, &rows)` | Atomically delete matching samples and insert the supplied rows. Distinct replacement values at one timestamp survive. |
+| `mask(&selection)` | Permanently hide the range for the matched series. A future insert, upsert or replacement in a mask rejects the whole batch with `RangeMasked`. |
+
+```rust
+# fn main() -> tsink::Result<()> {
+use tsink::{DataPoint, Database, SeriesSelection, TsinkError};
+let db = Database::in_memory()?;
+db.insert("temperature", 10, 99.0)?;
+let bad = SeriesSelection::new().with_metric("temperature").with_range(10..20);
+assert_eq!(db.delete(&bad)?.matched_series, 1);
+db.insert("temperature", 10, 21.0)?;
+db.upsert("temperature", 10, 20.5)?;
+assert_eq!(db.query("temperature").collect()?, [DataPoint::new(10, 20.5)]);
+
+db.mask(&bad)?;
+assert!(matches!(db.insert("temperature", 15, 22.0),
+    Err(TsinkError::RangeMasked { timestamp: 15 })));
+db.insert("temperature", 20, 21.5)?; // The end is excluded.
+# db.close() }
+```
+
+A selection matches series with a visible point in its half-open range.
+An unrestricted selection covers every visible series and all timestamps.
+An empty match creates no mask. A permanent mask follows the exact series
+identity, including its labels. It leaves other series alone, even future
+series that would satisfy the same matcher. There is no unmask operation.
+Masks saved by older versions keep these rules.
+
+Preview with `db.series(&selection)`. If matches must stay fixed until
+the edit, coordinate writers between the two calls. For `replace_range`,
+all replacement rows must match the metric, label predicates and range.
+The selection can include new series. `ReplacementOutsideSelection`
+identifies the first mismatched row by zero-based index. An empty batch
+acts like `delete`. Use an explicit range unless you intend to replace
+the full history of the selected series.
+
+All rows must pass type and retention checks. Removing the final stored
+point releases the series identity and its cardinality slot unless a
+permanent mask needs it. A later insert can then start a new value family.
+An atomic replacement checks types against existing series before removal.
+The return value counts pre-edit matches. The historical field
+`tombstones_applied` counts series changed by removal or masking.
+
+Edits pause writers. Disk edits flush buffered writes and rewrite affected
+segments, so use a batch for a group of corrections. Allow space for old
+and new segments to coexist. A reader that already captured a view can
+still read the original data. Keep an independent [backup](recovery.md)
+and see [failure handling](durability.md#interpreting-failures).

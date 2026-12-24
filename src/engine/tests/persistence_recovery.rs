@@ -1992,7 +1992,7 @@ fn prior_periodic_sync_failure_does_not_commit_the_waiting_operation() -> crate:
     for delete in [false, true] {
         let _fault = fail_directory_sync_once(log.clone(), "sync previous periodic batch");
         let error = if delete {
-            storage.delete_series(&selection).unwrap_err()
+            storage.mask_series(&selection).unwrap_err()
         } else {
             storage
                 .insert_rows(std::slice::from_ref(&second))
@@ -2011,7 +2011,7 @@ fn prior_periodic_sync_failure_does_not_commit_the_waiting_operation() -> crate:
     assert!(recovered.select("second", &[], 0, 20)?.is_empty());
     // Both unpublished operations still need to be issued after sync.
     recovered.insert_rows(&[second])?;
-    assert_eq!(recovered.delete_series(&selection)?.tombstones_applied, 1);
+    assert_eq!(recovered.mask_series(&selection)?.tombstones_applied, 1);
     assert!(recovered.select("first", &[], 0, 20)?.is_empty());
     assert_eq!(
         recovered.select("second", &[], 0, 20)?,

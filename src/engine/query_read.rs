@@ -2,6 +2,7 @@ use crate::engine::query::{
     decode_chunk_points_in_range_into, decode_encoded_chunk_payload_in_range_into,
 };
 use crate::engine::tombstone;
+use crate::query_memory::ReadCharge;
 
 use super::state::{ActiveSeriesSnapshot, ActiveSeriesSnapshotCursor};
 use super::*;
@@ -17,8 +18,18 @@ mod snapshot;
 mod tests;
 
 impl ChunkStorage {
+    #[cfg(test)]
     fn series_cursor(&self, series_id: SeriesId, start: i64, end: i64) -> Result<SeriesCursor> {
         let snapshot = self.snapshot_series_read_sources(series_id, start, end)?;
+        Ok(self.cursor_from_snapshot(snapshot, start, end))
+    }
+
+    fn cursor_from_snapshot(
+        &self,
+        snapshot: snapshot::SeriesReadSnapshot,
+        start: i64,
+        end: i64,
+    ) -> SeriesCursor {
         #[cfg(test)]
         self.invoke_query_merge_in_memory_source_snapshot_hook();
         let cursor = SeriesCursor::new(snapshot, start, end);
@@ -35,7 +46,47 @@ impl ChunkStorage {
                 .merge_path_queries_total
                 .fetch_add(1, Ordering::Relaxed);
         }
-        Ok(cursor)
+        cursor
+    }
+
+    pub(super) fn read_series_together(
+        &self,
+        start: i64,
+        end: i64,
+        resolve: impl FnOnce(&mut ReadCharge) -> Result<Vec<(MetricSeries, Option<SeriesId>)>>,
+    ) -> Result<Vec<crate::SeriesPoints>> {
+        let mut output = self.memory.queries.charge();
+        let snapshots = {
+            let (_visibility, cutoff) = self.visibility_with_retention()?;
+            let resolved = resolve(&mut output)?;
+            output.add(
+                resolved
+                    .len()
+                    .saturating_mul(size_of::<snapshot::SeriesReadSnapshot>()),
+            )?;
+            resolved
+                .into_iter()
+                .map(|(series, id)| {
+                    let view = id
+                        .map(|id| self.snapshot_series_locked(id, start, end, cutoff))
+                        .transpose()?;
+                    Ok((series, view))
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        // Decoding can take much longer than capture. Let writers publish
+        // while these owned views are consumed.
+        snapshots
+            .into_iter()
+            .map(|(series, snapshot)| {
+                let mut points = Vec::new();
+                if let Some(snapshot) = snapshot {
+                    let mut cursor = self.cursor_from_snapshot(snapshot, start, end);
+                    cursor.collect_into(&mut points, &mut output)?;
+                }
+                Ok(crate::SeriesPoints { series, points })
+            })
+            .collect()
     }
 
     pub(super) fn cursor_for_metric(
@@ -45,59 +96,18 @@ impl ChunkStorage {
         start: i64,
         end: i64,
     ) -> Result<Option<SeriesCursor>> {
-        let id = self
-            .catalog
-            .registry
-            .read()
-            .resolve_existing(metric, labels)
-            .map(|s| s.series_id);
-        id.map(|id| self.series_cursor(id, start, end)).transpose()
-    }
-
-    pub(super) fn collect_points_for_series_into(
-        &self,
-        series_id: SeriesId,
-        start: i64,
-        end: i64,
-        out: &mut Vec<DataPoint>,
-    ) -> Result<()> {
-        let mut cursor = self.series_cursor(series_id, start, end)?;
-        out.clear();
-        while let Some(point) = cursor.next_visible()? {
-            out.push(point);
-        }
-        Ok(())
-    }
-
-    pub(super) fn collect_points_for_series(
-        &self,
-        series_id: SeriesId,
-        start: i64,
-        end: i64,
-    ) -> Result<Vec<DataPoint>> {
-        let mut out = Vec::new();
-        self.collect_points_for_series_into(series_id, start, end, &mut out)?;
-        Ok(out)
-    }
-
-    pub(super) fn select_into_impl(
-        &self,
-        metric: &str,
-        labels: &[Label],
-        start: i64,
-        end: i64,
-        out: &mut Vec<DataPoint>,
-    ) -> Result<()> {
-        let Some(series_id) = self
-            .catalog
-            .registry
-            .read()
-            .resolve_existing(metric, labels)
-            .map(|resolution| resolution.series_id)
-        else {
-            out.clear();
-            return Ok(());
+        let snapshot = {
+            // Resolve while holding the same fence as the snapshot. A full
+            // delete may release this key and a backfill can assign a new ID.
+            let (_visibility, cutoff) = self.visibility_with_retention()?;
+            let id = self
+                .catalog
+                .registry
+                .read()
+                .resolve_existing(metric, labels);
+            let Some(id) = id else { return Ok(None) };
+            self.snapshot_series_locked(id.series_id, start, end, cutoff)?
         };
-        self.collect_points_for_series_into(series_id, start, end, out)
+        Ok(Some(self.cursor_from_snapshot(snapshot, start, end)))
     }
 }

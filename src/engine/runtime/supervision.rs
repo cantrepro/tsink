@@ -4,11 +4,17 @@ use super::*;
 pub(super) enum BackgroundThreadKind {
     Compaction,
     Flush,
+    WalSync,
     PersistedRefresh,
 }
 
 impl BackgroundThreadKind {
-    const SHUTDOWN_ORDER: [Self; 3] = [Self::Compaction, Self::Flush, Self::PersistedRefresh];
+    const SHUTDOWN_ORDER: [Self; 4] = [
+        Self::Compaction,
+        Self::Flush,
+        Self::PersistedRefresh,
+        Self::WalSync,
+    ];
 
     fn panic_error(self, payload: &(dyn std::any::Any + Send)) -> TsinkError {
         let details = if let Some(message) = payload.downcast_ref::<String>() {
@@ -49,6 +55,7 @@ impl BackgroundThreadKind {
         match self {
             Self::Compaction => "compaction",
             Self::Flush => "flush",
+            Self::WalSync => "wal_sync",
             Self::PersistedRefresh => "persisted_refresh",
         }
     }
@@ -62,6 +69,7 @@ impl BackgroundWorkerSupervisorState {
         match worker {
             BackgroundThreadKind::Compaction => &self.compaction_thread,
             BackgroundThreadKind::Flush => &self.flush_thread,
+            BackgroundThreadKind::WalSync => &self.wal_sync_thread,
             BackgroundThreadKind::PersistedRefresh => &self.persisted_refresh_thread,
         }
     }
@@ -106,6 +114,7 @@ impl BackgroundWorkerSupervisorState {
 
     fn notify_all_workers(&self) {
         self.notify_worker(BackgroundThreadKind::Compaction);
+        self.notify_worker(BackgroundThreadKind::WalSync);
         self.request_flush(FlushRequest::Eligible);
         self.notify_worker(BackgroundThreadKind::PersistedRefresh);
     }
@@ -230,6 +239,7 @@ mod tests {
         BackgroundWorkerSupervisorState {
             compaction_thread: Mutex::new(None),
             flush_thread: Mutex::new(None),
+            wal_sync_thread: Mutex::new(None),
             flush_request: Mutex::new(None),
             persisted_refresh_thread: Mutex::new(None),
             fail_fast_enabled: false,

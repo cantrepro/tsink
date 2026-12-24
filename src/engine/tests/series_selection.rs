@@ -1542,7 +1542,7 @@ fn mixed_runtime_metadata_selection_keeps_persisted_postings_during_ingest() {
         reopen_persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Seconds, 2);
 
     reopened
-        .delete_series(
+        .mask_series(
             &SeriesSelection::new()
                 .with_metric("cpu")
                 .with_matcher(SeriesMatcher::equal("instance", "instance-0011")),
@@ -1758,7 +1758,7 @@ fn runtime_metadata_delta_series_ids_track_ingest_flush_persist_and_delete() {
     );
 
     storage
-        .delete_series(
+        .mask_series(
             &SeriesSelection::new()
                 .with_metric("cpu")
                 .with_matcher(SeriesMatcher::equal("instance", "live-c")),
@@ -1898,6 +1898,7 @@ fn runtime_segment_adoption_uses_merged_persisted_postings_for_metadata_selectio
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+            reject_late_writes: false,
             max_writers: 2,
             write_timeout: Duration::from_secs(1),
             memory_budget_bytes: u64::MAX,
@@ -2123,6 +2124,7 @@ fn persisted_merged_postings_update_across_segment_removal_and_re_adoption() {
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+            reject_late_writes: false,
             max_writers: 2,
             write_timeout: Duration::from_secs(1),
             memory_budget_bytes: u64::MAX,
@@ -2406,7 +2408,7 @@ fn select_series_time_range_uses_visible_timestamp_cache_before_persisted_decode
         reopen_persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Seconds, 2);
 
     reopened
-        .delete_series(
+        .mask_series(
             &SeriesSelection::new()
                 .with_metric("cpu")
                 .with_matcher(SeriesMatcher::equal("host", "a"))
@@ -2581,7 +2583,7 @@ fn select_series_time_range_keeps_mixed_active_and_sealed_series_visible_across_
     drop(sealed);
 
     storage
-        .delete_series(
+        .mask_series(
             &SeriesSelection::new()
                 .with_metric("cpu")
                 .with_matcher(SeriesMatcher::equal("host", "mixed"))
@@ -2632,7 +2634,7 @@ fn select_series_time_range_respects_tombstones_exactly_for_persisted_series() {
         reopen_persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Seconds, 1);
 
     reopened
-        .delete_series(
+        .mask_series(
             &SeriesSelection::new()
                 .with_metric("cpu")
                 .with_matcher(SeriesMatcher::equal("host", "a"))
@@ -2905,6 +2907,7 @@ fn reconcile_live_metadata_indexes_uses_timestamp_search_index_for_bounded_overl
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+                reject_late_writes: false,
                 max_writers: 2,
                 write_timeout: Duration::from_secs(1),
                 memory_budget_bytes: u64::MAX,
@@ -3409,7 +3412,7 @@ fn select_series_time_range_segment_prune_preserves_tombstone_exactness() {
     let reopened =
         reopen_persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Seconds, 1);
     reopened
-        .delete_series(
+        .mask_series(
             &SeriesSelection::new()
                 .with_metric("cpu")
                 .with_matcher(SeriesMatcher::equal("host", "tombstoned"))
@@ -3736,6 +3739,7 @@ fn retention_sweep_reconciles_live_metadata_indexes() {
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+            reject_late_writes: false,
             max_writers: 2,
             write_timeout: Duration::from_secs(1),
             memory_budget_bytes: u64::MAX,

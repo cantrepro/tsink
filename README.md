@@ -6,7 +6,7 @@ tsink is an embedded time-series database for Rust. Store sensor readings,
 metrics or market data in memory or in a local directory, then query them
 by name, labels and time. The API is synchronous and runs in your process.
 
-**Upgrading from 0.10.2?** Version 1.0 requires a fresh database directory.
+**Upgrading from 0.10.2?** Start with a fresh database directory.
 [Export and import your samples](docs/recovery.md#upgrade-from-0102)
 before switching the application over.
 
@@ -17,7 +17,7 @@ or newer and a C compiler for Zstandard.
 
 ```toml
 [dependencies]
-tsink = "1.0.0"
+tsink = "1.1.0"
 ```
 
 Enable the optional `serde` feature to serialize samples, labels, series
@@ -25,7 +25,7 @@ and selections in your application. It has no effect on the database
 format.
 
 ```toml
-tsink = { version = "1.0.0", features = ["serde"] }
+tsink = { version = "1.1.0", features = ["serde"] }
 ```
 
 To build against a local checkout, use `tsink = { path = "../tsink" }`.
@@ -52,7 +52,8 @@ and synchronizes each new batch by default.
 Timestamps are signed integers in nanoseconds by default. A range includes
 its start and excludes its end, so adjacent queries share no samples.
 Reads return points in timestamp order. An exact retry appears once.
-Different values at the same timestamp are retained in a stable order.
+Ordinary inserts retain distinct values at the same timestamp. To correct
+a reading, use `upsert` or `upsert_labeled`.
 
 ## Batch and summarize readings
 
@@ -86,6 +87,30 @@ Use `read_metric` for all rooms, or `series` with label matchers followed
 by `read_many` for a subset. The [query guide](docs/queries.md) explains
 how to choose a read. See the [monitoring](examples/monitoring.rs) and
 [market data](examples/market_data.rs) examples.
+
+## Correct readings
+
+`delete` removes the matching samples. You can import corrected readings
+at those timestamps immediately. Use `replace_range` to make a correction
+visible in one step, including across multiple series.
+
+```rust
+use tsink::{DataPoint, Database, Result, Row, SeriesSelection};
+
+fn main() -> Result<()> {
+    let db = Database::in_memory()?;
+    db.insert("temperature", 10, 99.0)?;
+    let bad = SeriesSelection::new().with_metric("temperature").with_range(10..20);
+    db.replace_range(&bad, &[Row::new("temperature", DataPoint::new(10, 21.5))])?;
+    assert_eq!(db.query("temperature").latest()?, Some(DataPoint::new(10, 21.5)));
+    db.close()
+}
+```
+
+**Migration for callers of `delete`** — use `mask` to permanently exclude
+a range for the matched series. Existing masks remain in force. A write
+into a mask now fails with `RangeMasked`. See [editing data](docs/queries.md#deletion)
+for costs, matching rules and examples.
 
 ## Keep a week of data and verify a backup
 
@@ -129,9 +154,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   lose recently acknowledged batches on a crash. `NoWal` leaves buffered
   writes at risk until a successful flush, sync or close. Read the
   [durability guarantees](docs/durability.md) and [recovery guide](docs/recovery.md).
-- **Visibility.** Separate reads can observe intervening writes. Use a
-  [snapshot](examples/backup.rs) for a consistent copy across series.
-  Deleting a range also hides later writes in that range for the matched series.
+- **Visibility.** `read_many` and `read_metric` each capture a common
+  view across series. Separate calls can observe intervening writes.
+  Use a [snapshot](examples/backup.rs) for a consistent on-disk copy.
 - **Resources.** [Configure](docs/configuration.md) retention, writer limits,
   series count and memory budgets for your workload. Use `db.stats()` to
   track usage.

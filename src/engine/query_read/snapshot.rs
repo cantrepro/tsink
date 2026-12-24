@@ -20,6 +20,7 @@ impl InMemorySeriesSourceSnapshot {
 }
 
 pub(super) struct SeriesReadSnapshot {
+    pub(super) charge: ReadCharge,
     pub(super) series_id: SeriesId,
     pub(super) family: Option<SeriesValueFamily>,
     pub(super) persisted: PersistedSeriesSourceSnapshot,
@@ -37,6 +38,7 @@ impl ChunkStorage {
         series_id: SeriesId,
         start: i64,
         end: i64,
+        charge: &mut ReadCharge,
     ) -> Result<PersistedSeriesSourceSnapshot> {
         let mut snapshot = PersistedSeriesSourceSnapshot::default();
         let mut segment_slots = BTreeSet::<usize>::new();
@@ -48,7 +50,12 @@ impl ChunkStorage {
                 if chunk_ref.max_ts < start {
                     continue;
                 }
-                segment_slots.insert(chunk_ref.segment_slot);
+                // Account for owned descriptors. Mapped file pages only
+                // enter the read budget when decoded into heap buffers.
+                charge.add(size_of::<PersistedChunkRef>())?;
+                if segment_slots.insert(chunk_ref.segment_slot) {
+                    charge.add(size_of::<(usize, Arc<PlatformMmap>)>())?;
+                }
                 snapshot.chunks.push(*chunk_ref);
             }
         }
@@ -72,7 +79,8 @@ impl ChunkStorage {
         series_id: SeriesId,
         start: i64,
         end: i64,
-    ) -> InMemorySeriesSourceSnapshot {
+        charge: &mut ReadCharge,
+    ) -> Result<InMemorySeriesSourceSnapshot> {
         #[cfg(test)]
         self.observability
             .query
@@ -84,47 +92,78 @@ impl ChunkStorage {
         let mut snapshot = InMemorySeriesSourceSnapshot::default();
         if let Some(chunks) = sealed.get(&series_id) {
             let end_bound = SealedChunkKey::upper_bound_for_min_ts(end);
-            snapshot.sealed_chunks.extend(
-                chunks
-                    .range(..end_bound)
-                    .filter(|(_, chunk)| chunk.header.max_ts >= start)
-                    .map(|(_, chunk)| Arc::clone(chunk)),
-            );
+            for chunk in chunks
+                .range(..end_bound)
+                .filter(|(_, chunk)| chunk.header.max_ts >= start)
+                .map(|(_, chunk)| chunk)
+            {
+                if charge.enabled() {
+                    charge.add(Self::chunk_memory_usage_bytes(chunk))?;
+                }
+                snapshot.sealed_chunks.push(Arc::clone(chunk));
+            }
         }
         if let Some(state) = active.get(&series_id) {
+            if charge.enabled() {
+                // Include shared frozen blocks as well as copied tails. Both
+                // can outlive the active series after a flush or deletion.
+                let bytes = state
+                    .points_in_partition_order()
+                    .filter(|point| (start..end).contains(&point.ts))
+                    .fold(0usize, |bytes, point| {
+                        bytes
+                            .saturating_add(size_of::<ChunkPoint>())
+                            .saturating_add(point.value.heap_bytes())
+                    });
+                charge.add(bytes)?;
+            }
             snapshot.active_points =
                 state.snapshot_in_range(start, end, self.runtime.partition_window);
         }
 
-        snapshot
+        Ok(snapshot)
     }
 
+    #[cfg(test)]
     pub(super) fn snapshot_series_read_sources(
         &self,
         series_id: SeriesId,
         start: i64,
         end: i64,
     ) -> Result<SeriesReadSnapshot> {
-        let (visibility_guard, cutoff) = self.visibility_with_retention()?;
-        let persisted = self.snapshot_persisted_series_sources(series_id, start, end)?;
-        let in_memory = self.snapshot_in_memory_series_sources(series_id, start, end);
-        let tombstones = self
-            .visibility
-            .tombstones
-            .read()
-            .get(&series_id)
-            .cloned()
-            .unwrap_or_default();
-        drop(visibility_guard);
+        let (_visibility, cutoff) = self.visibility_with_retention()?;
+        self.snapshot_series_locked(series_id, start, end, cutoff)
+    }
+
+    // A multi-series read holds one visibility fence and uses one cutoff
+    // through identity resolution and capture of all of its sources.
+    pub(super) fn snapshot_series_locked(
+        &self,
+        series_id: SeriesId,
+        start: i64,
+        end: i64,
+        cutoff: Option<i64>,
+    ) -> Result<SeriesReadSnapshot> {
+        let mut charge = self.memory.queries.charge();
+        let persisted =
+            self.snapshot_persisted_series_sources(series_id, start, end, &mut charge)?;
+        let in_memory =
+            self.snapshot_in_memory_series_sources(series_id, start, end, &mut charge)?;
+        let tombstones = {
+            let masks = self.visibility.tombstones.read();
+            let ranges = masks.get(&series_id).map_or(&[][..], Vec::as_slice);
+            charge.add(std::mem::size_of_val(ranges))?;
+            ranges.to_vec()
+        };
         let InMemorySeriesSourceSnapshot {
             sealed_chunks,
             active_points,
         } = in_memory;
 
         Ok(SeriesReadSnapshot {
+            charge,
             series_id,
-            // Family is immutable for a series. Fetch it outside the
-            // visibility lock, and only for reads with disk inputs.
+            // Capture the family before a deletion can release this identity.
             family: if persisted.chunks.is_empty() {
                 None
             } else {

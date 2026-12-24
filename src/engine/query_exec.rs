@@ -37,36 +37,37 @@ impl ChunkStorage {
     pub(super) fn resolve_series_batch(
         &self,
         series: &[MetricSeries],
-    ) -> Vec<(MetricSeries, Option<SeriesId>)> {
+        output: &mut crate::query_memory::ReadCharge,
+    ) -> Result<Vec<(MetricSeries, Option<SeriesId>)>> {
         let registry = self.catalog.registry.read();
-        let mut resolved = Vec::with_capacity(series.len());
+        let mut resolved = Vec::new();
         for item in series {
+            output.series(item)?;
             let series_id = registry
                 .resolve_existing(&item.name, &item.labels)
                 .map(|resolution| resolution.series_id);
             resolved.push((item.clone(), series_id));
         }
-        resolved
+        Ok(resolved)
     }
 
-    pub(super) fn resolved_series_for_metric(&self, metric: &str) -> Vec<(SeriesId, MetricSeries)> {
+    pub(super) fn resolved_series_for_metric(
+        &self,
+        metric: &str,
+        output: &mut crate::query_memory::ReadCharge,
+    ) -> Result<Vec<(MetricSeries, Option<SeriesId>)>> {
         let registry = self.catalog.registry.read();
-        registry
-            .series_ids_for_metric(metric)
-            .into_iter()
-            .map(|series_id| {
-                let labels = registry
-                    .decode_series_key(series_id)
-                    .map(|key| key.labels)
-                    .unwrap_or_default();
-                (
-                    series_id,
-                    MetricSeries {
-                        name: metric.to_string(),
-                        labels,
-                    },
-                )
-            })
-            .collect()
+        let mut resolved = Vec::new();
+        for id in registry.series_ids_for_metric(metric) {
+            if let Some(key) = registry.decode_series_key(id) {
+                let series = MetricSeries {
+                    name: key.metric,
+                    labels: key.labels,
+                };
+                output.series(&series)?;
+                resolved.push((series, Some(id)));
+            }
+        }
+        Ok(resolved)
     }
 }

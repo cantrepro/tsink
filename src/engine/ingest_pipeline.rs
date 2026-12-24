@@ -48,6 +48,7 @@ impl<'a> IngestPipeline<'a> {
         // Check the complete batch before hashing identities, taking registry
         // locks, or assigning an ID. This also bounds work for invalid input.
         crate::validation::validate_batch(rows)?;
+        self.storage.check_masked_rows(rows)?;
         if let Some(retention) = self.storage.memory_retention() {
             retention.reclaim_if_due()?;
         }

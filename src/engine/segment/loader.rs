@@ -321,7 +321,9 @@ fn checked_manifest(layout: &SegmentLayout) -> Result<super::format::ParsedManif
         .take((super::format::MANIFEST_LEN + 1) as u64)
         .read_to_end(&mut bytes)?;
     let manifest = parse_manifest(&bytes)?;
-    if super::segment_location(&layout.root)? != (manifest.level, manifest.segment_id) {
+    let location = super::segment_location(&layout.root)
+        .or_else(|_| super::parse_location(&layout.root, ".tmp-seg-"))?;
+    if location != (manifest.level, manifest.segment_id) {
         return Err(TsinkError::DataCorruption(format!(
             "segment identity disagrees with path {}",
             layout.root.display()

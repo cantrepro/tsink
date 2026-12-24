@@ -142,6 +142,7 @@ pub struct FramedWal {
     writer: Mutex<Writer>,
     progress: Mutex<Progress>,
     sync_mode: WalSyncMode,
+    sync_worker: std::sync::OnceLock<std::thread::Thread>,
     segment_max_bytes: u64,
     #[cfg(test)]
     append_sync_hook: Mutex<Option<Arc<WalAppendSyncHook>>>,

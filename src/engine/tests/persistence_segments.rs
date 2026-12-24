@@ -272,11 +272,10 @@ fn isolates_numeric_and_blob_segments_and_merges_in_queries() {
     assert_eq!(blob[0], DataPoint::new(1, "a"));
     assert_eq!(blob[1], DataPoint::new(2, "b"));
 
-    let mut all = reopened.select_all("mix", 0, 10).unwrap();
-    all.sort_by(|a, b| a.0.cmp(&b.0));
+    let all = reopened.select_all("mix", 0, 10).unwrap();
     assert_eq!(all.len(), 2);
-    assert_eq!(all[0].1.len(), 2);
-    assert_eq!(all[1].1.len(), 2);
+    assert_eq!(all[0].points.len(), 2);
+    assert_eq!(all[1].points.len(), 2);
 
     let numeric_root = temp_dir
         .path()
@@ -485,6 +484,7 @@ fn background_flush_seals_rotated_partition_before_reaching_chunk_cap() {
             partition_window: 1,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+            reject_late_writes: false,
             max_writers: 2,
             write_timeout: Duration::from_secs(1),
             memory_budget_bytes: u64::MAX,

@@ -37,9 +37,9 @@ impl<'a> WriteCommitTestHooksContext<'a> {
 
 #[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct WritePrepareConfigContext {
-    pub(in crate::engine::storage_engine) chunk_point_cap: usize,
     pub(in crate::engine::storage_engine) partition_window: i64,
     pub(in crate::engine::storage_engine) max_active_partition_heads_per_series: usize,
+    pub(in crate::engine::storage_engine) reject_late_writes: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -86,6 +86,7 @@ pub(in crate::engine::storage_engine) struct WriteApplyShardMutationContext<'a> 
     pub(in crate::engine::storage_engine) chunk_point_cap: usize,
     pub(in crate::engine::storage_engine) partition_window: i64,
     pub(in crate::engine::storage_engine) max_active_partition_heads_per_series: usize,
+    pub(in crate::engine::storage_engine) reject_late_writes: bool,
 }
 
 #[derive(Clone, Copy)]

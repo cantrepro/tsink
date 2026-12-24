@@ -293,6 +293,59 @@ impl ChunkStorage {
             })
     }
 
+    pub(super) fn start_periodic_wal_sync(self: &Arc<Self>) -> Result<()> {
+        if !self
+            .persisted
+            .wal
+            .as_ref()
+            .is_some_and(|wal| wal.periodic())
+        {
+            return Ok(());
+        }
+        let weak = Arc::downgrade(self);
+        self.background
+            .install_thread(BackgroundThreadKind::WalSync, || {
+                let handle = BackgroundThreadKind::WalSync.spawn(
+                    Arc::clone(&self.observability),
+                    move || {
+                        while let Some(storage) = weak.upgrade() {
+                            let control = BackgroundWorkerControl::for_storage(&storage);
+                            let delay = match control.flow(DEFAULT_FLUSH_INTERVAL) {
+                                BackgroundWorkerFlow::Exit => break,
+                                BackgroundWorkerFlow::Pause(duration) => Some(duration),
+                                BackgroundWorkerFlow::Continue => {
+                                    let Some(wal) = storage.persisted.wal.as_ref() else {
+                                        break;
+                                    };
+                                    match wal.sync_when_due() {
+                                        Ok(delay) => delay,
+                                        Err(error) => {
+                                            if control.handle_result::<()>("wal_sync", Err(error))
+                                                == BackgroundWorkerFlow::Exit
+                                            {
+                                                break;
+                                            }
+                                            Some(DEFAULT_FLUSH_INTERVAL)
+                                        }
+                                    }
+                                }
+                            };
+                            drop(storage);
+                            match delay {
+                                // Some platforms have a shorter timer range
+                                // than Duration. Long waits can be rechecked.
+                                Some(d) => {
+                                    std::thread::park_timeout(d.min(Duration::from_secs(86_400)))
+                                }
+                                None => std::thread::park(),
+                            }
+                        }
+                    },
+                )?;
+                Ok(Some(handle))
+            })
+    }
+
     fn spawn_background_flush_thread(
         storage: std::sync::Weak<Self>,
         observability: Arc<EngineMetrics>,

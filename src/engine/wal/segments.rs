@@ -354,6 +354,7 @@ impl FramedWal {
                 durable: published.last,
             }),
             sync_mode,
+            sync_worker: std::sync::OnceLock::new(),
             segment_max_bytes: segment_max_bytes.max(1),
             #[cfg(test)]
             append_sync_hook: Mutex::new(None),
@@ -439,6 +440,14 @@ impl FramedWal {
     #[cfg(test)]
     pub fn reset(&self) -> Result<()> {
         self.retire_through(self.current_highwater())
+    }
+
+    // An edit can remove the last segment carrying the old checkpoint.
+    // Make the empty replay boundary durable even after a previously
+    // uncertain directory sync. All writers are drained and fully flushed.
+    pub(in crate::engine) fn retire_drained(&self) -> Result<()> {
+        self.retire_through(self.current_published_highwater())?;
+        sync_dir(&self.dir)
     }
 
     pub(crate) fn retire_through(&self, checkpoint: WalHighWatermark) -> Result<()> {

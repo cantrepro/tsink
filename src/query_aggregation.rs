@@ -1,6 +1,7 @@
 //! Streaming reductions over a single series.
 mod mean;
 
+use crate::query_memory::{QueryBudget, ReadCharge};
 use crate::{Aggregation, DataPoint, Result, TsinkError, Value};
 use mean::MeanSum;
 
@@ -200,7 +201,10 @@ enum State {
     Pick(Option<DataPoint>),
     Range(Option<(Value, Value)>),
     Moments(Moments),
-    Median(Vec<f64>),
+    Median {
+        values: Vec<f64>,
+        charge: ReadCharge,
+    },
 }
 
 /// One accumulator per nonempty window. Only an exact median needs a buffer
@@ -213,7 +217,7 @@ struct Reducer {
 }
 
 impl Reducer {
-    fn new(op: Aggregation) -> Self {
+    fn new(op: Aggregation, budget: &QueryBudget) -> Self {
         use Aggregation::*;
         let state = match op {
             Count => State::Count,
@@ -226,7 +230,10 @@ impl Reducer {
                 mean: CompensatedSum::default(),
                 m2: CompensatedSum::default(),
             }),
-            Median => State::Median(Vec::new()),
+            Median => State::Median {
+                values: Vec::new(),
+                charge: budget.charge(),
+            },
         };
         Self {
             op,
@@ -274,7 +281,19 @@ impl Reducer {
                     *bounds = Some((point.value.clone(), point.value));
                 }
             }
-            State::Median(values) => values.push(number(&point.value)?),
+            State::Median { values, charge } => {
+                let value = number(&point.value)?;
+                if charge.enabled() && values.len() == values.capacity() {
+                    charge.resize(
+                        values
+                            .len()
+                            .saturating_mul(2)
+                            .max(4)
+                            .saturating_mul(size_of::<f64>()),
+                    )?;
+                }
+                values.push(value);
+            }
             State::Moments(moments) => moments.add(number(&point.value)?, self.count),
         }
         Ok(())
@@ -300,7 +319,7 @@ impl Reducer {
             State::Sum(None) | State::Range(None) => return Ok(None),
             State::Mean(sum) => Value::F64(sum.finish(self.count)),
             State::Moments(moments) => Value::F64(moments.finish(self.op, self.count)),
-            State::Median(mut values) => {
+            State::Median { mut values, .. } => {
                 let middle = values.len() / 2;
                 let even = values.len() % 2 == 0;
                 let (left, upper, _) = values.select_nth_unstable_by(middle, f64::total_cmp);
@@ -325,20 +344,22 @@ pub(crate) fn aggregate(
     points: impl Iterator<Item = Result<DataPoint>>,
     op: Aggregation,
     opts: &crate::QueryOptions,
+    budget: &QueryBudget,
 ) -> Result<Vec<DataPoint>> {
+    let mut charge = budget.charge();
     let mut output = Vec::new();
     let mut skip = opts.offset;
     let mut window_start = None;
-    let mut reducer = Reducer::new(op);
-    let mut emit = |point: Option<DataPoint>| {
+    let mut reducer = Reducer::new(op, budget);
+    let mut emit = |point: Option<DataPoint>| -> Result<bool> {
         if let Some(point) = point {
             if skip > 0 {
                 skip -= 1;
             } else {
-                output.push(point);
+                charge.push(&mut output, point)?;
             }
         }
-        Some(output.len()) == opts.limit
+        Ok(Some(output.len()) == opts.limit)
     };
     for point in points {
         let point = point?;
@@ -353,16 +374,16 @@ pub(crate) fn aggregate(
             let offset = (i128::from(point.timestamp) - origin).div_euclid(width);
             let bucket = i64::try_from(origin + offset * width).map_err(|_| overflow(op))?;
             if window_start.is_some_and(|previous| bucket != previous) {
-                if emit(reducer.finish(window_start)?) {
+                if emit(reducer.finish(window_start)?)? {
                     return Ok(output);
                 }
-                reducer = Reducer::new(op);
+                reducer = Reducer::new(op, budget);
             }
             window_start = Some(bucket);
         }
         reducer.push(point)?;
     }
-    emit(reducer.finish(window_start)?);
+    emit(reducer.finish(window_start)?)?;
     Ok(output)
 }
 
@@ -374,14 +395,14 @@ mod tests {
         op: Aggregation,
         start: i64,
     ) -> crate::Result<Option<DataPoint>> {
-        let mut reducer = Reducer::new(op);
+        let mut reducer = Reducer::new(op, &Default::default());
         for p in points {
             reducer.push(p.clone())?;
         }
         reducer.finish(Some(start))
     }
     fn aggregate_series(points: &[DataPoint], op: Aggregation) -> crate::Result<Option<DataPoint>> {
-        let mut reducer = Reducer::new(op);
+        let mut reducer = Reducer::new(op, &Default::default());
         for p in points {
             reducer.push(p.clone())?;
         }
@@ -389,6 +410,32 @@ mod tests {
     }
 
     use crate::{Aggregation, DataPoint, TsinkError, Value};
+
+    #[test]
+    fn median_does_not_grow_the_buffer_for_skipped_nans() -> crate::Result<()> {
+        // Exactly enough for 32 values. The scratch buffer is gone
+        // before the single result is added to the output vector.
+        let budget = crate::query_memory::QueryBudget::new(32 * size_of::<f64>());
+        let reduce = |last| {
+            let points = (0..32)
+                .map(|i| Ok(DataPoint::new(i, i as f64)))
+                .chain([Ok(DataPoint::new(32, last))]);
+            super::aggregate(
+                points,
+                Aggregation::Median,
+                &crate::QueryOptions::new(0, 33),
+                &budget,
+            )
+        };
+        assert_eq!(reduce(f64::NAN)?, [DataPoint::new(32, 15.5)]);
+        assert_eq!(budget.used(), 0);
+        assert!(matches!(
+            reduce(32.0),
+            Err(TsinkError::QueryMemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(budget.used(), 0);
+        Ok(())
+    }
 
     #[test]
     fn mixed_i64_u64_min_max_use_integer_order_for_large_values() {

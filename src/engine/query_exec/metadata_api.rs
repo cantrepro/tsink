@@ -5,6 +5,7 @@ const METADATA_LIST_PAGE_SIZE: usize = 4_096;
 
 impl ChunkStorage {
     pub fn list_metrics(&self) -> Result<Vec<MetricSeries>> {
+        let _bindings = self.catalog.edit_publication.read();
         self.ensure_open()?;
         self.request_background_persisted_refresh_if_needed();
         let generation_before = self.live_series_pruning_generation();
@@ -32,6 +33,7 @@ impl ChunkStorage {
     }
 
     pub fn select_series(&self, selection: &SeriesSelection) -> Result<Vec<MetricSeries>> {
+        let _bindings = self.catalog.edit_publication.read();
         self.ensure_open()?;
         self.request_background_persisted_refresh_if_needed();
         #[cfg(test)]

@@ -12,8 +12,15 @@ impl MemoryUsage {
             .saturating_add(self.registry_bytes)
             .saturating_add(self.metadata_cache_bytes)
             .saturating_add(self.persisted_index_bytes)
-            .saturating_add(self.persisted_mmap_bytes)
             .saturating_add(self.tombstone_bytes);
+        // The Windows backend owns a Vec for each chunks file. Elsewhere
+        // only the mapped address space grows with the complete file length.
+        #[cfg(windows)]
+        {
+            self.budgeted_bytes = self
+                .budgeted_bytes
+                .saturating_add(self.persisted_mmap_bytes);
+        }
         self
     }
 }
@@ -50,8 +57,52 @@ impl MemoryAccountingState {
         if budget == usize::MAX {
             return None;
         }
-        let required = self.used_bytes_value().saturating_add(growth);
+        let reserved = self.write_reservations.lock();
+        let required = self
+            .used_bytes_value()
+            .saturating_add(*reserved)
+            .saturating_add(growth);
         (required > budget).then_some((budget, required))
+    }
+
+    // The short critical section synchronizes the budget check with *both*
+    // competing admissions and completed writes releasing their reservations.
+    // No locks are held through encoding, pressure relief or WAL I/O.
+    pub(in crate::engine::storage_engine) fn reserve_write(
+        &self,
+        growth: usize,
+    ) -> Result<Option<WriteReservation>> {
+        if self.budget() == usize::MAX {
+            return Ok(None);
+        }
+        let mut reservation = WriteReservation {
+            total: Arc::clone(&self.write_reservations),
+            bytes: 0,
+        };
+        self.resize_write(&mut reservation, growth)?;
+        Ok(Some(reservation))
+    }
+
+    pub(in crate::engine::storage_engine) fn resize_write(
+        &self,
+        reservation: &mut WriteReservation,
+        growth: usize,
+    ) -> Result<()> {
+        let mut total = reservation.total.lock();
+        let other = *total - reservation.bytes;
+        let budget = self.budget();
+        let required = self
+            .used_bytes_value()
+            .saturating_add(other)
+            .saturating_add(growth);
+        // A reservation may always shrink. Only new growth competes for
+        // free bytes, even if a cache or a flush has since used more memory.
+        if growth > reservation.bytes && required > budget {
+            return Err(TsinkError::MemoryBudgetExceeded { budget, required });
+        }
+        *total = other + growth;
+        reservation.bytes = growth;
+        Ok(())
     }
 
     pub(in crate::engine::storage_engine) fn account_chunks(&self, delta: MemoryDeltaBytes) {
@@ -128,7 +179,7 @@ impl ChunkStorage {
         }
     }
 
-    // Initialization and shutdown only. Replacing running counters with
+    // Initialization, shutdown or a fully drained edit only. Replacing running counters with
     // independently sampled totals could discard concurrent write deltas.
     pub(in crate::engine::storage_engine) fn refresh_memory_usage(&self) -> usize {
         let measured = self.measure_memory();

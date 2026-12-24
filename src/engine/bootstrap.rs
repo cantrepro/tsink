@@ -23,6 +23,9 @@ pub(super) fn open(config: Config, start_workers: bool) -> Result<Arc<ChunkStora
     let stale = directory::validate_locked(&config)?;
 
     let paths = StoragePathLayout::from(&config);
+    if let (Some(numeric), Some(blob)) = (&paths.numeric_lane_path, &paths.blob_lane_path) {
+        crate::engine::segment::set::edit::recover(numeric, blob)?;
+    }
     let recovered = recovery::recover(&paths)?;
     let replay_from = recovered.segments.wal_replay_highwater;
     // Neither compaction nor flushing may race with initial hydration and replay.
@@ -39,6 +42,8 @@ pub(super) fn open(config: Config, start_workers: bool) -> Result<Arc<ChunkStora
         recovered.segments.next_segment_id,
         options,
     )?;
+    storage.memory.queries =
+        crate::query_memory::QueryBudget::new(config.query_memory_budget_bytes);
     if let Some(lock) = lock {
         storage.install_data_path_process_lock(lock);
     }
@@ -105,6 +110,7 @@ pub(super) fn open(config: Config, start_workers: bool) -> Result<Arc<ChunkStora
     let storage = Arc::new(storage);
     let opened = hydrated.and_then(|()| {
         if background {
+            storage.start_periodic_wal_sync()?;
             storage.start_background_flush_thread(DEFAULT_FLUSH_INTERVAL)?;
             storage.start_background_persisted_refresh_thread()?;
             storage.start_background_compaction_thread(compaction_interval)?;

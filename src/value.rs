@@ -92,6 +92,14 @@ impl Value {
 }
 
 impl Value {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Bytes(bytes) => bytes.capacity(),
+            Self::String(text) => text.capacity(),
+            _ => 0,
+        }
+    }
+
     /// Return a short type name such as `"i64"` or `"string"`.
     pub fn kind(&self) -> &'static str {
         match self {

@@ -317,13 +317,13 @@ impl<'a> WriteApplyShardMutationContext<'a> {
                     point.value,
                     self.partition_window,
                     self.max_active_partition_heads_per_series,
-                    replay,
+                    replay || !self.reject_late_writes,
                 )? {
-                    finalized.push((id, chunk));
+                    finalized.push((id, chunk.into_sealed_storage()));
                 }
                 timestamps.push((id, point.ts));
                 if let Some(chunk) = state.rotate_full_if_needed()? {
-                    finalized.push((id, chunk));
+                    finalized.push((id, chunk.into_sealed_storage()));
                 }
             }
             changes.push(PreparedShard {
@@ -334,6 +334,28 @@ impl<'a> WriteApplyShardMutationContext<'a> {
             });
         }
         Ok(changes)
+    }
+
+    // Sealing many small partitions can cost more than the per-point
+    // estimate. Check the actual builders and encoded chunks while they
+    // are still private and the WAL entry can still be rolled back.
+    pub(super) fn buffer_growth(self, changes: &[PreparedShard]) -> usize {
+        let mut before = 0usize;
+        let mut after = 0usize;
+        for shard in changes {
+            let active = self.chunks.active_builders[shard.index].read();
+            for (id, state) in &shard.states {
+                if let Some(old) = active.get(id) {
+                    before =
+                        before.saturating_add(ChunkStorage::active_state_memory_usage_bytes(old));
+                }
+                after = after.saturating_add(ChunkStorage::active_state_memory_usage_bytes(state));
+            }
+            for (_, chunk) in &shard.finalized {
+                after = after.saturating_add(ChunkStorage::chunk_memory_usage_bytes(chunk));
+            }
+        }
+        after.saturating_sub(before)
     }
 
     pub(super) fn install_changes(

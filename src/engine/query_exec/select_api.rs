@@ -4,14 +4,19 @@ use crate::validation::{validate_labels, validate_metric};
 use crate::{DataPoint, Label, MetricSeries, QueryOptions, Result, SeriesPoints, TsinkError};
 
 impl ChunkStorage {
+    fn prepare_read(&self, metric: &str, opts: &QueryOptions) -> Result<()> {
+        self.ensure_open()?;
+        Self::validate_select_request(metric, &opts.labels, opts.start, opts.end)?;
+        self.request_background_persisted_refresh_if_needed();
+        Ok(())
+    }
+
     pub(crate) fn query_iter(
         &self,
         metric: &str,
         opts: QueryOptions,
     ) -> Result<impl Iterator<Item = Result<DataPoint>> + Send + use<>> {
-        self.ensure_open()?;
-        Self::validate_select_request(metric, &opts.labels, opts.start, opts.end)?;
-        self.request_background_persisted_refresh_if_needed();
+        self.prepare_read(metric, &opts)?;
         let mut cursor = if opts.limit == Some(0) {
             None
         } else {
@@ -25,6 +30,9 @@ impl ChunkStorage {
                     Ok(Some(_)) if skip != 0 => skip -= 1,
                     Ok(Some(point)) => {
                         remaining -= 1;
+                        if remaining == 0 {
+                            cursor = None;
+                        }
                         return Some(Ok(point));
                     }
                     Ok(None) => break,
@@ -40,6 +48,7 @@ impl ChunkStorage {
         .fuse())
     }
 
+    #[cfg(test)]
     pub fn select(
         &self,
         metric: &str,
@@ -52,6 +61,7 @@ impl ChunkStorage {
         Ok(out)
     }
 
+    #[cfg(test)]
     pub fn select_into(
         &self,
         metric: &str,
@@ -60,19 +70,46 @@ impl ChunkStorage {
         end: i64,
         out: &mut Vec<DataPoint>,
     ) -> Result<()> {
-        self.ensure_open()?;
-        Self::validate_select_request(metric, labels, start, end)?;
-        self.request_background_persisted_refresh_if_needed();
-        self.select_into_impl(metric, labels, start, end, out)
+        self.collect_into(
+            metric,
+            QueryOptions::new(start, end).with_labels(labels.to_vec()),
+            out,
+        )
+    }
+
+    pub(crate) fn collect_into(
+        &self,
+        metric: &str,
+        opts: QueryOptions,
+        out: &mut Vec<DataPoint>,
+    ) -> Result<()> {
+        out.clear();
+        let mut charge = self.memory.queries.charge();
+        let result = if opts.offset == 0 && opts.limit.is_none() {
+            self.prepare_read(metric, &opts)?;
+            let Some(mut cursor) =
+                self.cursor_for_metric(metric, &opts.labels, opts.start, opts.end)?
+            else {
+                return Ok(());
+            };
+            cursor.collect_into(out, &mut charge)
+        } else {
+            self.query_iter(metric, opts)?
+                .try_for_each(|point| charge.push(out, point?))
+        };
+        if result.is_err() {
+            out.clear();
+        }
+        result
     }
 
     pub fn select_with_options(&self, metric: &str, opts: QueryOptions) -> Result<Vec<DataPoint>> {
         let Some(aggregation) = opts.aggregation else {
-            return self.query_iter(metric, opts)?.collect();
+            let mut out = Vec::new();
+            self.collect_into(metric, opts, &mut out)?;
+            return Ok(out);
         };
-        self.ensure_open()?;
-        Self::validate_select_request(metric, &opts.labels, opts.start, opts.end)?;
-        self.request_background_persisted_refresh_if_needed();
+        self.prepare_read(metric, &opts)?;
 
         if let Some(downsample) = opts.downsample {
             if downsample.interval <= 0 {
@@ -94,16 +131,23 @@ impl ChunkStorage {
         else {
             return Ok(Vec::new());
         };
-        let processed = match (opts.downsample, aggregation) {
-            (None, crate::Aggregation::First) => cursor.next_visible()?.into_iter().collect(),
-            (None, crate::Aggregation::Last) => cursor.latest()?.into_iter().collect(),
-            _ => aggregate(
-                std::iter::from_fn(|| cursor.next_visible().transpose()),
-                aggregation,
-                &opts,
-            )?,
+        let point = match (opts.downsample, aggregation) {
+            (None, crate::Aggregation::First) => cursor.next_visible()?,
+            (None, crate::Aggregation::Last) => cursor.latest()?,
+            _ => {
+                return aggregate(
+                    std::iter::from_fn(|| cursor.next_visible().transpose()),
+                    aggregation,
+                    &opts,
+                    &self.memory.queries,
+                )
+            }
         };
-        Ok(processed)
+        let mut output = Vec::new();
+        if let Some(point) = point {
+            self.memory.queries.charge().push(&mut output, point)?;
+        }
+        Ok(output)
     }
 
     pub fn select_many(
@@ -122,25 +166,12 @@ impl ChunkStorage {
             validate_metric(&item.name)?;
             validate_labels(&item.labels)?;
         }
-        let resolved = self.resolve_series_batch(series);
-
-        let mut out = Vec::with_capacity(resolved.len());
-        for (series, series_id) in resolved {
-            let points = match series_id {
-                Some(series_id) => self.collect_points_for_series(series_id, start, end)?,
-                None => Vec::new(),
-            };
-            out.push(SeriesPoints { series, points });
-        }
-        Ok(out)
+        self.read_series_together(start, end, |charge| {
+            self.resolve_series_batch(series, charge)
+        })
     }
 
-    pub fn select_all(
-        &self,
-        metric: &str,
-        start: i64,
-        end: i64,
-    ) -> Result<Vec<(Vec<Label>, Vec<DataPoint>)>> {
+    pub fn select_all(&self, metric: &str, start: i64, end: i64) -> Result<Vec<SeriesPoints>> {
         self.ensure_open()?;
         validate_metric(metric)?;
         self.request_background_persisted_refresh_if_needed();
@@ -149,20 +180,12 @@ impl ChunkStorage {
             return Err(TsinkError::InvalidTimeRange { start, end });
         }
 
-        let mut series_with_labels = self.resolved_series_for_metric(metric);
-        if series_with_labels.is_empty() {
-            return Ok(Vec::new());
-        }
-        series_with_labels.sort_by(|a, b| a.1.labels.cmp(&b.1.labels));
-        let mut out = Vec::new();
-        for (series_id, series) in series_with_labels {
-            let points = self.collect_points_for_series(series_id, start, end)?;
-            if points.is_empty() {
-                continue;
-            }
-            out.push((series.labels, points));
-        }
-        Ok(out)
+        let mut result = self.read_series_together(start, end, |charge| {
+            self.resolved_series_for_metric(metric, charge)
+        })?;
+        result.retain(|s| !s.points.is_empty());
+        result.sort_by(|a, b| a.series.labels.cmp(&b.series.labels));
+        Ok(result)
     }
 
     pub(super) fn validate_select_request(

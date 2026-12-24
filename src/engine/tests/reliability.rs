@@ -1155,13 +1155,13 @@ fn losing_the_deletion_manifest_cannot_replace_earlier_deletes() {
         ])
         .unwrap();
     storage
-        .delete_series(&SeriesSelection::new().with_metric("a"))
+        .mask_series(&SeriesSelection::new().with_metric("a"))
         .unwrap();
     let path = storage.tombstone_path().unwrap();
     let parked = dir.path().join("parked");
     std::fs::rename(&path, &parked).unwrap();
     let err = storage
-        .delete_series(&SeriesSelection::new().with_metric("b"))
+        .mask_series(&SeriesSelection::new().with_metric("b"))
         .unwrap_err();
     assert!(matches!(err, TsinkError::DataCorruption(_)), "{err}");
     assert!(!path.exists());

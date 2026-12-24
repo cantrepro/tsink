@@ -22,7 +22,12 @@ fn config(root: &Path, point: &str, recovering: bool) -> Config {
         cfg = cfg.with_retention(Duration::from_secs(10));
     }
     if point.starts_with("periodic.") {
-        cfg = cfg.with_durability(Durability::Periodic(Duration::from_secs(3600)));
+        let interval = if point == "periodic.idle" {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_secs(3600)
+        };
+        cfg = cfg.with_durability(Durability::Periodic(interval));
     }
     if point.starts_with("unlogged.") {
         cfg = cfg.with_durability(Durability::NoWal);
@@ -82,11 +87,25 @@ fn child(root: &Path, point: &str) -> Result<()> {
             hit("wal.acknowledged");
         }
         "periodic" | "unlogged" => {
+            if point == "periodic.idle" {
+                // Start the timer in isolation. A segment flush must not be
+                // responsible for recovering this idle batch.
+                engine.start_periodic_wal_sync()?;
+            }
             write(1)?;
             db.sync()?;
             write(2)?;
             arm_here();
             hit(&format!("{operation}.pending"));
+            if point == "periodic.idle" {
+                let start = Instant::now();
+                while db.stats().wal_sync_pending {
+                    assert!(start.elapsed() < Duration::from_secs(3));
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(db.stats().segments, 0);
+                hit(point);
+            }
             db.sync()?;
             hit(&format!("{operation}.synced"));
         }
@@ -123,15 +142,19 @@ fn child(root: &Path, point: &str) -> Result<()> {
             arm_here();
             engine.sweep_expired_persisted_segments()?;
         }
-        "delete" | "snapshot" => {
+        "edit" | "delete" | "snapshot" => {
             for n in 1..=3 {
                 write(n)?;
             }
             db.flush()?;
             write(4)?;
             arm_here();
-            if operation == "delete" {
-                db.delete(&SeriesSelection::new().with_range(2..4))?;
+            if operation == "edit" {
+                // Replace three old batches, including one still in the WAL.
+                db.replace_range(&SeriesSelection::new().with_range(2..7), &batch(6))?;
+                hit("edit.acknowledged");
+            } else if operation == "delete" {
+                db.mask(&SeriesSelection::new().with_range(2..4))?;
                 hit("delete.acknowledged");
             } else {
                 db.snapshot(root.join("snapshot"))?;
@@ -196,7 +219,7 @@ fn recover(point: &str) -> Result<()> {
     let acknowledged = match point.split_once('.').unwrap().0 {
         "wal" if point != "wal.acknowledged" => 1,
         "prefix" => 3,
-        "compact" | "retire" | "retention" | "delete" | "snapshot" => 4,
+        "compact" | "retire" | "retention" | "edit" | "delete" | "snapshot" => 4,
         _ => 2,
     };
     assert_eq!(want, (1..=acknowledged).collect::<Vec<_>>(), "{point}");
@@ -209,6 +232,7 @@ fn recover(point: &str) -> Result<()> {
         "periodic.pending" | "unlogged.pending" => {
             want.pop();
         }
+        _ if point.starts_with("edit.") && point != "edit.staged" => want = vec![1, 6],
         "delete.renamed" | "delete.acknowledged" => want.retain(|n| !(2..4).contains(n)),
         _ if point.starts_with("retention.") => want.retain(|n| *n >= 3),
         _ => {}
@@ -256,6 +280,7 @@ fn process_crashes_recover_complete_batches() {
         "wal.rotated",
         "periodic.pending",
         "periodic.synced",
+        "periodic.idle",
         "unlogged.pending",
         "unlogged.synced",
         "flush.sealed",
@@ -283,6 +308,14 @@ fn process_crashes_recover_complete_batches() {
         "retention.staged",
         "retention.committed",
         "retention.removed",
+        "edit.staged",
+        "edit.renamed",
+        "edit.committed",
+        "edit.promoted",
+        "edit.blob",
+        "edit.installed",
+        "edit.retired",
+        "edit.acknowledged",
         "delete.synced",
         "delete.renamed",
         "delete.acknowledged",

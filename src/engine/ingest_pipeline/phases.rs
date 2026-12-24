@@ -30,6 +30,8 @@ pub(super) struct ResolvedWrite {
 pub(super) struct PreparedWrite {
     pub(super) resolved: ResolvedWrite,
     pub(super) prepared_wal: Option<PreparedWalWrite>,
+    pub(super) reservation: Option<super::super::super::WriteReservation>,
+    pub(super) metadata_growth: usize,
     pub(super) pending_series_families: BTreeMap<SeriesId, SeriesValueFamily>,
 }
 

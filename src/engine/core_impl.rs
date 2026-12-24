@@ -21,32 +21,14 @@ pub(super) use self::contexts::{
 pub(super) use self::metadata_publication::*;
 pub(super) use self::utilities::{
     current_unix_timestamp_units, duration_to_timestamp_units, lane_for_value,
-    partition_id_for_timestamp, persisted_chunk_payload, saturating_u64_from_usize,
-    value_heap_bytes, MemoryDeltaBytes,
+    partition_id_for_timestamp, persisted_chunk_payload, persisted_payload_for_read,
+    saturating_u64_from_usize, MemoryDeltaBytes,
 };
 pub(super) use self::write_capabilities::*;
 pub(super) use self::write_memory::*;
 pub(super) use self::write_visibility::*;
 
 impl ChunkStorage {
-    pub(super) fn existing_series_ids_for_metric_series<I>(&self, series: I) -> Vec<SeriesId>
-    where
-        I: IntoIterator<Item = MetricSeries>,
-    {
-        let registry = self.catalog.registry.read();
-        let mut series_ids = series
-            .into_iter()
-            .filter_map(|series| {
-                registry
-                    .resolve_existing(&series.name, &series.labels)
-                    .map(|resolution| resolution.series_id)
-            })
-            .collect::<Vec<_>>();
-        series_ids.sort_unstable();
-        series_ids.dedup();
-        series_ids
-    }
-
     pub fn flush(&self) -> Result<()> {
         self.ensure_open()?;
         let _drain = self.drain_writers_and_maintenance()?;
@@ -83,12 +65,34 @@ impl ChunkStorage {
             segments,
             retention_cutoff,
             memory_bytes: memory.budgeted_bytes,
-            mapped_bytes: memory.persisted_mmap_bytes,
+            reserved_write_bytes: *self.memory.write_reservations.lock(),
+            query_memory_bytes: self.memory.queries.used(),
+            buffer_bytes: memory.active_and_sealed_bytes,
+            index_bytes: memory
+                .registry_bytes
+                .saturating_add(memory.metadata_cache_bytes)
+                .saturating_add(memory.persisted_index_bytes)
+                .saturating_add(memory.tombstone_bytes),
+            mapped_bytes: if cfg!(windows) {
+                0
+            } else {
+                memory.persisted_mmap_bytes
+            },
+            owned_segment_bytes: if cfg!(windows) {
+                memory.persisted_mmap_bytes
+            } else {
+                0
+            },
             wal_bytes: self
                 .persisted
                 .wal
                 .as_ref()
                 .map_or(0, |wal| wal.total_size_bytes()),
+            wal_sync_pending: self
+                .persisted
+                .wal
+                .as_ref()
+                .is_some_and(FramedWal::sync_pending),
             compactions: self.observability.compactions.load(Ordering::Relaxed),
             background_error: self
                 .observability

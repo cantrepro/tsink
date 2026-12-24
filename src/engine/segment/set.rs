@@ -5,6 +5,8 @@
 //! verified and merged on open, never inferred to be garbage. Only entries
 //! explicitly marked retired can be removed. No filenames come from disk.
 
+pub(in crate::engine) mod edit;
+
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
@@ -119,7 +121,7 @@ fn decode_inventory(bytes: &[u8], file: &Path) -> Result<Inventory> {
     Ok(set)
 }
 
-fn write(base: &Path, set: &Inventory) -> Result<()> {
+fn encode(set: &Inventory) -> Result<Vec<u8>> {
     if set.len() > MAX_ENTRIES {
         return Err(TsinkError::InvalidConfiguration(
             "segment inventory exceeds one million entries per lane".into(),
@@ -138,6 +140,11 @@ fn write(base: &Path, set: &Inventory) -> Result<()> {
     }
     let checksum = checksum32(&bytes);
     append_u32(&mut bytes, checksum);
+    Ok(bytes)
+}
+
+fn write(base: &Path, set: &Inventory) -> Result<()> {
+    let bytes = encode(set)?;
     create_dir_all_synced(base)?;
     write_file_atomically_and_sync_parent(&base.join(FILE_NAME), &bytes)
 }
@@ -252,6 +259,11 @@ pub(in crate::engine) fn publish(
     if added.is_empty() && removed.is_empty() {
         return Ok(());
     }
+    let set = updated(base, added, removed, false)?;
+    write(base, &set)
+}
+
+fn updated(base: &Path, added: &[PathBuf], removed: &[PathBuf], staged: bool) -> Result<Inventory> {
     let mut set = read(base)?.unwrap_or_default();
     // Do not erase evidence for any incomplete cleanup. The next open
     // will retry it only after verifying the surviving replacement set.
@@ -265,7 +277,18 @@ pub(in crate::engine) fn publish(
         set.remove(&key);
     }
     for root in added {
-        let (key, hash) = identify(base, root)?;
+        let (key, hash) = if staged {
+            let key = segment_location(root)?;
+            let staged_root = edit::staging(root)?;
+            if path(base, key) != *root || path_exists_no_follow(root)? {
+                return Err(TsinkError::DataCorruption(
+                    "invalid edit destination".into(),
+                ));
+            }
+            (key, super::read_segment_manifest(staged_root)?.content_hash)
+        } else {
+            identify(base, root)?
+        };
         let record = Record {
             hash,
             retired: false,
@@ -296,7 +319,7 @@ pub(in crate::engine) fn publish(
             },
         );
     }
-    write(base, &set)
+    Ok(set)
 }
 
 /// Rollback is restricted to the new outputs of this operation. A failed

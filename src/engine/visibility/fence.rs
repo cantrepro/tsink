@@ -80,6 +80,9 @@ impl ChunkStorage {
         &self,
         now: i64,
     ) -> Option<i64> {
+        if self.runtime.future_skew_window == 0 {
+            return Some(now);
+        }
         let max_observed = self
             .visibility
             .max_observed_timestamp

@@ -16,6 +16,7 @@ fn new_memory_budget_test_storage(temp_dir: &TempDir, memory_budget_bytes: u64) 
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+            reject_late_writes: false,
             max_writers: 2,
             write_timeout: Duration::from_secs(1),
             memory_budget_bytes,
@@ -171,7 +172,8 @@ fn encoded_sealed_chunks_fit_the_memory_budget() {
 
 #[test]
 fn sparse_series_can_share_a_budget_smaller_than_their_combined_chunk_limits() {
-    let budget = 4 * 1024 * 1024;
+    // Enough for the initial tails but less than one full block per key.
+    let budget = 160 * 1024;
     let db = Config::new()
         .with_memory_budget(budget)
         .with_chunk_points(usize::from(u16::MAX))
@@ -198,6 +200,51 @@ fn sparse_series_can_share_a_budget_smaller_than_their_combined_chunk_limits() {
         );
     }
     db.close().unwrap();
+}
+
+#[test]
+fn a_large_batch_does_not_leave_a_point_sized_visibility_index() {
+    let storage = Config::new()
+        .with_memory_budget(4 * 1024 * 1024)
+        .with_chunk_points(512)
+        .build()
+        .unwrap();
+    let rows = (0..4096i64)
+        .flat_map(|t| {
+            [
+                Row::new("dense", DataPoint::new(t, t)),
+                Row::new("sparse", DataPoint::new(t * 2, t)),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let check = || {
+        let summaries = storage.visibility.series_visibility_summaries.read();
+        assert_eq!(summaries.len(), 2);
+        for summary in summaries.values() {
+            assert!(
+                summary.ranges.capacity()
+                    <= super::super::state::SERIES_VISIBILITY_SUMMARY_MAX_RANGES
+            );
+        }
+        drop(summaries);
+        assert_engine_memory_usage_reconciled(&storage);
+    };
+    storage.insert_rows(&rows).unwrap();
+    check();
+    storage.flush().unwrap();
+    storage
+        .edit_rows(Some(&SeriesSelection::new().with_range(100..200)), &[])
+        .unwrap();
+    check();
+    assert_eq!(
+        storage.select("dense", &[], 0, 8192).unwrap().len(),
+        4096 - 100
+    );
+    assert_eq!(
+        storage.select("sparse", &[], 0, 8192).unwrap().len(),
+        4096 - 50
+    );
+    storage.close().unwrap();
 }
 
 #[test]
@@ -436,7 +483,7 @@ fn restart_memory_reconciliation_counts_persisted_registry_and_index_state() {
     );
     assert!(
         snapshot.memory.persisted_mmap_bytes > 0,
-        "reopened storage should budget persisted mmap-backed segment state"
+        "reopened storage should report segment file lengths separately"
     );
 
     let tightened_budget = 1;
@@ -457,7 +504,7 @@ fn restart_memory_reconciliation_counts_persisted_registry_and_index_state() {
 }
 
 #[test]
-fn restart_query_budget_counts_persisted_mmap_and_rejects_new_writes() {
+fn restart_query_budget_counts_persisted_indexes_and_rejects_new_writes() {
     let temp_dir = TempDir::new().unwrap();
     let labels = vec![Label::new("host", "a")];
 
@@ -498,7 +545,7 @@ fn restart_query_budget_counts_persisted_mmap_and_rejects_new_writes() {
     let baseline_snapshot = baseline.observability_snapshot();
     assert!(
         baseline_snapshot.memory.persisted_mmap_bytes > 0,
-        "reopened storage should include persisted mmap bytes in the budgeted footprint"
+        "reopened storage should report segment file lengths"
     );
     let tightened_budget = baseline.memory_used().saturating_sub(1).max(1);
     baseline.close().unwrap();
@@ -514,7 +561,7 @@ fn restart_query_budget_counts_persisted_mmap_and_rejects_new_writes() {
 
     assert!(
         reopened.memory_used() > reopened.memory_budget(),
-        "persisted mmap bytes should keep the reopened storage over its tightened budget"
+        "persisted indexes should keep the reopened storage over its tightened budget"
     );
     assert_eq!(
         reopened
@@ -604,7 +651,7 @@ fn runtime_persisted_segment_load_updates_memory_budget_accounting() {
     );
     assert!(
         snapshot.memory.persisted_mmap_bytes > 0,
-        "runtime persisted refresh should budget mmap-backed bytes"
+        "runtime persisted refresh should update mapped lengths"
     );
 
     let tightened_budget = storage.memory_used().saturating_sub(1).max(1);
@@ -645,7 +692,7 @@ fn delete_series_tombstone_accounting_reconciles_with_full_refresh() {
     assert_engine_memory_usage_reconciled(&storage);
 
     let deleted = storage
-        .delete_series(
+        .mask_series(
             &SeriesSelection::new()
                 .with_metric("delete_budget_metric")
                 .with_matcher(SeriesMatcher::equal("host", "a")),
@@ -725,6 +772,7 @@ fn cardinality_limit_rejection_does_not_grow_string_dictionaries() {
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+            reject_late_writes: false,
             max_writers: 1,
             write_timeout: Duration::from_secs(1),
             memory_budget_bytes: u64::MAX,
@@ -832,7 +880,11 @@ fn memory_budget_reconciles_after_concurrent_ingest_flush_and_queries() {
                                 + memory.registry_bytes
                                 + memory.metadata_cache_bytes
                                 + memory.persisted_index_bytes
-                                + memory.persisted_mmap_bytes
+                                + if cfg!(windows) {
+                                    memory.persisted_mmap_bytes
+                                } else {
+                                    0
+                                }
                                 + memory.tombstone_bytes
                         );
                     }

@@ -65,6 +65,10 @@ pub(super) fn with_series_limit<T>(limit: usize, run: impl FnOnce() -> T) -> T {
 }
 
 pub(crate) fn segment_location(root: &std::path::Path) -> crate::Result<(u8, u64)> {
+    parse_location(root, "seg-")
+}
+
+fn parse_location(root: &std::path::Path, prefix: &str) -> crate::Result<(u8, u64)> {
     let invalid =
         || crate::TsinkError::DataCorruption(format!("invalid segment path {}", root.display()));
     let level = match root
@@ -81,9 +85,9 @@ pub(crate) fn segment_location(root: &std::path::Path) -> crate::Result<(u8, u64
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(invalid)?;
-    let hex = name.strip_prefix("seg-").ok_or_else(invalid)?;
+    let hex = name.strip_prefix(prefix).ok_or_else(invalid)?;
     let id = u64::from_str_radix(hex, 16).map_err(|_| invalid())?;
-    if name != format!("seg-{id:016x}")
+    if name != format!("{prefix}{id:016x}")
         || !root
             .parent()
             .and_then(|p| p.parent())
@@ -94,7 +98,7 @@ pub(crate) fn segment_location(root: &std::path::Path) -> crate::Result<(u8, u64
     Ok((level, id))
 }
 
-pub(crate) use self::format::chunk_payload_from_record;
+pub(crate) use self::format::{chunk_payload_for_read, chunk_payload_from_record};
 #[cfg(test)]
 pub(in crate::engine) use self::format::{
     decompress_chunk_payload_zstd, encode_chunk_payload_for_storage, CHUNK_FLAG_PAYLOAD_ZSTD,

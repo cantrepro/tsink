@@ -148,6 +148,7 @@ fn background_compaction_reduces_l0_segments_while_storage_is_open() {
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+            reject_late_writes: false,
             max_writers: 2,
             write_timeout: Duration::from_secs(1),
             memory_budget_bytes: u64::MAX,
@@ -231,6 +232,7 @@ fn background_compaction_refreshes_persisted_index_in_background() {
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+                reject_late_writes: false,
                 max_writers: 2,
                 write_timeout: Duration::from_secs(1),
                 memory_budget_bytes: u64::MAX,
@@ -570,7 +572,7 @@ fn flush_pipeline_waits_for_inflight_tombstone_visibility_publication() {
     let delete_storage = Arc::clone(&storage);
     let delete_thread = thread::spawn(move || {
         delete_storage
-            .delete_series(&SeriesSelection::new().with_metric("flush_delete_visibility_metric"))
+            .mask_series(&SeriesSelection::new().with_metric("flush_delete_visibility_metric"))
     });
 
     delete_entered_rx
@@ -1419,7 +1421,7 @@ fn dirty_persisted_refresh_waits_for_inflight_tombstone_visibility_publication()
     let delete_storage = Arc::clone(&storage);
     let delete_thread = thread::spawn(move || {
         delete_storage
-            .delete_series(&SeriesSelection::new().with_metric("dirty_refresh_delete_metric"))
+            .mask_series(&SeriesSelection::new().with_metric("dirty_refresh_delete_metric"))
     });
 
     delete_entered_rx
@@ -1541,7 +1543,7 @@ fn dirty_persisted_refresh_skips_stale_scanned_state_after_delete_visibility_cha
         .expect("refresh did not reach the full inventory scan hook");
 
     let delete_result = storage
-        .delete_series(&SeriesSelection::new().with_metric("dirty_refresh_stale_visibility_metric"))
+        .mask_series(&SeriesSelection::new().with_metric("dirty_refresh_stale_visibility_metric"))
         .unwrap();
     assert_eq!(delete_result.matched_series, 1);
     assert_eq!(delete_result.tombstones_applied, 1);
@@ -1999,6 +2001,7 @@ fn flush_pipeline_completes_while_another_writer_permit_is_held() {
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+            reject_late_writes: false,
             max_writers: 2,
             write_timeout: Duration::from_secs(1),
             memory_budget_bytes: u64::MAX,
@@ -2547,6 +2550,7 @@ fn flush_pipeline_runs_steady_state_post_flush_maintenance_without_full_inventor
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+                reject_late_writes: false,
                 max_writers: 2,
                 write_timeout: Duration::from_secs(1),
                 memory_budget_bytes: u64::MAX,
@@ -2657,6 +2661,7 @@ fn background_post_flush_maintenance_applies_known_dirty_diff_before_inventory_s
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+                reject_late_writes: false,
                 max_writers: 2,
                 write_timeout: Duration::from_secs(1),
                 memory_budget_bytes: u64::MAX,
@@ -2779,6 +2784,7 @@ fn background_post_flush_maintenance_stage_does_not_block_queries() {
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+                reject_late_writes: false,
                 max_writers: 2,
                 write_timeout: Duration::from_secs(1),
                 memory_budget_bytes: u64::MAX,
@@ -2911,6 +2917,7 @@ fn flush_pipeline_returns_while_background_post_flush_maintenance_is_staged() {
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+                reject_late_writes: false,
                 max_writers: 2,
                 write_timeout: Duration::from_secs(1),
                 memory_budget_bytes: u64::MAX,

@@ -21,6 +21,7 @@ fn list_metrics_remains_available_while_writer_waits_on_active_lock() {
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+                reject_late_writes: false,
                 max_writers: 2,
                 write_timeout: Duration::from_secs(2),
                 memory_budget_bytes: u64::MAX,
@@ -96,6 +97,7 @@ fn writer_waiting_on_one_series_shard_does_not_block_other_series_shards_for_sam
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+                reject_late_writes: false,
                 max_writers: 2,
                 write_timeout: Duration::from_secs(2),
                 memory_budget_bytes: u64::MAX,
@@ -222,6 +224,7 @@ fn concurrent_same_metric_new_series_writers_create_one_series() {
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+                reject_late_writes: false,
                 max_writers: 2,
                 write_timeout: Duration::from_secs(2),
                 memory_budget_bytes: u64::MAX,
@@ -304,6 +307,7 @@ fn concurrent_distinct_new_series_writers_same_metric_create_all_series() {
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+                reject_late_writes: false,
                 max_writers: WRITERS,
                 write_timeout: Duration::from_secs(2),
                 memory_budget_bytes: u64::MAX,
@@ -397,6 +401,7 @@ fn concurrent_distinct_new_series_writers_across_metrics_create_all_series() {
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+                reject_late_writes: false,
                 max_writers: WRITERS,
                 write_timeout: Duration::from_secs(2),
                 memory_budget_bytes: u64::MAX,
@@ -484,6 +489,7 @@ fn cached_missing_label_selector_sees_concurrent_new_series() {
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+                reject_late_writes: false,
                 max_writers: WRITERS,
                 write_timeout: Duration::from_secs(2),
                 memory_budget_bytes: u64::MAX,
@@ -582,6 +588,7 @@ fn existing_series_fanout_writers_do_not_block_on_registry_readers() {
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+                reject_late_writes: false,
                 max_writers: WRITERS,
                 write_timeout: Duration::from_secs(2),
                 memory_budget_bytes: u64::MAX,
@@ -702,6 +709,7 @@ fn concurrent_lane_mismatch_does_not_log_failed_write_to_wal() {
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+                reject_late_writes: false,
                 max_writers: 2,
                 write_timeout: Duration::from_secs(2),
                 memory_budget_bytes: u64::MAX,
@@ -839,6 +847,7 @@ fn slow_merge_query_releases_same_shard_writes_and_flushes() {
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+                reject_late_writes: false,
                 max_writers: 2,
                 write_timeout: Duration::from_secs(2),
                 memory_budget_bytes: u64::MAX,
@@ -873,7 +882,7 @@ fn slow_merge_query_releases_same_shard_writes_and_flushes() {
         )])
         .unwrap();
     storage
-        .delete_series(
+        .mask_series(
             &SeriesSelection::new()
                 .with_metric(query_metric)
                 .with_matcher(SeriesMatcher::equal("host", "gone"))
@@ -1019,6 +1028,7 @@ fn hot_active_merge_query_releases_same_shard_writes_during_snapshot_expansion()
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+                reject_late_writes: false,
                 max_writers: 2,
                 write_timeout: Duration::from_secs(2),
                 memory_budget_bytes: u64::MAX,
@@ -1240,6 +1250,7 @@ fn merge_query_does_not_flatten_large_active_snapshot() {
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+                reject_late_writes: false,
                 max_writers: 2,
                 write_timeout: Duration::from_secs(2),
                 memory_budget_bytes: u64::MAX,
@@ -1311,6 +1322,7 @@ fn append_sort_query_snapshots_only_requested_active_window() {
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+            reject_late_writes: false,
             max_writers: 2,
             write_timeout: Duration::from_secs(2),
             memory_budget_bytes: u64::MAX,
@@ -1383,6 +1395,7 @@ fn select_all_wide_live_metric_does_not_flatten_active_snapshots() {
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+                reject_late_writes: false,
                 max_writers: 4,
                 write_timeout: Duration::from_secs(2),
                 memory_budget_bytes: u64::MAX,
@@ -1426,8 +1439,9 @@ fn select_all_wide_live_metric_does_not_flatten_active_snapshots() {
     assert_eq!(selected.len(), SERIES_COUNT);
     assert!(selected
         .iter()
-        .all(|(_, points)| points.len() == WINDOW_POINTS));
-    assert!(selected.iter().all(|(_, points)| {
+        .all(|series| series.points.len() == WINDOW_POINTS));
+    assert!(selected.iter().all(|series| {
+        let points = &series.points;
         points.first().is_some_and(|point| point.timestamp == start)
             && points
                 .last()
@@ -1461,6 +1475,7 @@ fn hot_active_append_sort_query_releases_same_shard_writes_during_snapshot_expan
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+                reject_late_writes: false,
                 max_writers: 2,
                 write_timeout: Duration::from_secs(2),
                 memory_budget_bytes: u64::MAX,
@@ -1609,6 +1624,7 @@ fn slow_metadata_time_range_query_releases_same_shard_writes_and_flushes() {
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+                reject_late_writes: false,
                 max_writers: 2,
                 write_timeout: Duration::from_secs(2),
                 memory_budget_bytes: u64::MAX,
@@ -1964,6 +1980,7 @@ fn list_metrics_racing_revival_write_does_not_prune_materialized_series() {
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+                reject_late_writes: false,
                 max_writers: 2,
                 write_timeout: Duration::from_secs(2),
                 memory_budget_bytes: u64::MAX,
@@ -2063,6 +2080,7 @@ fn concurrent_new_series_writers_wait_for_logical_wal_commit_before_reopen() {
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
                     crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+                reject_late_writes: false,
                 max_writers: 2,
                 write_timeout: Duration::from_secs(2),
                 memory_budget_bytes: u64::MAX,
@@ -2192,6 +2210,7 @@ fn concurrent_current_and_late_writers_reject_late_overflow_without_churning_cur
                 retention_enforced: false,
                 partition_window: 100,
                 max_active_partition_heads_per_series: 4,
+                reject_late_writes: true,
                 max_writers: 2,
                 write_timeout: Duration::from_secs(2),
                 memory_budget_bytes: u64::MAX,
@@ -2328,4 +2347,45 @@ fn def_only_wal_series_stays_hidden_across_reopen() {
     assert!(!has_phantom);
 
     reopened.close().unwrap();
+}
+
+#[test]
+fn corrections_and_masks_cannot_overtake_an_admitted_write() -> crate::Result<()> {
+    let storage = Config::new()
+        .with_write_timeout(Duration::ZERO)
+        .with_max_writers(2)
+        .build()?;
+    let db = crate::Database::from_storage(storage.clone());
+    let all = SeriesSelection::new();
+    db.insert("t", 1, 30)?;
+    {
+        // With one permit still held and one available, an ordinary
+        // writer can proceed but edits must wait for the full drain.
+        let _writer = storage.runtime.write_limiter.acquire();
+        let batch = [Row::new("t", DataPoint::new(1, 22))];
+        for result in [
+            db.mask(&all),
+            db.delete(&all),
+            db.replace_range(&all, &batch),
+        ] {
+            assert!(matches!(result, Err(TsinkError::WriteTimeout { .. })));
+        }
+        assert!(matches!(
+            db.upsert_batch(&batch),
+            Err(TsinkError::WriteTimeout { .. })
+        ));
+        db.insert("t", 2, 25)?;
+    }
+    assert_eq!(
+        db.query("t").collect()?,
+        [DataPoint::new(1, 30), DataPoint::new(2, 25)]
+    );
+    db.delete(&all)?;
+    db.insert("t", 1, 22)?;
+    db.mask(&all)?;
+    assert!(matches!(
+        db.insert("t", 1, 20),
+        Err(TsinkError::RangeMasked { .. })
+    ));
+    db.close()
 }

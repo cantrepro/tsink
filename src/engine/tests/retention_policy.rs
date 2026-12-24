@@ -22,6 +22,7 @@ fn chunk_storage_at_time(now: i64, retention_window: i64) -> ChunkStorage {
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+            reject_late_writes: false,
             max_writers: 2,
             write_timeout: Duration::from_secs(1),
             memory_budget_bytes: u64::MAX,
@@ -315,6 +316,7 @@ fn retention_sweep_reload_failure_keeps_existing_persisted_data_visible() {
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+            reject_late_writes: false,
             max_writers: 2,
             write_timeout: Duration::from_secs(1),
             memory_budget_bytes: u64::MAX,
@@ -510,7 +512,7 @@ fn retention_pruned_restart_does_not_reuse_tombstoned_series_ids() {
             )])
             .unwrap();
         storage
-            .delete_series(
+            .mask_series(
                 &SeriesSelection::new()
                     .with_metric("retention_deleted_metric")
                     .with_matcher(SeriesMatcher::equal("host", "deleted")),
@@ -577,6 +579,7 @@ fn retention_sweeper_uses_repaired_recency_after_deleting_anchor() {
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
                 crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
+            reject_late_writes: false,
             max_writers: 2,
             write_timeout: Duration::from_secs(1),
             memory_budget_bytes: u64::MAX,
@@ -644,7 +647,7 @@ fn retention_sweeper_uses_repaired_recency_after_deleting_anchor() {
     );
 
     storage
-        .delete_series(
+        .mask_series(
             &SeriesSelection::new()
                 .with_metric("retention_repair_metric")
                 .with_matcher(SeriesMatcher::equal("host", "anchor")),
@@ -992,12 +995,12 @@ fn open_without_workers(root: &Path, now: i64) -> Arc<ChunkStorage> {
 }
 
 #[test]
-fn hidden_points_do_not_move_the_cutoff_for_other_rows_in_the_batch() {
+fn masked_points_reject_the_batch_without_moving_the_cutoff() {
     let temp = TempDir::new().unwrap();
     let db = open_without_workers(temp.path(), 100);
     db.insert_rows(&[Row::new("hidden", DataPoint::new(100, true))])
         .unwrap();
-    db.delete_series(&SeriesSelection::new().with_metric("hidden"))
+    db.mask_series(&SeriesSelection::new().with_metric("hidden"))
         .unwrap();
 
     let boundary = Row::new("sample", DataPoint::new(90, 42_i64));
@@ -1008,8 +1011,15 @@ fn hidden_points_do_not_move_the_cutoff_for_other_rows_in_the_batch() {
         ]),
         Err(TsinkError::OutOfRetention { timestamp: 90 })
     ));
-    db.insert_rows(&[boundary, Row::new("hidden", DataPoint::new(105, true))])
-        .unwrap();
+    assert!(matches!(
+        db.insert_rows(&[
+            boundary.clone(),
+            Row::new("hidden", DataPoint::new(105, true))
+        ]),
+        Err(TsinkError::RangeMasked { timestamp: 105 })
+    ));
+    assert!(db.select("sample", &[], 0, 200).unwrap().is_empty());
+    db.insert_rows(&[boundary]).unwrap();
     assert_eq!(db.active_retention_cutoff().unwrap(), Some(90));
     db.stop_workers_and_release().unwrap();
     drop(db);
@@ -1099,7 +1109,7 @@ fn clock_rollback_while_staging_cancels_a_stale_retention_plan() {
     let handle = std::thread::spawn(move || worker.sweep_expired_persisted_segments());
     ready.recv_timeout(Duration::from_secs(5)).unwrap();
     db.set_current_time_override(100);
-    db.delete_series(&SeriesSelection::new().with_metric("anchor"))
+    db.mask_series(&SeriesSelection::new().with_metric("anchor"))
         .unwrap();
     assert_eq!(db.active_retention_cutoff().unwrap(), Some(90));
     resume.send(()).unwrap();
@@ -1336,8 +1346,11 @@ fn skew_transitions_respect_clock_rollback_tombstones_and_gaps() -> crate::Resul
         assert_eq!(db.stats().retention_cutoff, Some(940));
         assert!(db.query("old").latest()?.is_some());
         let anchor = SeriesSelection::new().with_metric("anchor");
-        db.delete(&anchor.clone().with_range(1901..1902))?;
-        db.insert("anchor", 1901, 42_i64)?;
+        db.mask(&anchor.clone().with_range(1901..1902))?;
+        assert!(matches!(
+            db.insert("anchor", 1901, 42_i64),
+            Err(TsinkError::RangeMasked { timestamp: 1901 })
+        ));
         store.set_current_time_override(1004);
         assert_eq!(db.stats().retention_cutoff, Some(944));
         store.set_current_time_override(1005);

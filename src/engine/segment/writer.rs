@@ -26,6 +26,7 @@ pub struct SegmentWriter {
     pub(super) staging_layout: SegmentLayout,
     segment_id: u64,
     level: u8,
+    stage_only: bool,
 }
 
 impl SegmentWriter {
@@ -45,7 +46,15 @@ impl SegmentWriter {
             staging_layout,
             segment_id,
             level,
+            stage_only: false,
         })
+    }
+
+    /// Edits commit all outputs together. Until then, even a *complete*
+    /// segment must stay invisible to ordinary startup reconciliation.
+    pub(in crate::engine) fn stage_only(mut self) -> Self {
+        self.stage_only = true;
+        self
     }
 
     #[cfg(test)]
@@ -216,6 +225,9 @@ impl SegmentWriter {
             #[cfg(test)]
             crate::engine::interruption::hit("flush.directory_synced");
             ensure_publish_target_clear(&self.layout)?;
+            if self.stage_only {
+                return Ok(());
+            }
             crate::engine::fs_utils::rename_new_path(staging, &self.layout.root)?;
             #[cfg(test)]
             crate::engine::interruption::hit("flush.renamed");
@@ -226,7 +238,12 @@ impl SegmentWriter {
             return Err(err);
         }
         if let Err(err) = sync_dir(parent) {
-            if let Err(rollback) = retire_segment(&self.layout.root) {
+            let cleanup = if self.stage_only {
+                remove_path_if_exists_and_sync_parent(staging)
+            } else {
+                retire_segment(&self.layout.root)
+            };
+            if let Err(rollback) = cleanup {
                 return Err(TsinkError::Other(format!(
                     "segment publish sync failed: {err}, rollback failed: {rollback}"
                 )));
