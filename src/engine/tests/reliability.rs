@@ -399,6 +399,8 @@ fn background_persisted_refresh_failures_fence_new_work_by_default() {
 
 #[test]
 fn startup_defers_retention_maintenance_failures_to_background_worker() {
+    const FAILURE: &str = "injected startup retention sync failure";
+
     let data_dir = TempDir::new().unwrap();
     super::identify_fixture(data_dir.path(), TimestampPrecision::Seconds);
     let lane_path = data_dir.path().join(NUMERIC_LANE_ROOT);
@@ -419,6 +421,10 @@ fn startup_defers_retention_maintenance_failures_to_background_worker() {
         &[(1, 1.0), (40, 40.0), (41, 41.0)],
     );
 
+    // The worker can finish the rewrite before build returns. Fail the first
+    // sync of the replacement's level directory, leaving the input intact for retry.
+    let level_dir = root.parent().unwrap().canonicalize().unwrap();
+    let fault = crate::engine::fs_utils::fail_directory_sync_once(level_dir, FAILURE);
     let storage = builder_at_time(65)
         .with_data_path(data_dir.path())
         .with_retention(Duration::from_secs(30))
@@ -428,33 +434,38 @@ fn startup_defers_retention_maintenance_failures_to_background_worker() {
         .build()
         .unwrap();
 
-    assert_eq!(
-        storage.select(metric, &labels, 0, 200).unwrap(),
-        vec![DataPoint::new(40, 40.0), DataPoint::new(41, 41.0)],
-    );
+    let expected = vec![DataPoint::new(40, 40.0), DataPoint::new(41, 41.0)];
+    assert_eq!(storage.select(metric, &labels, 0, 200).unwrap(), expected);
 
-    let manifest = root.join("manifest.bin");
-    flip_first_byte(&manifest);
     let observed = wait_for_condition(Duration::from_secs(3), Duration::from_millis(25), || {
-        let snapshot = storage.observability_snapshot();
-        snapshot.health.background_errors_total > 0
-            && snapshot
-                .health
+        let health = storage.observability_snapshot().health;
+        health.background_errors_total > 0
+            && health
                 .last_background_error
                 .as_deref()
-                .is_some_and(|message| message.contains("flush_maintenance worker error"))
+                .is_some_and(|message| {
+                    message.contains("flush_maintenance worker error") && message.contains(FAILURE)
+                })
     });
+    drop(fault);
+    let health = storage.observability_snapshot().health;
     assert!(
         observed,
-        "expected deferred startup retention maintenance to fail in the background worker"
+        "expected the injected failure in the startup retention worker, got {health:?}"
     );
-
-    let health = storage.observability_snapshot().health;
     assert!(health.degraded);
     assert!(!health.fail_fast_enabled);
     assert!(!health.fail_fast_triggered);
 
-    flip_first_byte(&manifest);
+    storage.notify_persisted_refresh_thread();
+    let retried = wait_for_condition(Duration::from_secs(3), Duration::from_millis(25), || {
+        !root.exists()
+    });
+    assert!(
+        retried,
+        "expected the worker to retry the retention rewrite"
+    );
+    assert_eq!(storage.select(metric, &labels, 0, 200).unwrap(), expected);
     storage.close().unwrap();
 }
 
