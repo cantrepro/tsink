@@ -2,6 +2,7 @@ use super::super::*;
 #[cfg(test)]
 use super::snapshot::record_active_series_snapshot_point_count;
 use super::snapshot::{ActivePartitionSnapshot, ActiveSeriesSnapshot};
+use crate::engine::query::ReadRange;
 
 #[derive(Clone)]
 pub(in crate::engine::storage_engine) struct ActiveSeriesState {
@@ -69,8 +70,8 @@ impl ActivePartitionHead {
         }
     }
 
-    fn snapshot_in_range(&self, start: i64, end: i64) -> ActivePartitionSnapshot {
-        ActivePartitionSnapshot::from_points(self.builder.snapshot_in_range(start, end))
+    fn snapshot_in_range(&self, range: &ReadRange) -> ActivePartitionSnapshot {
+        ActivePartitionSnapshot::from_points(self.builder.snapshot_in_range(range))
     }
 
     fn replace_builder(&mut self, series_id: SeriesId, lane: ValueLane, point_cap: usize) -> Self {
@@ -241,24 +242,24 @@ impl ActiveSeriesState {
 
     pub(in crate::engine::storage_engine) fn snapshot_in_range(
         &self,
-        start: i64,
-        end: i64,
+        range: &ReadRange,
         partition_window: i64,
     ) -> ActiveSeriesSnapshot {
-        if end <= start {
+        if range.end <= range.start {
             return ActiveSeriesSnapshot::default();
         }
 
         let partition_window = partition_window.max(1);
-        let start_partition = super::super::partition_id_for_timestamp(start, partition_window);
+        let start_partition =
+            super::super::partition_id_for_timestamp(range.start, partition_window);
         let end_partition =
-            super::super::partition_id_for_timestamp(end.saturating_sub(1), partition_window);
+            super::super::partition_id_for_timestamp(range.end - 1, partition_window);
 
         let snapshot = ActiveSeriesSnapshot::from_partition_heads(
             self.partition_heads
                 .range(start_partition..=end_partition)
                 .filter_map(|(_, head)| {
-                    let snapshot = head.snapshot_in_range(start, end);
+                    let snapshot = head.snapshot_in_range(range);
                     (!snapshot.is_empty()).then_some(snapshot)
                 })
                 .collect(),
@@ -349,7 +350,7 @@ mod tests {
         }
 
         let points = state
-            .snapshot_in_range(10, 20, 10)
+            .snapshot_in_range(&ReadRange::new(10, 20), 10)
             .into_points_in_partition_order()
             .into_iter()
             .map(|point| point.ts)

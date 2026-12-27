@@ -37,7 +37,8 @@ remain readable. Grouping historical samples by time can reduce the number
 of small chunks and later compaction work. Enable `with_reject_late_writes(true)`
 to receive `LateWritePartitionFanoutExceeded` for a new partition older
 than every open head when all slots are occupied. This option applies to
-ordinary inserts. An explicit flush frees the heads.
+ordinary inserts. An explicit `flush()` seals active chunks and frees the
+heads both in memory and on disk.
 
 ## Memory and log space
 
@@ -58,7 +59,9 @@ can release a series even when there is no budget for new writes.
 point reads, including iterators held by callers. It charges captured
 inputs, decoding buffers, overlapping runs, median windows and result
 vectors during collection. A shared input can be charged to several
-readers. A narrow query can still need room to decode a full chunk.
+readers. The engine applies the captured retention cutoff and skips
+fully masked ranges before reserving space for the matching inputs.
+A partially visible encoded chunk can still require room for a full decode.
 If the pool is full, reads return `QueryMemoryBudgetExceeded`. A streaming
 iterator can report the error mid-read. Drop unused iterators, reduce
 concurrency or read a smaller range before retrying. `query_memory_bytes`
@@ -81,7 +84,8 @@ log bytes.
 If an encoded batch alone exceeds the WAL limit, the write returns
 `WalSizeLimitExceeded` without waiting for a flush. A batch whose estimated
 growth alone exceeds the memory budget likewise fails immediately with
-`MemoryBudgetExceeded`. Splitting a batch changes the atomicity boundary.
+`MemoryBudgetExceeded`. The estimate includes new series keys as well as
+the samples. Splitting a batch changes the atomicity boundary.
 If earlier writes are taking up space, admission can wait for maintenance.
 An explicit `flush()` can publish buffered data and make room for a retry.
 

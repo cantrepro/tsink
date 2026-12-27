@@ -29,30 +29,6 @@ impl ChunkStorage {
         result
     }
 
-    pub(in super::super) fn with_visibility_state_memory_delta<R>(
-        &self,
-        summaries: &mut HashMap<SeriesId, SeriesVisibilitySummary>,
-        cache: &mut HashMap<SeriesId, Option<i64>>,
-        bounded_cache: &mut HashMap<SeriesId, Option<i64>>,
-        mutate: impl FnOnce(
-            &mut HashMap<SeriesId, SeriesVisibilitySummary>,
-            &mut HashMap<SeriesId, Option<i64>>,
-            &mut HashMap<SeriesId, Option<i64>>,
-        ) -> R,
-    ) -> R {
-        if !self.memory.accounting_enabled {
-            return mutate(summaries, cache, bounded_cache);
-        }
-
-        let before =
-            Self::series_visibility_state_memory_usage_bytes(summaries, cache, bounded_cache);
-        let result = mutate(summaries, cache, bounded_cache);
-        let after =
-            Self::series_visibility_state_memory_usage_bytes(summaries, cache, bounded_cache);
-        MemoryDeltaBytes::between(before, after).apply(&self.memory.metadata_used_bytes);
-        result
-    }
-
     pub(in super::super) fn active_state_memory_usage_bytes(state: &ActiveSeriesState) -> usize {
         Self::active_state_bytes_with(state, |head| head.builder_value_heap_bytes)
     }

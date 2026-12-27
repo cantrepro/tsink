@@ -38,6 +38,44 @@ fn insertion(c: &mut Criterion) {
     group.finish();
 }
 
+fn updates(c: &mut Criterion) {
+    const SERIES: usize = 65_536;
+    const BATCH: usize = 32;
+    let row = |id: usize, ts: i64| {
+        Row::with_labels(
+            "temperature",
+            vec![Label::new("sensor", format!("{id:05}"))],
+            DataPoint::new(ts, ts),
+        )
+    };
+    let initial: Vec<_> = (0..SERIES).map(|id| row(id, 0)).collect();
+    let mut group = c.benchmark_group("update_65536_series");
+    group.throughput(Throughput::Elements(BATCH as u64));
+    for (name, config) in [
+        ("unlimited", Config::new()),
+        ("1GiB", Config::new().with_memory_budget(1 << 30)),
+    ] {
+        // IDs are assigned consecutively and distributed modulo 64.
+        for (shards, stride) in [(1, 64), (8, 8), (32, 1)] {
+            let db = config.clone().in_memory().unwrap();
+            db.insert_batch(&initial).unwrap();
+            let mut ts = 0;
+            group.bench_function(BenchmarkId::new(name, shards), |b| {
+                b.iter_batched_ref(
+                    || {
+                        ts += 1;
+                        (0..BATCH).map(|i| row(i * stride, ts)).collect::<Vec<_>>()
+                    },
+                    |rows| db.insert_batch(black_box(rows)).unwrap(),
+                    BatchSize::PerIteration,
+                )
+            });
+            db.close().unwrap();
+        }
+    }
+    group.finish();
+}
+
 fn reads(c: &mut Criterion) {
     const N: i64 = 1_000_000;
     let root = tempdir().unwrap();
@@ -223,6 +261,7 @@ fn lifecycle(c: &mut Criterion) {
 criterion_group!(
     benches,
     insertion,
+    updates,
     reads,
     metadata,
     multi_series,

@@ -36,6 +36,7 @@ impl<'a> WriteResolver<'a> {
     pub(super) fn resolve_write_rows(&self, rows: &[Row]) -> Result<ResolvedWrite> {
         let mut pending_points = Vec::with_capacity(rows.len());
         let mut created_series = Vec::<SeriesResolution>::new();
+        let mut registry_growth_bytes = 0;
         let mut pending_new_series = HashMap::<(&str, Vec<&Label>), usize>::new();
         let mut pending_new_series_plans = Vec::<SeriesKey>::new();
         let mut pending_new_point_refs = Vec::<(usize, usize)>::new();
@@ -84,13 +85,13 @@ impl<'a> WriteResolver<'a> {
         if !pending_new_series_plans.is_empty() {
             // Once registered, the provisional keys are charged directly
             // to the registry counter until publication or rollback.
-            let _registry_growth = if self.engine.memory.budget() == usize::MAX {
+            let _reservation = if self.engine.memory.budget() == usize::MAX {
                 None
             } else {
-                let growth = self.engine.with_registry(|registry| {
+                registry_growth_bytes = self.engine.with_registry(|registry| {
                     registry.estimate_new_series_memory_growth_bytes(&pending_new_series_plans)
                 })?;
-                self.engine.memory.reserve_write(growth)?
+                self.engine.memory.reserve_write(registry_growth_bytes)?
             };
             let mut pending_plan_series_ids = vec![0; pending_new_series_plans.len()];
             let mut newly_created_series = Vec::<SeriesResolution>::new();
@@ -143,6 +144,7 @@ impl<'a> WriteResolver<'a> {
         Ok(ResolvedWrite {
             pending_points,
             created_series,
+            registry_growth_bytes,
         })
     }
 

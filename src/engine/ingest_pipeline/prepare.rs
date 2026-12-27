@@ -181,6 +181,7 @@ impl<'a> WriteAdmissionControlContext<'a> {
         memory_budget: &'a MemoryAccountingState,
         wal: WritePrepareWalContext<'a>,
         estimated_memory_growth_bytes: usize,
+        registry_growth_bytes: usize,
         estimated_wal_growth_bytes: u64,
     ) -> Result<Option<super::super::super::WriteReservation>> {
         let deadline = Instant::now()
@@ -191,6 +192,10 @@ impl<'a> WriteAdmissionControlContext<'a> {
                 )
             })?;
         let mut relief_requested = None;
+        // Provisional keys belong to this batch and no flush can evict them.
+        // They are already in used memory, so include them only in the check
+        // for whether the batch would fit by itself.
+        let batch_bytes = estimated_memory_growth_bytes.saturating_add(registry_growth_bytes);
 
         loop {
             // A writer owns a limiter permit while it waits here. Shutdown pauses the workers
@@ -200,8 +205,7 @@ impl<'a> WriteAdmissionControlContext<'a> {
 
             if let Some((budget, required)) = memory_budget.shortfall(estimated_memory_growth_bytes)
             {
-                // Eviction and flushing can only free space occupied by earlier writes.
-                if estimated_memory_growth_bytes > budget {
+                if batch_bytes > budget {
                     return Err(TsinkError::MemoryBudgetExceeded { budget, required });
                 }
                 if let Some(retention) = self.memory_retention {
@@ -377,6 +381,7 @@ impl<'a> WritePreparer<'a> {
             self.engine.memory_budget,
             self.engine.wal,
             estimated_memory_growth,
+            resolved.registry_growth_bytes,
             estimated_wal_growth,
         ) {
             Ok(reservation) => reservation,

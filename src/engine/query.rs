@@ -2,6 +2,51 @@ use crate::{DataPoint, Result};
 
 use super::chunk::{Chunk, ChunkHeader};
 use super::encoder::Encoder;
+use super::tombstone::{interval_fully_tombstoned, timestamp_is_tombstoned, TombstoneRange};
+
+/// One captured half-open time range, after retention and permanent masks.
+/// Chunk and frozen block bounds include both endpoints.
+pub(crate) struct ReadRange {
+    pub(crate) start: i64,
+    pub(crate) end: i64,
+    pub(crate) tombstones: Vec<TombstoneRange>,
+}
+
+impl ReadRange {
+    pub(crate) fn new(start: i64, end: i64) -> Self {
+        Self {
+            start,
+            end,
+            tombstones: Vec::new(),
+        }
+    }
+
+    pub(crate) fn contains(&self, ts: i64) -> bool {
+        self.start <= ts && ts < self.end && !timestamp_is_tombstoned(ts, &self.tombstones)
+    }
+
+    pub(crate) fn overlaps(&self, min: i64, max: i64) -> bool {
+        if self.start >= self.end || max < self.start || min >= self.end {
+            return false;
+        }
+        self.tombstones.is_empty()
+            || !interval_fully_tombstoned(
+                min.max(self.start),
+                max.min(self.end - 1),
+                &self.tombstones,
+            )
+    }
+
+    pub(crate) fn covers(&self, min: i64, max: i64) -> bool {
+        if min < self.start || max >= self.end {
+            return false;
+        }
+        let first = self.tombstones.partition_point(|mask| mask.end <= min);
+        self.tombstones
+            .get(first)
+            .is_none_or(|mask| mask.start > max)
+    }
+}
 
 #[cfg(test)]
 pub struct ChunkSeriesCursor<'a> {

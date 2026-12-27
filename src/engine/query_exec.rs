@@ -50,24 +50,4 @@ impl ChunkStorage {
         }
         Ok(resolved)
     }
-
-    pub(super) fn resolved_series_for_metric(
-        &self,
-        metric: &str,
-        output: &mut crate::query_memory::ReadCharge,
-    ) -> Result<Vec<(MetricSeries, Option<SeriesId>)>> {
-        let registry = self.catalog.registry.read();
-        let mut resolved = Vec::new();
-        for id in registry.series_ids_for_metric(metric) {
-            if let Some(key) = registry.decode_series_key(id) {
-                let series = MetricSeries {
-                    name: key.metric,
-                    labels: key.labels,
-                };
-                output.series(&series)?;
-                resolved.push((series, Some(id)));
-            }
-        }
-        Ok(resolved)
-    }
 }

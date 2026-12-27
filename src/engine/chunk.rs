@@ -3,6 +3,7 @@ use std::sync::Arc;
 use crate::{value::Value, Result, TsinkError};
 
 use super::encoder::Encoder;
+use super::query::ReadRange;
 use super::series::SeriesId;
 use super::series::SeriesValueFamily;
 
@@ -211,14 +212,6 @@ impl FrozenPointBlock {
 
     fn capacity(&self) -> usize {
         self.points.capacity()
-    }
-
-    fn overlaps_range(&self, start: i64, end: i64) -> bool {
-        self.max_ts >= start && self.min_ts < end
-    }
-
-    fn fully_within_range(&self, start: i64, end: i64) -> bool {
-        self.min_ts >= start && self.max_ts < end
     }
 
     fn into_points(self) -> Vec<ChunkPoint> {
@@ -436,8 +429,8 @@ impl ChunkBuilder {
         self.is_sorted_by_ts
     }
 
-    pub(crate) fn snapshot_in_range(&self, start: i64, end: i64) -> ChunkBuilderSnapshot {
-        if end <= start {
+    pub(crate) fn snapshot_in_range(&self, range: &ReadRange) -> ChunkBuilderSnapshot {
+        if range.end <= range.start {
             return ChunkBuilderSnapshot::default();
         }
 
@@ -447,11 +440,11 @@ impl ChunkBuilder {
             .reserve(self.frozen_point_blocks.len() + usize::from(!self.tail_points.is_empty()));
 
         for block in &self.frozen_point_blocks {
-            if !block.overlaps_range(start, end) {
+            if !range.overlaps(block.min_ts, block.max_ts) {
                 continue;
             }
 
-            if block.fully_within_range(start, end) {
+            if range.covers(block.min_ts, block.max_ts) {
                 snapshot.push_block(ChunkBuilderSnapshotBlock::Shared(Arc::clone(&block.points)));
                 continue;
             }
@@ -459,7 +452,7 @@ impl ChunkBuilder {
             let filtered_points = block
                 .points
                 .iter()
-                .filter(|point| point.ts >= start && point.ts < end)
+                .filter(|point| range.contains(point.ts))
                 .cloned()
                 .collect();
             snapshot.push_block(ChunkBuilderSnapshotBlock::Owned(filtered_points));
@@ -468,7 +461,7 @@ impl ChunkBuilder {
         let tail_points = self
             .tail_points
             .iter()
-            .filter(|point| point.ts >= start && point.ts < end)
+            .filter(|point| range.contains(point.ts))
             .cloned()
             .collect();
         snapshot.push_block(ChunkBuilderSnapshotBlock::Owned(tail_points));
@@ -555,7 +548,7 @@ impl ChunkBuilder {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChunkBuilder, ValueLane};
+    use super::{ChunkBuilder, ReadRange, ValueLane};
     use crate::value::Value;
 
     #[test]
@@ -568,7 +561,7 @@ mod tests {
             builder.append(ts, Value::I64(ts));
         }
         assert_eq!(builder.frozen_point_blocks.len(), 1);
-        let before = builder.snapshot_in_range(0, 128);
+        let before = builder.snapshot_in_range(&ReadRange::new(0, 128));
         for ts in 64..128 {
             builder.append(ts, Value::I64(ts));
         }
@@ -611,7 +604,7 @@ mod tests {
         builder.append(11, Value::I64(11));
 
         let points = builder
-            .snapshot_in_range(3, 11)
+            .snapshot_in_range(&ReadRange::new(3, 11))
             .into_points()
             .into_iter()
             .map(|point| point.ts)

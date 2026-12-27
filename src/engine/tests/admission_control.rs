@@ -192,6 +192,46 @@ fn batch_larger_than_memory_budget_never_waits_for_a_flush() {
 }
 
 #[test]
+fn new_key_and_value_must_fit_together_without_double_charging() -> crate::Result<()> {
+    const BUDGET: usize = 64 * 1024;
+    let metric = "k".repeat(8 * 1024);
+    for disk in [false, true] {
+        let dir = TempDir::new()?;
+        let mut config = Config::new()
+            .with_memory_budget(BUDGET)
+            .with_write_timeout(Duration::from_millis(100));
+        if disk {
+            config = config.with_data_path(dir.path());
+        }
+        let storage = config.build()?;
+        let before = storage.stats();
+        let row = Row::new(&metric, DataPoint::new(1, "x".repeat(60 * 1024)));
+        assert!(matches!(
+            storage.insert_rows(&[row]),
+            Err(TsinkError::MemoryBudgetExceeded { budget: BUDGET, required }) if required > BUDGET
+        ));
+        let counters = storage.observability_snapshot().flush;
+        assert_eq!(counters.admission_backpressure_delays_total, 0);
+        assert_eq!(counters.admission_pressure_relief_requests_total, 0);
+        let after = storage.stats();
+        assert_eq!(after.series, 0);
+        assert_eq!(after.reserved_write_bytes, 0);
+        assert_eq!(after.wal_bytes, 0);
+        assert_eq!(after.memory_bytes, before.memory_bytes);
+        assert_engine_memory_usage_reconciled(&storage);
+
+        // This fits with one charge for the provisional key but not two.
+        let smaller = DataPoint::new(1, "y".repeat(40 * 1024));
+        storage.insert_rows(&[Row::new(&metric, smaller.clone())])?;
+        assert_eq!(storage.select(&metric, &[], 0, 2)?, [smaller]);
+        assert_eq!(storage.stats().reserved_write_bytes, 0);
+        assert_engine_memory_usage_reconciled(&storage);
+        storage.close()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn close_cancels_writer_waiting_for_admission_pressure() {
     let temp_dir = TempDir::new().unwrap();
     let wal = FramedWal::open(temp_dir.path().join(WAL_DIR_NAME), WalSyncMode::PerAppend).unwrap();

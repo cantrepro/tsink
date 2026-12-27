@@ -535,6 +535,45 @@ fn serde_supports_samples_and_series_selection() {
 }
 
 #[test]
+fn flush_frees_strict_partition_heads_and_preserves_existing_readers() -> Result<()> {
+    for disk in [false, true] {
+        // Include an exact chunk boundary, which leaves an empty open head.
+        for chunk_points in [1, 128] {
+            let root = tempdir()?;
+            let config = Config::new()
+                .with_partition_duration(Duration::from_nanos(100))
+                .with_max_active_partition_heads_per_series(1)
+                .with_reject_late_writes(true)
+                .with_chunk_points(chunk_points);
+            let db = if disk {
+                config.open(root.path())?
+            } else {
+                config.in_memory()?
+            };
+            db.insert("sensor", 101, 1)?;
+            assert!(matches!(
+                db.insert("sensor", 99, 2),
+                Err(TsinkError::LateWritePartitionFanoutExceeded { .. })
+            ));
+            let before = db.query("sensor").iter()?;
+            db.flush()?;
+            db.flush()?;
+            db.insert("sensor", 99, 2)?;
+            assert_eq!(
+                before.collect::<Result<Vec<_>>>()?,
+                [DataPoint::new(101, 1)]
+            );
+            assert_eq!(
+                db.query("sensor").collect()?,
+                [DataPoint::new(99, 2), DataPoint::new(101, 1)]
+            );
+            db.close()?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn reverse_chronological_backfills_respect_the_head_limit() -> tsink::Result<()> {
     let rows = (0..32_i64)
         .rev()

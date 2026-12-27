@@ -203,6 +203,42 @@ fn sparse_series_can_share_a_budget_smaller_than_their_combined_chunk_limits() {
 }
 
 #[test]
+fn visibility_accounting_tracks_table_resizes_and_sparse_backfills() -> crate::Result<()> {
+    let root = TempDir::new()?;
+    let config = Config::new()
+        .with_memory_budget(8 * 1024 * 1024)
+        .with_data_path(root.path());
+    let open = || super::super::bootstrap::open(config.clone(), false);
+    let storage = open()?;
+    let row = |id: usize, ts: i64| {
+        Row::with_labels(
+            "meter",
+            vec![Label::new("id", id.to_string())],
+            DataPoint::new(ts, ts),
+        )
+    };
+    for group in 0..4 {
+        let rows: Vec<_> = (0..128).map(|i| row(group * 128 + i, 0)).collect();
+        storage.insert_rows(&rows)?;
+        assert_engine_memory_usage_reconciled(&storage);
+    }
+    // Grow selected range vectors past the summary limit, then fill gaps
+    // in reverse order so normalization can merge and shrink them.
+    for ts in (2..=80).step_by(2).chain((1..80).rev().step_by(2)) {
+        let rows: Vec<_> = (0..32).map(|id| row(id, ts)).collect();
+        storage.insert_rows(&rows)?;
+    }
+    assert_engine_memory_usage_reconciled(&storage);
+    storage.stop_workers_and_release()?;
+    drop(storage);
+    let storage = open()?;
+    assert_engine_memory_usage_reconciled(&storage);
+    storage.edit_rows(Some(&SeriesSelection::new().with_range(0..40)), &[])?;
+    assert_engine_memory_usage_reconciled(&storage);
+    storage.close()
+}
+
+#[test]
 fn a_large_batch_does_not_leave_a_point_sized_visibility_index() {
     let storage = Config::new()
         .with_memory_budget(4 * 1024 * 1024)

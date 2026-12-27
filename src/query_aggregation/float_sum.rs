@@ -1,6 +1,5 @@
-//! A streaming mean with a single rounding at the end. Subtracting the
-//! current mean can lose a small remainder, and a sum can overflow even
-//! when the mean is finite.
+//! Exact accumulation for floating-point sums and means. Round only after
+//! cancellation and, for a mean, division by the sample count.
 
 const FRACTION_BITS: usize = f64::MANTISSA_DIGITS as usize - 1;
 const HIDDEN: u64 = 1 << FRACTION_BITS;
@@ -14,7 +13,7 @@ const MASK: i128 = (1 << WIDTH) - 1;
 const LEN: usize = (2098usize + 64 + 1).div_ceil(WIDTH);
 type Digits = [i128; LEN];
 
-pub(super) enum MeanSum {
+pub(super) enum FloatSum {
     Pair([f64; 2]),
     // In units of 2^-1074, the total is sum * 2^(slot * WIDTH).
     Small { slot: usize, sum: i128 },
@@ -22,22 +21,28 @@ pub(super) enum MeanSum {
     NonFinite(f64),
 }
 
-impl Default for MeanSum {
+impl Default for FloatSum {
     fn default() -> Self {
-        Self::Pair([0.0; 2])
+        // Negative zero is an additive identity even for a single -0.0.
+        Self::Pair([-0.0; 2])
     }
 }
 
-impl MeanSum {
+impl FloatSum {
     pub(super) fn add(&mut self, x: f64, count: u64) {
         if let Self::Pair(pair) = self {
-            // A pair needs only midpoint. Defer summation until we know
-            // the window contains a third sample.
+            // A pair needs only addition or midpoint. Defer exact accumulation
+            // until we know the window contains a third sample.
             if count <= 2 {
                 pair[count as usize - 1] = x;
                 return;
             }
             let [a, b] = *pair;
+            if a == 0.0 && b == 0.0 && x == 0.0 {
+                // Keep the sign of an all-negative-zero window.
+                *pair = [a + b, x];
+                return;
+            }
             *self = Self::Small { slot: 0, sum: 0 };
             self.add_term(a);
             self.add_term(b);
@@ -76,14 +81,15 @@ impl MeanSum {
         }
     }
 
-    pub(super) fn finish(self, count: u64) -> f64 {
+    /// Use a divisor of one for a sum and the non-NaN count for a mean.
+    pub(super) fn finish(self, divisor: u64) -> f64 {
         let (negative, bits) = match self {
-            Self::Pair([a, _]) if count == 1 => return a,
+            Self::Pair([a, b]) if divisor == 1 => return a + b,
             Self::Pair([a, b]) => return a.midpoint(b),
             Self::NonFinite(x) => return x,
             Self::Small { slot, sum } => {
                 let magnitude = sum.unsigned_abs();
-                let bits = divide(count, slot, |i| if i == slot { magnitude } else { 0 });
+                let bits = divide(divisor, slot, |i| if i == slot { magnitude } else { 0 });
                 (sum < 0, bits)
             }
             Self::Wide(mut digits) => {
@@ -95,10 +101,12 @@ impl MeanSum {
                     }
                     normalize(&mut digits);
                 }
-                (neg, divide(count, LEN - 1, |i| digits[i] as u128))
+                (neg, divide(divisor, LEN - 1, |i| digits[i] as u128))
             }
         };
-        f64::from_bits((u64::from(negative) << 63) | bits)
+        // A finite sum can exceed the largest exponent. Clamp after rounding
+        // so the excess bits cannot spill into the NaN payload or sign bit.
+        f64::from_bits((u64::from(negative) << 63) | bits.min(f64::INFINITY.to_bits()))
     }
 }
 
@@ -167,7 +175,7 @@ mod tests {
     use super::*;
 
     fn mean(values: &[f64]) -> f64 {
-        let mut sum = MeanSum::default();
+        let mut sum = FloatSum::default();
         for (i, &x) in values.iter().enumerate() {
             sum.add(x, i as u64 + 1);
         }
@@ -207,7 +215,7 @@ mod tests {
 
     #[test]
     fn full_count_fits_even_at_the_largest_exponent() {
-        let mut sum = MeanSum::default();
+        let mut sum = FloatSum::default();
         sum.add(1.0, 1);
         sum.add(0.0, 2);
         sum.add(0.0, 3);
@@ -225,7 +233,7 @@ mod tests {
             for digit in digits.iter_mut() {
                 *digit *= i128::from(u64::MAX);
             }
-            let sum = MeanSum::Wide(digits);
+            let sum = FloatSum::Wide(digits);
             assert_eq!(sum.finish(u64::MAX), x);
         }
     }

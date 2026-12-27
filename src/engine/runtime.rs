@@ -499,9 +499,18 @@ impl ChunkStorage {
 
     fn flush_pipeline_once_with_policy(&self, policy: FlushPipelinePolicy) -> Result<()> {
         if !self.persisted.has_lanes() {
-            return self
-                .memory_retention()
-                .map_or(Ok(()), |retention| retention.reclaim_now());
+            if let Some(retention) = self.memory_retention() {
+                retention.reclaim_now()?;
+            }
+            // Release the same partition slots as a disk flush, including
+            // empty heads left at exact chunk boundaries.
+            if policy == FlushPipelinePolicy::Foreground {
+                self.flush_all_active()?;
+                // Writers are drained, so no empty builder can be a pending
+                // lane reservation. Retention alone must preserve those.
+                self.prune_empty_active_series();
+            }
+            return Ok(());
         }
         let sealed_through = match policy {
             FlushPipelinePolicy::Foreground => self.flush_all_active(),

@@ -38,6 +38,12 @@ pub(super) struct SeriesVisibilitySummary {
 }
 
 impl SeriesVisibilitySummary {
+    pub(super) fn range_bytes(&self) -> usize {
+        self.ranges
+            .capacity()
+            .saturating_mul(size_of::<SeriesVisibilityRangeSummary>())
+    }
+
     // Vec::extend may double the buffer before normalization. Charge at
     // most the space that can remain in the cache after publication.
     pub(super) fn range_growth_bytes(summary: Option<&Self>, incoming: usize) -> usize {

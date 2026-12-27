@@ -143,7 +143,9 @@ pub(in crate::engine::storage_engine) struct SeriesTimestampWriteContext<'a> {
 }
 
 impl<'a> SeriesTimestampWriteContext<'a> {
-    fn with_visibility_state_memory_delta<R>(
+    // The tables can resize, but only the entries being changed can resize
+    // their range vectors. Track both in one adjustment under the cache locks.
+    pub(in crate::engine::storage_engine) fn with_visibility_state_memory_delta<R>(
         self,
         summaries: &mut HashMap<SeriesId, SeriesVisibilitySummary>,
         cache: &mut HashMap<SeriesId, Option<i64>>,
@@ -152,24 +154,19 @@ impl<'a> SeriesTimestampWriteContext<'a> {
             &mut HashMap<SeriesId, SeriesVisibilitySummary>,
             &mut HashMap<SeriesId, Option<i64>>,
             &mut HashMap<SeriesId, Option<i64>>,
+            &mut MemoryDeltaBytes,
         ) -> R,
     ) -> R {
+        let mut delta = MemoryDeltaBytes::default();
         if !self.accounting_enabled {
-            return mutate(summaries, cache, bounded_cache);
+            return mutate(summaries, cache, bounded_cache, &mut delta);
         }
 
-        let before = ChunkStorage::series_visibility_state_memory_usage_bytes(
-            summaries,
-            cache,
-            bounded_cache,
-        );
-        let result = mutate(summaries, cache, bounded_cache);
-        let after = ChunkStorage::series_visibility_state_memory_usage_bytes(
-            summaries,
-            cache,
-            bounded_cache,
-        );
-        MemoryDeltaBytes::between(before, after).apply(self.metadata_used_bytes);
+        let before = ChunkStorage::visibility_table_bytes(summaries, cache, bounded_cache);
+        let result = mutate(summaries, cache, bounded_cache, &mut delta);
+        let after = ChunkStorage::visibility_table_bytes(summaries, cache, bounded_cache);
+        delta.record_change(before, after);
+        delta.apply(self.metadata_used_bytes);
         result
     }
 
@@ -211,7 +208,7 @@ impl<'a> SeriesTimestampWriteContext<'a> {
             &mut summaries,
             &mut cache,
             &mut bounded_cache,
-            |summaries, cache, bounded_cache| {
+            |summaries, cache, bounded_cache, delta| {
                 for (series_id, timestamp) in visible_timestamps {
                     let summary = summaries.entry(series_id).or_default();
                     summary.latest_visible_timestamp = Some(
@@ -243,7 +240,9 @@ impl<'a> SeriesTimestampWriteContext<'a> {
                 }
                 for (series_id, ranges) in summary_ranges {
                     let summary = summaries.entry(series_id).or_default();
+                    let before = summary.range_bytes();
                     Self::merge_ranges_into_visibility_summary(summary, ranges);
+                    delta.record_change(before, summary.range_bytes());
                 }
                 bounded_max
             },

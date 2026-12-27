@@ -206,6 +206,7 @@ impl Config {
     /// Reject writes that require a partition older than every open head
     /// when the head limit is full. By default the engine seals the oldest
     /// head so a historical write can proceed. This never changes WAL replay.
+    /// An explicit [flush](crate::Database::flush) releases all head slots.
     #[must_use]
     pub fn with_reject_late_writes(mut self, reject: bool) -> Self {
         self.reject_late_writes = reject;
@@ -221,12 +222,13 @@ impl Config {
     ///
     /// This controls write admission. A write may trigger a flush, wait for
     /// space or fail with [`crate::TsinkError::MemoryBudgetExceeded`]. If the
-    /// batch's estimated growth alone exceeds the budget, admission rejects
-    /// it without waiting for a flush. A database larger than this budget
-    /// can still open for reads. Writers reserve estimated growth before
-    /// publication. Cache growth, allocator overhead, temporary buffers,
-    /// concurrent maintenance and differences between estimated and actual
-    /// usage can still take process memory above this setting.
+    /// batch's estimated growth, including any new series keys, exceeds the
+    /// budget, admission rejects it without waiting for a flush. A database
+    /// larger than this budget can still open for reads. Writers reserve
+    /// estimated growth before publication. Cache growth, allocator overhead,
+    /// temporary buffers, concurrent maintenance and differences between
+    /// estimated and actual usage can still take process memory above this
+    /// setting.
     #[must_use]
     pub fn with_memory_budget(mut self, bytes: usize) -> Self {
         self.memory_budget_bytes = bytes;
@@ -240,8 +242,10 @@ impl Config {
     ///
     /// This includes snapshots, decoded runs, exact median buffers and
     /// results during collection. Shared inputs may be counted by multiple
-    /// readers. The budget excludes virtual mappings, allocator overhead,
-    /// metadata-only searches and results once returned to the caller.
+    /// readers. Fully masked ranges are skipped. Partially visible chunks
+    /// can still require a full decode. The budget excludes virtual mappings,
+    /// allocator overhead, metadata-only searches and results once returned
+    /// to the caller.
     #[must_use]
     pub fn with_query_memory_budget(mut self, bytes: usize) -> Self {
         self.query_memory_budget_bytes = bytes;

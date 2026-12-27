@@ -57,6 +57,16 @@ directory and flushing buffered samples. To check that each benchmark
 runs without collecting timings, use
 `cargo bench --locked --bench storage_benchmarks -- --test`.
 
+The `update_65536_series` group measures a 32-row update after loading
+65,536 labeled series in memory. The last number in each benchmark name
+is the number of shards touched (1, 8 or 32). Compare unlimited memory
+with a 1 GiB budget to isolate the cost of write admission and accounting.
+The initial load and row construction are outside the timed operation.
+
+```sh
+cargo bench --locked --bench storage_benchmarks -- update_65536_series
+```
+
 ## Synchronized writes
 
 The comparison in `benchmarks/sqlite/compare.rs` builds separately so

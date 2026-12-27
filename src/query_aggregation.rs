@@ -1,9 +1,9 @@
 //! Streaming reductions over a single series.
-mod mean;
+mod float_sum;
 
 use crate::query_memory::{QueryBudget, ReadCharge};
 use crate::{Aggregation, DataPoint, Result, TsinkError, Value};
-use mean::MeanSum;
+use float_sum::FloatSum;
 
 fn aggregation_name(aggregation: Aggregation) -> &'static str {
     match aggregation {
@@ -57,8 +57,9 @@ fn value_cmp(lhs: &Value, rhs: &Value) -> Result<std::cmp::Ordering> {
         (Value::U64(a), Value::I64(b)) => Ok((*a as i128).cmp(&(*b as i128))),
         (Value::U64(a), Value::U64(b)) => Ok(a.cmp(b)),
         (Value::Bool(a), Value::Bool(b)) => Ok(a.cmp(b)),
-        (Value::Bytes(a), Value::Bytes(b)) => Ok(a.cmp(b)),
-        (Value::String(a), Value::String(b)) => Ok(a.cmp(b)),
+        (Value::Bytes(_) | Value::String(_), Value::Bytes(_) | Value::String(_)) => {
+            Ok(lhs.storage_cmp(rhs))
+        }
         _ => Err(TsinkError::ValueTypeMismatch {
             expected: lhs.kind().to_string(),
             actual: rhs.kind().to_string(),
@@ -69,23 +70,27 @@ fn value_cmp(lhs: &Value, rhs: &Value) -> Result<std::cmp::Ordering> {
 enum Total {
     Signed(i128),
     Unsigned(u128),
-    Float(f64),
+    Float(FloatSum),
 }
 
 impl Total {
-    fn add(total: &mut Option<Self>, value: Value) -> Result<()> {
+    fn add(total: &mut Option<Self>, value: Value, count: u64) -> Result<()> {
         let too_large = || overflow(Aggregation::Sum);
         match (total.as_mut(), value) {
             (None, Value::I64(n)) => *total = Some(Self::Signed(i128::from(n))),
             (None, Value::U64(n)) => *total = Some(Self::Unsigned(u128::from(n))),
-            (None, Value::F64(n)) => *total = Some(Self::Float(n)),
+            (None, Value::F64(n)) => {
+                let mut sum = FloatSum::default();
+                sum.add(n, count);
+                *total = Some(Self::Float(sum));
+            }
             (Some(Self::Signed(sum)), Value::I64(n)) => {
                 *sum = sum.checked_add(i128::from(n)).ok_or_else(too_large)?
             }
             (Some(Self::Unsigned(sum)), Value::U64(n)) => {
                 *sum = sum.checked_add(u128::from(n)).ok_or_else(too_large)?
             }
-            (Some(Self::Float(sum)), Value::F64(n)) => *sum += n,
+            (Some(Self::Float(sum)), Value::F64(n)) => sum.add(n, count),
             (_, other) => return Err(unsupported(Aggregation::Sum, &other)),
         }
         Ok(())
@@ -96,7 +101,7 @@ impl Total {
         match self {
             Self::Signed(sum) => i64::try_from(sum).map(Value::I64).map_err(too_large),
             Self::Unsigned(sum) => u64::try_from(sum).map(Value::U64).map_err(too_large),
-            Self::Float(sum) => Ok(Value::F64(sum)),
+            Self::Float(sum) => Ok(Value::F64(sum.finish(1))),
         }
     }
 }
@@ -197,7 +202,7 @@ impl Moments {
 enum State {
     Count,
     Sum(Option<Total>),
-    Mean(MeanSum),
+    Mean(FloatSum),
     Pick(Option<DataPoint>),
     Range(Option<(Value, Value)>),
     Moments(Moments),
@@ -224,7 +229,7 @@ impl Reducer {
             First | Last | Min | Max => State::Pick(None),
             Sum => State::Sum(None),
             Range => State::Range(None),
-            Mean => State::Mean(MeanSum::default()),
+            Mean => State::Mean(FloatSum::default()),
             Variance | StdDev => State::Moments(Moments {
                 scale: f64::MIN_POSITIVE,
                 mean: CompensatedSum::default(),
@@ -254,7 +259,7 @@ impl Reducer {
         let number = |v: &Value| v.as_f64().ok_or_else(|| unsupported(op, v));
         match &mut self.state {
             State::Count => {}
-            State::Sum(sum) => Total::add(sum, point.value)?,
+            State::Sum(sum) => Total::add(sum, point.value, self.count)?,
             State::Mean(sum) => sum.add(number(&point.value)?, self.count),
             State::Pick(best) => {
                 let replace = match (op, best.as_ref()) {

@@ -117,12 +117,15 @@ windows. Offset and limit apply to the reduced results.
   numeric reductions. A selection with no samples gives no point.
 - Positive and negative infinity are accepted, ordered and counted.
   Floating-point arithmetic can return infinity or NaN.
-- `Min` and `Max` retain the winning sample. `Sum` and `Range` preserve
-  integer types and report overflow. Float-valued reductions require a
-  lossless conversion of integer inputs.
-- For finite samples, `Mean` accumulates the exact sum and rounds once
-  after division. Large values of opposite signs can cancel without
-  erasing a smaller reading in the same window.
+- `Min` and `Max` retain the winning sample. In a series containing both
+  bytes and strings, all byte values sort before all strings, as in storage
+  order. Within each type the comparison is lexicographic.
+- `Sum` and `Range` preserve integer types and report overflow. Float-valued
+  reductions require a lossless conversion of integer inputs.
+- For finite samples, floating-point `Sum` and `Mean` accumulate the exact
+  sum and round once, after division for `Mean`. Large values of opposite
+  signs can cancel without erasing a smaller reading in the same window.
+  A final sum outside the floating-point range can round to infinity.
 - Variance and standard deviation use the population divisor. Both scale
   the samples during accumulation, so standard deviation can remain finite
   even when the variance overflows. Exact median buffers the window.
