@@ -26,18 +26,57 @@ pub(super) struct SeriesReadSnapshot {
     pub(super) persisted: PersistedSeriesSourceSnapshot,
     pub(super) sealed_chunks: Vec<Arc<Chunk>>,
     pub(super) active_points: ActiveSeriesSnapshot,
-    pub(super) tombstones: Vec<tombstone::TombstoneRange>,
-    pub(super) cutoff: Option<i64>,
+    pub(super) range: ReadRange,
     #[cfg(test)]
     pub(super) decode_hook: Option<Arc<IngestCommitHook>>,
 }
 
+impl SeriesReadSnapshot {
+    pub(super) fn is_empty(&self) -> bool {
+        self.persisted.chunks.is_empty()
+            && self.sealed_chunks.is_empty()
+            && self.active_points.is_empty()
+    }
+}
+
 impl ChunkStorage {
-    fn snapshot_persisted_series_sources(
+    fn snapshot_read_range(
         &self,
         series_id: SeriesId,
         start: i64,
         end: i64,
+        charge: &mut ReadCharge,
+    ) -> Result<ReadRange> {
+        let mut range = ReadRange::new(start, end);
+        if start >= end {
+            return Ok(range);
+        }
+        let masks = self.visibility.tombstones.read();
+        let Some(ranges) = masks.get(&series_id) else {
+            return Ok(range);
+        };
+        // Masks are sorted and merged. Trim covered edges before charging
+        // for the interior intervals that must live as long as the cursor.
+        let mut left = ranges.partition_point(|mask| mask.end <= start);
+        let mut right = ranges.partition_point(|mask| mask.start < end);
+        if left < right && ranges[left].start <= start {
+            range.start = ranges[left].end.min(end);
+            left += 1;
+        }
+        if left < right && ranges[right - 1].end >= end {
+            right -= 1;
+            range.end = ranges[right].start;
+        }
+        let interior = &ranges[left..right];
+        charge.add(std::mem::size_of_val(interior))?;
+        range.tombstones = interior.to_vec();
+        Ok(range)
+    }
+
+    fn snapshot_persisted_series_sources(
+        &self,
+        series_id: SeriesId,
+        range: &ReadRange,
         charge: &mut ReadCharge,
     ) -> Result<PersistedSeriesSourceSnapshot> {
         let mut snapshot = PersistedSeriesSourceSnapshot::default();
@@ -45,9 +84,9 @@ impl ChunkStorage {
         let persisted_index = self.persisted.persisted_index.read();
 
         if let Some(chunks) = persisted_index.chunk_refs.get(&series_id) {
-            let end_idx = chunks.partition_point(|chunk| chunk.min_ts < end);
+            let end_idx = chunks.partition_point(|chunk| chunk.min_ts < range.end);
             for chunk_ref in &chunks[..end_idx] {
-                if chunk_ref.max_ts < start {
+                if !range.overlaps(chunk_ref.min_ts, chunk_ref.max_ts) {
                     continue;
                 }
                 // Account for owned descriptors. Mapped file pages only
@@ -77,8 +116,7 @@ impl ChunkStorage {
     pub(super) fn snapshot_in_memory_series_sources(
         &self,
         series_id: SeriesId,
-        start: i64,
-        end: i64,
+        range: &ReadRange,
         charge: &mut ReadCharge,
     ) -> Result<InMemorySeriesSourceSnapshot> {
         #[cfg(test)]
@@ -91,10 +129,10 @@ impl ChunkStorage {
 
         let mut snapshot = InMemorySeriesSourceSnapshot::default();
         if let Some(chunks) = sealed.get(&series_id) {
-            let end_bound = SealedChunkKey::upper_bound_for_min_ts(end);
+            let end_bound = SealedChunkKey::upper_bound_for_min_ts(range.end);
             for chunk in chunks
                 .range(..end_bound)
-                .filter(|(_, chunk)| chunk.header.max_ts >= start)
+                .filter(|(key, _)| range.overlaps(key.min_ts, key.max_ts))
                 .map(|(_, chunk)| chunk)
             {
                 if charge.enabled() {
@@ -109,7 +147,7 @@ impl ChunkStorage {
                 // can outlive the active series after a flush or deletion.
                 let bytes = state
                     .points_in_partition_order()
-                    .filter(|point| (start..end).contains(&point.ts))
+                    .filter(|point| range.contains(point.ts))
                     .fold(0usize, |bytes, point| {
                         bytes
                             .saturating_add(size_of::<ChunkPoint>())
@@ -117,8 +155,7 @@ impl ChunkStorage {
                     });
                 charge.add(bytes)?;
             }
-            snapshot.active_points =
-                state.snapshot_in_range(start, end, self.runtime.partition_window);
+            snapshot.active_points = state.snapshot_in_range(range, self.runtime.partition_window);
         }
 
         Ok(snapshot)
@@ -145,15 +182,15 @@ impl ChunkStorage {
         cutoff: Option<i64>,
     ) -> Result<SeriesReadSnapshot> {
         let mut charge = self.memory.queries.charge();
-        let persisted =
-            self.snapshot_persisted_series_sources(series_id, start, end, &mut charge)?;
-        let in_memory =
-            self.snapshot_in_memory_series_sources(series_id, start, end, &mut charge)?;
-        let tombstones = {
-            let masks = self.visibility.tombstones.read();
-            let ranges = masks.get(&series_id).map_or(&[][..], Vec::as_slice);
-            charge.add(std::mem::size_of_val(ranges))?;
-            ranges.to_vec()
+        let start = cutoff.map_or(start, |ts| ts.max(start));
+        let range = self.snapshot_read_range(series_id, start, end, &mut charge)?;
+        let (persisted, in_memory) = if range.start >= range.end {
+            (Default::default(), Default::default())
+        } else {
+            (
+                self.snapshot_persisted_series_sources(series_id, &range, &mut charge)?,
+                self.snapshot_in_memory_series_sources(series_id, &range, &mut charge)?,
+            )
         };
         let InMemorySeriesSourceSnapshot {
             sealed_chunks,
@@ -172,8 +209,7 @@ impl ChunkStorage {
             persisted,
             sealed_chunks,
             active_points,
-            tombstones,
-            cutoff,
+            range,
             #[cfg(test)]
             decode_hook: self
                 .persist_test_hooks

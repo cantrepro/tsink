@@ -24,6 +24,8 @@ pub(super) struct PreparedWalWrite {
 pub(super) struct ResolvedWrite {
     pub(super) pending_points: Vec<PendingPoint>,
     pub(super) created_series: Vec<SeriesResolution>,
+    // Already included in the registry counter when admission runs.
+    pub(super) registry_growth_bytes: usize,
 }
 
 #[derive(Debug)]

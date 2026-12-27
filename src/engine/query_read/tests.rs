@@ -7,6 +7,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::engine::chunk::ChunkHeader;
+use crate::engine::tombstone;
 
 fn default_future_skew_window(precision: TimestampPrecision) -> i64 {
     super::super::duration_to_timestamp_units(super::super::LEGACY_FUTURE_SKEW_ALLOWANCE, precision)
@@ -93,7 +94,7 @@ fn unsorted_sealed_data_is_ordered_and_filtered() {
     snapshot
         .sealed_chunks
         .push(unsorted_chunk(7, &[(2, 2.0), (1, 1.0)]));
-    let mut cursor = SeriesCursor::new(snapshot, 0, 10);
+    let mut cursor = SeriesCursor::new(snapshot);
     assert_eq!(cursor.next_visible().unwrap(), Some(DataPoint::new(1, 1.0)));
     assert_eq!(cursor.next_visible().unwrap(), Some(DataPoint::new(2, 2.0)));
     assert_eq!(cursor.next_visible().unwrap(), None);
@@ -122,7 +123,7 @@ fn overlapping_runs_and_active_points_use_the_same_order() {
     snapshot
         .sealed_chunks
         .push(unsorted_chunk(id, &[(1, 10.0), (5, 50.0)]));
-    let mut cursor = SeriesCursor::new(snapshot, 0, 10);
+    let mut cursor = SeriesCursor::new(snapshot);
     let merged: Vec<_> = std::iter::from_fn(|| cursor.next_visible().unwrap()).collect();
     assert_eq!(
         merged,
@@ -152,11 +153,12 @@ fn pagination_follows_retention_tombstones_and_exact_deduplication() {
             (13, 13.0),
         ],
     ));
-    snapshot.cutoff = Some(11);
+    snapshot.range.start = 11;
     snapshot
+        .range
         .tombstones
         .push(tombstone::TombstoneRange { start: 12, end: 13 });
-    let mut cursor = SeriesCursor::new(snapshot, 0, 20);
+    let mut cursor = SeriesCursor::new(snapshot);
     let page: Vec<_> = std::iter::from_fn(|| cursor.next_visible().unwrap())
         .skip(1)
         .take(2)
@@ -217,7 +219,11 @@ fn snapshot_in_memory_series_sources_release_shard_locks_without_select_wrapper(
     let (snapshot_release_tx, snapshot_release_rx) = mpsc::channel();
     let snapshot_thread = thread::spawn(move || {
         let snapshot = snapshot_storage
-            .snapshot_in_memory_series_sources(query_series_id, 0, 256, &mut Default::default())
+            .snapshot_in_memory_series_sources(
+                query_series_id,
+                &ReadRange::new(0, 256),
+                &mut Default::default(),
+            )
             .unwrap();
         snapshot_ready_tx
             .send(snapshot.active_point_count())

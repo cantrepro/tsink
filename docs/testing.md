@@ -154,7 +154,7 @@ and benchmarks from the repository.
 ```sh
 cargo package --locked --list
 cargo package --locked
-cargo test --locked --manifest-path target/package/tsink-1.1.0/Cargo.toml
+cargo test --locked --manifest-path target/package/tsink-1.1.1/Cargo.toml
 ```
 
 For measurement commands, datasets and limitations see

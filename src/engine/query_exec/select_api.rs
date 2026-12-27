@@ -166,9 +166,7 @@ impl ChunkStorage {
             validate_metric(&item.name)?;
             validate_labels(&item.labels)?;
         }
-        self.read_series_together(start, end, |charge| {
-            self.resolve_series_batch(series, charge)
-        })
+        self.read_series_together(series, start, end)
     }
 
     pub fn select_all(&self, metric: &str, start: i64, end: i64) -> Result<Vec<SeriesPoints>> {
@@ -180,9 +178,7 @@ impl ChunkStorage {
             return Err(TsinkError::InvalidTimeRange { start, end });
         }
 
-        let mut result = self.read_series_together(start, end, |charge| {
-            self.resolved_series_for_metric(metric, charge)
-        })?;
+        let mut result = self.read_metric_together(metric, start, end)?;
         result.retain(|s| !s.points.is_empty());
         result.sort_by(|a, b| a.series.labels.cmp(&b.series.labels));
         Ok(result)

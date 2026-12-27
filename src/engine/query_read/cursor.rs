@@ -4,7 +4,7 @@
 use super::snapshot::SeriesReadSnapshot;
 use super::*;
 use crate::engine::merge::{compare, sort_points, PointMerge};
-use crate::engine::tombstone::{timestamp_is_tombstoned, TombstoneRange};
+use crate::engine::tombstone::timestamp_is_tombstoned;
 
 enum Input {
     Persisted(PersistedChunkRef),
@@ -61,8 +61,7 @@ struct Sources {
     family: Option<SeriesValueFamily>,
     inputs: Vec<Input>,
     maps: HashMap<usize, Arc<PlatformMmap>>,
-    range: std::ops::Range<i64>,
-    tombstones: Vec<TombstoneRange>,
+    range: ReadRange,
     #[cfg(test)]
     decode_hook: Option<Arc<IngestCommitHook>>,
 }
@@ -79,10 +78,6 @@ impl Sources {
         sort_points(&mut points);
         points.dedup_by(|a, b| compare(a, b).is_eq());
         Ok(Some(points))
-    }
-
-    fn visible(&self, ts: i64) -> bool {
-        self.range.contains(&ts) && !timestamp_is_tombstoned(ts, &self.tombstones)
     }
 
     fn decode(&mut self, input: Input, start: i64) -> Result<(Vec<DataPoint>, ReadCharge)> {
@@ -134,8 +129,8 @@ impl Sources {
                 decode_chunk_points_in_range_into(&chunk, start, end, &mut points)?
             }
         }
-        if !self.tombstones.is_empty() {
-            points.retain(|p| !timestamp_is_tombstoned(p.timestamp, &self.tombstones));
+        if !self.range.tombstones.is_empty() {
+            points.retain(|p| !timestamp_is_tombstoned(p.timestamp, &self.range.tombstones));
         }
         if charge.enabled() {
             let retained = points.iter().fold(
@@ -160,7 +155,7 @@ pub(in super::super) struct SeriesCursor {
 }
 
 impl SeriesCursor {
-    pub(super) fn new(snapshot: SeriesReadSnapshot, start: i64, end: i64) -> Self {
+    pub(super) fn new(snapshot: SeriesReadSnapshot) -> Self {
         let SeriesReadSnapshot {
             charge,
             series_id,
@@ -168,8 +163,7 @@ impl SeriesCursor {
             persisted,
             sealed_chunks,
             active_points,
-            tombstones,
-            cutoff,
+            range,
             #[cfg(test)]
             decode_hook,
         } = snapshot;
@@ -179,8 +173,6 @@ impl SeriesCursor {
             .map(Input::Persisted)
             .chain(sealed_chunks.into_iter().map(Input::Sealed))
             .collect();
-        let range = cutoff.map_or(start, |ts| ts.max(start))..end;
-        inputs.retain(|input| input.max_ts() >= range.start);
         // A reverse sorted vector lets us free sealed references as we go.
         inputs.sort_unstable_by_key(|input| std::cmp::Reverse(input.min_ts()));
         let sources = Sources {
@@ -190,11 +182,12 @@ impl SeriesCursor {
             inputs,
             maps: persisted.segment_maps,
             range,
-            tombstones,
             #[cfg(test)]
             decode_hook,
         };
         let mut merge = PointMerge::new();
+        // Active blocks and tails were filtered during capture. Encoded
+        // chunks still need their interior masks applied after decoding.
         let sorted = active_points
             .iter_points_in_partition_order()
             .is_sorted_by(|a, b| !compare(*a, *b).is_gt());
@@ -206,7 +199,6 @@ impl SeriesCursor {
                 active_points
                     .into_points_in_partition_order()
                     .into_iter()
-                    .filter(|p| sources.visible(p.ts))
                     .map(|p| DataPoint::new(p.ts, p.value))
                     .collect(),
             );
@@ -296,7 +288,7 @@ impl SeriesCursor {
             if decoded.is_some_and(|p| compare(p, head).is_lt()) {
                 return Ok(self.merge.pop());
             }
-            if !self.sources.visible(head.ts) || decoded.is_some_and(|p| compare(p, head).is_eq()) {
+            if decoded.is_some_and(|p| compare(p, head).is_eq()) {
                 self.active.advance();
                 continue;
             }
@@ -319,9 +311,7 @@ impl SeriesCursor {
         self.sources.inputs.sort_unstable_by_key(Input::max_ts);
         let mut best = self.sequential.take().and_then(Iterator::last);
         while let Some(point) = self.active.peek() {
-            if self.sources.visible(point.ts)
-                && best.as_ref().is_none_or(|old| compare(point, old).is_gt())
-            {
+            if best.as_ref().is_none_or(|old| compare(point, old).is_gt()) {
                 best = Some(DataPoint::new(point.ts, point.value.clone()));
             }
             self.active.advance();
@@ -338,7 +328,7 @@ impl SeriesCursor {
             // A visible upper bound is an actual point in this chunk. Decode
             // all ties at that timestamp. A tombstone or range end can hide
             // the upper bound, in which case earlier values still matter.
-            let start = if self.sources.visible(input.max_ts()) {
+            let start = if self.sources.range.contains(input.max_ts()) {
                 input.max_ts()
             } else {
                 self.sources.range.start

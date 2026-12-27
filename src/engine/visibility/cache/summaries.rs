@@ -57,20 +57,14 @@ impl ChunkStorage {
             .store(repaired, Ordering::Release);
     }
 
-    fn series_visibility_summary_map_memory_usage_bytes(
+    pub(in crate::engine::storage_engine) fn visibility_table_bytes(
         summaries: &HashMap<SeriesId, SeriesVisibilitySummary>,
+        cache: &HashMap<SeriesId, Option<i64>>,
+        bounded_cache: &HashMap<SeriesId, Option<i64>>,
     ) -> usize {
-        let mut bytes =
-            Self::hash_map_memory_usage_bytes::<SeriesId, SeriesVisibilitySummary>(summaries);
-        for summary in summaries.values() {
-            bytes = bytes.saturating_add(
-                summary
-                    .ranges
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<SeriesVisibilityRangeSummary>()),
-            );
-        }
-        bytes
+        Self::hash_map_memory_usage_bytes(summaries)
+            .saturating_add(Self::hash_map_memory_usage_bytes(cache))
+            .saturating_add(Self::hash_map_memory_usage_bytes(bounded_cache))
     }
 
     pub(in crate::engine::storage_engine) fn series_visibility_state_memory_usage_bytes(
@@ -78,13 +72,10 @@ impl ChunkStorage {
         cache: &HashMap<SeriesId, Option<i64>>,
         bounded_cache: &HashMap<SeriesId, Option<i64>>,
     ) -> usize {
-        Self::series_visibility_summary_map_memory_usage_bytes(summaries)
-            .saturating_add(Self::hash_map_memory_usage_bytes::<SeriesId, Option<i64>>(
-                cache,
-            ))
-            .saturating_add(Self::hash_map_memory_usage_bytes::<SeriesId, Option<i64>>(
-                bounded_cache,
-            ))
+        let tables = Self::visibility_table_bytes(summaries, cache, bounded_cache);
+        summaries.values().fold(tables, |bytes, summary| {
+            bytes.saturating_add(summary.range_bytes())
+        })
     }
 
     fn single_timestamp_visibility_range(
@@ -253,11 +244,12 @@ impl ChunkStorage {
             .visibility
             .series_visible_bounded_max_timestamps
             .write();
-        self.with_visibility_state_memory_delta(
+        let timestamps = self.series_timestamp_write_context();
+        timestamps.with_visibility_state_memory_delta(
             &mut summaries,
             &mut cache,
             &mut bounded_cache,
-            |summaries, cache, bounded_cache| {
+            |summaries, cache, bounded_cache, delta| {
                 for (series_id, summary) in updates {
                     let latest = summary.latest_visible_timestamp;
                     let latest_bounded = summary.latest_bounded_visible_timestamp;
@@ -272,7 +264,9 @@ impl ChunkStorage {
                     // Replacing an entry in a full HashMap with insert can
                     // grow the table even when no key was added. Reuse the
                     // existing slots just as incremental ingestion does.
-                    *summaries.entry(series_id).or_default() = summary;
+                    let entry = summaries.entry(series_id).or_default();
+                    delta.record_change(entry.range_bytes(), summary.range_bytes());
+                    *entry = summary;
                     *cache.entry(series_id).or_default() = latest;
                     *bounded = latest_bounded;
                     if let Some(latest_bounded) = latest_bounded {
@@ -311,13 +305,16 @@ impl ChunkStorage {
             .visibility
             .series_visible_bounded_max_timestamps
             .write();
-        self.with_visibility_state_memory_delta(
+        let timestamps = self.series_timestamp_write_context();
+        timestamps.with_visibility_state_memory_delta(
             &mut summaries,
             &mut cache,
             &mut bounded_cache,
-            |summaries, cache, bounded_cache| {
+            |summaries, cache, bounded_cache, delta| {
                 for series_id in series_ids {
-                    summaries.remove(&series_id);
+                    if let Some(summary) = summaries.remove(&series_id) {
+                        delta.record_removal(summary.range_bytes());
+                    }
                     cache.remove(&series_id);
                     if bounded_cache.remove(&series_id).flatten() == Some(current_bounded) {
                         repair_needed = true;

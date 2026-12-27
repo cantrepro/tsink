@@ -232,8 +232,9 @@ impl Database {
         self.handle.storage.edit_rows(None, rows).map(|_| ())
     }
 
-    /// Finish pending writes and publish their immutable segments.
-    /// In memory, reclaim expired samples when retention is enabled.
+    /// Seal all active partition heads, freeing their slots for later writes.
+    /// On disk, publish the immutable segments. In memory, also reclaim
+    /// expired samples when retention is enabled.
     pub fn flush(&self) -> Result<()> {
         self.handle.storage.flush()
     }

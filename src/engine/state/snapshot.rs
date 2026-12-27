@@ -56,6 +56,10 @@ pub(in crate::engine::storage_engine) struct ActiveSeriesSnapshotCursor {
 }
 
 impl ActiveSeriesSnapshot {
+    pub(in crate::engine::storage_engine) fn is_empty(&self) -> bool {
+        self.partition_heads.is_empty()
+    }
+
     pub(in crate::engine::storage_engine) fn from_partition_heads(
         partition_heads: Vec<ActivePartitionSnapshot>,
     ) -> Self {

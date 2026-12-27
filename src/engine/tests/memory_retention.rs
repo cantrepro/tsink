@@ -8,6 +8,77 @@ fn rolling(now: i64, window: u64, chunk_points: usize) -> Config {
 }
 
 #[test]
+fn read_budget_uses_the_captured_cutoff_before_physical_expiration() -> crate::Result<()> {
+    for (disk, flush) in [(false, false), (false, true), (true, true)] {
+        let dir = TempDir::new()?;
+        let mut config = rolling(1_000, 100, 128)
+            .with_retention_future_skew(Duration::from_secs(100))
+            .with_query_memory_budget(4096);
+        if disk {
+            config = config.with_data_path(dir.path());
+        }
+        let storage = super::super::bootstrap::open(config, false)?;
+        let db = crate::Database::from_storage(storage);
+        db.insert("event", 900, "x".repeat(10_000))?;
+        if flush {
+            db.flush()?;
+        }
+        db.insert("event", 950, "boundary")?;
+        db.insert("other", 901, 1)?;
+        let pinned = db.query("other").iter()?;
+        // A future reading hides old points without physically expiring them.
+        db.insert("anchor", 1_050, 1)?;
+        assert_eq!(db.stats().retention_cutoff, Some(950));
+        assert_eq!(db.query("other").latest()?, None);
+        assert_eq!(
+            pinned.collect::<crate::Result<Vec<_>>>()?,
+            [DataPoint::new(901, 1)]
+        );
+        assert!(db.query("event").range(900..950).collect()?.is_empty());
+        let boundary = DataPoint::new(950, "boundary");
+        assert_eq!(
+            db.query("event").collect()?,
+            std::slice::from_ref(&boundary)
+        );
+        assert_eq!(db.query("event").latest()?, Some(boundary));
+        db.mask(&SeriesSelection::new().with_metric("anchor"))?;
+        assert_eq!(db.stats().retention_cutoff, Some(900));
+        assert!(matches!(
+            db.query("event").collect(),
+            Err(TsinkError::QueryMemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(db.stats().query_memory_bytes, 0);
+        db.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn in_memory_flush_leaves_no_empty_builders_after_expiration() -> crate::Result<()> {
+    let storage = rolling(100, 80, 64).with_memory_budget(64 * 1024).build()?;
+    let db = crate::Database::from_storage(Arc::clone(&storage));
+    db.insert("event", 20, "value")?;
+    db.sync()?;
+    let pinned = db.query("event").iter()?;
+    assert_engine_memory_usage_reconciled(&storage);
+    storage.set_current_time_override(101);
+    db.flush()?;
+    assert_eq!(db.stats().buffer_bytes, 0);
+    assert_engine_memory_usage_reconciled(&storage);
+    assert!(db.query("event").collect()?.is_empty());
+    assert_eq!(
+        pinned.collect::<crate::Result<Vec<_>>>()?,
+        [DataPoint::new(20, "value")]
+    );
+    db.insert("event", 101, "new")?;
+    assert_eq!(
+        db.query("event").latest()?,
+        Some(DataPoint::new(101, "new"))
+    );
+    db.close()
+}
+
+#[test]
 fn expiration_trims_sealed_and_active_points_without_changing_an_iterator() -> crate::Result<()> {
     let storage = rolling(1_000, 500, 128).build()?;
     let db = crate::Database::from_storage(Arc::clone(&storage));

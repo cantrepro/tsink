@@ -1,6 +1,76 @@
 use tsink::{Aggregation::*, DataPoint, Database, Result, TsinkError, Value};
 
 #[test]
+fn mixed_bytes_and_strings_use_storage_order_for_extrema() -> Result<()> {
+    let db = Database::in_memory()?;
+    // Bytes precede strings, even if the bytes are invalid UTF-8.
+    let bytes = vec![0xff_u8];
+    db.insert("events", 1, "a")?;
+    db.insert("events", 2, bytes.clone())?;
+    db.insert("events", 11, bytes.clone())?;
+    db.insert("events", 11, "a")?;
+    let query = db.query("events").range(0..20);
+    assert_eq!(
+        query.clone().aggregate(Min)?,
+        Some(DataPoint::new(2, bytes.clone()))
+    );
+    assert_eq!(query.clone().aggregate(Max)?, Some(DataPoint::new(1, "a")));
+    assert_eq!(
+        query.clone().downsample(10, Min)?,
+        [DataPoint::new(0, bytes.clone()), DataPoint::new(10, bytes)]
+    );
+    assert_eq!(
+        query.downsample(10, Max)?,
+        [DataPoint::new(0, "a"), DataPoint::new(10, "a")]
+    );
+    db.close()
+}
+
+#[test]
+fn float_sums_round_once_per_range_or_window() -> Result<()> {
+    let db = Database::in_memory()?;
+    let tiny = f64::from_bits(1);
+    let cases = [
+        ([1e16, 1.0, -1e16], 1.0),
+        ([f64::MAX, f64::MAX, -f64::MAX], f64::MAX),
+        ([f64::MAX, tiny, -f64::MAX], tiny),
+        ([1.0, f64::EPSILON / 2.0, tiny], 1.0_f64.next_up()),
+        ([1.0, f64::EPSILON / 2.0, 0.0], 1.0),
+        ([f64::MAX; 3], f64::INFINITY),
+        ([-f64::MAX; 3], f64::NEG_INFINITY),
+        ([f64::MAX, f64::MAX, f64::NEG_INFINITY], f64::NEG_INFINITY),
+        ([f64::NAN, 1.0, 2.0], 3.0),
+        ([-0.0; 3], -0.0),
+    ];
+    let mut expected = Vec::new();
+    for (i, (values, sum)) in cases.into_iter().enumerate() {
+        let start = i as i64 * 3;
+        for (j, value) in values.into_iter().enumerate() {
+            db.insert("floats", start + j as i64, value)?;
+        }
+        let point = db
+            .query("floats")
+            .range(start..start + 3)
+            .aggregate(Sum)?
+            .unwrap();
+        assert_eq!(point.timestamp, start + 2);
+        assert_eq!(
+            point.value_as_f64().unwrap().to_bits(),
+            sum.to_bits(),
+            "{values:?}"
+        );
+        expected.push(DataPoint::new(start, sum));
+    }
+    assert_eq!(
+        db.query("floats")
+            .range(0..cases.len() as i64 * 3)
+            .downsample(3, Sum)?,
+        expected
+    );
+    db.close()
+}
+
+#[test]
 fn integer_reductions_are_exact_or_fail_explicitly() -> Result<()> {
     let db = Database::in_memory()?;
     db.insert("signed", 1, i64::MAX)?;
@@ -102,7 +172,7 @@ fn empty_nan_infinite_and_finite_extremes_are_distinct() -> Result<()> {
     for value in [f64::NEG_INFINITY, f64::INFINITY] {
         db.insert("infinite", 1, value)?;
     }
-    for op in [Mean, Variance, StdDev] {
+    for op in [Sum, Mean, Variance, StdDev] {
         assert!(db
             .query("infinite")
             .aggregate(op)?

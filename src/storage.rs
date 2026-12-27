@@ -254,11 +254,12 @@ pub struct DeleteSeriesResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Aggregation {
-    /// Numeric sum in the series' original type.
+    /// Numeric sum in the series' original type. Finite floating-point
+    /// samples are summed exactly and rounded once.
     Sum,
-    /// Smallest scalar sample, with its timestamp.
+    /// Smallest scalar sample, with its timestamp. Bytes sort before strings.
     Min,
-    /// Largest scalar sample, with its timestamp.
+    /// Largest scalar sample, with its timestamp. Bytes sort before strings.
     Max,
     /// Arithmetic mean as a float.
     Mean,

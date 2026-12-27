@@ -17,7 +17,7 @@ or newer and a C compiler for Zstandard.
 
 ```toml
 [dependencies]
-tsink = "1.1.0"
+tsink = "1.1.1"
 ```
 
 Enable the optional `serde` feature to serialize samples, labels, series
@@ -25,7 +25,7 @@ and selections in your application. It has no effect on the database
 format.
 
 ```toml
-tsink = { version = "1.1.0", features = ["serde"] }
+tsink = { version = "1.1.1", features = ["serde"] }
 ```
 
 To build against a local checkout, use `tsink = { path = "../tsink" }`.
