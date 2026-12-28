@@ -135,22 +135,18 @@ impl MetadataPostingsProvider for PersistedMetadataPostings<'_> {
 pub(super) struct HybridMetadataPostings<'a> {
     registry: &'a SeriesRegistry,
     persisted: PersistedMetadataPostings<'a>,
-    delta_series_ids: RoaringTreemap,
 }
 
 impl<'a> HybridMetadataPostings<'a> {
     fn from_runtime_state(
         registry: &'a SeriesRegistry,
         persisted_index: &'a PersistedIndexState,
-        delta_series_ids: RoaringTreemap,
     ) -> Self {
-        let persisted = PersistedMetadataPostings {
-            index: persisted_index,
-        };
         Self {
             registry,
-            persisted,
-            delta_series_ids,
+            persisted: PersistedMetadataPostings {
+                index: persisted_index,
+            },
         }
     }
 
@@ -171,7 +167,7 @@ impl<'a> HybridMetadataPostings<'a> {
 
     fn delta_bitmap(&self, bitmap: Option<RoaringTreemap>) -> Option<RoaringTreemap> {
         let mut bitmap = bitmap?;
-        bitmap &= &self.delta_series_ids;
+        bitmap &= self.delta_series_ids();
         (!bitmap.is_empty()).then_some(bitmap)
     }
 
@@ -187,15 +183,15 @@ impl<'a> HybridMetadataPostings<'a> {
         self.delta_bitmap(self.registry.postings_for_label(label_name, label_value))
     }
 
-    fn delta_all_series_postings(&self) -> RoaringTreemap {
-        self.delta_series_ids.clone()
+    fn delta_series_ids(&self) -> &RoaringTreemap {
+        &self.persisted.index.runtime_metadata_delta_series_ids
     }
 }
 
 impl MetadataPostingsProvider for HybridMetadataPostings<'_> {
     fn all_series_postings(&self) -> RoaringTreemap {
         let mut merged = self.persisted.all_series_postings();
-        merged |= self.delta_all_series_postings();
+        merged |= self.delta_series_ids();
         merged
     }
 
@@ -218,18 +214,18 @@ impl MetadataPostingsProvider for HybridMetadataPostings<'_> {
     }
 
     fn missing_label_postings_for_name(&self, label_name: &str) -> Option<RoaringTreemap> {
-        let persisted = self
+        let mut missing = self
             .persisted
             .missing_label_postings_for_name(label_name)
             .unwrap_or_default();
-        let delta = if let Some(name_id) = self.registry.label_name_id(label_name) {
-            let mut bitmap = self.registry.missing_label_postings_for_id(name_id);
-            bitmap &= &self.delta_series_ids;
-            bitmap
+        if let Some(name_id) = self.registry.label_name_id(label_name) {
+            let mut delta = self.registry.missing_label_postings_for_id(name_id);
+            delta &= self.delta_series_ids();
+            missing |= delta;
         } else {
-            self.delta_all_series_postings()
-        };
-        Self::union_postings(Some(persisted), Some(delta))
+            missing |= self.delta_series_ids();
+        }
+        Some(missing)
     }
 
     fn postings_for_label(&self, label_name: &str, label_value: &str) -> Option<RoaringTreemap> {
@@ -256,7 +252,7 @@ impl MetadataPostingsProvider for HybridMetadataPostings<'_> {
         self.registry.for_each_postings_for_label_name_id(
             label_name_id,
             |label_value, series_ids| {
-                let delta_series_ids = series_ids.intersection(&self.delta_series_ids);
+                let delta_series_ids = series_ids.intersection(self.delta_series_ids());
                 if !delta_series_ids.is_empty() {
                     visit(label_value, &delta_series_ids);
                 }
@@ -285,11 +281,7 @@ impl<'a> RuntimeMetadataPostingsProvider<'a> {
         if !persisted_index.merged_postings.metric_postings.is_empty() {
             Self {
                 source: RuntimeMetadataPostingsSource::Hybrid(
-                    HybridMetadataPostings::from_runtime_state(
-                        registry,
-                        persisted_index,
-                        persisted_index.runtime_metadata_delta_series_ids.clone(),
-                    ),
+                    HybridMetadataPostings::from_runtime_state(registry, persisted_index),
                 ),
                 #[cfg(test)]
                 all_series_postings_hook,
