@@ -1,11 +1,6 @@
-#[cfg(test)]
-use std::sync::Arc;
-
 use crate::engine::series::PostingList;
 use roaring::RoaringTreemap;
 
-#[cfg(test)]
-use super::IngestCommitHook;
 #[cfg(test)]
 use super::SeriesId;
 use super::{PersistedIndexState, SeriesRegistry};
@@ -77,77 +72,14 @@ impl MetadataPostingsProvider for SeriesRegistry {
     }
 }
 
-pub(super) struct PersistedMetadataPostings<'a> {
+pub(super) struct HybridPostings<'a> {
+    registry: &'a SeriesRegistry,
     index: &'a PersistedIndexState,
 }
 
-impl MetadataPostingsProvider for PersistedMetadataPostings<'_> {
-    fn all_series_postings(&self) -> RoaringTreemap {
-        self.index.merged_postings.series_postings.clone()
-    }
-
-    fn series_count(&self) -> usize {
-        self.index.chunk_refs.len()
-    }
-
-    fn series_id_postings_for_metric(&self, metric: &str) -> Option<RoaringTreemap> {
-        self.index
-            .merged_postings
-            .series_id_postings_for_metric(metric)
-            .cloned()
-    }
-
-    fn series_id_postings_for_label_name(&self, label_name: &str) -> Option<RoaringTreemap> {
-        self.index
-            .merged_postings
-            .series_id_postings_for_label_name(label_name)
-            .cloned()
-    }
-
-    fn missing_label_postings_for_name(&self, label_name: &str) -> Option<RoaringTreemap> {
-        Some(
-            self.index
-                .merged_postings
-                .missing_label_postings_for_name(label_name),
-        )
-    }
-
-    fn postings_for_label(&self, label_name: &str, label_value: &str) -> Option<RoaringTreemap> {
-        self.index
-            .merged_postings
-            .postings_for_label(label_name, label_value)
-    }
-
-    fn for_each_postings_for_label_name(
-        &self,
-        label_name: &str,
-        mut visit: impl FnMut(&str, &PostingList),
-    ) {
-        self.index.merged_postings.for_each_postings_for_label_name(
-            label_name,
-            |label_value, series_ids| {
-                visit(label_value, series_ids);
-            },
-        );
-    }
-}
-
-pub(super) struct HybridMetadataPostings<'a> {
-    registry: &'a SeriesRegistry,
-    persisted: PersistedMetadataPostings<'a>,
-}
-
-impl<'a> HybridMetadataPostings<'a> {
-    fn from_runtime_state(
-        registry: &'a SeriesRegistry,
-        persisted_index: &'a PersistedIndexState,
-    ) -> Self {
-        Self {
-            registry,
-            persisted: PersistedMetadataPostings {
-                index: persisted_index,
-            },
-        }
+impl<'a> HybridPostings<'a> {
+    pub(super) fn new(registry: &'a SeriesRegistry, index: &'a PersistedIndexState) -> Self {
+        Self { registry, index }
     }
 
     fn union_postings(
@@ -171,26 +103,14 @@ impl<'a> HybridMetadataPostings<'a> {
         (!bitmap.is_empty()).then_some(bitmap)
     }
 
-    fn delta_metric_postings(&self, metric: &str) -> Option<RoaringTreemap> {
-        self.delta_bitmap(self.registry.series_id_postings_for_metric(metric))
-    }
-
-    fn delta_label_name_postings(&self, label_name: &str) -> Option<RoaringTreemap> {
-        self.delta_bitmap(self.registry.series_id_postings_for_label_name(label_name))
-    }
-
-    fn delta_label_postings(&self, label_name: &str, label_value: &str) -> Option<RoaringTreemap> {
-        self.delta_bitmap(self.registry.postings_for_label(label_name, label_value))
-    }
-
     fn delta_series_ids(&self) -> &RoaringTreemap {
-        &self.persisted.index.runtime_metadata_delta_series_ids
+        &self.index.runtime_metadata_delta_series_ids
     }
 }
 
-impl MetadataPostingsProvider for HybridMetadataPostings<'_> {
+impl MetadataPostingsProvider for HybridPostings<'_> {
     fn all_series_postings(&self) -> RoaringTreemap {
-        let mut merged = self.persisted.all_series_postings();
+        let mut merged = self.index.merged_postings.series_postings.clone();
         merged |= self.delta_series_ids();
         merged
     }
@@ -201,23 +121,29 @@ impl MetadataPostingsProvider for HybridMetadataPostings<'_> {
 
     fn series_id_postings_for_metric(&self, metric: &str) -> Option<RoaringTreemap> {
         Self::union_postings(
-            self.persisted.series_id_postings_for_metric(metric),
-            self.delta_metric_postings(metric),
+            self.index
+                .merged_postings
+                .series_id_postings_for_metric(metric)
+                .cloned(),
+            self.delta_bitmap(self.registry.series_id_postings_for_metric(metric)),
         )
     }
 
     fn series_id_postings_for_label_name(&self, label_name: &str) -> Option<RoaringTreemap> {
         Self::union_postings(
-            self.persisted.series_id_postings_for_label_name(label_name),
-            self.delta_label_name_postings(label_name),
+            self.index
+                .merged_postings
+                .series_id_postings_for_label_name(label_name)
+                .cloned(),
+            self.delta_bitmap(self.registry.series_id_postings_for_label_name(label_name)),
         )
     }
 
     fn missing_label_postings_for_name(&self, label_name: &str) -> Option<RoaringTreemap> {
         let mut missing = self
-            .persisted
-            .missing_label_postings_for_name(label_name)
-            .unwrap_or_default();
+            .index
+            .merged_postings
+            .missing_label_postings_for_name(label_name);
         if let Some(name_id) = self.registry.label_name_id(label_name) {
             let mut delta = self.registry.missing_label_postings_for_id(name_id);
             delta &= self.delta_series_ids();
@@ -230,8 +156,10 @@ impl MetadataPostingsProvider for HybridMetadataPostings<'_> {
 
     fn postings_for_label(&self, label_name: &str, label_value: &str) -> Option<RoaringTreemap> {
         Self::union_postings(
-            self.persisted.postings_for_label(label_name, label_value),
-            self.delta_label_postings(label_name, label_value),
+            self.index
+                .merged_postings
+                .postings_for_label(label_name, label_value),
+            self.delta_bitmap(self.registry.postings_for_label(label_name, label_value)),
         )
     }
 
@@ -240,12 +168,9 @@ impl MetadataPostingsProvider for HybridMetadataPostings<'_> {
         label_name: &str,
         mut visit: impl FnMut(&str, &PostingList),
     ) {
-        self.persisted
-            .index
+        self.index
             .merged_postings
-            .for_each_postings_for_label_name(label_name, |label_value, series_ids| {
-                visit(label_value, series_ids);
-            });
+            .for_each_postings_for_label_name(label_name, &mut visit);
         let Some(label_name_id) = self.registry.label_name_id(label_name) else {
             return;
         };
@@ -258,130 +183,6 @@ impl MetadataPostingsProvider for HybridMetadataPostings<'_> {
                 }
             },
         );
-    }
-}
-
-enum RuntimeMetadataPostingsSource<'a> {
-    Registry(&'a SeriesRegistry),
-    Hybrid(HybridMetadataPostings<'a>),
-}
-
-pub(super) struct RuntimeMetadataPostingsProvider<'a> {
-    source: RuntimeMetadataPostingsSource<'a>,
-    #[cfg(test)]
-    all_series_postings_hook: Option<Arc<IngestCommitHook>>,
-}
-
-impl<'a> RuntimeMetadataPostingsProvider<'a> {
-    pub(super) fn new(
-        registry: &'a SeriesRegistry,
-        persisted_index: &'a PersistedIndexState,
-        #[cfg(test)] all_series_postings_hook: Option<Arc<IngestCommitHook>>,
-    ) -> Self {
-        if !persisted_index.merged_postings.metric_postings.is_empty() {
-            Self {
-                source: RuntimeMetadataPostingsSource::Hybrid(
-                    HybridMetadataPostings::from_runtime_state(registry, persisted_index),
-                ),
-                #[cfg(test)]
-                all_series_postings_hook,
-            }
-        } else {
-            Self {
-                source: RuntimeMetadataPostingsSource::Registry(registry),
-                #[cfg(test)]
-                all_series_postings_hook,
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn uses_persisted_postings(&self) -> bool {
-        matches!(self.source, RuntimeMetadataPostingsSource::Hybrid(_))
-    }
-
-    #[cfg(test)]
-    fn invoke_all_series_postings_hook(&self) {
-        if let Some(hook) = self.all_series_postings_hook.as_ref() {
-            hook();
-        }
-    }
-}
-
-impl MetadataPostingsProvider for RuntimeMetadataPostingsProvider<'_> {
-    fn all_series_postings(&self) -> RoaringTreemap {
-        #[cfg(test)]
-        self.invoke_all_series_postings_hook();
-        match &self.source {
-            RuntimeMetadataPostingsSource::Registry(registry) => registry.all_series_postings(),
-            RuntimeMetadataPostingsSource::Hybrid(hybrid) => hybrid.all_series_postings(),
-        }
-    }
-
-    fn series_count(&self) -> usize {
-        match &self.source {
-            RuntimeMetadataPostingsSource::Registry(registry) => registry.series_count(),
-            RuntimeMetadataPostingsSource::Hybrid(hybrid) => hybrid.series_count(),
-        }
-    }
-
-    fn series_id_postings_for_metric(&self, metric: &str) -> Option<RoaringTreemap> {
-        match &self.source {
-            RuntimeMetadataPostingsSource::Registry(registry) => {
-                registry.series_id_postings_for_metric(metric)
-            }
-            RuntimeMetadataPostingsSource::Hybrid(hybrid) => {
-                hybrid.series_id_postings_for_metric(metric)
-            }
-        }
-    }
-
-    fn series_id_postings_for_label_name(&self, label_name: &str) -> Option<RoaringTreemap> {
-        match &self.source {
-            RuntimeMetadataPostingsSource::Registry(registry) => {
-                registry.series_id_postings_for_label_name(label_name)
-            }
-            RuntimeMetadataPostingsSource::Hybrid(hybrid) => {
-                hybrid.series_id_postings_for_label_name(label_name)
-            }
-        }
-    }
-
-    fn missing_label_postings_for_name(&self, label_name: &str) -> Option<RoaringTreemap> {
-        match &self.source {
-            RuntimeMetadataPostingsSource::Registry(registry) => {
-                registry.missing_label_postings_for_name(label_name)
-            }
-            RuntimeMetadataPostingsSource::Hybrid(hybrid) => {
-                hybrid.missing_label_postings_for_name(label_name)
-            }
-        }
-    }
-
-    fn postings_for_label(&self, label_name: &str, label_value: &str) -> Option<RoaringTreemap> {
-        match &self.source {
-            RuntimeMetadataPostingsSource::Registry(registry) => {
-                registry.postings_for_label(label_name, label_value)
-            }
-            RuntimeMetadataPostingsSource::Hybrid(hybrid) => {
-                hybrid.postings_for_label(label_name, label_value)
-            }
-        }
-    }
-
-    fn for_each_postings_for_label_name(
-        &self,
-        label_name: &str,
-        visit: impl FnMut(&str, &PostingList),
-    ) {
-        match &self.source {
-            RuntimeMetadataPostingsSource::Registry(registry) => {
-                registry.for_each_postings_for_label_name(label_name, visit)
-            }
-            RuntimeMetadataPostingsSource::Hybrid(hybrid) => {
-                hybrid.for_each_postings_for_label_name(label_name, visit)
-            }
-        }
     }
 }
 
@@ -427,11 +228,7 @@ mod tests {
         persisted_index.merged_postings = merged_postings;
         persisted_index.runtime_metadata_delta_series_ids = bitmap(&[runtime.series_id]);
 
-        let hybrid = RuntimeMetadataPostingsProvider::new(
-            &registry,
-            &persisted_index,
-            Some(Arc::new(|| {})),
-        );
+        let hybrid = HybridPostings::new(&registry, &persisted_index);
 
         let both = bitmap(&[persisted.series_id, runtime.series_id]);
         let mut candidates = hybrid.all_series_postings();

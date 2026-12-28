@@ -1,99 +1,65 @@
 use roaring::RoaringTreemap;
 
 use crate::engine::series::SeriesId;
-use crate::query_matcher::{CompiledSelection, CompiledSeriesMatcher};
+use crate::query_matcher::CompiledSelection;
 use crate::SeriesSelection;
 
-use super::candidate_planner::{CandidatePlanningResult, MetadataCandidatePlanner};
-use super::metadata_postings::RuntimeMetadataPostingsProvider;
+use super::candidate_planner::CandidatePlanner;
+use super::metadata_postings::HybridPostings;
 use super::{ChunkStorage, MetricSeries, Result};
-pub(super) struct RuntimeMetadataCandidatePlan {
-    pub(super) candidate_series_ids: RoaringTreemap,
-    #[cfg(test)]
-    pub(super) used_all_series_seed: bool,
-    #[cfg(test)]
-    pub(super) used_persisted_postings: bool,
-}
 
 impl ChunkStorage {
-    pub(super) fn runtime_metadata_candidate_plan(
+    pub(in crate::engine::storage_engine) fn selection_candidates(
         &self,
-        selection: &SeriesSelection,
-        compiled_matchers: &[CompiledSeriesMatcher],
-    ) -> RuntimeMetadataCandidatePlan {
-        {
+        filter: &CompiledSelection<'_>,
+    ) -> RoaringTreemap {
+        let use_persisted;
+        let plan = {
             let registry = self.catalog.registry.read();
-            let persisted_index = self.persisted.persisted_index.read();
+            let index = self.persisted.persisted_index.read();
             #[cfg(test)]
-            let all_series_postings_hook = self
+            let all_series = self
                 .persist_test_hooks
                 .metadata_all_series_postings_hook
                 .read()
                 .clone();
             #[cfg(test)]
-            let postings = RuntimeMetadataPostingsProvider::new(
-                &registry,
-                &persisted_index,
-                all_series_postings_hook,
-            );
-            #[cfg(not(test))]
-            let postings = RuntimeMetadataPostingsProvider::new(&registry, &persisted_index);
+            let direct_scan = || self.invoke_metadata_direct_candidate_scan_hook();
 
-            #[cfg(test)]
-            let direct_scan_hook = || self.invoke_metadata_direct_candidate_scan_hook();
-            #[cfg(test)]
-            let planner =
-                MetadataCandidatePlanner::new(&postings, &registry, Some(&direct_scan_hook));
-            #[cfg(not(test))]
-            let planner = MetadataCandidatePlanner::new(&postings, &registry, None);
-
-            #[cfg(test)]
-            {
-                let CandidatePlanningResult {
-                    candidate_series_ids,
-                    used_all_series_seed,
-                } = planner.plan_series_candidates(selection, compiled_matchers);
-                let used_persisted_postings = postings.uses_persisted_postings();
-                RuntimeMetadataCandidatePlan {
-                    candidate_series_ids,
-                    used_all_series_seed,
-                    used_persisted_postings,
-                }
+            use_persisted = !index.merged_postings.metric_postings.is_empty();
+            if use_persisted {
+                let postings = HybridPostings::new(&registry, &index);
+                CandidatePlanner::plan(
+                    &postings,
+                    &registry,
+                    filter,
+                    #[cfg(test)]
+                    Some(&direct_scan),
+                    #[cfg(test)]
+                    all_series.as_deref(),
+                )
+            } else {
+                CandidatePlanner::plan(
+                    &*registry,
+                    &registry,
+                    filter,
+                    #[cfg(test)]
+                    Some(&direct_scan),
+                    #[cfg(test)]
+                    all_series.as_deref(),
+                )
             }
-            #[cfg(not(test))]
-            {
-                let CandidatePlanningResult {
-                    candidate_series_ids,
-                    ..
-                } = planner.plan_series_candidates(selection, compiled_matchers);
-                RuntimeMetadataCandidatePlan {
-                    candidate_series_ids,
-                }
-            }
-        }
-    }
+        };
 
-    #[cfg(test)]
-    pub(super) fn record_runtime_metadata_candidate_plan_hooks(
-        &self,
-        plan: &RuntimeMetadataCandidatePlan,
-        compiled_matchers: &[CompiledSeriesMatcher],
-    ) {
-        if plan.used_all_series_seed {
-            self.invoke_metadata_all_series_seed_hook();
-        }
-        if plan.used_persisted_postings && !compiled_matchers.is_empty() {
-            self.invoke_metadata_persisted_postings_hook();
-        }
-    }
-
-    pub(in crate::engine::storage_engine) fn selection_candidates(
-        &self,
-        filter: &CompiledSelection<'_>,
-    ) -> RoaringTreemap {
-        let plan = self.runtime_metadata_candidate_plan(filter.selection, &filter.matchers);
         #[cfg(test)]
-        self.record_runtime_metadata_candidate_plan_hooks(&plan, &filter.matchers);
+        {
+            if plan.used_all_series_seed {
+                self.invoke_metadata_all_series_seed_hook();
+            }
+            if use_persisted && !filter.matchers.is_empty() {
+                self.invoke_metadata_persisted_postings_hook();
+            }
+        }
         plan.candidate_series_ids
     }
 

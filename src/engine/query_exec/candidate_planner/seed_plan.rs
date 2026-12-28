@@ -5,9 +5,9 @@ use crate::storage::SeriesMatcherOp;
 use crate::SeriesSelection;
 
 use super::bitmap_ops::bitmap_cardinality;
-use super::{CandidateSeed, MatcherSeedMode, MetadataCandidatePlanner};
+use super::{CandidatePlanner, CandidateSeed, MatcherSeedMode};
 
-impl<'a, P: super::MetadataPostingsProvider + ?Sized> MetadataCandidatePlanner<'a, P> {
+impl<'a, P: super::MetadataPostingsProvider + ?Sized> CandidatePlanner<'a, P> {
     fn coarse_seed_bitmap_for_matcher(
         &self,
         matcher: &CompiledSeriesMatcher,
@@ -110,10 +110,7 @@ impl<'a, P: super::MetadataPostingsProvider + ?Sized> MetadataCandidatePlanner<'
                     },
                 )
             } else {
-                (
-                    self.postings.all_series_postings(),
-                    CandidateSeed::AllSeries,
-                )
+                (self.all_series_postings(), CandidateSeed::AllSeries)
             }
         });
         (

@@ -1,6 +1,6 @@
 use roaring::RoaringTreemap;
 
-use crate::query_matcher::CompiledSeriesMatcher;
+use crate::query_matcher::CompiledSelection;
 use crate::SeriesSelection;
 
 #[path = "candidate_planner/bitmap_ops.rs"]
@@ -12,9 +12,9 @@ mod seed_plan;
 
 use self::bitmap_ops::intersect_candidates;
 use super::metadata_postings::MetadataPostingsProvider;
-#[cfg(test)]
-use super::SeriesId;
 use super::SeriesRegistry;
+#[cfg(test)]
+use super::{IngestCommitHook, SeriesId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MatcherSeedMode {
@@ -46,55 +46,64 @@ impl CandidateSeed {
     }
 }
 
-pub(super) struct CandidatePlanningResult {
+pub(super) struct CandidatePlan {
     pub(super) candidate_series_ids: RoaringTreemap,
     #[cfg(test)]
     pub(super) used_all_series_seed: bool,
 }
 
-pub(super) struct MetadataCandidatePlanner<'a, P: MetadataPostingsProvider + ?Sized> {
+pub(super) struct CandidatePlanner<'a, P: MetadataPostingsProvider + ?Sized> {
     postings: &'a P,
     registry: &'a SeriesRegistry,
+    #[cfg(test)]
     on_direct_scan: Option<&'a dyn Fn()>,
+    #[cfg(test)]
+    on_all_series: Option<&'a IngestCommitHook>,
 }
 
-impl<'a, P: MetadataPostingsProvider + ?Sized> MetadataCandidatePlanner<'a, P> {
-    pub(super) fn new(
-        postings: &'a P,
-        registry: &'a SeriesRegistry,
-        on_direct_scan: Option<&'a dyn Fn()>,
-    ) -> Self {
-        Self {
-            postings,
-            registry,
-            on_direct_scan,
+impl<'a, P: MetadataPostingsProvider + ?Sized> CandidatePlanner<'a, P> {
+    fn all_series_postings(&self) -> RoaringTreemap {
+        #[cfg(test)]
+        if let Some(hook) = self.on_all_series {
+            hook();
         }
+        self.postings.all_series_postings()
     }
 
-    pub(super) fn plan_series_candidates(
-        &self,
-        selection: &SeriesSelection,
-        compiled_matchers: &[CompiledSeriesMatcher],
-    ) -> CandidatePlanningResult {
+    pub(super) fn plan(
+        postings: &'a P,
+        registry: &'a SeriesRegistry,
+        filter: &CompiledSelection<'_>,
+        #[cfg(test)] on_direct_scan: Option<&'a dyn Fn()>,
+        #[cfg(test)] on_all_series: Option<&'a IngestCommitHook>,
+    ) -> CandidatePlan {
+        let planner = Self {
+            postings,
+            registry,
+            #[cfg(test)]
+            on_direct_scan,
+            #[cfg(test)]
+            on_all_series,
+        };
         let (mut candidates, candidate_seed, ordered_matchers) =
-            self.initial_series_candidates(selection, compiled_matchers);
+            planner.initial_series_candidates(filter.selection, &filter.matchers);
         #[cfg(test)]
         let used_all_series_seed = matches!(candidate_seed, CandidateSeed::AllSeries);
         let seeded_matcher_idx = candidate_seed.seeded_exact_matcher_idx();
-        self.apply_selection_filters(&mut candidates, selection, candidate_seed);
+        planner.apply_selection_filters(&mut candidates, filter.selection, candidate_seed);
 
         for idx in ordered_matchers {
-            let matcher = &compiled_matchers[idx];
+            let matcher = &filter.matchers[idx];
             if seeded_matcher_idx == Some(idx) {
                 continue;
             }
-            self.apply_postings_matcher_to_candidates(&mut candidates, matcher);
+            planner.apply_postings_matcher_to_candidates(&mut candidates, matcher);
             if candidates.is_empty() {
                 break;
             }
         }
 
-        CandidatePlanningResult {
+        CandidatePlan {
             candidate_series_ids: candidates,
             #[cfg(test)]
             used_all_series_seed,
@@ -125,7 +134,6 @@ mod tests {
 
     use super::*;
     use crate::engine::series::PostingList;
-    use crate::query_matcher::compile_series_matchers;
     use crate::{Label, SeriesMatcher};
 
     struct FakeMetadataPostingsProvider {
@@ -259,13 +267,12 @@ mod tests {
             .with_label("job", "api", &[api])
             .with_label("job", "batch", &[batch])
             .with_label("job", "job-10", &[other]);
-        let planner = MetadataCandidatePlanner::new(&postings, &registry, None);
         let selection = SeriesSelection::new()
             .with_metric("cpu")
             .with_matcher(SeriesMatcher::equal("job", "api"));
-        let compiled = compile_series_matchers(&selection.matchers).unwrap();
+        let filter = selection.compile().unwrap();
 
-        let result = planner.plan_series_candidates(&selection, &compiled);
+        let result = CandidatePlanner::plan(&postings, &registry, &filter, None, None);
 
         assert!(!result.used_all_series_seed);
         assert_eq!(
@@ -307,13 +314,13 @@ mod tests {
             .with_missing_label("zone", &[]);
         let direct_scans = Cell::new(0usize);
         let on_direct_scan = || direct_scans.set(direct_scans.get().saturating_add(1));
-        let planner = MetadataCandidatePlanner::new(&postings, &registry, Some(&on_direct_scan));
         let selection = SeriesSelection::new()
             .with_metric("cpu")
             .with_matcher(SeriesMatcher::regex_match("job", "job-08[a-z]*"));
-        let compiled = compile_series_matchers(&selection.matchers).unwrap();
+        let filter = selection.compile().unwrap();
 
-        let result = planner.plan_series_candidates(&selection, &compiled);
+        let result =
+            CandidatePlanner::plan(&postings, &registry, &filter, Some(&on_direct_scan), None);
 
         assert_eq!(direct_scans.get(), 1);
         assert_eq!(

@@ -4,15 +4,9 @@ use crate::query_matcher::CompiledSeriesMatcher;
 use crate::storage::SeriesMatcherOp;
 
 use super::bitmap_ops::{bitmap_cardinality, intersect_candidates, subtract_candidates};
-use super::MetadataCandidatePlanner;
+use super::CandidatePlanner;
 
-impl<'a, P: super::MetadataPostingsProvider + ?Sized> MetadataCandidatePlanner<'a, P> {
-    fn invoke_direct_scan_hook(&self) {
-        if let Some(hook) = self.on_direct_scan {
-            hook();
-        }
-    }
-
+impl<'a, P: super::MetadataPostingsProvider + ?Sized> CandidatePlanner<'a, P> {
     pub(super) fn missing_label_partition_for_matcher(
         &self,
         matcher: &CompiledSeriesMatcher,
@@ -24,7 +18,7 @@ impl<'a, P: super::MetadataPostingsProvider + ?Sized> MetadataCandidatePlanner<'
         self.postings
             .missing_label_postings_for_name(&matcher.name)
             .or_else(|| {
-                let mut missing = self.postings.all_series_postings();
+                let mut missing = self.all_series_postings();
                 if let Some(present) = self
                     .postings
                     .series_id_postings_for_label_name(&matcher.name)
@@ -232,7 +226,10 @@ impl<'a, P: super::MetadataPostingsProvider + ?Sized> MetadataCandidatePlanner<'
         candidates: &mut RoaringTreemap,
         matcher: &CompiledSeriesMatcher,
     ) {
-        self.invoke_direct_scan_hook();
+        #[cfg(test)]
+        if let Some(hook) = self.on_direct_scan {
+            hook();
+        }
         self.filter_candidates_directly(candidates, matcher);
     }
 
