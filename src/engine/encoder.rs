@@ -392,5 +392,4 @@ fn decode_svarint(bytes: &[u8], pos: &mut usize) -> Result<i64> {
 }
 
 #[cfg(test)]
-#[path = "encoder/tests.rs"]
 mod tests;
