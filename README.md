@@ -169,10 +169,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   series count and memory budgets for your workload. Use `db.stats()` to
   track usage.
 
-In a [Linux benchmark](docs/performance.md) with a warm cache, reading
-one million stored floating-point samples into a reused vector took about
-40 ms. Fetching just the latest point took 19 µs. The guide includes the
-dataset, commands and measurements for synchronized writes and disk use.
+In a [warm-cache benchmark on Linux](docs/performance.md#inserts-and-queries),
+tsink 1.2.0 read one million stored floating-point samples into a reused
+vector in **17.5 ms**. Fetching just the latest point took **20.1 µs**.
+These are median estimates from three runs. The guide also covers
+synchronized writes and disk use.
 
 CI targets Linux, macOS and Windows. Directory synchronization is available
 on Unix. Validate power-loss behavior on your filesystem before relying on it.
