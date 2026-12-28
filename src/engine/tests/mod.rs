@@ -78,6 +78,13 @@ mod retention_policy;
 mod series_selection;
 mod typed_value_behaviors;
 
+fn count_calls(counter: &Arc<std::sync::atomic::AtomicUsize>) -> impl Fn() + 'static {
+    let counter = Arc::clone(counter);
+    move || {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 fn assert_io_error(error: TsinkError, expected: std::io::ErrorKind) {
     match error {
         TsinkError::Io(e) | TsinkError::IoWithPath { source: e, .. } => {

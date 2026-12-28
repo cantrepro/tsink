@@ -1,6 +1,3 @@
-use std::collections::HashMap;
-use std::path::Path;
-
 use super::*;
 use crate::storage::QueryOptions;
 
@@ -12,22 +9,6 @@ fn runtime_metadata_delta_series_ids(storage: &ChunkStorage) -> Vec<u64> {
         .runtime_metadata_delta_series_ids
         .iter()
         .collect()
-}
-
-fn live_numeric_storage(
-    root: &Path,
-    timestamp_precision: TimestampPrecision,
-    chunk_point_cap: usize,
-    current_time_override: i64,
-    retention: Duration,
-) -> ChunkStorage {
-    super::live_numeric_storage_with_config(
-        root,
-        timestamp_precision,
-        chunk_point_cap,
-        current_time_override,
-        retention,
-    )
 }
 
 fn summary_needs_exact_scan(
@@ -143,7 +124,7 @@ fn select_series_racing_revival_write_does_not_prune_materialized_series() {
     use std::thread;
 
     let temp_dir = TempDir::new().unwrap();
-    let storage = Arc::new(live_numeric_storage(
+    let storage = Arc::new(live_numeric_storage_with_config(
         temp_dir.path(),
         TimestampPrecision::Seconds,
         8,
@@ -307,6 +288,29 @@ fn select_series_handles_regex_matchers_that_match_or_reject_empty_labels() {
     assert_eq!(regex_keeps_missing[0].labels, missing_zone);
 }
 
+fn seeded_cpu_rows(
+    count: usize,
+    target: usize,
+    target_labels: &[Label],
+    jobs: usize,
+    tenants: usize,
+) -> Vec<Row> {
+    (0..count)
+        .map(|idx| {
+            let labels = if idx == target {
+                target_labels.to_vec()
+            } else {
+                vec![
+                    Label::new("instance", format!("instance-{idx:04}")),
+                    Label::new("job", format!("job-{:02}", idx % jobs)),
+                    Label::new("tenant", format!("tenant-{:02}", idx % tenants)),
+                ]
+            };
+            Row::with_labels("cpu", labels, DataPoint::new(idx as i64, idx as f64))
+        })
+        .collect()
+}
+
 #[test]
 fn select_series_exact_seeded_regex_filter_avoids_live_series_snapshot() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -319,36 +323,13 @@ fn select_series_exact_seeded_regex_filter_avoids_live_series_snapshot() {
         Label::new("tenant", "tenant-00"),
     ];
 
-    let rows = (0..256usize)
-        .map(|idx| {
-            let labels = if idx == 128 {
-                target_labels.clone()
-            } else {
-                vec![
-                    Label::new("instance", format!("instance-{idx:04}")),
-                    Label::new("job", format!("job-{:02}", idx % 32)),
-                    Label::new("tenant", format!("tenant-{:02}", idx % 8)),
-                ]
-            };
-            Row::with_labels("cpu", labels, DataPoint::new(idx as i64, idx as f64))
-        })
-        .collect::<Vec<_>>();
+    let rows = seeded_cpu_rows(256, 128, &target_labels, 32, 8);
     storage.insert_rows(&rows).unwrap();
 
     let snapshots = Arc::new(AtomicUsize::new(0));
     let all_series_postings = Arc::new(AtomicUsize::new(0));
-    storage.set_metadata_live_series_snapshot_hook({
-        let snapshots = Arc::clone(&snapshots);
-        move || {
-            snapshots.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    storage.set_metadata_all_series_postings_hook({
-        let all_series_postings = Arc::clone(&all_series_postings);
-        move || {
-            all_series_postings.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    storage.set_metadata_live_series_snapshot_hook(count_calls(&snapshots));
+    storage.set_metadata_all_series_postings_hook(count_calls(&all_series_postings));
 
     let selected = storage
         .select_series(
@@ -371,7 +352,9 @@ fn select_series_exact_seeded_regex_filter_avoids_live_series_snapshot() {
         "exact postings seeds should avoid snapshotting all live series for regex refinements",
     );
 
+    assert_eq!(all_series_postings.load(Ordering::SeqCst), 0);
     storage.clear_metadata_live_series_snapshot_hook();
+    storage.clear_metadata_all_series_postings_hook();
 }
 
 #[test]
@@ -386,36 +369,13 @@ fn select_series_exact_seeded_negative_filter_avoids_live_series_snapshot() {
         Label::new("tenant", "tenant-00"),
     ];
 
-    let rows = (0..192usize)
-        .map(|idx| {
-            let labels = if idx == 64 {
-                target_labels.clone()
-            } else {
-                vec![
-                    Label::new("instance", format!("instance-{idx:04}")),
-                    Label::new("job", format!("job-{:02}", idx % 24)),
-                    Label::new("tenant", format!("tenant-{:02}", idx % 6)),
-                ]
-            };
-            Row::with_labels("cpu", labels, DataPoint::new(idx as i64, idx as f64))
-        })
-        .collect::<Vec<_>>();
+    let rows = seeded_cpu_rows(192, 64, &target_labels, 24, 6);
     storage.insert_rows(&rows).unwrap();
 
     let snapshots = Arc::new(AtomicUsize::new(0));
     let all_series_postings = Arc::new(AtomicUsize::new(0));
-    storage.set_metadata_live_series_snapshot_hook({
-        let snapshots = Arc::clone(&snapshots);
-        move || {
-            snapshots.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    storage.set_metadata_all_series_postings_hook({
-        let all_series_postings = Arc::clone(&all_series_postings);
-        move || {
-            all_series_postings.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    storage.set_metadata_live_series_snapshot_hook(count_calls(&snapshots));
+    storage.set_metadata_all_series_postings_hook(count_calls(&all_series_postings));
 
     let selected = storage
         .select_series(
@@ -438,7 +398,9 @@ fn select_series_exact_seeded_negative_filter_avoids_live_series_snapshot() {
         "exact postings seeds should avoid snapshotting all live series for negative refinements",
     );
 
+    assert_eq!(all_series_postings.load(Ordering::SeqCst), 0);
     storage.clear_metadata_live_series_snapshot_hook();
+    storage.clear_metadata_all_series_postings_hook();
 }
 
 #[test]
@@ -464,18 +426,8 @@ fn select_series_broad_regex_filter_avoids_live_series_snapshot() {
 
     let snapshots = Arc::new(AtomicUsize::new(0));
     let all_series_postings = Arc::new(AtomicUsize::new(0));
-    storage.set_metadata_live_series_snapshot_hook({
-        let snapshots = Arc::clone(&snapshots);
-        move || {
-            snapshots.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    storage.set_metadata_all_series_postings_hook({
-        let all_series_postings = Arc::clone(&all_series_postings);
-        move || {
-            all_series_postings.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    storage.set_metadata_live_series_snapshot_hook(count_calls(&snapshots));
+    storage.set_metadata_all_series_postings_hook(count_calls(&all_series_postings));
 
     let selected = storage
         .select_series(
@@ -530,24 +482,9 @@ fn select_series_broad_negative_regex_filter_avoids_live_series_snapshot() {
     let snapshots = Arc::new(AtomicUsize::new(0));
     let all_series_seeds = Arc::new(AtomicUsize::new(0));
     let all_series_postings = Arc::new(AtomicUsize::new(0));
-    storage.set_metadata_live_series_snapshot_hook({
-        let snapshots = Arc::clone(&snapshots);
-        move || {
-            snapshots.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    storage.set_metadata_all_series_seed_hook({
-        let all_series_seeds = Arc::clone(&all_series_seeds);
-        move || {
-            all_series_seeds.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    storage.set_metadata_all_series_postings_hook({
-        let all_series_postings = Arc::clone(&all_series_postings);
-        move || {
-            all_series_postings.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    storage.set_metadata_live_series_snapshot_hook(count_calls(&snapshots));
+    storage.set_metadata_all_series_seed_hook(count_calls(&all_series_seeds));
+    storage.set_metadata_all_series_postings_hook(count_calls(&all_series_postings));
 
     let selected = storage
         .select_series(
@@ -647,12 +584,7 @@ fn select_series_without_metric_or_matchers_reports_all_series_seed() {
         .unwrap();
 
     let all_series_seeds = Arc::new(AtomicUsize::new(0));
-    storage.set_metadata_all_series_seed_hook({
-        let all_series_seeds = Arc::clone(&all_series_seeds);
-        move || {
-            all_series_seeds.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    storage.set_metadata_all_series_seed_hook(count_calls(&all_series_seeds));
 
     let selected = storage.select_series(&SeriesSelection::new()).unwrap();
 
@@ -692,12 +624,7 @@ fn list_metrics_high_cardinality_avoids_live_series_snapshot() {
     storage.insert_rows(&rows).unwrap();
 
     let snapshots = Arc::new(AtomicUsize::new(0));
-    storage.set_metadata_live_series_snapshot_hook({
-        let snapshots = Arc::clone(&snapshots);
-        move || {
-            snapshots.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    storage.set_metadata_live_series_snapshot_hook(count_calls(&snapshots));
 
     let listed = storage.list_metrics().unwrap();
 
@@ -734,18 +661,8 @@ fn select_series_broad_empty_matching_regex_avoids_all_series_seed() {
 
     let all_series_seeds = Arc::new(AtomicUsize::new(0));
     let all_series_postings = Arc::new(AtomicUsize::new(0));
-    storage.set_metadata_all_series_seed_hook({
-        let all_series_seeds = Arc::clone(&all_series_seeds);
-        move || {
-            all_series_seeds.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    storage.set_metadata_all_series_postings_hook({
-        let all_series_postings = Arc::clone(&all_series_postings);
-        move || {
-            all_series_postings.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    storage.set_metadata_all_series_seed_hook(count_calls(&all_series_seeds));
+    storage.set_metadata_all_series_postings_hook(count_calls(&all_series_postings));
 
     let selected = storage
         .select_series(
@@ -803,12 +720,7 @@ fn select_series_literal_name_label_negative_regex_stays_on_indexed_metadata_pat
         .unwrap();
 
     let all_series_seeds = Arc::new(AtomicUsize::new(0));
-    storage.set_metadata_all_series_seed_hook({
-        let all_series_seeds = Arc::clone(&all_series_seeds);
-        move || {
-            all_series_seeds.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    storage.set_metadata_all_series_seed_hook(count_calls(&all_series_seeds));
 
     let selected = storage
         .select_series(
@@ -865,24 +777,9 @@ fn select_series_high_cardinality_broad_empty_and_negative_matchers_preserve_emp
     let snapshots = Arc::new(AtomicUsize::new(0));
     let all_series_seeds = Arc::new(AtomicUsize::new(0));
     let all_series_postings = Arc::new(AtomicUsize::new(0));
-    storage.set_metadata_live_series_snapshot_hook({
-        let snapshots = Arc::clone(&snapshots);
-        move || {
-            snapshots.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    storage.set_metadata_all_series_seed_hook({
-        let all_series_seeds = Arc::clone(&all_series_seeds);
-        move || {
-            all_series_seeds.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    storage.set_metadata_all_series_postings_hook({
-        let all_series_postings = Arc::clone(&all_series_postings);
-        move || {
-            all_series_postings.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    storage.set_metadata_live_series_snapshot_hook(count_calls(&snapshots));
+    storage.set_metadata_all_series_seed_hook(count_calls(&all_series_seeds));
+    storage.set_metadata_all_series_postings_hook(count_calls(&all_series_postings));
 
     let missing_selected = storage
         .select_series(
@@ -1025,12 +922,7 @@ fn select_series_metric_broad_negative_regex_uses_bounded_candidate_scan() {
     storage.insert_rows(&rows).unwrap();
 
     let direct_candidate_scans = Arc::new(AtomicUsize::new(0));
-    storage.set_metadata_direct_candidate_scan_hook({
-        let direct_candidate_scans = Arc::clone(&direct_candidate_scans);
-        move || {
-            direct_candidate_scans.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    storage.set_metadata_direct_candidate_scan_hook(count_calls(&direct_candidate_scans));
 
     let selected = storage
         .select_series(
@@ -1124,30 +1016,10 @@ fn mixed_runtime_high_cardinality_broad_negative_regex_uses_persisted_postings_w
     let direct_candidate_scans = Arc::new(AtomicUsize::new(0));
     let all_series_seeds = Arc::new(AtomicUsize::new(0));
     let live_series_snapshots = Arc::new(AtomicUsize::new(0));
-    reopened.set_metadata_persisted_postings_hook({
-        let persisted_postings_uses = Arc::clone(&persisted_postings_uses);
-        move || {
-            persisted_postings_uses.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    reopened.set_metadata_direct_candidate_scan_hook({
-        let direct_candidate_scans = Arc::clone(&direct_candidate_scans);
-        move || {
-            direct_candidate_scans.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    reopened.set_metadata_all_series_seed_hook({
-        let all_series_seeds = Arc::clone(&all_series_seeds);
-        move || {
-            all_series_seeds.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    reopened.set_metadata_live_series_snapshot_hook({
-        let live_series_snapshots = Arc::clone(&live_series_snapshots);
-        move || {
-            live_series_snapshots.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    reopened.set_metadata_persisted_postings_hook(count_calls(&persisted_postings_uses));
+    reopened.set_metadata_direct_candidate_scan_hook(count_calls(&direct_candidate_scans));
+    reopened.set_metadata_all_series_seed_hook(count_calls(&all_series_seeds));
+    reopened.set_metadata_live_series_snapshot_hook(count_calls(&live_series_snapshots));
 
     let selected = reopened
         .select_series(
@@ -1248,30 +1120,10 @@ fn reopened_storage_high_cardinality_broad_matchers_use_persisted_postings_witho
     let all_series_seeds = Arc::new(AtomicUsize::new(0));
     let live_series_snapshots = Arc::new(AtomicUsize::new(0));
     let all_series_postings = Arc::new(AtomicUsize::new(0));
-    reopened.set_metadata_persisted_postings_hook({
-        let persisted_postings_uses = Arc::clone(&persisted_postings_uses);
-        move || {
-            persisted_postings_uses.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    reopened.set_metadata_all_series_seed_hook({
-        let all_series_seeds = Arc::clone(&all_series_seeds);
-        move || {
-            all_series_seeds.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    reopened.set_metadata_live_series_snapshot_hook({
-        let live_series_snapshots = Arc::clone(&live_series_snapshots);
-        move || {
-            live_series_snapshots.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    reopened.set_metadata_all_series_postings_hook({
-        let all_series_postings = Arc::clone(&all_series_postings);
-        move || {
-            all_series_postings.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    reopened.set_metadata_persisted_postings_hook(count_calls(&persisted_postings_uses));
+    reopened.set_metadata_all_series_seed_hook(count_calls(&all_series_seeds));
+    reopened.set_metadata_live_series_snapshot_hook(count_calls(&live_series_snapshots));
+    reopened.set_metadata_all_series_postings_hook(count_calls(&all_series_postings));
 
     let regex_selected = reopened
         .select_series(
@@ -1389,24 +1241,9 @@ fn reopened_storage_high_cardinality_exact_and_missing_matchers_stay_on_indexed_
     let persisted_postings_uses = Arc::new(AtomicUsize::new(0));
     let all_series_seeds = Arc::new(AtomicUsize::new(0));
     let live_series_snapshots = Arc::new(AtomicUsize::new(0));
-    reopened.set_metadata_persisted_postings_hook({
-        let persisted_postings_uses = Arc::clone(&persisted_postings_uses);
-        move || {
-            persisted_postings_uses.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    reopened.set_metadata_all_series_seed_hook({
-        let all_series_seeds = Arc::clone(&all_series_seeds);
-        move || {
-            all_series_seeds.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    reopened.set_metadata_live_series_snapshot_hook({
-        let live_series_snapshots = Arc::clone(&live_series_snapshots);
-        move || {
-            live_series_snapshots.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    reopened.set_metadata_persisted_postings_hook(count_calls(&persisted_postings_uses));
+    reopened.set_metadata_all_series_seed_hook(count_calls(&all_series_seeds));
+    reopened.set_metadata_live_series_snapshot_hook(count_calls(&live_series_snapshots));
 
     let exact_selected = reopened
         .select_series(
@@ -1510,18 +1347,8 @@ fn reopened_storage_uses_merged_persisted_postings_for_runtime_metadata_selectio
 
     let persisted_postings_uses = Arc::new(AtomicUsize::new(0));
     let all_series_seeds = Arc::new(AtomicUsize::new(0));
-    reopened.set_metadata_persisted_postings_hook({
-        let persisted_postings_uses = Arc::clone(&persisted_postings_uses);
-        move || {
-            persisted_postings_uses.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    reopened.set_metadata_all_series_seed_hook({
-        let all_series_seeds = Arc::clone(&all_series_seeds);
-        move || {
-            all_series_seeds.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    reopened.set_metadata_persisted_postings_hook(count_calls(&persisted_postings_uses));
+    reopened.set_metadata_all_series_seed_hook(count_calls(&all_series_seeds));
 
     let selected = reopened
         .select_series(
@@ -1618,24 +1445,9 @@ fn mixed_runtime_metadata_selection_keeps_persisted_postings_during_ingest() {
     let persisted_postings_uses = Arc::new(AtomicUsize::new(0));
     let all_series_seeds = Arc::new(AtomicUsize::new(0));
     let live_series_snapshots = Arc::new(AtomicUsize::new(0));
-    reopened.set_metadata_persisted_postings_hook({
-        let persisted_postings_uses = Arc::clone(&persisted_postings_uses);
-        move || {
-            persisted_postings_uses.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    reopened.set_metadata_all_series_seed_hook({
-        let all_series_seeds = Arc::clone(&all_series_seeds);
-        move || {
-            all_series_seeds.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    reopened.set_metadata_live_series_snapshot_hook({
-        let live_series_snapshots = Arc::clone(&live_series_snapshots);
-        move || {
-            live_series_snapshots.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    reopened.set_metadata_persisted_postings_hook(count_calls(&persisted_postings_uses));
+    reopened.set_metadata_all_series_seed_hook(count_calls(&all_series_seeds));
+    reopened.set_metadata_live_series_snapshot_hook(count_calls(&live_series_snapshots));
 
     let exact_selected = reopened
         .select_series(
@@ -1964,18 +1776,8 @@ fn runtime_segment_adoption_uses_merged_persisted_postings_for_metadata_selectio
 
     let persisted_postings_uses = Arc::new(AtomicUsize::new(0));
     let all_series_seeds = Arc::new(AtomicUsize::new(0));
-    storage.set_metadata_persisted_postings_hook({
-        let persisted_postings_uses = Arc::clone(&persisted_postings_uses);
-        move || {
-            persisted_postings_uses.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    storage.set_metadata_all_series_seed_hook({
-        let all_series_seeds = Arc::clone(&all_series_seeds);
-        move || {
-            all_series_seeds.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    storage.set_metadata_persisted_postings_hook(count_calls(&persisted_postings_uses));
+    storage.set_metadata_all_series_seed_hook(count_calls(&all_series_seeds));
 
     let selected = storage
         .select_series(
@@ -2384,12 +2186,7 @@ fn select_series_time_range_uses_visibility_summary_when_visible_cache_entries_a
         .remove(&series_id);
 
     let summary_uses = Arc::new(AtomicUsize::new(0));
-    storage.set_metadata_time_range_summary_hook({
-        let summary_uses = Arc::clone(&summary_uses);
-        move || {
-            summary_uses.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    storage.set_metadata_time_range_summary_hook(count_calls(&summary_uses));
 
     assert_eq!(
         storage
@@ -2451,12 +2248,7 @@ fn select_series_time_range_uses_visible_timestamp_cache_before_persisted_decode
         .unwrap();
 
     let persisted_decodes = Arc::new(AtomicUsize::new(0));
-    reopened.set_query_persisted_chunk_decode_hook({
-        let persisted_decodes = Arc::clone(&persisted_decodes);
-        move || {
-            persisted_decodes.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    reopened.set_query_persisted_chunk_decode_hook(count_calls(&persisted_decodes));
 
     assert_eq!(
         reopened
@@ -2489,7 +2281,7 @@ fn select_series_time_range_uses_visible_timestamp_cache_before_persisted_decode
 fn select_series_time_range_sees_encoded_only_sealed_chunks_before_persistence() {
     let temp_dir = TempDir::new().unwrap();
     let labels = vec![Label::new("host", "sealed-only")];
-    let storage = live_numeric_storage(
+    let storage = live_numeric_storage_with_config(
         temp_dir.path(),
         TimestampPrecision::Seconds,
         4,
@@ -2537,7 +2329,7 @@ fn select_series_time_range_filters_multiple_encoded_series() {
     let temp_dir = TempDir::new().unwrap();
     let target_labels = vec![Label::new("host", "sealed-target")];
     let other_labels = vec![Label::new("host", "sealed-other")];
-    let storage = live_numeric_storage(
+    let storage = live_numeric_storage_with_config(
         temp_dir.path(),
         TimestampPrecision::Seconds,
         4,
@@ -2585,7 +2377,7 @@ fn select_series_time_range_keeps_mixed_active_and_sealed_series_visible_across_
 ) {
     let temp_dir = TempDir::new().unwrap();
     let labels = vec![Label::new("host", "mixed")];
-    let storage = live_numeric_storage(
+    let storage = live_numeric_storage_with_config(
         temp_dir.path(),
         TimestampPrecision::Seconds,
         2,
@@ -2785,12 +2577,7 @@ fn select_series_time_range_stays_decode_free_across_many_series_and_segments() 
         reopen_persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Seconds, 1);
 
     let persisted_decodes = Arc::new(AtomicUsize::new(0));
-    reopened.set_query_persisted_chunk_decode_hook({
-        let persisted_decodes = Arc::clone(&persisted_decodes);
-        move || {
-            persisted_decodes.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    reopened.set_query_persisted_chunk_decode_hook(count_calls(&persisted_decodes));
 
     assert!(reopened
         .select_series(
@@ -2884,12 +2671,7 @@ fn select_series_time_range_uses_timestamp_search_index_for_partial_persisted_ov
         reopen_persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Seconds, 8);
 
     let persisted_decodes = Arc::new(AtomicUsize::new(0));
-    reopened.set_query_persisted_chunk_decode_hook({
-        let persisted_decodes = Arc::clone(&persisted_decodes);
-        move || {
-            persisted_decodes.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    reopened.set_query_persisted_chunk_decode_hook(count_calls(&persisted_decodes));
 
     assert!(reopened
         .select_series(&SeriesSelection::new().with_metric("cpu").with_range(50..90),)
@@ -2982,12 +2764,7 @@ fn reconcile_live_metadata_indexes_uses_timestamp_search_index_for_bounded_overl
         .unwrap();
 
     let persisted_decodes = Arc::new(AtomicUsize::new(0));
-    reopened.set_query_persisted_chunk_decode_hook({
-        let persisted_decodes = Arc::clone(&persisted_decodes);
-        move || {
-            persisted_decodes.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    reopened.set_query_persisted_chunk_decode_hook(count_calls(&persisted_decodes));
 
     reopened.reconcile_live_metadata_indexes().unwrap();
     assert_eq!(
@@ -3042,12 +2819,7 @@ fn reconcile_live_metadata_indexes_uses_chunk_bounds_without_persisted_decode() 
         .unwrap();
 
     let persisted_decodes = Arc::new(AtomicUsize::new(0));
-    reopened.set_query_persisted_chunk_decode_hook({
-        let persisted_decodes = Arc::clone(&persisted_decodes);
-        move || {
-            persisted_decodes.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    reopened.set_query_persisted_chunk_decode_hook(count_calls(&persisted_decodes));
 
     reopened.reconcile_live_metadata_indexes().unwrap();
     assert_eq!(
@@ -3119,24 +2891,9 @@ fn select_series_time_range_segment_prune_keeps_overlap_bitmap_bounded_to_candid
     let segment_prunes = Arc::new(AtomicUsize::new(0));
     let segment_spills = Arc::new(AtomicUsize::new(0));
     let persisted_exact_scans = Arc::new(AtomicUsize::new(0));
-    storage.set_metadata_time_range_segment_prune_hook({
-        let segment_prunes = Arc::clone(&segment_prunes);
-        move || {
-            segment_prunes.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    storage.set_metadata_time_range_segment_spill_hook({
-        let segment_spills = Arc::clone(&segment_spills);
-        move || {
-            segment_spills.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    storage.set_metadata_time_range_persisted_exact_scan_hook({
-        let persisted_exact_scans = Arc::clone(&persisted_exact_scans);
-        move || {
-            persisted_exact_scans.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    storage.set_metadata_time_range_segment_prune_hook(count_calls(&segment_prunes));
+    storage.set_metadata_time_range_segment_spill_hook(count_calls(&segment_spills));
+    storage.set_metadata_time_range_persisted_exact_scan_hook(count_calls(&persisted_exact_scans));
 
     let mut selected_hosts = storage
         .select_series(
@@ -3230,19 +2987,9 @@ fn select_series_time_range_segment_prunes_persisted_exact_scans_at_high_cardina
         reopen_persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Seconds, 1);
 
     let segment_prunes = Arc::new(AtomicUsize::new(0));
-    reopened.set_metadata_time_range_segment_prune_hook({
-        let segment_prunes = Arc::clone(&segment_prunes);
-        move || {
-            segment_prunes.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    reopened.set_metadata_time_range_segment_prune_hook(count_calls(&segment_prunes));
     let persisted_exact_scans = Arc::new(AtomicUsize::new(0));
-    reopened.set_metadata_time_range_persisted_exact_scan_hook({
-        let persisted_exact_scans = Arc::clone(&persisted_exact_scans);
-        move || {
-            persisted_exact_scans.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    reopened.set_metadata_time_range_persisted_exact_scan_hook(count_calls(&persisted_exact_scans));
 
     let mut selected_hosts = reopened
         .select_series(&SeriesSelection::new().with_metric("cpu").with_range(0..20))
@@ -3342,19 +3089,9 @@ fn select_series_time_range_segment_series_summaries_prune_truncated_old_history
         reopen_persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Seconds, 1);
 
     let segment_prunes = Arc::new(AtomicUsize::new(0));
-    reopened.set_metadata_time_range_segment_prune_hook({
-        let segment_prunes = Arc::clone(&segment_prunes);
-        move || {
-            segment_prunes.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    reopened.set_metadata_time_range_segment_prune_hook(count_calls(&segment_prunes));
     let persisted_exact_scans = Arc::new(AtomicUsize::new(0));
-    reopened.set_metadata_time_range_persisted_exact_scan_hook({
-        let persisted_exact_scans = Arc::clone(&persisted_exact_scans);
-        move || {
-            persisted_exact_scans.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    reopened.set_metadata_time_range_persisted_exact_scan_hook(count_calls(&persisted_exact_scans));
 
     let mut selected_hosts = reopened
         .select_series(&SeriesSelection::new().with_metric("cpu").with_range(0..20))
@@ -3455,19 +3192,9 @@ fn select_series_time_range_segment_prune_preserves_tombstone_exactness() {
         .unwrap();
 
     let segment_prunes = Arc::new(AtomicUsize::new(0));
-    reopened.set_metadata_time_range_segment_prune_hook({
-        let segment_prunes = Arc::clone(&segment_prunes);
-        move || {
-            segment_prunes.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    reopened.set_metadata_time_range_segment_prune_hook(count_calls(&segment_prunes));
     let persisted_exact_scans = Arc::new(AtomicUsize::new(0));
-    reopened.set_metadata_time_range_persisted_exact_scan_hook({
-        let persisted_exact_scans = Arc::clone(&persisted_exact_scans);
-        move || {
-            persisted_exact_scans.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    reopened.set_metadata_time_range_persisted_exact_scan_hook(count_calls(&persisted_exact_scans));
 
     assert!(reopened
         .select_series(&SeriesSelection::new().with_metric("cpu").with_range(0..20),)
@@ -3502,7 +3229,7 @@ fn select_series_time_range_segment_prune_respects_retention_cutoff() {
     let retention = Duration::from_secs(1_000);
 
     {
-        let storage = live_numeric_storage(
+        let storage = live_numeric_storage_with_config(
             temp_dir.path(),
             TimestampPrecision::Seconds,
             1,
@@ -3542,7 +3269,7 @@ fn select_series_time_range_segment_prune_respects_retention_cutoff() {
         storage.close().unwrap();
     }
 
-    let reopened = live_numeric_storage(
+    let reopened = live_numeric_storage_with_config(
         temp_dir.path(),
         TimestampPrecision::Seconds,
         1,
@@ -3559,19 +3286,9 @@ fn select_series_time_range_segment_prune_respects_retention_cutoff() {
     reopened.reconcile_live_metadata_indexes().unwrap();
 
     let segment_prunes = Arc::new(AtomicUsize::new(0));
-    reopened.set_metadata_time_range_segment_prune_hook({
-        let segment_prunes = Arc::clone(&segment_prunes);
-        move || {
-            segment_prunes.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    reopened.set_metadata_time_range_segment_prune_hook(count_calls(&segment_prunes));
     let persisted_exact_scans = Arc::new(AtomicUsize::new(0));
-    reopened.set_metadata_time_range_persisted_exact_scan_hook({
-        let persisted_exact_scans = Arc::clone(&persisted_exact_scans);
-        move || {
-            persisted_exact_scans.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    reopened.set_metadata_time_range_persisted_exact_scan_hook(count_calls(&persisted_exact_scans));
 
     let mut selected_hosts = reopened
         .select_series(
@@ -3675,19 +3392,9 @@ fn select_series_time_range_bucket_prunes_truncated_gap_history_at_high_cardinal
         reopen_persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Seconds, 1);
 
     let segment_prunes = Arc::new(AtomicUsize::new(0));
-    reopened.set_metadata_time_range_segment_prune_hook({
-        let segment_prunes = Arc::clone(&segment_prunes);
-        move || {
-            segment_prunes.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    reopened.set_metadata_time_range_segment_prune_hook(count_calls(&segment_prunes));
     let persisted_exact_scans = Arc::new(AtomicUsize::new(0));
-    reopened.set_metadata_time_range_persisted_exact_scan_hook({
-        let persisted_exact_scans = Arc::clone(&persisted_exact_scans);
-        move || {
-            persisted_exact_scans.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    reopened.set_metadata_time_range_persisted_exact_scan_hook(count_calls(&persisted_exact_scans));
 
     let mut selected_hosts = reopened
         .select_series(
@@ -4025,12 +3732,7 @@ fn select_with_options_pagination_stops_before_decoding_full_persisted_history()
     );
 
     let persisted_decodes = Arc::new(AtomicUsize::new(0));
-    storage.set_query_persisted_chunk_decode_hook({
-        let persisted_decodes = Arc::clone(&persisted_decodes);
-        move || {
-            persisted_decodes.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    storage.set_query_persisted_chunk_decode_hook(count_calls(&persisted_decodes));
 
     let selected = storage
         .select_with_options(
@@ -4100,12 +3802,7 @@ fn taking_successive_batches_from_an_iterator_decodes_each_chunk_once() {
     assert!(storage.persist_segment().unwrap());
 
     let decodes = Arc::new(AtomicUsize::new(0));
-    storage.set_query_persisted_chunk_decode_hook({
-        let decodes = Arc::clone(&decodes);
-        move || {
-            decodes.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    storage.set_query_persisted_chunk_decode_hook(count_calls(&decodes));
     let mut points = storage.query_iter("cpu", QueryOptions::new(0, 12)).unwrap();
     for batch in rows.chunks(3) {
         let got = points

@@ -664,12 +664,7 @@ fn flush_pipeline_adopts_new_segments_without_full_inventory_scan() {
         .unwrap();
 
     let full_scans = Arc::new(AtomicUsize::new(0));
-    storage.set_full_inventory_scan_hook({
-        let full_scans = Arc::clone(&full_scans);
-        move || {
-            full_scans.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    storage.set_full_inventory_scan_hook(count_calls(&full_scans));
     storage
         .start_background_flush_thread(Duration::from_millis(25))
         .unwrap();
@@ -1065,12 +1060,7 @@ fn flush_pipeline_defers_unknown_dirty_reconcile_to_background_refresh() {
     );
 
     let full_scans = Arc::new(AtomicUsize::new(0));
-    storage.set_full_inventory_scan_hook({
-        let full_scans = Arc::clone(&full_scans);
-        move || {
-            full_scans.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    storage.set_full_inventory_scan_hook(count_calls(&full_scans));
 
     storage
         .insert_rows(&[
@@ -1303,12 +1293,7 @@ fn dirty_known_diff_refresh_skips_full_inventory_scans_at_large_segment_counts()
         .unwrap();
 
     let full_scans = Arc::new(AtomicUsize::new(0));
-    storage.set_full_inventory_scan_hook({
-        let full_scans = Arc::clone(&full_scans);
-        move || {
-            full_scans.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    storage.set_full_inventory_scan_hook(count_calls(&full_scans));
 
     let removed_root = removed_root.expect("expected the first root to exist");
     crate::engine::fs_utils::remove_path_if_exists_and_sync_parent(&removed_root).unwrap();
@@ -2571,12 +2556,7 @@ fn flush_pipeline_runs_steady_state_post_flush_maintenance_without_full_inventor
         .unwrap();
 
     let full_scans = Arc::new(AtomicUsize::new(0));
-    storage.set_full_inventory_scan_hook({
-        let full_scans = Arc::clone(&full_scans);
-        move || {
-            full_scans.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    storage.set_full_inventory_scan_hook(count_calls(&full_scans));
 
     storage
         .insert_rows(&[Row::with_labels(
@@ -2682,12 +2662,7 @@ fn background_post_flush_maintenance_applies_known_dirty_diff_before_inventory_s
         .unwrap();
 
     let full_scans = Arc::new(AtomicUsize::new(0));
-    storage.set_full_inventory_scan_hook({
-        let full_scans = Arc::clone(&full_scans);
-        move || {
-            full_scans.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    storage.set_full_inventory_scan_hook(count_calls(&full_scans));
 
     let added_root =
         write_numeric_segment_to_path(&lane_path, &registry, series_id, 0, 129, &[(100, 129.0)]);
