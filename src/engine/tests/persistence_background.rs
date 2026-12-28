@@ -2638,24 +2638,14 @@ fn background_post_flush_maintenance_applies_known_dirty_diff_before_inventory_s
     storage.close().unwrap();
 }
 
-#[test]
-fn background_post_flush_maintenance_stage_does_not_block_queries() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
-    use std::thread;
-    use std::time::Instant;
-
-    let data_dir = TempDir::new().unwrap();
-    let numeric_lane = data_dir.path().join(NUMERIC_LANE_ROOT);
-    let labels = vec![Label::new("host", "a")];
-    let metric = "background_post_flush_query_metric";
+fn post_flush_storage(numeric_lane: &Path, metric: &str, labels: &[Label]) -> Arc<ChunkStorage> {
     let registry = SeriesRegistry::new();
     let series_id = registry
-        .resolve_or_insert(metric, &labels)
+        .resolve_or_insert(metric, labels)
         .unwrap()
         .series_id;
     write_numeric_segment_to_path(
-        &numeric_lane,
+        numeric_lane,
         &registry,
         series_id,
         0,
@@ -2667,7 +2657,7 @@ fn background_post_flush_maintenance_stage_does_not_block_queries() {
         ChunkStorage::new_with_data_path_and_options(
             2,
             None,
-            Some(numeric_lane.clone()),
+            Some(numeric_lane.to_path_buf()),
             None,
             2,
             ChunkStorageOptions {
@@ -2678,8 +2668,23 @@ fn background_post_flush_maintenance_stage_does_not_block_queries() {
         .unwrap(),
     );
     storage
-        .apply_loaded_segment_indexes(load_segment_indexes(&numeric_lane).unwrap(), false)
+        .apply_loaded_segment_indexes(load_segment_indexes(numeric_lane).unwrap(), false)
         .unwrap();
+    storage
+}
+
+#[test]
+fn background_post_flush_maintenance_stage_does_not_block_queries() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Instant;
+
+    let data_dir = TempDir::new().unwrap();
+    let numeric_lane = data_dir.path().join(NUMERIC_LANE_ROOT);
+    let labels = vec![Label::new("host", "a")];
+    let metric = "background_post_flush_query_metric";
+    let storage = post_flush_storage(&numeric_lane, metric, &labels);
 
     let stage_started = Arc::new(AtomicBool::new(false));
     let release_stage = Arc::new(AtomicBool::new(false));
@@ -2765,37 +2770,7 @@ fn flush_pipeline_returns_while_background_post_flush_maintenance_is_staged() {
     let numeric_lane = data_dir.path().join(NUMERIC_LANE_ROOT);
     let labels = vec![Label::new("host", "a")];
     let metric = "background_post_flush_flush_metric";
-    let registry = SeriesRegistry::new();
-    let series_id = registry
-        .resolve_or_insert(metric, &labels)
-        .unwrap()
-        .series_id;
-    write_numeric_segment_to_path(
-        &numeric_lane,
-        &registry,
-        series_id,
-        0,
-        1,
-        &[(-1, -1.0), (60, 60.0), (61, 61.0)],
-    );
-
-    let storage = Arc::new(
-        ChunkStorage::new_with_data_path_and_options(
-            2,
-            None,
-            Some(numeric_lane.clone()),
-            None,
-            2,
-            ChunkStorageOptions {
-                retention_window: 100,
-                ..base_storage_test_options(TimestampPrecision::Seconds, Some(100))
-            },
-        )
-        .unwrap(),
-    );
-    storage
-        .apply_loaded_segment_indexes(load_segment_indexes(&numeric_lane).unwrap(), false)
-        .unwrap();
+    let storage = post_flush_storage(&numeric_lane, metric, &labels);
 
     let stage_started = Arc::new(AtomicBool::new(false));
     let release_stage = Arc::new(AtomicBool::new(false));
@@ -3010,6 +2985,7 @@ fn close_waits_for_inflight_background_flush_before_final_persist() {
         .is_ok());
     close_thread.join().unwrap();
     assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
+    storage.clear_persist_post_publish_hook();
 }
 
 #[test]
@@ -3113,6 +3089,8 @@ fn close_waits_for_inflight_background_refresh_before_final_persist() {
         .is_ok());
     close_thread.join().unwrap();
     assert!(scan_calls.load(Ordering::SeqCst) >= 1);
+    storage.clear_full_inventory_scan_hook();
+    storage.clear_persist_post_publish_hook();
 }
 
 #[test]

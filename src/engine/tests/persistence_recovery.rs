@@ -4,6 +4,15 @@ use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+fn open_recovery_storage(root: &Path, now: i64, chunk_points: usize) -> Arc<ChunkStorage> {
+    builder_at_time(now)
+        .with_data_path(root)
+        .with_timestamp_precision(TimestampPrecision::Seconds)
+        .with_chunk_points(chunk_points)
+        .build()
+        .unwrap()
+}
+
 fn write_startup_persisted_segment(data_path: &Path, metric: &str) -> PathBuf {
     let lane_path = data_path.join(NUMERIC_LANE_ROOT);
     let labels = vec![Label::new("host", "startup")];
@@ -325,12 +334,7 @@ fn recovers_rows_from_wal_after_reopen() {
     let now = 100i64;
 
     {
-        let storage = builder_at_time(now)
-            .with_data_path(temp_dir.path())
-            .with_timestamp_precision(TimestampPrecision::Seconds)
-            .with_chunk_points(2)
-            .build()
-            .unwrap();
+        let storage = open_recovery_storage(temp_dir.path(), now, 2);
 
         storage
             .insert_rows(&[
@@ -341,12 +345,7 @@ fn recovers_rows_from_wal_after_reopen() {
             .unwrap();
     }
 
-    let reopened = builder_at_time(now)
-        .with_data_path(temp_dir.path())
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_chunk_points(2)
-        .build()
-        .unwrap();
+    let reopened = open_recovery_storage(temp_dir.path(), now, 2);
 
     let points = reopened.select("recover", &labels, 0, 10).unwrap();
     assert_eq!(points.len(), 3);
@@ -722,12 +721,7 @@ fn stale_wal_with_already_persisted_points_does_not_duplicate_query_results() {
         ],
     );
 
-    let reopened = builder_at_time(now)
-        .with_data_path(temp_dir.path())
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_chunk_points(2)
-        .build()
-        .unwrap();
+    let reopened = open_recovery_storage(temp_dir.path(), now, 2);
 
     let points = reopened.select("dupe_recovery", &labels, 0, 10).unwrap();
     assert_eq!(
@@ -760,12 +754,7 @@ fn stale_wal_with_already_persisted_nan_points_does_not_duplicate_query_results(
         ],
     );
 
-    let reopened = builder_at_time(now)
-        .with_data_path(temp_dir.path())
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_chunk_points(2)
-        .build()
-        .unwrap();
+    let reopened = open_recovery_storage(temp_dir.path(), now, 2);
 
     let points = reopened
         .select("dupe_recovery_nan", &labels, 0, 10)
@@ -887,30 +876,39 @@ fn startup_replays_only_logically_published_wal_writes() {
     reopened.close().unwrap();
 }
 
+fn storage_before_publish_failure(root: &Path, now: i64) -> ChunkStorage {
+    let lane_path = root.join(NUMERIC_LANE_ROOT);
+    let wal_path = root.join(WAL_DIR_NAME);
+    let wal = FramedWal::open(&wal_path, WalSyncMode::PerAppend).unwrap();
+    ChunkStorage::new_with_data_path_and_options(
+        8,
+        Some(wal),
+        Some(lane_path),
+        None,
+        1,
+        ChunkStorageOptions {
+            background_threads_enabled: false,
+            current_time_override: Some(now),
+            ..ChunkStorageOptions::default()
+        },
+    )
+    .unwrap()
+}
+
+fn remove_published_manifest(roots: &[PathBuf]) {
+    let manifest_path = roots[0].join("manifest.bin");
+    std::fs::remove_file(manifest_path).unwrap();
+}
+
 #[test]
 fn flush_pipeline_post_publish_load_failure_replays_wal_after_reopen() {
     let temp_dir = TempDir::new().unwrap();
     super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
-    let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
-    let wal_path = temp_dir.path().join(WAL_DIR_NAME);
     let labels = vec![Label::new("host", "a")];
     let now = 100i64;
 
     {
-        let wal = FramedWal::open(&wal_path, WalSyncMode::PerAppend).unwrap();
-        let storage = ChunkStorage::new_with_data_path_and_options(
-            8,
-            Some(wal),
-            Some(lane_path.clone()),
-            None,
-            1,
-            ChunkStorageOptions {
-                background_threads_enabled: false,
-                current_time_override: Some(now),
-                ..ChunkStorageOptions::default()
-            },
-        )
-        .unwrap();
+        let storage = storage_before_publish_failure(temp_dir.path(), now);
 
         storage
             .insert_rows(&[Row::with_labels(
@@ -920,10 +918,7 @@ fn flush_pipeline_post_publish_load_failure_replays_wal_after_reopen() {
             )])
             .unwrap();
 
-        storage.set_persist_post_publish_hook(|roots| {
-            let manifest_path = roots[0].join("manifest.bin");
-            std::fs::remove_file(manifest_path).unwrap();
-        });
+        storage.set_persist_post_publish_hook(remove_published_manifest);
 
         let err = storage.flush_pipeline_once().unwrap_err();
         assert!(matches!(
@@ -933,12 +928,7 @@ fn flush_pipeline_post_publish_load_failure_replays_wal_after_reopen() {
         storage.clear_persist_post_publish_hook();
     }
 
-    let reopened = builder_at_time(now)
-        .with_data_path(temp_dir.path())
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_chunk_points(8)
-        .build()
-        .unwrap();
+    let reopened = open_recovery_storage(temp_dir.path(), now, 8);
 
     assert_eq!(
         reopened.select("flush_recovery", &labels, 0, 10).unwrap(),
@@ -952,26 +942,11 @@ fn flush_pipeline_post_publish_load_failure_replays_wal_after_reopen() {
 fn close_post_publish_load_failure_replays_wal_after_reopen() {
     let temp_dir = TempDir::new().unwrap();
     super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
-    let lane_path = temp_dir.path().join(NUMERIC_LANE_ROOT);
-    let wal_path = temp_dir.path().join(WAL_DIR_NAME);
     let labels = vec![Label::new("host", "a")];
     let now = 100i64;
 
     {
-        let wal = FramedWal::open(&wal_path, WalSyncMode::PerAppend).unwrap();
-        let storage = ChunkStorage::new_with_data_path_and_options(
-            8,
-            Some(wal),
-            Some(lane_path),
-            None,
-            1,
-            ChunkStorageOptions {
-                background_threads_enabled: false,
-                current_time_override: Some(now),
-                ..ChunkStorageOptions::default()
-            },
-        )
-        .unwrap();
+        let storage = storage_before_publish_failure(temp_dir.path(), now);
 
         storage
             .insert_rows(&[Row::with_labels(
@@ -981,11 +956,9 @@ fn close_post_publish_load_failure_replays_wal_after_reopen() {
             )])
             .unwrap();
 
-        storage.set_persist_post_publish_hook(|roots| {
-            let manifest_path = roots[0].join("manifest.bin");
-            std::fs::remove_file(manifest_path).unwrap();
-        });
+        storage.set_persist_post_publish_hook(remove_published_manifest);
 
+        // Drop can retry close. Keep the fault armed until this store is gone.
         let err = storage.close().unwrap_err();
         assert!(matches!(
             err,
@@ -993,12 +966,7 @@ fn close_post_publish_load_failure_replays_wal_after_reopen() {
         ));
     }
 
-    let reopened = builder_at_time(now)
-        .with_data_path(temp_dir.path())
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_chunk_points(8)
-        .build()
-        .unwrap();
+    let reopened = open_recovery_storage(temp_dir.path(), now, 8);
 
     assert_eq!(
         reopened.select("close_recovery", &labels, 0, 10).unwrap(),
@@ -1271,12 +1239,7 @@ fn startup_self_heals_corrupt_registry_checkpoint_after_segment_rebuild() {
     let now = 100i64;
 
     {
-        let storage = builder_at_time(now)
-            .with_data_path(temp_dir.path())
-            .with_timestamp_precision(TimestampPrecision::Seconds)
-            .with_chunk_points(2)
-            .build()
-            .unwrap();
+        let storage = open_recovery_storage(temp_dir.path(), now, 2);
         storage
             .insert_rows(&[
                 Row::with_labels(metric, labels.clone(), expected_points[0].clone()),
@@ -1293,12 +1256,7 @@ fn startup_self_heals_corrupt_registry_checkpoint_after_segment_rebuild() {
         "corrupted checkpoint should fail persisted registry loading before restart",
     );
 
-    let rebuilt = builder_at_time(now)
-        .with_data_path(temp_dir.path())
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_chunk_points(2)
-        .build()
-        .unwrap();
+    let rebuilt = open_recovery_storage(temp_dir.path(), now, 2);
 
     assert_eq!(
         rebuilt.select(metric, &labels, 0, 10).unwrap(),
@@ -1318,12 +1276,7 @@ fn startup_self_heals_corrupt_registry_checkpoint_after_segment_rebuild() {
     rebuilt.close().unwrap();
 
     let checkpoint_before_second_restart = std::fs::read(&checkpoint_path).unwrap();
-    let reopened = builder_at_time(now)
-        .with_data_path(temp_dir.path())
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_chunk_points(2)
-        .build()
-        .unwrap();
+    let reopened = open_recovery_storage(temp_dir.path(), now, 2);
 
     assert_eq!(
         reopened.select(metric, &labels, 0, 10).unwrap(),
@@ -1423,12 +1376,7 @@ fn startup_self_heals_conflicting_registry_snapshot_even_when_catalog_matches_se
     let now = 100i64;
 
     let series_id = {
-        let storage = builder_at_time(now)
-            .with_data_path(temp_dir.path())
-            .with_timestamp_precision(TimestampPrecision::Seconds)
-            .with_chunk_points(2)
-            .build()
-            .unwrap();
+        let storage = open_recovery_storage(temp_dir.path(), now, 2);
         storage
             .insert_rows(&[
                 Row::with_labels(metric, labels.clone(), expected_points[0].clone()),
@@ -1461,12 +1409,7 @@ fn startup_self_heals_conflicting_registry_snapshot_even_when_catalog_matches_se
         .unwrap();
     let conflicting_checkpoint_bytes = std::fs::read(&checkpoint_path).unwrap();
 
-    let rebuilt = builder_at_time(now)
-        .with_data_path(temp_dir.path())
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_chunk_points(2)
-        .build()
-        .unwrap();
+    let rebuilt = open_recovery_storage(temp_dir.path(), now, 2);
 
     assert_eq!(
         rebuilt.select(metric, &labels, 0, 10).unwrap(),
@@ -1506,12 +1449,7 @@ fn startup_recovers_visible_series_when_checkpoint_and_catalog_lag_segments() {
     let now = 100i64;
 
     {
-        let storage = builder_at_time(now)
-            .with_data_path(temp_dir.path())
-            .with_timestamp_precision(TimestampPrecision::Seconds)
-            .with_chunk_points(2)
-            .build()
-            .unwrap();
+        let storage = open_recovery_storage(temp_dir.path(), now, 2);
         storage
             .insert_rows(&[
                 Row::with_labels(base_metric, base_labels.clone(), DataPoint::new(1, 1.0)),
@@ -1525,12 +1463,7 @@ fn startup_recovers_visible_series_when_checkpoint_and_catalog_lag_segments() {
     let stale_catalog_bytes = std::fs::read(&catalog_path).unwrap();
 
     {
-        let storage = builder_at_time(now)
-            .with_data_path(temp_dir.path())
-            .with_timestamp_precision(TimestampPrecision::Seconds)
-            .with_chunk_points(2)
-            .build()
-            .unwrap();
+        let storage = open_recovery_storage(temp_dir.path(), now, 2);
         storage
             .insert_rows(&[
                 Row::with_labels(lagged_metric, lagged_labels.clone(), DataPoint::new(3, 3.0)),
@@ -1549,12 +1482,7 @@ fn startup_recovers_visible_series_when_checkpoint_and_catalog_lag_segments() {
     std::fs::write(&checkpoint_path, &stale_checkpoint_bytes).unwrap();
     std::fs::write(&catalog_path, &stale_catalog_bytes).unwrap();
 
-    let reopened = builder_at_time(now)
-        .with_data_path(temp_dir.path())
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_chunk_points(2)
-        .build()
-        .unwrap();
+    let reopened = open_recovery_storage(temp_dir.path(), now, 2);
 
     assert_eq!(
         reopened.select(base_metric, &base_labels, 0, 10).unwrap(),
@@ -1807,12 +1735,7 @@ fn query_preserves_distinct_values_when_a_crash_leaves_both_generations() {
         .write_segment(&registry, &compacted_l1)
         .unwrap();
 
-    let reopened = builder_at_time(now)
-        .with_data_path(temp_dir.path())
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_chunk_points(2)
-        .build()
-        .unwrap();
+    let reopened = open_recovery_storage(temp_dir.path(), now, 2);
 
     let points = reopened.select(metric, &labels, 0, 10).unwrap();
     assert_eq!(
@@ -1868,12 +1791,7 @@ fn query_preserves_distinct_values_when_generations_have_different_sizes() {
         .write_segment(&registry, &compacted_l1)
         .unwrap();
 
-    let reopened = builder_at_time(now)
-        .with_data_path(temp_dir.path())
-        .with_timestamp_precision(TimestampPrecision::Seconds)
-        .with_chunk_points(3)
-        .build()
-        .unwrap();
+    let reopened = open_recovery_storage(temp_dir.path(), now, 3);
 
     let points = reopened.select(metric, &labels, 0, 10).unwrap();
     assert_eq!(

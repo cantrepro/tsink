@@ -1,5 +1,22 @@
 use super::*;
 
+fn concurrent_memory_storage(chunk_points: usize, max_writers: usize) -> ChunkStorage {
+    ChunkStorage::new_with_data_path_and_options(
+        chunk_points,
+        None,
+        None,
+        None,
+        1,
+        ChunkStorageOptions {
+            retention_enforced: false,
+            max_writers,
+            write_timeout: Duration::from_secs(2),
+            ..base_storage_test_options(TimestampPrecision::Nanoseconds, None)
+        },
+    )
+    .unwrap()
+}
+
 #[test]
 fn list_metrics_remains_available_while_writer_waits_on_active_lock() {
     use std::sync::mpsc;
@@ -247,22 +264,7 @@ fn concurrent_distinct_new_series_writers_same_metric_create_all_series() {
     const WRITERS: usize = 8;
     const SERIES_PER_WRITER: usize = 8;
 
-    let storage = Arc::new(
-        ChunkStorage::new_with_data_path_and_options(
-            8,
-            None,
-            None,
-            None,
-            1,
-            ChunkStorageOptions {
-                retention_enforced: false,
-                max_writers: WRITERS,
-                write_timeout: Duration::from_secs(2),
-                ..base_storage_test_options(TimestampPrecision::Nanoseconds, None)
-            },
-        )
-        .unwrap(),
-    );
+    let storage = Arc::new(concurrent_memory_storage(8, WRITERS));
     let metric = "concurrent_distinct_new_series_same_metric";
     let start = Arc::new(Barrier::new(WRITERS + 1));
     let mut handles = Vec::with_capacity(WRITERS);
@@ -326,22 +328,7 @@ fn concurrent_distinct_new_series_writers_across_metrics_create_all_series() {
     const WRITERS: usize = 8;
     const SERIES_PER_WRITER: usize = 8;
 
-    let storage = Arc::new(
-        ChunkStorage::new_with_data_path_and_options(
-            8,
-            None,
-            None,
-            None,
-            1,
-            ChunkStorageOptions {
-                retention_enforced: false,
-                max_writers: WRITERS,
-                write_timeout: Duration::from_secs(2),
-                ..base_storage_test_options(TimestampPrecision::Nanoseconds, None)
-            },
-        )
-        .unwrap(),
-    );
+    let storage = Arc::new(concurrent_memory_storage(8, WRITERS));
     let start = Arc::new(Barrier::new(WRITERS + 1));
     let mut handles = Vec::with_capacity(WRITERS);
 
@@ -399,22 +386,7 @@ fn cached_missing_label_selector_sees_concurrent_new_series() {
 
     const WRITERS: usize = 6;
 
-    let storage = Arc::new(
-        ChunkStorage::new_with_data_path_and_options(
-            8,
-            None,
-            None,
-            None,
-            1,
-            ChunkStorageOptions {
-                retention_enforced: false,
-                max_writers: WRITERS,
-                write_timeout: Duration::from_secs(2),
-                ..base_storage_test_options(TimestampPrecision::Nanoseconds, None)
-            },
-        )
-        .unwrap(),
-    );
+    let storage = Arc::new(concurrent_memory_storage(8, WRITERS));
     let metric = "cached_missing_label_selector";
     storage
         .insert_rows(&[
@@ -483,22 +455,7 @@ fn existing_series_fanout_writers_do_not_block_on_registry_readers() {
     const WRITERS: usize = 8;
     const SERIES_PER_WRITER: usize = 8;
 
-    let storage = Arc::new(
-        ChunkStorage::new_with_data_path_and_options(
-            8,
-            None,
-            None,
-            None,
-            1,
-            ChunkStorageOptions {
-                retention_enforced: false,
-                max_writers: WRITERS,
-                write_timeout: Duration::from_secs(2),
-                ..base_storage_test_options(TimestampPrecision::Nanoseconds, None)
-            },
-        )
-        .unwrap(),
-    );
+    let storage = Arc::new(concurrent_memory_storage(8, WRITERS));
 
     let writer_rows = (0..WRITERS)
         .map(|writer_id| {
@@ -877,21 +834,7 @@ fn hot_active_merge_query_releases_same_shard_writes_during_snapshot_expansion()
     use std::sync::{Arc, Mutex};
     use std::thread;
 
-    let storage = Arc::new(
-        ChunkStorage::new_with_data_path_and_options(
-            512,
-            None,
-            None,
-            None,
-            1,
-            ChunkStorageOptions {
-                retention_enforced: false,
-                write_timeout: Duration::from_secs(2),
-                ..base_storage_test_options(TimestampPrecision::Nanoseconds, None)
-            },
-        )
-        .unwrap(),
-    );
+    let storage = Arc::new(concurrent_memory_storage(512, 2));
 
     let query_metric = "hot_active_merge_query_metric";
     let query_labels = vec![Label::new("host", "query")];
@@ -1083,21 +1026,7 @@ fn merge_query_does_not_flatten_large_active_snapshot() {
     const ACTIVE_POINTS: usize = 4_096;
     const WINDOW_POINTS: usize = 64;
 
-    let storage = Arc::new(
-        ChunkStorage::new_with_data_path_and_options(
-            ACTIVE_POINTS + 1,
-            None,
-            None,
-            None,
-            1,
-            ChunkStorageOptions {
-                retention_enforced: false,
-                write_timeout: Duration::from_secs(2),
-                ..base_storage_test_options(TimestampPrecision::Nanoseconds, None)
-            },
-        )
-        .unwrap(),
-    );
+    let storage = Arc::new(concurrent_memory_storage(ACTIVE_POINTS + 1, 2));
 
     let metric = "merge_query_no_flatten_metric";
     let labels = vec![Label::new("host", "query")];
@@ -1140,19 +1069,7 @@ fn append_sort_query_snapshots_only_requested_active_window() {
     const ACTIVE_POINTS: usize = 4_096;
     const WINDOW_POINTS: usize = 64;
 
-    let storage = ChunkStorage::new_with_data_path_and_options(
-        ACTIVE_POINTS + 1,
-        None,
-        None,
-        None,
-        1,
-        ChunkStorageOptions {
-            retention_enforced: false,
-            write_timeout: Duration::from_secs(2),
-            ..base_storage_test_options(TimestampPrecision::Nanoseconds, None)
-        },
-    )
-    .unwrap();
+    let storage = concurrent_memory_storage(ACTIVE_POINTS + 1, 2);
 
     let metric = "append_sort_windowed_active_snapshot_metric";
     let labels = vec![Label::new("host", "query")];
@@ -1196,22 +1113,7 @@ fn select_all_wide_live_metric_does_not_flatten_active_snapshots() {
     const ACTIVE_POINTS_PER_SERIES: usize = 1_024;
     const WINDOW_POINTS: usize = 32;
 
-    let storage = Arc::new(
-        ChunkStorage::new_with_data_path_and_options(
-            ACTIVE_POINTS_PER_SERIES + 1,
-            None,
-            None,
-            None,
-            1,
-            ChunkStorageOptions {
-                retention_enforced: false,
-                max_writers: 4,
-                write_timeout: Duration::from_secs(2),
-                ..base_storage_test_options(TimestampPrecision::Nanoseconds, None)
-            },
-        )
-        .unwrap(),
-    );
+    let storage = Arc::new(concurrent_memory_storage(ACTIVE_POINTS_PER_SERIES + 1, 4));
 
     let metric = "select_all_no_flatten_metric";
     for series_idx in 0..SERIES_COUNT {
@@ -1261,21 +1163,7 @@ fn hot_active_append_sort_query_releases_same_shard_writes_during_snapshot_expan
     use std::sync::{Arc, Mutex};
     use std::thread;
 
-    let storage = Arc::new(
-        ChunkStorage::new_with_data_path_and_options(
-            512,
-            None,
-            None,
-            None,
-            1,
-            ChunkStorageOptions {
-                retention_enforced: false,
-                write_timeout: Duration::from_secs(2),
-                ..base_storage_test_options(TimestampPrecision::Nanoseconds, None)
-            },
-        )
-        .unwrap(),
-    );
+    let storage = Arc::new(concurrent_memory_storage(512, 2));
 
     let query_metric = "hot_active_append_sort_query_metric";
     let query_labels = vec![Label::new("host", "query")];
