@@ -1,10 +1,4 @@
 use super::*;
-#[derive(Clone, Copy)]
-pub(in crate::engine::storage_engine) struct CatalogContext<'a> {
-    pub(in crate::engine::storage_engine) write_txn_shards:
-        &'a [Mutex<()>; REGISTRY_TXN_SHARD_COUNT],
-    pub(in crate::engine::storage_engine) registry: &'a RwLock<SeriesRegistry>,
-}
 
 #[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct ChunkContext<'a> {
@@ -25,7 +19,7 @@ pub(in crate::engine::storage_engine) struct WriteSeriesValidationContext<'a> {
 
 #[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct WriteResolveContext<'a> {
-    pub(in crate::engine::storage_engine) catalog: CatalogContext<'a>,
+    pub(in crate::engine::storage_engine) registry: &'a RwLock<SeriesRegistry>,
     pub(in crate::engine::storage_engine) cardinality_limit: usize,
     pub(in crate::engine::storage_engine) memory: &'a MemoryAccountingState,
 }
@@ -61,13 +55,6 @@ pub(in crate::engine::storage_engine) struct WriteCommitContext<'a> {
 }
 
 impl ChunkStorage {
-    pub(in crate::engine::storage_engine) fn catalog_context(&self) -> CatalogContext<'_> {
-        CatalogContext {
-            write_txn_shards: &self.catalog.write_txn_shards,
-            registry: &self.catalog.registry,
-        }
-    }
-
     pub(in crate::engine::storage_engine) fn chunk_context(&self) -> ChunkContext<'_> {
         ChunkContext {
             batch_gate: &self.chunks.batch_gate,
@@ -191,7 +178,7 @@ impl ChunkStorage {
         &self,
     ) -> WriteResolveContext<'_> {
         WriteResolveContext {
-            catalog: self.catalog_context(),
+            registry: &self.catalog.registry,
             cardinality_limit: self.runtime.cardinality_limit,
             memory: &self.memory,
         }

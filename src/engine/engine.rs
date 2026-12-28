@@ -80,8 +80,8 @@ use config::ChunkStorageOptions;
 pub(in crate::engine::storage_engine) use construction::PendingPersistedSegmentDiff;
 pub(in crate::engine::storage_engine) use core_impl::{
     duration_to_timestamp_units, lane_for_value, partition_id_for_timestamp,
-    persisted_chunk_payload, saturating_u64_from_usize, CatalogContext, ChunkContext,
-    LifecyclePublicationContext, MemoryDeltaBytes, WriteAdmissionControlContext, WriteApplyContext,
+    persisted_chunk_payload, saturating_u64_from_usize, ChunkContext, LifecyclePublicationContext,
+    MemoryDeltaBytes, WriteAdmissionControlContext, WriteApplyContext,
     WriteApplyPublicationContext, WriteApplyShardMutationContext, WriteCommitContext,
     WritePrepareContext, WritePrepareVisibilityContext, WritePrepareWalContext,
     WriteResolveContext, WriteSeriesValidationContext,

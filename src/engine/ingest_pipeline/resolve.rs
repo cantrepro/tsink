@@ -8,7 +8,7 @@ use crate::engine::series::SeriesKey;
 
 impl<'a> WriteResolveContext<'a> {
     fn with_registry<R>(self, f: impl FnOnce(&SeriesRegistry) -> R) -> R {
-        let registry = self.catalog.registry.read();
+        let registry = self.registry.read();
         f(&registry)
     }
 
@@ -17,10 +17,7 @@ impl<'a> WriteResolveContext<'a> {
             return;
         }
 
-        self.catalog
-            .registry
-            .write()
-            .rollback_created_series(created);
+        self.registry.write().rollback_created_series(created);
     }
 }
 

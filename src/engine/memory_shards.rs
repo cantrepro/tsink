@@ -2,8 +2,8 @@
 
 use super::*;
 
-impl<'a> CatalogContext<'a> {
-    fn lock_write_shards_for_rows(self, rows: &[Row]) -> Vec<MutexGuard<'a, ()>> {
+impl CatalogState {
+    pub(super) fn lock_write_shards_for_rows(&self, rows: &[Row]) -> Vec<MutexGuard<'_, ()>> {
         let mut shard_bits = [0u64; REGISTRY_TXN_SHARD_COUNT.div_ceil(u64::BITS as usize)];
         for row in rows {
             let shard_idx = ChunkStorage::registry_series_shard_idx(row.metric(), row.labels());
@@ -27,11 +27,6 @@ impl<'a> CatalogContext<'a> {
             }
         }
         guards
-    }
-
-    fn registry_series_shard_idx(metric: &str, labels: &[Label]) -> usize {
-        (crate::label::stable_series_identity_hash(metric, labels) as usize)
-            % REGISTRY_TXN_SHARD_COUNT
     }
 }
 
@@ -61,14 +56,8 @@ impl ChunkStorage {
     }
 
     pub(super) fn registry_series_shard_idx(metric: &str, labels: &[Label]) -> usize {
-        CatalogContext::registry_series_shard_idx(metric, labels)
-    }
-
-    pub(super) fn lock_registry_write_shards_for_rows<'a>(
-        &'a self,
-        rows: &[Row],
-    ) -> Vec<MutexGuard<'a, ()>> {
-        self.catalog_context().lock_write_shards_for_rows(rows)
+        (crate::label::stable_series_identity_hash(metric, labels) as usize)
+            % REGISTRY_TXN_SHARD_COUNT
     }
 
     pub(super) fn active_shard(&self, series_id: SeriesId) -> &ActiveBuilderShard {

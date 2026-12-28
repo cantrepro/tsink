@@ -15,8 +15,8 @@ mod write_memory;
 mod write_visibility;
 
 pub(super) use self::contexts::{
-    CatalogContext, ChunkContext, WriteApplyContext, WriteCommitContext, WritePrepareContext,
-    WriteResolveContext, WriteSeriesValidationContext,
+    ChunkContext, WriteApplyContext, WriteCommitContext, WritePrepareContext, WriteResolveContext,
+    WriteSeriesValidationContext,
 };
 pub(super) use self::metadata_publication::*;
 pub(super) use self::utilities::{

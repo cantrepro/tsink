@@ -62,7 +62,7 @@ impl<'a> IngestPipeline<'a> {
             // This outer transaction lock is only about series-definition visibility. Once a
             // writer creates a series id, same-shard followers must stay behind it until the
             // defining WAL entry is either published or rolled back.
-            let _registry_write_txn = self.storage.lock_registry_write_shards_for_rows(rows);
+            let _registry_write_txn = self.storage.catalog.lock_write_shards_for_rows(rows);
 
             let resolver = self.resolver();
             let preparer = self.preparer();
