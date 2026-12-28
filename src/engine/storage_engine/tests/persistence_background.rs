@@ -383,6 +383,9 @@ fn wait_for_background_flush(
     // scheduled tick includes the partial head, or both can flush together.
     for count in 1..=expected_chunks {
         wait_for_background_step(storage, "background flush", |_| {
+            // A refresh installs compacted chunks before removing their inputs.
+            // Count only the published view, or one chunk can look like two.
+            let _visibility = storage.visibility_read_fence();
             storage
                 .persisted
                 .persisted_index
