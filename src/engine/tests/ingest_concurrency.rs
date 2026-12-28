@@ -14,25 +14,10 @@ fn list_metrics_remains_available_while_writer_waits_on_active_lock() {
             None,
             1,
             ChunkStorageOptions {
-                timestamp_precision: TimestampPrecision::Nanoseconds,
-                retention_window: i64::MAX,
-                future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
                 retention_enforced: false,
-                partition_window: i64::MAX,
-                max_active_partition_heads_per_series:
-                    crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
-                reject_late_writes: false,
-                max_writers: 2,
                 write_timeout: Duration::from_secs(2),
-                memory_budget_bytes: u64::MAX,
-                cardinality_limit: usize::MAX,
-                wal_size_limit_bytes: u64::MAX,
-                admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,
-                compaction_interval: DEFAULT_COMPACTION_INTERVAL,
                 background_threads_enabled: true,
-                background_fail_fast: false,
-                #[cfg(test)]
-                current_time_override: None,
+                ..base_storage_test_options(TimestampPrecision::Nanoseconds, None)
             },
         )
         .unwrap(),
@@ -90,25 +75,10 @@ fn writer_waiting_on_one_series_shard_does_not_block_other_series_shards_for_sam
             None,
             1,
             ChunkStorageOptions {
-                timestamp_precision: TimestampPrecision::Nanoseconds,
-                retention_window: i64::MAX,
-                future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
                 retention_enforced: false,
-                partition_window: i64::MAX,
-                max_active_partition_heads_per_series:
-                    crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
-                reject_late_writes: false,
-                max_writers: 2,
                 write_timeout: Duration::from_secs(2),
-                memory_budget_bytes: u64::MAX,
-                cardinality_limit: usize::MAX,
-                wal_size_limit_bytes: u64::MAX,
-                admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,
-                compaction_interval: DEFAULT_COMPACTION_INTERVAL,
                 background_threads_enabled: true,
-                background_fail_fast: false,
-                #[cfg(test)]
-                current_time_override: None,
+                ..base_storage_test_options(TimestampPrecision::Nanoseconds, None)
             },
         )
         .unwrap(),
@@ -217,25 +187,10 @@ fn concurrent_same_metric_new_series_writers_create_one_series() {
             None,
             1,
             ChunkStorageOptions {
-                timestamp_precision: TimestampPrecision::Nanoseconds,
-                retention_window: i64::MAX,
-                future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
                 retention_enforced: false,
-                partition_window: i64::MAX,
-                max_active_partition_heads_per_series:
-                    crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
-                reject_late_writes: false,
-                max_writers: 2,
                 write_timeout: Duration::from_secs(2),
-                memory_budget_bytes: u64::MAX,
-                cardinality_limit: usize::MAX,
-                wal_size_limit_bytes: u64::MAX,
-                admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,
-                compaction_interval: DEFAULT_COMPACTION_INTERVAL,
                 background_threads_enabled: true,
-                background_fail_fast: false,
-                #[cfg(test)]
-                current_time_override: None,
+                ..base_storage_test_options(TimestampPrecision::Nanoseconds, None)
             },
         )
         .unwrap(),
@@ -300,25 +255,10 @@ fn concurrent_distinct_new_series_writers_same_metric_create_all_series() {
             None,
             1,
             ChunkStorageOptions {
-                timestamp_precision: TimestampPrecision::Nanoseconds,
-                retention_window: i64::MAX,
-                future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
                 retention_enforced: false,
-                partition_window: i64::MAX,
-                max_active_partition_heads_per_series:
-                    crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
-                reject_late_writes: false,
                 max_writers: WRITERS,
                 write_timeout: Duration::from_secs(2),
-                memory_budget_bytes: u64::MAX,
-                cardinality_limit: usize::MAX,
-                wal_size_limit_bytes: u64::MAX,
-                admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,
-                compaction_interval: DEFAULT_COMPACTION_INTERVAL,
-                background_threads_enabled: false,
-                background_fail_fast: false,
-                #[cfg(test)]
-                current_time_override: None,
+                ..base_storage_test_options(TimestampPrecision::Nanoseconds, None)
             },
         )
         .unwrap(),
@@ -394,25 +334,10 @@ fn concurrent_distinct_new_series_writers_across_metrics_create_all_series() {
             None,
             1,
             ChunkStorageOptions {
-                timestamp_precision: TimestampPrecision::Nanoseconds,
-                retention_window: i64::MAX,
-                future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
                 retention_enforced: false,
-                partition_window: i64::MAX,
-                max_active_partition_heads_per_series:
-                    crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
-                reject_late_writes: false,
                 max_writers: WRITERS,
                 write_timeout: Duration::from_secs(2),
-                memory_budget_bytes: u64::MAX,
-                cardinality_limit: usize::MAX,
-                wal_size_limit_bytes: u64::MAX,
-                admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,
-                compaction_interval: DEFAULT_COMPACTION_INTERVAL,
-                background_threads_enabled: false,
-                background_fail_fast: false,
-                #[cfg(test)]
-                current_time_override: None,
+                ..base_storage_test_options(TimestampPrecision::Nanoseconds, None)
             },
         )
         .unwrap(),
@@ -482,25 +407,10 @@ fn cached_missing_label_selector_sees_concurrent_new_series() {
             None,
             1,
             ChunkStorageOptions {
-                timestamp_precision: TimestampPrecision::Nanoseconds,
-                retention_window: i64::MAX,
-                future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
                 retention_enforced: false,
-                partition_window: i64::MAX,
-                max_active_partition_heads_per_series:
-                    crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
-                reject_late_writes: false,
                 max_writers: WRITERS,
                 write_timeout: Duration::from_secs(2),
-                memory_budget_bytes: u64::MAX,
-                cardinality_limit: usize::MAX,
-                wal_size_limit_bytes: u64::MAX,
-                admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,
-                compaction_interval: DEFAULT_COMPACTION_INTERVAL,
-                background_threads_enabled: false,
-                background_fail_fast: false,
-                #[cfg(test)]
-                current_time_override: None,
+                ..base_storage_test_options(TimestampPrecision::Nanoseconds, None)
             },
         )
         .unwrap(),
@@ -581,25 +491,10 @@ fn existing_series_fanout_writers_do_not_block_on_registry_readers() {
             None,
             1,
             ChunkStorageOptions {
-                timestamp_precision: TimestampPrecision::Nanoseconds,
-                retention_window: i64::MAX,
-                future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
                 retention_enforced: false,
-                partition_window: i64::MAX,
-                max_active_partition_heads_per_series:
-                    crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
-                reject_late_writes: false,
                 max_writers: WRITERS,
                 write_timeout: Duration::from_secs(2),
-                memory_budget_bytes: u64::MAX,
-                cardinality_limit: usize::MAX,
-                wal_size_limit_bytes: u64::MAX,
-                admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,
-                compaction_interval: DEFAULT_COMPACTION_INTERVAL,
-                background_threads_enabled: false,
-                background_fail_fast: false,
-                #[cfg(test)]
-                current_time_override: None,
+                ..base_storage_test_options(TimestampPrecision::Nanoseconds, None)
             },
         )
         .unwrap(),
@@ -702,25 +597,10 @@ fn concurrent_lane_mismatch_does_not_log_failed_write_to_wal() {
             None,
             1,
             ChunkStorageOptions {
-                timestamp_precision: TimestampPrecision::Nanoseconds,
-                retention_window: i64::MAX,
-                future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
                 retention_enforced: false,
-                partition_window: i64::MAX,
-                max_active_partition_heads_per_series:
-                    crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
-                reject_late_writes: false,
-                max_writers: 2,
                 write_timeout: Duration::from_secs(2),
-                memory_budget_bytes: u64::MAX,
-                cardinality_limit: usize::MAX,
-                wal_size_limit_bytes: u64::MAX,
-                admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,
-                compaction_interval: DEFAULT_COMPACTION_INTERVAL,
                 background_threads_enabled: true,
-                background_fail_fast: false,
-                #[cfg(test)]
-                current_time_override: None,
+                ..base_storage_test_options(TimestampPrecision::Nanoseconds, None)
             },
         )
         .unwrap(),
@@ -840,25 +720,9 @@ fn slow_merge_query_releases_same_shard_writes_and_flushes() {
             None,
             1,
             ChunkStorageOptions {
-                timestamp_precision: TimestampPrecision::Nanoseconds,
-                retention_window: i64::MAX,
-                future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
                 retention_enforced: false,
-                partition_window: i64::MAX,
-                max_active_partition_heads_per_series:
-                    crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
-                reject_late_writes: false,
-                max_writers: 2,
                 write_timeout: Duration::from_secs(2),
-                memory_budget_bytes: u64::MAX,
-                cardinality_limit: usize::MAX,
-                wal_size_limit_bytes: u64::MAX,
-                admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,
-                compaction_interval: DEFAULT_COMPACTION_INTERVAL,
-                background_threads_enabled: false,
-                background_fail_fast: false,
-                #[cfg(test)]
-                current_time_override: None,
+                ..base_storage_test_options(TimestampPrecision::Nanoseconds, None)
             },
         )
         .unwrap(),
@@ -1021,25 +885,9 @@ fn hot_active_merge_query_releases_same_shard_writes_during_snapshot_expansion()
             None,
             1,
             ChunkStorageOptions {
-                timestamp_precision: TimestampPrecision::Nanoseconds,
-                retention_window: i64::MAX,
-                future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
                 retention_enforced: false,
-                partition_window: i64::MAX,
-                max_active_partition_heads_per_series:
-                    crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
-                reject_late_writes: false,
-                max_writers: 2,
                 write_timeout: Duration::from_secs(2),
-                memory_budget_bytes: u64::MAX,
-                cardinality_limit: usize::MAX,
-                wal_size_limit_bytes: u64::MAX,
-                admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,
-                compaction_interval: DEFAULT_COMPACTION_INTERVAL,
-                background_threads_enabled: false,
-                background_fail_fast: false,
-                #[cfg(test)]
-                current_time_override: None,
+                ..base_storage_test_options(TimestampPrecision::Nanoseconds, None)
             },
         )
         .unwrap(),
@@ -1243,25 +1091,9 @@ fn merge_query_does_not_flatten_large_active_snapshot() {
             None,
             1,
             ChunkStorageOptions {
-                timestamp_precision: TimestampPrecision::Nanoseconds,
-                retention_window: i64::MAX,
-                future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
                 retention_enforced: false,
-                partition_window: i64::MAX,
-                max_active_partition_heads_per_series:
-                    crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
-                reject_late_writes: false,
-                max_writers: 2,
                 write_timeout: Duration::from_secs(2),
-                memory_budget_bytes: u64::MAX,
-                cardinality_limit: usize::MAX,
-                wal_size_limit_bytes: u64::MAX,
-                admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,
-                compaction_interval: DEFAULT_COMPACTION_INTERVAL,
-                background_threads_enabled: false,
-                background_fail_fast: false,
-                #[cfg(test)]
-                current_time_override: None,
+                ..base_storage_test_options(TimestampPrecision::Nanoseconds, None)
             },
         )
         .unwrap(),
@@ -1315,25 +1147,9 @@ fn append_sort_query_snapshots_only_requested_active_window() {
         None,
         1,
         ChunkStorageOptions {
-            timestamp_precision: TimestampPrecision::Nanoseconds,
-            retention_window: i64::MAX,
-            future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
-            partition_window: i64::MAX,
-            max_active_partition_heads_per_series:
-                crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
-            reject_late_writes: false,
-            max_writers: 2,
             write_timeout: Duration::from_secs(2),
-            memory_budget_bytes: u64::MAX,
-            cardinality_limit: usize::MAX,
-            wal_size_limit_bytes: u64::MAX,
-            admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,
-            compaction_interval: DEFAULT_COMPACTION_INTERVAL,
-            background_threads_enabled: false,
-            background_fail_fast: false,
-            #[cfg(test)]
-            current_time_override: None,
+            ..base_storage_test_options(TimestampPrecision::Nanoseconds, None)
         },
     )
     .unwrap();
@@ -1388,25 +1204,10 @@ fn select_all_wide_live_metric_does_not_flatten_active_snapshots() {
             None,
             1,
             ChunkStorageOptions {
-                timestamp_precision: TimestampPrecision::Nanoseconds,
-                retention_window: i64::MAX,
-                future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
                 retention_enforced: false,
-                partition_window: i64::MAX,
-                max_active_partition_heads_per_series:
-                    crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
-                reject_late_writes: false,
                 max_writers: 4,
                 write_timeout: Duration::from_secs(2),
-                memory_budget_bytes: u64::MAX,
-                cardinality_limit: usize::MAX,
-                wal_size_limit_bytes: u64::MAX,
-                admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,
-                compaction_interval: DEFAULT_COMPACTION_INTERVAL,
-                background_threads_enabled: false,
-                background_fail_fast: false,
-                #[cfg(test)]
-                current_time_override: None,
+                ..base_storage_test_options(TimestampPrecision::Nanoseconds, None)
             },
         )
         .unwrap(),
@@ -1468,25 +1269,9 @@ fn hot_active_append_sort_query_releases_same_shard_writes_during_snapshot_expan
             None,
             1,
             ChunkStorageOptions {
-                timestamp_precision: TimestampPrecision::Nanoseconds,
-                retention_window: i64::MAX,
-                future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
                 retention_enforced: false,
-                partition_window: i64::MAX,
-                max_active_partition_heads_per_series:
-                    crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
-                reject_late_writes: false,
-                max_writers: 2,
                 write_timeout: Duration::from_secs(2),
-                memory_budget_bytes: u64::MAX,
-                cardinality_limit: usize::MAX,
-                wal_size_limit_bytes: u64::MAX,
-                admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,
-                compaction_interval: DEFAULT_COMPACTION_INTERVAL,
-                background_threads_enabled: false,
-                background_fail_fast: false,
-                #[cfg(test)]
-                current_time_override: None,
+                ..base_storage_test_options(TimestampPrecision::Nanoseconds, None)
             },
         )
         .unwrap(),
@@ -1617,25 +1402,9 @@ fn slow_metadata_time_range_query_releases_same_shard_writes_and_flushes() {
             None,
             1,
             ChunkStorageOptions {
-                timestamp_precision: TimestampPrecision::Nanoseconds,
-                retention_window: i64::MAX,
-                future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
                 retention_enforced: false,
-                partition_window: i64::MAX,
-                max_active_partition_heads_per_series:
-                    crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
-                reject_late_writes: false,
-                max_writers: 2,
                 write_timeout: Duration::from_secs(2),
-                memory_budget_bytes: u64::MAX,
-                cardinality_limit: usize::MAX,
-                wal_size_limit_bytes: u64::MAX,
-                admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,
-                compaction_interval: DEFAULT_COMPACTION_INTERVAL,
-                background_threads_enabled: false,
-                background_fail_fast: false,
-                #[cfg(test)]
-                current_time_override: None,
+                ..base_storage_test_options(TimestampPrecision::Nanoseconds, None)
             },
         )
         .unwrap(),
@@ -1973,25 +1742,9 @@ fn list_metrics_racing_revival_write_does_not_prune_materialized_series() {
             None,
             1,
             ChunkStorageOptions {
-                timestamp_precision: TimestampPrecision::Seconds,
                 retention_window: 5,
-                future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
-                retention_enforced: true,
-                partition_window: i64::MAX,
-                max_active_partition_heads_per_series:
-                    crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
-                reject_late_writes: false,
-                max_writers: 2,
                 write_timeout: Duration::from_secs(2),
-                memory_budget_bytes: u64::MAX,
-                cardinality_limit: usize::MAX,
-                wal_size_limit_bytes: u64::MAX,
-                admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,
-                compaction_interval: DEFAULT_COMPACTION_INTERVAL,
-                background_threads_enabled: false,
-                background_fail_fast: false,
-                #[cfg(test)]
-                current_time_override: Some(20),
+                ..base_storage_test_options(TimestampPrecision::Seconds, Some(20))
             },
         )
         .unwrap(),
@@ -2073,25 +1826,9 @@ fn concurrent_new_series_writers_wait_for_logical_wal_commit_before_reopen() {
             Some(temp_dir.path().join(BLOB_LANE_ROOT)),
             1,
             ChunkStorageOptions {
-                timestamp_precision: TimestampPrecision::Nanoseconds,
-                retention_window: i64::MAX,
-                future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
                 retention_enforced: false,
-                partition_window: i64::MAX,
-                max_active_partition_heads_per_series:
-                    crate::storage::DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
-                reject_late_writes: false,
-                max_writers: 2,
                 write_timeout: Duration::from_secs(2),
-                memory_budget_bytes: u64::MAX,
-                cardinality_limit: usize::MAX,
-                wal_size_limit_bytes: u64::MAX,
-                admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,
-                compaction_interval: DEFAULT_COMPACTION_INTERVAL,
-                background_threads_enabled: false,
-                background_fail_fast: false,
-                #[cfg(test)]
-                current_time_override: None,
+                ..base_storage_test_options(TimestampPrecision::Nanoseconds, None)
             },
         )
         .unwrap(),
@@ -2204,24 +1941,12 @@ fn concurrent_current_and_late_writers_reject_late_overflow_without_churning_cur
             None,
             1,
             ChunkStorageOptions {
-                timestamp_precision: TimestampPrecision::Nanoseconds,
-                retention_window: i64::MAX,
-                future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
                 retention_enforced: false,
                 partition_window: 100,
                 max_active_partition_heads_per_series: 4,
                 reject_late_writes: true,
-                max_writers: 2,
                 write_timeout: Duration::from_secs(2),
-                memory_budget_bytes: u64::MAX,
-                cardinality_limit: usize::MAX,
-                wal_size_limit_bytes: u64::MAX,
-                admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,
-                compaction_interval: DEFAULT_COMPACTION_INTERVAL,
-                background_threads_enabled: false,
-                background_fail_fast: false,
-                #[cfg(test)]
-                current_time_override: None,
+                ..base_storage_test_options(TimestampPrecision::Nanoseconds, None)
             },
         )
         .unwrap(),
