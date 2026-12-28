@@ -173,7 +173,7 @@ and benchmarks from the repository.
 ```sh
 cargo package --locked --list
 cargo package --locked
-cargo test --locked --manifest-path target/package/tsink-1.1.1/Cargo.toml
+cargo test --locked --manifest-path target/package/tsink-1.2.0/Cargo.toml
 ```
 
 ## Compare with 1.1.1
@@ -191,7 +191,7 @@ uses Bash, Git, tar, sed, diff and Cargo. Set `CARGO_TARGET_DIR` to reuse builds
 
 ```sh
 scripts/c12/check.sh
-TSINK_CANDIDATE="$PWD/target/package/tsink-1.1.1" scripts/c12/check.sh
+TSINK_CANDIDATE="$PWD/target/package/tsink-1.2.0" scripts/c12/check.sh
 TSINK_READ_RUNS=11 scripts/c12/check.sh
 TSINK_CHURN_RUNS=5 scripts/c12/check.sh
 cargo test --locked --release --lib measure_retention_churn -- --ignored --nocapture --test-threads=1

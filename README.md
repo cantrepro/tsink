@@ -17,7 +17,7 @@ or newer and a C compiler for Zstandard.
 
 ```toml
 [dependencies]
-tsink = "1.1.1"
+tsink = "1.2.0"
 ```
 
 Enable the optional `serde` feature to serialize samples, labels, series
@@ -25,13 +25,13 @@ and selections in your application. It has no effect on the database
 format.
 
 ```toml
-tsink = { version = "1.1.1", features = ["serde"] }
+tsink = { version = "1.2.0", features = ["serde"] }
 ```
 
 To build against a local checkout, use `tsink = { path = "../tsink" }`.
 Try this example with `cargo run --example basic` in the repository.
 
-**New in this checkout since 1.1.1.** Use `Config::open_existing` when
+**New in 1.2.0.** Use `Config::open_existing` when
 the directory must already contain a database. `read_selection` discovers
 series and reads their samples in one call. To inspect exclusions or
 correct a single key, run `cargo run --example safe_edit`. The
