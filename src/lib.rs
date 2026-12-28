@@ -3,6 +3,7 @@
 //! Start with [`Database`]. A metric name and an unordered set of [labels](Label)
 //! identify one series. A [`Query`] reads an exact series. Use [`SeriesSelection`]
 //! to find series by metric, label predicates or time range.
+//! [`Database::read_selection`] captures discovery and samples together.
 //!
 //! ```
 //! use tsink::{Aggregation, Database, Label, Result};
@@ -21,9 +22,13 @@
 //! [`Database::delete`] removes existing points and allows later backfills.
 //! Use [`Database::replace_range`] for an atomic correction, [`Database::upsert`]
 //! to replace a single timestamp and [`Database::mask`] to exclude future writes.
+//! To target just one [`MetricSeries`], use [`Database::delete_exact`],
+//! [`Database::replace_exact_range`] or [`Database::mask_exact`]. Inspect
+//! permanent exclusions with [`Database::masked_ranges`].
 //!
 //! [`Database::open`] uses synchronized writes and nanosecond timestamps.
 //! [`Config`] sets other units, retention, resource limits and [`Durability`].
+//! [`Config::open_existing`] requires an initialized directory.
 //! All operations are synchronous. Share the database by cloning the handle
 //! and call [`Database::close`] to report errors at shutdown.
 //!
@@ -109,7 +114,15 @@ pub struct Row {
     data_point: DataPoint,
 }
 
+// Range edits can bind many points to a single borrowed key. Never build
+// a temporary Vec<Row> (potentially huge, even before batch validation).
+pub(crate) type SampleRef<'a> = (&'a str, &'a [Label], &'a DataPoint);
+
 impl Row {
+    pub(crate) fn parts(&self) -> SampleRef<'_> {
+        (&self.metric, &self.labels, &self.data_point)
+    }
+
     /// Prepare an unlabeled sample for [`Database::insert_batch`].
     pub fn new(metric: impl Into<String>, data_point: DataPoint) -> Self {
         Self {

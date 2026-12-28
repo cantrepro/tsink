@@ -1,0 +1,257 @@
+mod context;
+
+use roaring::RoaringTreemap;
+
+use super::super::MemoryDeltaBytes;
+use super::super::*;
+
+impl ChunkStorage {
+    pub(in super::super) fn with_included_memory_delta<T, R, Measure, Mutate>(
+        &self,
+        component: &AtomicU64,
+        state: &mut T,
+        measure: Measure,
+        mutate: Mutate,
+    ) -> R
+    where
+        Measure: Fn(&T) -> usize,
+        Mutate: FnOnce(&mut T) -> R,
+    {
+        if !self.memory.accounting_enabled {
+            return mutate(state);
+        }
+
+        let before = measure(state);
+        let result = mutate(state);
+        let after = measure(state);
+        MemoryDeltaBytes::between(before, after).apply(component);
+        result
+    }
+
+    pub(in super::super) fn active_state_memory_usage_bytes(state: &ActiveSeriesState) -> usize {
+        Self::active_state_bytes_with(state, |head| head.builder_value_heap_bytes)
+    }
+
+    fn active_state_memory_usage_bytes_reconciled(state: &ActiveSeriesState) -> usize {
+        Self::active_state_bytes_with(state, |head| {
+            head.builder.iter_points().fold(0usize, |bytes, point| {
+                bytes.saturating_add(point.value.heap_bytes())
+            })
+        })
+    }
+
+    fn active_state_bytes_with(
+        state: &ActiveSeriesState,
+        value_bytes: impl Fn(&state::ActivePartitionHead) -> usize,
+    ) -> usize {
+        state.partition_heads.values().fold(
+            std::mem::size_of::<ActiveSeriesState>(),
+            |bytes, head| {
+                bytes
+                    .saturating_add(state::ActivePartitionHead::ENTRY_BYTES)
+                    .saturating_add(head.builder.allocated_bytes())
+                    .saturating_add(value_bytes(head))
+            },
+        )
+    }
+
+    pub(in super::super) fn chunk_memory_usage_bytes(chunk: &Chunk) -> usize {
+        let mut bytes = std::mem::size_of::<Chunk>()
+            .saturating_add(
+                chunk
+                    .points
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<ChunkPoint>()),
+            )
+            .saturating_add(chunk.encoded_payload.capacity());
+
+        for point in &chunk.points {
+            bytes = bytes.saturating_add(point.value.heap_bytes());
+        }
+
+        bytes
+    }
+
+    pub(in super::super) fn hash_map_memory_usage_bytes<K, V>(map: &HashMap<K, V>) -> usize {
+        map.capacity().saturating_mul(std::mem::size_of::<(K, V)>())
+    }
+
+    // A single addition can trigger a resize. Estimate the whole extra
+    // allocation, allowing for vacant buckets as in the standard hash map.
+    pub(in super::super) fn hash_map_growth_bytes<K, V>(
+        map: &HashMap<K, V>,
+        extra: usize,
+    ) -> usize {
+        let required = map.len().saturating_add(extra);
+        if required <= map.capacity() {
+            return 0;
+        }
+        let buckets = required
+            .saturating_add(required.div_ceil(7))
+            .max(4)
+            .checked_next_power_of_two()
+            .unwrap_or(usize::MAX);
+        buckets
+            .saturating_sub(map.capacity())
+            .saturating_mul(size_of::<(K, V)>())
+    }
+
+    pub(in super::super) fn btree_set_series_id_memory_usage_bytes(
+        set: &BTreeSet<SeriesId>,
+    ) -> usize {
+        set.len().saturating_mul(std::mem::size_of::<SeriesId>())
+    }
+
+    pub(in super::super) fn bitmap_memory_usage_bytes(bitmap: &RoaringTreemap) -> usize {
+        if bitmap.is_empty() {
+            0
+        } else {
+            bitmap.serialized_size()
+        }
+    }
+
+    pub(in super::super) fn tombstone_map_memory_usage_bytes(
+        tombstones: &crate::engine::tombstone::TombstoneMap,
+    ) -> usize {
+        let mut bytes = Self::hash_map_memory_usage_bytes::<
+            SeriesId,
+            Vec<crate::engine::tombstone::TombstoneRange>,
+        >(tombstones);
+        for ranges in tombstones.values() {
+            bytes =
+                bytes.saturating_add(ranges.capacity().saturating_mul(std::mem::size_of::<
+                    crate::engine::tombstone::TombstoneRange,
+                >()));
+        }
+        bytes
+    }
+
+    pub(in super::super) fn persisted_segment_state_memory_usage_bytes(
+        root: &std::path::Path,
+        state: &super::super::state::PersistedSegmentState,
+    ) -> usize {
+        let mut bytes = root.as_os_str().len().saturating_add(std::mem::size_of::<
+            super::super::state::PersistedSegmentState,
+        >());
+        if let Some(time_bucket_postings) = &state.time_bucket_postings {
+            bytes = bytes.saturating_add(
+                std::mem::size_of::<super::super::state::PersistedSegmentTimeBucketIndex>()
+                    .saturating_add(
+                        time_bucket_postings
+                            .buckets
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<RoaringTreemap>()),
+                    ),
+            );
+            for bucket in &time_bucket_postings.buckets {
+                if !bucket.is_empty() {
+                    bytes = bytes.saturating_add(bucket.serialized_size());
+                }
+            }
+        }
+        bytes = bytes.saturating_add(Self::hash_map_memory_usage_bytes::<
+            SeriesId,
+            Vec<PersistedChunkRef>,
+        >(&state.chunk_refs_by_series));
+        for refs in state.chunk_refs_by_series.values() {
+            bytes = bytes.saturating_add(
+                refs.capacity()
+                    .saturating_mul(std::mem::size_of::<PersistedChunkRef>()),
+            );
+        }
+        bytes
+    }
+
+    pub(in super::super) fn persisted_index_included_memory_usage_bytes(
+        index: &PersistedIndexState,
+    ) -> usize {
+        let mut bytes = Self::hash_map_memory_usage_bytes::<SeriesId, Vec<PersistedChunkRef>>(
+            &index.chunk_refs,
+        )
+        .saturating_add(Self::hash_map_memory_usage_bytes::<
+            u64,
+            std::sync::OnceLock<crate::engine::encoder::TimestampSearchIndex>,
+        >(&index.chunk_timestamp_indexes))
+        .saturating_add(
+            Self::hash_map_memory_usage_bytes::<usize, Arc<PlatformMmap>>(&index.segment_maps),
+        )
+        .saturating_add(index.merged_postings.memory_usage_bytes())
+        .saturating_add(Self::bitmap_memory_usage_bytes(
+            &index.runtime_metadata_delta_series_ids,
+        ));
+
+        for refs in index.chunk_refs.values() {
+            bytes = bytes.saturating_add(
+                refs.capacity()
+                    .saturating_mul(std::mem::size_of::<PersistedChunkRef>()),
+            );
+        }
+        for search_index in index.chunk_timestamp_indexes.values() {
+            if let Some(search_index) = search_index.get() {
+                bytes = bytes.saturating_add(search_index.memory_usage_bytes());
+            }
+        }
+        for (root, state) in &index.segments_by_root {
+            bytes = bytes.saturating_add(Self::persisted_segment_state_memory_usage_bytes(
+                root, state,
+            ));
+        }
+        bytes
+    }
+
+    pub(in super::super) fn persisted_index_persisted_mmap_bytes(
+        index: &PersistedIndexState,
+    ) -> usize {
+        index
+            .segment_maps
+            .values()
+            .fold(0usize, |acc, mapped| acc.saturating_add(mapped.len()))
+    }
+
+    pub(in super::super) fn prune_empty_active_series(&self) {
+        if !self.memory.accounting_enabled {
+            for shard in &self.chunks.active_builders {
+                shard.write().retain(|_, state| !state.is_empty());
+            }
+            return;
+        }
+
+        for shard in &self.chunks.active_builders {
+            let mut active = shard.write();
+            let mut removed_bytes = 0usize;
+            active.retain(|_, state| {
+                let keep = !state.is_empty();
+                if !keep {
+                    removed_bytes =
+                        removed_bytes.saturating_add(Self::active_state_memory_usage_bytes(state));
+                }
+                keep
+            });
+            self.memory
+                .account_chunks(MemoryDeltaBytes::from_totals(0, removed_bytes));
+        }
+    }
+
+    pub(in super::super) fn mark_persisted_chunk_watermarks(
+        &self,
+        watermarks: &HashMap<SeriesId, u64>,
+    ) {
+        if watermarks.is_empty() {
+            return;
+        }
+
+        let mut persisted = self.chunks.persisted_chunk_watermarks.write();
+        self.with_included_memory_delta(
+            &self.memory.metadata_used_bytes,
+            &mut persisted,
+            |persisted| Self::hash_map_memory_usage_bytes::<SeriesId, u64>(persisted),
+            |persisted| {
+                for (series_id, watermark) in watermarks {
+                    let entry = persisted.entry(*series_id).or_insert(0);
+                    *entry = (*entry).max(*watermark);
+                }
+            },
+        );
+        drop(persisted);
+    }
+}

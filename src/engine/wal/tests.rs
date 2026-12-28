@@ -1292,6 +1292,35 @@ fn sync_failure_after_flush_rolls_back_frame_and_preserves_replay_bookkeeping() 
 }
 
 #[test]
+fn publication_holds_the_writer_until_the_memory_handoff() -> crate::Result<()> {
+    let root = TempDir::new()?;
+    let wal = FramedWal::open(
+        root.path(),
+        WalSyncMode::Periodic(std::time::Duration::from_secs(3600)),
+    )?;
+    let payload = encode_series_definition(&definition(1))?;
+    let bytes = FramedWal::frame_size_bytes_for_payload_len(payload.len());
+    let mut write = wal.begin_logical_write(bytes)?;
+    write.append_series_definition_payload(&payload)?;
+    let staged = write.persist_pending()?;
+    assert_eq!(write.publish()?, staged);
+
+    // Progress can be observed here, but even a woken sync worker must
+    // acquire the writer before it can advance the durable boundary.
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            assert!(wal.writer.try_lock().is_none());
+            assert_eq!(wal.current_published_highwater(), staged);
+            assert!(wal.current_durable_highwater() < staged);
+        });
+    });
+    drop(write);
+    wal.sync()?;
+    assert_eq!(wal.current_durable_highwater(), staged);
+    Ok(())
+}
+
+#[test]
 fn periodic_append_skips_sync_until_interval_boundary() {
     let temp_dir = TempDir::new().unwrap();
     let wal = FramedWal::open(

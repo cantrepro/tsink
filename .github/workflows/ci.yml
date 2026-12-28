@@ -79,7 +79,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked --lib generated_histories_match_the_reference -- --nocapture
+      - run: cargo test --locked --lib histories_ -- --nocapture
 
   miri:
     if: github.event_name == 'workflow_dispatch'
@@ -96,6 +96,9 @@ jobs:
           rollback_invalidates_missing_label deleting_the_retention_anchor
           expiration_trims_sealed_and_active_points
           cleanup_preserves_temporarily_hidden_points
+          scheduled_cleanup_reuses_a_slot
+          rejected_edits_do_not_trigger_expiry
+          failed_edit_admission_leaves_expiry
 
   soak:
     if: github.event_name == 'workflow_dispatch'

@@ -30,6 +30,7 @@ pub(super) fn hit(point: &str) {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Fault {
     WalFull,
+    WalTruncate,
     SegmentFull,
     MetadataFull,
     RenameDenied,

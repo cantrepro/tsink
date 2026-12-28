@@ -16,6 +16,7 @@ types. An incompatible write rejects the entire batch.
 | The name and all labels | `db.query(name).labels(&labels)` | One series. Omitting labels selects only the unlabeled series. |
 | The name and a time range | `db.read_metric(name, range)` | All nonempty series for the metric, sorted by label set. |
 | A subset of labels or a pattern | `db.series(&selection)` | Matching series identities, optionally restricted to a time range. |
+| A predicate and a range to read | `db.read_selection(&selection, range)` | Discover keys and read their points in one captured view, including empty results for qualifying keys. |
 | A list of series | `db.read_many(&series, range)` | One result per input series, in order. A missing series has an empty vector. |
 | A large result | `db.query(&key.name).labels(&key.labels).iter()?` | A lazy iterator for one series at a time. |
 
@@ -40,17 +41,21 @@ fn main() -> Result<()> {
         .with_metric("temperature")
         .with_matcher(SeriesMatcher::equal("room", "lab"))
         .with_range(0..10);
-    let probes = db.series(&lab)?;
-    assert_eq!(probes.len(), 2);
-    let readings = db.read_many(&probes, 0..10)?;
+    let readings = db.read_selection(&lab, 0..10)?;
+    assert_eq!(readings.len(), 2);
     assert_eq!(readings[0].points[0].value_as_f64(), Some(19.5));
     db.close()
 }
 ```
 
-The time range in a selection filters which series qualify. A subsequent
-read takes its own range. This lets you find probes active in the last
-minute and fetch a full day for just those probes.
+The selection range filters **which keys qualify**. A key must have at
+least one visible point there, or anywhere if no range was supplied.
+The second range independently controls **which points to return**. For
+example, find probes active today and read yesterday's history for each.
+A probe first installed today still has a row, with an empty `points`
+vector. Results follow `series` order. A filtered selection sorts by metric
+and canonical labels. An unrestricted selection follows registration
+order, which can change after a full removal and reintroduction.
 
 ## Order and visibility
 
@@ -71,8 +76,8 @@ iterator unchanged. Drop it when finished to release segment references.
 Use `collect_into` to reuse an output vector across repeated reads, even
 with pagination. A failed read leaves the output vector empty.
 
-Each `read_many` or `read_metric` call captures its full set of series at
-one point in time with a shared retention cutoff. A batch that commits
+Each `read_selection`, `read_many` or `read_metric` call captures its full
+set of series at one point in time with a shared retention cutoff. A batch that commits
 during decoding cannot appear in just part of the result. Separate calls
 capture separate views, including a call to `series` followed by `read_many`.
 
@@ -144,22 +149,40 @@ Choose the operation by what should happen to existing and future samples.
 | `delete(&selection)` | Remove existing samples in the selection. Later backfills are visible. |
 | `replace_range(&selection, &rows)` | Atomically delete matching samples and insert the supplied rows. Distinct replacement values at one timestamp survive. |
 | `mask(&selection)` | Permanently hide the range for the matched series. A future insert, upsert or replacement in a mask rejects the whole batch with `RangeMasked`. |
+| `delete_exact(&key, range)` | Remove points of one complete key. Allow later backfills. |
+| `replace_exact_range(&key, range, &points)` | Replace one key atomically. Each `DataPoint` belongs to that key. An empty slice deletes. |
+| `mask_exact(&key, range)` | Permanently exclude this range for one key with a visible match. |
+| `masked_ranges(&key)` | Inspect the permanent exclusions, even after all visible samples disappear. |
+
+Pass a complete `MetricSeries` to the exact calls. Labels can be in any
+order. A key with no `room` label is distinct from one with `room=""`.
+A key with an extra label is also distinct. A matcher for `room=""` can
+select both absent and empty labels and allows extra labels.
+
+An unknown key returns zero matches on deletion or masking. A nonempty
+replacement can create it. A point outside the range returns
+`ReplacementOutsideSelection` with its zero-based index. One invalid or
+masked point rejects the whole change. See the [working example](../examples/safe_edit.rs).
+
+To edit only the unlabeled `temperature` series, pass an empty label set.
+A selection by metric name alone would also include every labeled sensor.
 
 ```rust
 # fn main() -> tsink::Result<()> {
-use tsink::{DataPoint, Database, SeriesSelection, TsinkError};
+use tsink::{DataPoint, Database, MetricSeries, TsinkError};
 let db = Database::in_memory()?;
-db.insert("temperature", 10, 99.0)?;
-let bad = SeriesSelection::new().with_metric("temperature").with_range(10..20);
-assert_eq!(db.delete(&bad)?.matched_series, 1);
-db.insert("temperature", 10, 21.0)?;
-db.upsert("temperature", 10, 20.5)?;
-assert_eq!(db.query("temperature").collect()?, [DataPoint::new(10, 20.5)]);
+let metric = "temperature";
+let key = MetricSeries { name: metric.into(), labels: vec![] };
+db.insert(metric, 10, 99.0)?;
+assert_eq!(db.delete_exact(&key, 10..20)?.matched_series, 1);
+db.insert(metric, 10, 21.0)?; // Deletion allows a backfill.
+db.upsert(metric, 10, 20.5)?;
+assert_eq!(db.query(metric).collect()?, [DataPoint::new(10, 20.5)]);
 
-db.mask(&bad)?;
-assert!(matches!(db.insert("temperature", 15, 22.0),
+db.mask_exact(&key, 10..20)?;
+assert!(matches!(db.insert(metric, 15, 22.0),
     Err(TsinkError::RangeMasked { timestamp: 15 })));
-db.insert("temperature", 20, 21.5)?; // The end is excluded.
+db.insert(metric, 20, 21.5)?; // The end is excluded.
 # db.close() }
 ```
 
@@ -170,13 +193,23 @@ identity, including its labels. It leaves other series alone, even future
 series that would satisfy the same matcher. There is no unmask operation.
 Masks saved by older versions keep these rules.
 
-Preview with `db.series(&selection)`. If matches must stay fixed until
-the edit, coordinate writers between the two calls. For `replace_range`,
-all replacement rows must match the metric, label predicates and range.
-The selection can include new series. `ReplacementOutsideSelection`
-identifies the first mismatched row by zero-based index. An empty batch
-acts like `delete`. Use an explicit range unless you intend to replace
-the full history of the selected series.
+`masked_ranges` returns sorted, disjoint half-open intervals, merging
+overlap and adjacency. Unknown and unmasked keys yield an empty vector.
+Ordinary deletion and expiry never appear. Inspection reads metadata
+without registering the key or reserving point-query memory. The caller
+owns the returned vector.
+
+Preview with `db.series(&selection)` or use `read_selection` to see
+the values too. If matches or values must stay fixed until the edit,
+coordinate writers between the two calls.
+
+`replace_range` removes points from every matching series in the range,
+even those with no replacement rows. An empty batch acts like `delete`.
+Use an explicit range unless you intend to replace the full history of
+the selected series. Replacement rows can create new series, but each
+row must match the metric, label predicates and range.
+`ReplacementOutsideSelection` gives the first mismatched row's zero-based
+index.
 
 All rows must pass type and retention checks. Removing the final stored
 point releases the series identity and its cardinality slot unless a

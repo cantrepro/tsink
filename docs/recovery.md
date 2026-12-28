@@ -2,6 +2,24 @@
 
 ## Existing v1 databases
 
+Use `Config::open_existing(path)` when a typo, missing mount or empty
+directory should fail. It requires the directory, its `tsink.meta`
+identity and its `.tsink.lock` file. A database initialized and closed
+without any samples is valid. Missing parents, an empty directory, or
+only a lock and a staged identity cannot trigger initialization.
+Use `Config::open` for first use.
+
+Both calls take the exclusive lock and validate the identity, precision,
+formats and required files. **Opening is writable.** A successful open
+can repair indexes, replay the WAL, finish interrupted edits and apply
+retention. Restore a backup to a disposable directory before inspection.
+Do not move the directory or replace its files while a handle owns it.
+
+The additions since 1.1.1 use the same v1 files. Keep the original unit
+and durability settings. Review [cardinality and expiry](configuration.md#timestamps-and-expiry)
+if your application depends on an expired key retaining its type under
+a finite limit. Back up first and close cleanly before switching binaries.
+
 You can open a clean 1.0 directory directly in tsink 1.1. Previously recorded
 deletion ranges remain permanent masks. Change callers that need that behavior to
 `db.mask(&selection)` and handle `TsinkError::RangeMasked` for rejected
@@ -79,10 +97,12 @@ Keep the last known good copy until the replacement has been checked.
 
 ## Restart after interruption
 
-Open the original directory using its usual configuration. Check the path
-and mount first. Opening a missing or empty directory creates a database.
-A nonempty directory without a valid identity is refused unless it holds
-only the lock or temporary identity from interrupted initialization.
+Open the original directory using its usual configuration and
+`open_existing`. Check the path and mount first. Ordinary `open` on a
+missing or empty directory creates a database.
+Only ordinary `open` accepts a directory holding just the lock or
+temporary identity from interrupted initialization. Both calls reject
+an unrelated nonempty directory.
 Give each database a separate directory outside the others. The root
 cannot be a symlink. Relative paths and links in parent directories are resolved at
 open, so a later working directory change does not redirect an open handle.

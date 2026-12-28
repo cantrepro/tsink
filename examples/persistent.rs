@@ -15,7 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     db.close()?;
 
     // Reapply the retention policy and use the original timestamp unit.
-    let reopened = config.open(root.path())?;
+    let reopened = config.open_existing(root.path())?;
     let point = reopened.query("fan_rpm").latest()?;
     assert_eq!(point, Some(DataPoint::new(now, 840_u64)));
     println!(

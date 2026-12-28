@@ -248,6 +248,10 @@ impl Writer {
         let buffered = self.file.take().ok_or_else(|| invalid("writer disabled"))?;
         let capacity = buffered.capacity();
         let (mut file, _) = buffered.into_parts();
+        #[cfg(test)]
+        if crate::engine::interruption::Fault::WalTruncate.take() {
+            return Err(std::io::Error::other("injected WAL truncation failure").into());
+        }
         file.set_len(start)?;
         file.sync_data()?;
         // Truncation does not rewind the cursor past bytes already flushed.

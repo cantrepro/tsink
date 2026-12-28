@@ -71,6 +71,12 @@ pub(crate) const MAX_WRITE_BYTES: usize = 64 * 1024 * 1024;
 // its full definition size so the total also bounds a transaction's WAL
 // definition records, regardless of which series already exist.
 pub(crate) fn validate_batch(rows: &[crate::Row]) -> Result<()> {
+    validate_samples(rows.iter().map(crate::Row::parts))
+}
+
+pub(crate) fn validate_samples<'a>(
+    rows: impl ExactSizeIterator<Item = crate::SampleRef<'a>>,
+) -> Result<()> {
     if rows.len() > MAX_WRITE_ROWS {
         return Err(TsinkError::BatchTooLarge {
             unit: "rows",
@@ -79,17 +85,18 @@ pub(crate) fn validate_batch(rows: &[crate::Row]) -> Result<()> {
         });
     }
     let mut bytes = 0usize;
-    for row in rows {
-        validate_row(row)?;
-        let key_bytes = row.labels().iter().fold(12 + row.metric().len(), |n, l| {
+    for (metric, labels, point) in rows {
+        validate_metric(metric)?;
+        validate_labels(labels)?;
+        if matches!(point.timestamp, i64::MIN | i64::MAX) {
+            return Err(TsinkError::InvalidTimestamp(point.timestamp));
+        }
+        let key_bytes = labels.iter().fold(12 + metric.len(), |n, l| {
             n.saturating_add(4 + l.name.len() + l.value.len())
         });
-        bytes =
-            bytes
-                .saturating_add(key_bytes)
-                .saturating_add(crate::engine::encoder::variable_bytes(
-                    &row.data_point().value,
-                ));
+        bytes = bytes
+            .saturating_add(key_bytes)
+            .saturating_add(crate::engine::encoder::variable_bytes(&point.value));
         if bytes > MAX_WRITE_BYTES {
             return Err(TsinkError::BatchTooLarge {
                 unit: "bytes of keys and variable data",
@@ -97,16 +104,6 @@ pub(crate) fn validate_batch(rows: &[crate::Row]) -> Result<()> {
                 limit: MAX_WRITE_BYTES,
             });
         }
-    }
-    Ok(())
-}
-
-fn validate_row(row: &crate::Row) -> Result<()> {
-    validate_metric(row.metric())?;
-    validate_labels(row.labels())?;
-    let timestamp = row.data_point().timestamp;
-    if matches!(timestamp, i64::MIN | i64::MAX) {
-        return Err(TsinkError::InvalidTimestamp(timestamp));
     }
     Ok(())
 }

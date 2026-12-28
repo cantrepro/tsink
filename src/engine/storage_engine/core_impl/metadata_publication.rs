@@ -1,0 +1,98 @@
+use super::super::{
+    AtomicU64, BTreeSet, ChunkStorage, PersistedIndexState, RwLock, SeriesId, SeriesRegistry,
+};
+use super::utilities::normalized_series_ids;
+use super::write_memory::with_included_memory_delta;
+use super::LifecyclePublicationContext;
+
+#[derive(Clone, Copy)]
+pub(in crate::engine::storage_engine) struct RuntimeMetadataDeltaWriteContext<'a> {
+    pub(in crate::engine::storage_engine) accounting_enabled: bool,
+    pub(in crate::engine::storage_engine) materialized_series: &'a RwLock<BTreeSet<SeriesId>>,
+    pub(in crate::engine::storage_engine) persisted_index: &'a RwLock<PersistedIndexState>,
+    pub(in crate::engine::storage_engine) persisted_index_used_bytes: &'a AtomicU64,
+}
+
+impl<'a> RuntimeMetadataDeltaWriteContext<'a> {
+    pub(in crate::engine::storage_engine) fn reconcile_series_ids<I>(self, series_ids: I)
+    where
+        I: IntoIterator<Item = SeriesId>,
+    {
+        let series_ids = normalized_series_ids(series_ids);
+        if series_ids.is_empty() {
+            return;
+        }
+
+        let mut persisted_index = self.persisted_index.write();
+        with_included_memory_delta(
+            self.accounting_enabled,
+            self.persisted_index_used_bytes,
+            &mut persisted_index,
+            |persisted_index| {
+                ChunkStorage::bitmap_memory_usage_bytes(
+                    &persisted_index.runtime_metadata_delta_series_ids,
+                )
+            },
+            |persisted_index| self.reconcile_series_ids_locked(persisted_index, series_ids),
+        );
+    }
+
+    pub(in crate::engine::storage_engine) fn reconcile_series_ids_locked<I>(
+        self,
+        persisted_index: &mut PersistedIndexState,
+        series_ids: I,
+    ) where
+        I: IntoIterator<Item = SeriesId>,
+    {
+        let materialized_series = self.materialized_series.read();
+        for series_id in series_ids {
+            if materialized_series.contains(&series_id)
+                && !persisted_index.chunk_refs.contains_key(&series_id)
+            {
+                persisted_index
+                    .runtime_metadata_delta_series_ids
+                    .insert(series_id);
+            } else {
+                persisted_index
+                    .runtime_metadata_delta_series_ids
+                    .remove(series_id);
+            }
+        }
+    }
+
+    pub(in crate::engine::storage_engine) fn rebuild_locked(
+        self,
+        persisted_index: &mut PersistedIndexState,
+    ) {
+        let materialized_series = self.materialized_series.read();
+        let mut delta_series_ids = roaring::RoaringTreemap::new();
+        for series_id in materialized_series.iter().copied() {
+            if !persisted_index.chunk_refs.contains_key(&series_id) {
+                delta_series_ids.insert(series_id);
+            }
+        }
+        persisted_index.runtime_metadata_delta_series_ids = delta_series_ids;
+    }
+}
+
+impl<'a> LifecyclePublicationContext<'a> {
+    pub(in crate::engine::storage_engine) fn mutate_registry<R>(
+        self,
+        mutate: impl FnOnce(&mut SeriesRegistry) -> R,
+    ) -> R {
+        mutate(&mut self.registry.write())
+    }
+}
+
+impl ChunkStorage {
+    pub(in crate::engine::storage_engine) fn runtime_metadata_delta_write_context(
+        &self,
+    ) -> RuntimeMetadataDeltaWriteContext<'_> {
+        RuntimeMetadataDeltaWriteContext {
+            accounting_enabled: self.memory.accounting_enabled,
+            materialized_series: &self.visibility.materialized_series,
+            persisted_index: &self.persisted.persisted_index,
+            persisted_index_used_bytes: &self.memory.persisted_index_used_bytes,
+        }
+    }
+}

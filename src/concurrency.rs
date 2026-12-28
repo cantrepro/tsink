@@ -95,6 +95,22 @@ pub(crate) struct SemaphoreGuard<'a> {
     count: usize,
 }
 
+impl SemaphoreGuard<'_> {
+    // An in-memory sweep can run inside write admission. Only the sole
+    // writer may change registry bindings, and it must never wait here:
+    // a competing writer may itself be waiting for cleanup to free memory.
+    pub(crate) fn try_drain_others(&self) -> Option<SemaphoreGuard<'_>> {
+        let mut permits = self.semaphore.permits.lock();
+        if permits.available != self.semaphore.capacity - self.count {
+            return None;
+        }
+        Some(SemaphoreGuard {
+            semaphore: self.semaphore,
+            count: std::mem::take(&mut permits.available),
+        })
+    }
+}
+
 impl Drop for SemaphoreGuard<'_> {
     fn drop(&mut self) {
         let mut permits = self.semaphore.permits.lock();

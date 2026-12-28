@@ -293,6 +293,35 @@ fn paged_registry_round_trips_ids_families_and_unfilled_ids() -> crate::Result<(
         assert!(loaded.resolve_or_insert("new", &[])?.series_id > provisional.series_id);
         super::assert_memory_usage_reconciled(&loaded);
     }
+    // An expiry checkpoint compacts private dictionary IDs without
+    // renumbering any surviving series or changing the live registry.
+    let expired = (4..=48).step_by(4).collect();
+    crate::engine::binio::with_metadata_limit(128, || {
+        registry.persist_excluding(&index, &expired)
+    })?;
+    assert_eq!(&std::fs::read(&index)?[..8], b"RIDX\x04\0\0\0");
+    let loaded = SeriesRegistry::load_from_path(&index)?;
+    assert_eq!(loaded.series_count(), 12);
+    assert_eq!(loaded.metric_dictionary_len(), 1);
+    assert_eq!(loaded.label_name_dictionary_len(), 2);
+    assert_eq!(loaded.label_value_dictionary_len(), 13);
+    assert_eq!(
+        loaded.next_series_id_value(),
+        registry.next_series_id_value()
+    );
+    for id in (2..=48).step_by(2) {
+        assert!(registry.decode_series_key(id).is_some());
+        if expired.contains(&id) {
+            assert!(loaded.decode_series_key(id).is_none());
+        } else {
+            assert_eq!(loaded.decode_series_key(id), registry.decode_series_key(id));
+            assert_eq!(
+                loaded.series_value_family(id),
+                registry.series_value_family(id)
+            );
+        }
+    }
+    super::assert_memory_usage_reconciled(&loaded);
     Ok(())
 }
 

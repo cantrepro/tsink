@@ -1,5 +1,6 @@
 mod pages;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
@@ -19,6 +20,26 @@ use crate::engine::fs_utils::{
     path_exists_no_follow, sync_parent_dir, write_file_atomically_with, MetadataWriter,
 };
 use crate::{Result, TsinkError};
+
+// Rewrite the private snapshot's references to dense IDs, returning the
+// original dictionary entries in file order. Leave the live IDs alone until
+// both checkpoint and delta retirement succeed.
+fn compact_ids<'a>(
+    count: usize,
+    ids: impl Iterator<Item = &'a mut DictionaryId>,
+) -> Vec<DictionaryId> {
+    let mut remap = vec![None; count];
+    let mut sources = Vec::new();
+    for id in ids {
+        let old = *id;
+        *id = *remap[old as usize].get_or_insert_with(|| {
+            let new = sources.len() as DictionaryId;
+            sources.push(old);
+            new
+        });
+    }
+    sources
+}
 
 impl SeriesRegistry {
     pub fn incremental_dir(snapshot_path: &Path) -> PathBuf {
@@ -74,14 +95,29 @@ impl SeriesRegistry {
     }
 
     pub fn persist_to_path(&self, path: &Path) -> Result<()> {
-        write_file_atomically_with(path, |out| self.write_snapshot(out))
+        self.persist_excluding(path, &BTreeSet::new())
     }
 
-    fn write_snapshot(&self, out: &mut MetadataWriter) -> Result<()> {
+    pub(in crate::engine) fn persist_excluding(
+        &self,
+        path: &Path,
+        excluded: &BTreeSet<SeriesId>,
+    ) -> Result<()> {
+        write_file_atomically_with(path, |out| self.write_snapshot(out, excluded))
+    }
+
+    fn write_snapshot(
+        &self,
+        out: &mut MetadataWriter,
+        excluded: &BTreeSet<SeriesId>,
+    ) -> Result<()> {
         // While this registry is shared, dictionaries can only grow.
         // Capture their prefixes after taking the committed definitions so
         // all referenced strings are present without locking across I/O.
         let mut series = self.series_definitions_with_families();
+        if !excluded.is_empty() {
+            series.retain(|(entry, _)| !excluded.contains(&entry.series_id));
+        }
         series.sort_unstable_by_key(|(entry, _)| entry.series_id);
         let next_id = self.next_series_id_value();
         let dictionaries = [
@@ -89,16 +125,49 @@ impl SeriesRegistry {
             &self.label_name_dict,
             &self.label_value_dict,
         ];
+        // A retention checkpoint already visits every definition. Avoid
+        // constructing another registry and its postings just to serialize it.
+        let sources = if excluded.is_empty() {
+            [None, None, None]
+        } else {
+            let [metrics, names, values] = dictionaries.map(|lock| lock.read().len());
+            [
+                Some(compact_ids(
+                    metrics,
+                    series.iter_mut().map(|(s, _)| &mut s.metric_id),
+                )),
+                Some(compact_ids(
+                    names,
+                    series
+                        .iter_mut()
+                        .flat_map(|(s, _)| s.label_pairs.iter_mut().map(|p| &mut p.name_id)),
+                )),
+                Some(compact_ids(
+                    values,
+                    series
+                        .iter_mut()
+                        .flat_map(|(s, _)| s.label_pairs.iter_mut().map(|p| &mut p.value_id)),
+                )),
+            ]
+        };
 
         // Size the logical v3 index before allocating or compressing it.
         let mut size = 52usize + 4;
-        let counts = dictionaries.map(|lock| {
+        let mut counts = [0; 3];
+        for ((lock, source), count) in dictionaries.iter().zip(&sources).zip(&mut counts) {
             let dict = lock.read();
-            for (_, value) in dict.entries() {
-                size = size.saturating_add(8 + value.len());
+            if let Some(ids) = source {
+                for &id in ids {
+                    size = size.saturating_add(8 + dict.by_id[id as usize].len());
+                }
+                *count = ids.len();
+            } else {
+                for (_, value) in dict.entries() {
+                    size = size.saturating_add(8 + value.len());
+                }
+                *count = dict.len();
             }
-            dict.len()
-        });
+        }
         for (entry, _) in &series {
             size = size.saturating_add(16 + 8 * entry.label_pairs.len());
         }
@@ -115,16 +184,17 @@ impl SeriesRegistry {
         append_u64(bytes, REGISTRY_SECTION_VALUE_FAMILY);
         append_u64(bytes, 0);
 
-        for (lock, count) in dictionaries.into_iter().zip(counts) {
+        for ((lock, source), count) in dictionaries.into_iter().zip(sources).zip(counts) {
             let mut dict = lock.read();
             for id in 0..count {
-                let length = 8 + dict.by_id[id].len();
+                let old = source.as_ref().map_or(id, |ids| ids[id] as usize);
+                let length = 8 + dict.by_id[old].len();
                 let bytes = if pages.fits(length) {
                     pages.record(length)?
                 } else {
                     parking_lot::RwLockReadGuard::unlocked(&mut dict, || pages.record(length))?
                 };
-                write_dict_entry(bytes, id as u32, &dict.by_id[id])?;
+                write_dict_entry(bytes, id as u32, &dict.by_id[old])?;
             }
         }
 

@@ -238,7 +238,8 @@ pub struct DeleteSeriesResult {
     pub matched_series: u64,
     /// Series from which points were removed, or whose permanent mask changed.
     /// The field keeps its historical name for compatibility. Only
-    /// [`crate::Database::mask`] creates a permanent tombstone.
+    /// [`crate::Database::mask`] and [`crate::Database::mask_exact`] create
+    /// permanent tombstones.
     pub tombstones_applied: u64,
 }
 

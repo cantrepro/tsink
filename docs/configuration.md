@@ -1,7 +1,8 @@
 # Configuring a database
 
 Start with `Database::in_memory()` or `Database::open(path)`. For other
-settings build a `Config`, then call `in_memory()` or `open(path)`. Keep
+settings build a `Config`, then call `in_memory()`, `open(path)` or
+[`open_existing(path)`](recovery.md#existing-v1-databases). Keep
 the configuration with the application and reapply it on every open.
 Timestamp precision is recorded in the directory. Changing it requires
 exporting and converting the timestamps. Reopening with a different
@@ -23,7 +24,7 @@ retention policy can permanently remove data.
 | `with_write_timeout` | 30 seconds | Bounds waiting for admission. A running operation can take longer. |
 | `with_memory_budget` | Unlimited | Sets an approximate admission budget in bytes. |
 | `with_query_memory_budget` | Unlimited | Limits estimated bytes shared by simultaneous point reads and iterators. |
-| `with_cardinality_limit` | Unlimited | Bounds allocated series identities. Expired series and permanent masks can still hold a slot. |
+| `with_cardinality_limit` | Unlimited | Bounds allocated identities. With a finite limit, physical expiry can free slots. Permanent masks keep theirs. |
 | `with_wal_size_limit` | Unlimited | Limits active log bytes including repeated series definitions and frame overhead. |
 
 All duration settings use `std::time::Duration`. Retention and partition
@@ -62,6 +63,9 @@ vectors during collection. A shared input can be charged to several
 readers. The engine applies the captured retention cutoff and skips
 fully masked ranges before reserving space for the matching inputs.
 A partially visible encoded chunk can still require room for a full decode.
+When the selection and sample ranges differ, `read_selection` may need
+to keep inputs for both ranges until it has verified membership. It
+releases those membership checks before collecting the result points.
 If the pool is full, reads return `QueryMemoryBudgetExceeded`. A streaming
 iterator can report the error mid-read. Drop unused iterators, reduce
 concurrency or read a smaller range before retrying. `query_memory_bytes`
@@ -111,8 +115,27 @@ advances. Removing or masking it can make older samples visible again.
 Physical cleanup always uses wall time minus the duration. Disk maintenance
 runs in the background. In memory, writes periodically reclaim expired
 samples. Admission pressure, `flush()` and `sync()` can run cleanup sooner.
-An idle in-memory database has no timer. Expired identities and masks may
-remain allocated. Existing iterators retain captured data until dropped.
+An idle in-memory database has no timer. Existing iterators retain captured
+data until dropped.
+
+With **a finite cardinality limit**, an expired series frees its slot
+after the last stored point disappears and the engine can safely retire
+the identity. A partially live series, temporary hiding by clock skew,
+a pending writer, a replayable log or a permanent mask can delay or prevent
+release. `stats().series` counts allocated identities, including invisible
+ones. A later write after release starts a fresh identity and can use a
+different value family.
+
+If a write returns `CardinalityLimitExceeded`, let other writers finish,
+call `flush()` to run cleanup, check the count and retry when space is
+available. On disk this can wait for retention work, retire the WAL and
+write a registry checkpoint. A logged `sync()` alone only synchronizes
+the log and pending mask metadata. Cleanup errors can leave capacity
+occupied. Resolve the error and retry the flush.
+
+Unlimited cardinality preserves the 1.1 behavior. Expiry can leave the
+identity and its value family registered until reopen. Applications
+rotating through many distinct labels should set a finite limit.
 
 Expiry cannot guarantee erasure by a deadline. The [persistence
 example](../examples/persistent.rs) uses the system clock in seconds.

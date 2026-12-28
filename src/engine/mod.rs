@@ -23,7 +23,6 @@ pub mod query;
 pub mod segment;
 /// Series registry, postings, and label/metric dictionaries.
 pub mod series;
-#[path = "engine.rs"]
 /// `ChunkStorage` and the shared engine state graph.
 pub mod storage_engine;
 pub(crate) mod tombstone;

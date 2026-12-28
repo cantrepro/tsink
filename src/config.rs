@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::engine::storage_engine::ChunkStorage;
+use crate::engine::storage_engine::{ChunkStorage, CreationPolicy};
 use crate::engine::wal::WalSyncMode;
 use crate::storage::{
     TimestampPrecision, DEFAULT_CHUNK_POINTS, DEFAULT_MAX_ACTIVE_PARTITION_HEADS_PER_SERIES,
@@ -97,6 +97,20 @@ impl Config {
     /// the database root is rejected.
     pub fn open(self, path: impl AsRef<Path>) -> Result<Database> {
         Ok(Database::from_storage(self.with_data_path(path).build()?))
+    }
+
+    /// Open an initialized database, including one with no samples.
+    ///
+    /// Requires the existing directory, database identity and lock file.
+    /// Missing parents and empty directories are left untouched. As with
+    /// [`open`](Self::open), the database is locked exclusively and writable.
+    /// Recovery can replay the log, repair indexes and remove staged files.
+    /// Restore a snapshot into a separate directory to inspect a backup.
+    pub fn open_existing(self, path: impl AsRef<Path>) -> Result<Database> {
+        let storage = self
+            .with_data_path(path)
+            .build_with_policy(CreationPolicy::ExistingOnly)?;
+        Ok(Database::from_storage(storage))
     }
 
     /// Create an independent in-memory store. Log settings do not apply.
@@ -255,6 +269,9 @@ impl Config {
     /// Sets a hard upper bound for total series cardinality.
     ///
     /// New metric+label combinations are rejected once the limit is reached.
+    /// With a finite limit and retention, physical expiry of the final point
+    /// can free the slot and its type binding. Permanent masks keep the slot.
+    /// [`Database::flush`] runs pending cleanup before a retry.
     #[must_use]
     pub fn with_cardinality_limit(mut self, series: usize) -> Self {
         self.cardinality_limit = series;
@@ -299,7 +316,11 @@ impl Config {
         self
     }
 
-    pub(crate) fn build(mut self) -> Result<Arc<ChunkStorage>> {
+    pub(crate) fn build(self) -> Result<Arc<ChunkStorage>> {
+        self.build_with_policy(CreationPolicy::CreateOrOpen)
+    }
+
+    fn build_with_policy(mut self, policy: CreationPolicy) -> Result<Arc<ChunkStorage>> {
         if let Some(path) = &mut self.data_path {
             *path = crate::engine::fs_utils::absolute_root(path)?;
         }
@@ -347,7 +368,7 @@ impl Config {
                 "partition duration must fit in 1..=i64::MAX timestamp units".into(),
             ));
         }
-        crate::engine::build_storage(self)
+        crate::engine::build_storage(self, policy)
     }
 
     #[cfg(test)]

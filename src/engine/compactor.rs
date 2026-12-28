@@ -17,10 +17,8 @@ use crate::engine::tombstone::{
 };
 use crate::{Result, TsinkError};
 
-#[path = "compactor/execution.rs"]
 mod execution;
 pub(super) use execution::encode_compacted_chunk;
-#[path = "compactor/planning.rs"]
 mod planning;
 
 pub(super) const DEFAULT_L0_TRIGGER: usize = 4;
@@ -90,5 +88,4 @@ impl Compactor {
 }
 
 #[cfg(test)]
-#[path = "compactor/tests.rs"]
 mod tests;

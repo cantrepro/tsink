@@ -384,3 +384,298 @@ fn replacement_and_mask_match_the_same_missing_labels_as_discovery() -> Result<(
         },
     )
 }
+
+fn key(name: &str, labels: &[(&str, &str)]) -> tsink::MetricSeries {
+    tsink::MetricSeries {
+        name: name.into(),
+        labels: labels.iter().map(|&(k, v)| Label::new(k, v)).collect(),
+    }
+}
+
+#[test]
+fn exact_edits_isolate_complete_keys_and_half_open_endpoints() -> Result<()> {
+    let keys = [
+        key("m", &[]),
+        key("m", &[("a", "")]),
+        key("m", &[("a", "x")]),
+        key("m", &[("a", "x"), ("b", "y")]),
+        key("other", &[("a", "x")]),
+    ];
+    let value = |i: usize, t: i64| DataPoint::new(t, i as i64 * 100 + t);
+    for operation in ["delete", "replace", "mask"] {
+        for target in 0..keys.len() {
+            let mut selected = keys[target].clone();
+            selected.labels.reverse();
+            exercise(
+                Config::new(),
+                |db| {
+                    for times in [[9, 10], [19, 20]] {
+                        let mut rows = Vec::new();
+                        for (i, k) in keys.iter().enumerate() {
+                            for t in times {
+                                rows.push(Row::with_labels(&k.name, k.labels.clone(), value(i, t)));
+                            }
+                        }
+                        db.insert_batch(&rows)?;
+                        if times[0] == 9 {
+                            db.flush()?;
+                        }
+                    }
+                    let matches = |a: &str| {
+                        db.series(
+                            &SeriesSelection::new()
+                                .with_metric("m")
+                                .with_matcher(SeriesMatcher::equal("a", a)),
+                        )
+                    };
+                    assert_eq!(matches("")?, keys[..2]);
+                    assert_eq!(matches("x")?, keys[2..4]);
+                    let changed = match operation {
+                        "delete" => db.delete_exact(&selected, 10..20)?,
+                        "replace" => db.replace_exact_range(
+                            &selected,
+                            10..20,
+                            &[
+                                DataPoint::new(10, -1),
+                                DataPoint::new(10, -2),
+                                DataPoint::new(10, -1),
+                            ],
+                        )?,
+                        _ => db.mask_exact(&selected, 10..20)?,
+                    };
+                    assert_eq!(
+                        changed,
+                        tsink::DeleteSeriesResult {
+                            matched_series: 1,
+                            tombstones_applied: 1
+                        }
+                    );
+                    Ok(())
+                },
+                |db| {
+                    assert_eq!(db.series(&SeriesSelection::new().with_range(0..21))?, keys);
+                    for (i, result) in db.read_many(&keys, 0..21)?.into_iter().enumerate() {
+                        let mut expected = vec![value(i, 9)];
+                        if i != target {
+                            expected.extend([value(i, 10), value(i, 19)]);
+                        } else if operation == "replace" {
+                            expected.extend([DataPoint::new(10, -2), DataPoint::new(10, -1)]);
+                        }
+                        expected.push(value(i, 20));
+                        assert_eq!(result.series, keys[i]);
+                        assert_eq!(result.points, expected, "{operation} of {selected:?}");
+                    }
+                    if operation == "mask" {
+                        assert!(matches!(
+                            db.insert_labeled(&selected.name, &selected.labels, 19, 0),
+                            Err(TsinkError::RangeMasked { timestamp: 19 })
+                        ));
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn exact_edits_validate_before_changing_or_creating_a_series() -> Result<()> {
+    let series = key("m", &[("b", "2"), ("a", "1")]);
+    let missing = key("m", &[("a", "1")]);
+    exercise(
+        Config::new().with_cardinality_limit(1),
+        |db| {
+            assert_eq!(db.mask_exact(&series, 10..20)?, Default::default());
+            assert_eq!(db.delete_exact(&series, 10..20)?, Default::default());
+            assert_eq!(
+                db.replace_exact_range(&series, 10..20, &[])?,
+                Default::default()
+            );
+            assert_eq!(db.stats().series, 0);
+            let before = [DataPoint::new(10, 1), DataPoint::new(19, 2)];
+            assert_eq!(
+                db.replace_exact_range(&series, 10..20, &before)?,
+                Default::default()
+            );
+            assert_eq!(db.mask_exact(&missing, 10..20)?, Default::default());
+            assert_eq!(db.delete_exact(&missing, 10..20)?, Default::default());
+            for end in [10, 9] {
+                for result in [
+                    db.delete_exact(&series, 10..end),
+                    db.mask_exact(&series, 10..end),
+                    db.replace_exact_range(&series, 10..end, &[]),
+                ] {
+                    assert!(matches!(result, Err(TsinkError::InvalidTimeRange { .. })));
+                }
+            }
+            for invalid in [key("m", &[("", "")]), key("m", &[("a", "1"), ("a", "2")])] {
+                for result in [
+                    db.delete_exact(&invalid, 10..20),
+                    db.mask_exact(&invalid, 10..20),
+                    db.replace_exact_range(&invalid, 10..20, &before),
+                ] {
+                    assert!(matches!(result, Err(TsinkError::InvalidLabel(_))));
+                }
+            }
+            assert!(matches!(
+                db.delete_exact(&key("", &[]), 0..1),
+                Err(TsinkError::MetricRequired)
+            ));
+            for ts in [9, 20] {
+                assert!(matches!(
+                    db.replace_exact_range(
+                        &series,
+                        10..20,
+                        &[DataPoint::new(11, 4), DataPoint::new(ts, 3)]
+                    ),
+                    Err(TsinkError::ReplacementOutsideSelection { row: 1 })
+                ));
+            }
+            assert!(matches!(
+                db.replace_exact_range(&series, 10..20, &[DataPoint::new(11, true)]),
+                Err(TsinkError::ValueTypeMismatch { .. })
+            ));
+            assert_eq!(db.query("m").labels(&series.labels).collect()?, before);
+            assert_eq!(
+                db.replace_exact_range(&series, 10..20, &[])?.matched_series,
+                1
+            );
+            assert_eq!(db.stats().series, 0);
+            db.insert_labeled("m", &series.labels, 10, "backfill")?;
+            db.insert_labeled("m", &series.labels, 19, "hidden")?;
+            db.mask_exact(&series, 18..20)?;
+            assert!(matches!(
+                db.replace_exact_range(
+                    &series,
+                    10..20,
+                    &[DataPoint::new(11, "changed"), DataPoint::new(18, "bad")]
+                ),
+                Err(TsinkError::RangeMasked { timestamp: 18 })
+            ));
+            Ok(())
+        },
+        |db| {
+            assert_eq!(db.stats().series, 1);
+            assert_eq!(
+                db.query("m").labels(&series.labels).collect()?,
+                [DataPoint::new(10, "backfill")]
+            );
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn exact_replacement_charges_the_whole_key_for_each_borrowed_point() -> Result<()> {
+    let db = Database::in_memory()?;
+    let long = key(&"m".repeat(65_535), &[]);
+    db.insert(&long.name, 1, 42)?;
+    let replacement = vec![DataPoint::new(1, 9); 1_024];
+    assert!(matches!(
+        db.replace_exact_range(&long, 0..2, &replacement),
+        Err(TsinkError::BatchTooLarge { .. })
+    ));
+    assert!(matches!(
+        db.replace_exact_range(&long, 0..i64::MAX, &[DataPoint::new(i64::MAX, 10)]),
+        Err(TsinkError::InvalidTimestamp(i64::MAX))
+    ));
+    assert_eq!(db.query(&long.name).collect()?, [DataPoint::new(1, 42)]);
+    db.close()
+}
+
+#[test]
+fn mask_inspection_uses_the_complete_key_even_after_the_last_point_disappears() -> Result<()> {
+    let exact = key("m", &[("a", ""), ("b", "x")]);
+    let reversed = key("m", &[("b", "x"), ("a", "")]);
+    let absent = key("m", &[("b", "x")]);
+    let other = key("other", &[("a", ""), ("b", "x")]);
+    let unknown = key("m", &[("a", "")]);
+    exercise(
+        Config::new().with_chunk_points(2),
+        |db| {
+            assert!(db.masked_ranges(&exact)?.is_empty());
+            for ts in [i64::MIN + 1, -10, 1, 3, 6, 9, 10, 24, i64::MAX - 1] {
+                db.insert_labeled(&exact.name, &exact.labels, ts, ts)?;
+            }
+            db.insert_labeled(&absent.name, &absent.labels, 6, 6)?;
+            db.insert_labeled(&other.name, &other.labels, 6, 6)?;
+            db.flush()?;
+            assert_eq!(db.mask_exact(&exact, 11..20)?.matched_series, 0);
+            for range in [5..8, 2..6, 8..10, 0..2, 20..25, i64::MIN..-20, 30..i64::MAX] {
+                assert_eq!(db.mask_exact(&reversed, range)?.tombstones_applied, 1);
+            }
+            for redundant in [3..7, 0..10] {
+                assert_eq!(db.mask_exact(&exact, redundant)?.tombstones_applied, 0);
+            }
+            assert_eq!(
+                db.query(&exact.name).labels(&exact.labels).collect()?,
+                [DataPoint::new(-10, -10_i64), DataPoint::new(10, 10_i64)]
+            );
+            db.delete_exact(&exact, -10..-9)?;
+            // A matcher-based mask contributes to the same effective intervals.
+            db.mask(&SeriesSelection::new().with_metric("m").with_range(10..11))?;
+            db.flush()
+        },
+        |db| {
+            let expected = [i64::MIN..-20, 0..11, 20..25, 30..i64::MAX];
+            assert_eq!(db.masked_ranges(&exact)?, expected);
+            assert_eq!(db.masked_ranges(&reversed)?, expected);
+            for unmasked in [&absent, &other, &unknown] {
+                assert!(db.masked_ranges(unmasked)?.is_empty());
+            }
+            assert!(db
+                .query(&exact.name)
+                .labels(&exact.labels)
+                .collect()?
+                .is_empty());
+            assert_eq!(
+                db.query(&absent.name).labels(&absent.labels).collect()?,
+                [DataPoint::new(6, 6)]
+            );
+            assert_eq!(db.stats().series, 3);
+            for timestamp in [i64::MIN + 1, -21, 0, 10, 20, 24, 30, i64::MAX - 1] {
+                assert!(matches!(
+                    db.insert_labeled(&exact.name, &exact.labels, timestamp, 1_i64),
+                    Err(TsinkError::RangeMasked { timestamp: rejected }) if rejected == timestamp
+                ));
+            }
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn inspecting_masks_does_not_register_data_or_charge_the_query_budget() -> Result<()> {
+    let db = Config::new()
+        .with_cardinality_limit(1)
+        .with_memory_budget(1 << 20)
+        .with_query_memory_budget(1)
+        .in_memory()?;
+    let a = key("a", &[]);
+    db.insert("a", 1, 5)?;
+    db.mask_exact(&a, i64::MIN..i64::MAX)?;
+    let before = db.stats();
+    for _ in 0..4 {
+        assert_eq!(db.masked_ranges(&a)?, vec![i64::MIN..i64::MAX]);
+        assert!(db.masked_ranges(&key("unseen", &[]))?.is_empty());
+    }
+    for bad in [
+        key("", &[]),
+        key("a", &[("", "x")]),
+        key("a", &[("tag", "1"), ("tag", "2")]),
+    ] {
+        assert!(db.masked_ranges(&bad).is_err());
+    }
+    let after = db.stats();
+    assert_eq!(after.series, before.series);
+    assert_eq!(after.memory_bytes, before.memory_bytes);
+    assert_eq!(after.index_bytes, before.index_bytes);
+    assert_eq!(after.query_memory_bytes, 0);
+    db.close()?;
+    assert!(matches!(
+        db.masked_ranges(&a),
+        Err(TsinkError::StorageClosed)
+    ));
+    Ok(())
+}
