@@ -10,6 +10,9 @@ cargo fmt --all --check
 cargo check --locked --all-targets
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked
+cargo test --locked --all-features
+cargo test --locked --no-default-features
+cargo check --locked --examples --all-features
 cargo test --locked --features serde --test database --test format_compatibility
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
 ```
@@ -36,12 +39,19 @@ public reads after writes, retries, expiry, edits, masks, flushes,
 compactions and reopens. It also reconciles the storage memory counters
 after each step. In memory, cleanup takes the place of disk maintenance.
 
+The [exact-key model](../src/engine/tests/model/exact.rs) uses five
+identities, a fixed limit and an integer clock in Unix seconds. It stores
+float bits and excluded seconds independently, derives merged intervals
+and checks disjoint discovery and sample windows after each operation.
+The same histories run in memory and on disk. A disk reopen can include
+a normal close or leave the synchronized WAL for recovery.
+
 The default run uses 24 cases with a fixed seed. To extend a run
 or reproduce a failure, keep both the seed and case count.
 
 ```sh
-TSINK_MODEL_SEED=2432378 TSINK_MODEL_CASES=512 \
-  cargo test --locked --lib generated_histories_match_the_reference -- --nocapture
+TSINK_MODEL_SEED=2432378 TSINK_MODEL_CASES=2048 \
+  cargo test --locked --lib histories_ -- --nocapture
 ```
 
 On failure, save the minimized operation history printed by proptest and
@@ -72,10 +82,13 @@ must preserve both the flushed data and the later batch.
 
 ```sh
 cargo test --locked --lib process_crashes_recover_complete_batches -- --nocapture
+cargo test --locked --lib tests::crash::exact -- --nocapture
+cargo test --locked --lib tests::reclamation
+cargo test --locked --lib tests::incident
 cargo test --locked --lib tests::ingest_failures
 cargo test --locked --lib tests::failure_modes
 cargo test --locked --test recovery --test backup --test ordered_reads
-cargo test --locked --test edits --test resources --test concurrency
+cargo test --locked --test edits --test read_selection --test resources --test concurrency
 ```
 
 The full-size registry regression uses several GiB of RAM. It writes
@@ -99,6 +112,9 @@ boundaries in log publication and rotation, flush, compaction,
 idle WAL synchronization, retention, masking, edits and backup. The
 mixed-lane edit cases stop before and after the paired inventory rename,
 during output promotion, between lane installations and during cleanup.
+The exact-key cases also interrupt recovery, registry replacement,
+delta retirement and a synchronized write that reuses an expired key.
+Reopen with retention disabled to detect stale points.
 A separate acknowledgement file records
 completed calls. Recovery allows an in-flight batch to be present as a
 whole or absent where appropriate. The parent checks a second recovery
@@ -143,7 +159,10 @@ the native suite. Miri cannot execute the Zstandard C calls.
 cargo +nightly miri test --locked --lib -- engine::encoder:: \
   mmap::tests::owned_segments unique_label_ids_promote sparse_tail_grows \
   rollback_reclaims_unused_strings rollback_preserves_shared_strings \
-  rollback_invalidates_missing_label
+  rollback_invalidates_missing_label deleting_the_retention_anchor \
+  expiration_trims_sealed_and_active_points cleanup_preserves_temporarily_hidden_points \
+  scheduled_cleanup_reuses_a_slot rejected_edits_do_not_trigger_expiry \
+  failed_edit_admission_leaves_expiry
 ```
 
 To check a release package locally, make a package from a clean checkout,
@@ -156,6 +175,40 @@ cargo package --locked --list
 cargo package --locked
 cargo test --locked --manifest-path target/package/tsink-1.1.1/Cargo.toml
 ```
+
+## Compare with 1.1.1
+
+Run [the downstream check](../scripts/c12/check.sh) from a Git checkout
+containing commit `5e66d31779fa507d8d444ee2ff0e0c4b27da5ad6`. It builds
+the old basic example and an unchanged consumer against both versions
+with default features, compares their output and opens a copy of the old
+fixture twice. The lockfile comparison permits only tsink's own version
+change from 1.1.1 to 1.2.0. Every other dependency must match.
+In reverse, the old reader opens a disposable
+copy of the new checkpoint and replays a synchronized backfill. This
+last test assumes a system clock between 1970 and 2100. The script
+uses Bash, Git, tar, sed, diff and Cargo. Set `CARGO_TARGET_DIR` to reuse builds.
+
+```sh
+scripts/c12/check.sh
+TSINK_CANDIDATE="$PWD/target/package/tsink-1.1.1" scripts/c12/check.sh
+TSINK_READ_RUNS=11 scripts/c12/check.sh
+TSINK_CHURN_RUNS=5 scripts/c12/check.sh
+cargo test --locked --release --lib measure_retention_churn -- --ignored --nocapture --test-threads=1
+```
+
+The optional read run alternates release binaries on identical warm
+data and counts allocation calls and requested bytes. It also times
+opening and closing an empty in-memory database. Set `TSINK_CPU`
+to a CPU number on Linux to pin the runs with `taskset`. The churn
+test contrasts a saturated finite limit with the unlimited policy,
+holds an iterator across cleanup and checks the database after reopen.
+The script also runs the unlimited control on the tag by copying only
+the test harness into the disposable archive. The tag cannot complete
+the capped case. Set `TMPDIR` to a directory on the intended filesystem.
+A memory-backed temporary directory can hide the cost of syncing files.
+The [1.2.0 verification report](releases/1.2.0-verification.md) in the
+Git checkout records the measurements and remaining platform checks.
 
 For measurement commands, datasets and limitations see
 [Performance](performance.md). Run timings separately from correctness tests.

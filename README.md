@@ -31,6 +31,14 @@ tsink = { version = "1.1.1", features = ["serde"] }
 To build against a local checkout, use `tsink = { path = "../tsink" }`.
 Try this example with `cargo run --example basic` in the repository.
 
+**New in this checkout since 1.1.1.** Use `Config::open_existing` when
+the directory must already contain a database. `read_selection` discovers
+series and reads their samples in one call. To inspect exclusions or
+correct a single key, run `cargo run --example safe_edit`. The
+[example](examples/safe_edit.rs) previews two routes and edits a restored
+copy. See [when expired series free a slot](docs/configuration.md#timestamps-and-expiry)
+if you use retention with a cardinality limit.
+
 ```rust
 use tsink::{DataPoint, Database, Result};
 

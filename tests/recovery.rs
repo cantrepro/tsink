@@ -843,3 +843,187 @@ fn registry_crosses_metadata_limit_after_acknowledged_batches() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn existing_only_never_adopts_or_creates_a_directory() -> Result<()> {
+    let temp = TempDir::new()?;
+    let root = temp.path();
+    fs::write(root.join("file"), b"keep")?;
+    for name in ["empty", "unrelated", "lock-only", "incomplete"] {
+        fs::create_dir(root.join(name))?;
+    }
+    fs::write(root.join("unrelated/file"), b"keep me")?;
+    fs::write(root.join("lock-only/.tsink.lock"), b"")?;
+    fs::write(
+        root.join("incomplete/.tsink.meta.tmp-1-0000000000000001"),
+        b"interrupted",
+    )?;
+    let before = files(root);
+    for relative in [
+        "nested/missing/db",
+        "missing",
+        "file",
+        "file/db",
+        "empty",
+        "unrelated",
+        "lock-only",
+        "incomplete",
+    ] {
+        let path = root.join(relative);
+        assert!(Config::new().open_existing(&path).is_err(), "{relative}");
+        assert_eq!(files(root), before, "{relative}");
+        assert!(!root.join("nested").exists());
+        assert!(!root.join("missing").exists());
+        for (name, count) in [
+            ("empty", 0),
+            ("unrelated", 1),
+            ("lock-only", 1),
+            ("incomplete", 1),
+        ] {
+            assert_eq!(fs::read_dir(root.join(name))?.count(), count, "{relative}");
+        }
+    }
+    // Ordinary open retains both initialization and interrupted-first-open semantics.
+    for relative in ["nested/missing/db", "empty", "lock-only", "incomplete"] {
+        let path = root.join(relative);
+        Config::new().open(&path)?.close()?;
+        let db = Config::new().open_existing(&path)?;
+        assert_eq!(db.stats().series, 0);
+        db.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn existing_only_checks_identity_format_and_required_files_without_reinitializing() -> Result<()> {
+    for damaged in [
+        "tsink.meta",
+        "future",
+        ".tsink.lock",
+        "wal/wal.published",
+        "lane_numeric/tombstones.bin",
+    ] {
+        let dir = closed_database()?;
+        let root = dir.path();
+        if damaged == "future" {
+            future_version(&root.join("tsink.meta"));
+        } else {
+            fs::remove_file(root.join(damaged))?;
+        }
+        let before = files(root);
+        assert!(Config::new().open_existing(root).is_err(), "{damaged}");
+        assert_eq!(files(root), before);
+    }
+    let dir = closed_database()?;
+    let identity = dir.path().join("tsink.meta");
+    let original = fs::read(&identity)?;
+    fs::write(&identity, b"bad")?;
+    let before = files(dir.path());
+    assert!(matches!(
+        Config::new().open_existing(dir.path()),
+        Err(TsinkError::DataCorruption(_))
+    ));
+    assert_eq!(files(dir.path()), before);
+    fs::write(identity, original)?;
+    let before = files(dir.path());
+    let wrong = Config::new().with_timestamp_precision(TimestampPrecision::Seconds);
+    assert!(matches!(
+        wrong.open_existing(dir.path()),
+        Err(TsinkError::InvalidConfiguration(_))
+    ));
+    assert_eq!(files(dir.path()), before);
+    let db = Config::new().open_existing(dir.path())?;
+    check_samples(&db)?;
+    db.close()
+}
+
+#[test]
+fn existing_only_recovers_a_restored_log_and_releases_the_lock_on_failure() -> Result<()> {
+    let temp = TempDir::new()?;
+    let live = Database::open(temp.path().join("live"))?;
+    write_samples(&live)?;
+    let backup = temp.path().join("backup");
+    live.snapshot(&backup)?;
+    live.close()?;
+    let copy = temp.path().join("working");
+    Database::restore(&backup, &copy)?;
+    let log = fs::read_dir(copy.join("wal"))?
+        .map(|entry| entry.unwrap().path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "log"))
+        .unwrap();
+    let len = fs::metadata(&log)?.len();
+    use std::io::Write;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&log)?
+        .write_all(b"incomplete unpublished tail")?;
+    let before = files(&copy);
+    assert!(matches!(
+        Config::new()
+            .with_durability(Durability::NoWal)
+            .open_existing(&copy),
+        Err(TsinkError::InvalidConfiguration(_))
+    ));
+    assert_eq!(files(&copy), before);
+    let db = Config::new().open_existing(&copy)?;
+    check_samples(&db)?;
+    assert_eq!(fs::metadata(&log)?.len(), len);
+    db.insert("more", 0, true)?;
+    db.close()?;
+    let reopened = Config::new().open_existing(&copy)?;
+    check_samples(&reopened)?;
+    assert_eq!(reopened.query("more").collect()?, [DataPoint::new(0, true)]);
+    reopened.close()
+}
+
+#[test]
+fn existing_only_and_normal_open_contend_for_the_same_lock() -> Result<()> {
+    let dir = closed_database()?;
+    let path = dir.path();
+    let start = std::sync::Barrier::new(3);
+    std::thread::scope(|scope| -> Result<()> {
+        // Keeping the winning handle in its JoinHandle holds the lock through
+        // both attempts, regardless of scheduling.
+        let ordinary = scope.spawn(|| {
+            start.wait();
+            Config::new().open(path)
+        });
+        let existing = scope.spawn(|| {
+            start.wait();
+            Config::new().open_existing(path)
+        });
+        start.wait();
+        let (owner, blocked) = match (ordinary.join().unwrap(), existing.join().unwrap()) {
+            (Ok(owner), Err(err)) | (Err(err), Ok(owner)) => (owner, err),
+            _ => panic!("exactly one open must succeed"),
+        };
+        assert!(
+            matches!(blocked, TsinkError::DatabaseLocked(_)),
+            "{blocked}"
+        );
+        check_samples(&owner)?;
+        owner.close()
+    })?;
+    Config::new().open_existing(path)?.close()
+}
+
+#[cfg(unix)]
+#[test]
+fn existing_only_rejects_links_at_the_root_and_lock() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let dir = closed_database()?;
+    let alias = TempDir::new()?;
+    let link = alias.path().join("db");
+    symlink(dir.path(), &link)?;
+    let before = files(dir.path());
+    assert!(Config::new().open_existing(link.join("")).is_err());
+    assert_eq!(before, files(dir.path()));
+    let lock = dir.path().join(".tsink.lock");
+    let outside = alias.path().join("outside");
+    fs::write(&outside, b"unrelated")?;
+    fs::remove_file(&lock)?;
+    symlink(&outside, lock)?;
+    assert!(Config::new().open_existing(dir.path()).is_err());
+    assert_eq!(fs::read(outside)?, b"unrelated");
+    Ok(())
+}

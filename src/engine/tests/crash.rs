@@ -8,6 +8,8 @@ use std::io::Write;
 use std::process::Command;
 use std::time::Instant;
 
+mod exact;
+
 const CHILD: &str = "TSINK_TEST_CRASH_DIR";
 const CUT: &str = "TSINK_TEST_CRASH_POINT";
 
@@ -64,6 +66,9 @@ fn batch(n: u8) -> [Row; 3] {
 }
 
 fn child(root: &Path, point: &str) -> Result<()> {
+    if let Some((scenario, target)) = point.split_once('/') {
+        return exact::child(root, scenario, target);
+    }
     let (engine, db) = open(root, point, false)?;
     let mut acks = fs::File::create_new(root.join("ack"))?;
     let mut write = |n| -> Result<()> {

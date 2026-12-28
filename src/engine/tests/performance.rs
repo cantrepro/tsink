@@ -209,3 +209,6 @@ fn measure_maintenance() -> Result<()> {
     eprintln!("points={END} wal_bytes={bytes} replay={replay:?} compact={compact:?} retention={retention:?}");
     reopened.close()
 }
+
+#[path = "performance/churn.rs"]
+mod churn;

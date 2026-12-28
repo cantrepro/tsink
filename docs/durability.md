@@ -25,7 +25,9 @@ with `NoWal` refuses an outstanding log.
   log boundary. It also retries pending deletion metadata sync. Without a
   log it runs a flush. A concurrently running write can fall on either side.
 - **`flush()`** drains writers and publishes buffered samples as immutable
-  segments. It can involve substantially more I/O than syncing the log.
+  segments. With retention and a finite series limit it also runs pending
+  physical cleanup and checkpoints eligible identity removals. It can
+  involve substantially more I/O than syncing the log.
 - **`snapshot(path)`** captures a consistent, verified local copy. It
   synchronizes the WAL or flushes buffers when logging is disabled. See
   [backup and recovery](recovery.md).
@@ -60,8 +62,9 @@ Rotation, masks and edits can require synchronization of earlier periodic
 writes. A failure during this preparation can concern earlier writes.
 Check their state before retrying the operation.
 
-`delete`, `replace_range` and the `upsert` methods pause writers and
-flush existing buffers before publishing a disk edit. A successful disk
+`delete`, `delete_exact`, `replace_range`, `replace_exact_range` and the
+`upsert` methods pause writers and flush existing buffers before
+publishing a disk edit. A successful disk
 edit synchronizes its replacement segments and the decision for both
 lanes even in `Periodic` and `NoWal` mode. A process interruption before
 the decision leaves the original samples. After publication the next
@@ -72,8 +75,8 @@ problem, close and reopen the database. The handle refuses further work
 when the decision needs recovery. Check the affected ranges before retrying.
 Repeated deletion could remove a backfill written by another producer.
 
-`mask` publishes a separate synchronized manifest. After a post-rename
-directory error the mask can already be visible. Call `sync()` to retry
+`mask` and `mask_exact` publish a separate synchronized manifest. After
+a post-rename directory error the mask can already be visible. Call `sync()` to retry
 the pending metadata synchronization. A snapshot or restore can likewise
 leave a published copy. Verify the destination before retrying elsewhere.
 

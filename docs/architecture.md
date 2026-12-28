@@ -16,6 +16,10 @@ once, before taking the lock. Subsequent changes to either cannot move
 the writer to another directory. Use a dedicated root. The engine rejects
 a symlink at the root and refuses to create a store inside a directory
 with a database identity. Initialization requires a new or empty directory.
+The [creation policy](../src/engine/directory.rs) travels through preflight,
+lock acquisition and locked validation. An existing-only open requires
+the published identity on both checks and uses a non-creating lock open.
+It then shares normal recovery and worker startup.
 
 ## From a batch to visible points
 
@@ -117,10 +121,23 @@ while exact median buffers a window. The optional shared query budget
 accounts for snapshots, decoding and results during collection. A cursor
 holds its accounting reference even after the last database handle closes.
 
-`read_many` and `read_metric` take a single shared visibility lock while
-resolving identities and capturing all input references, value families
-and one retention cutoff. Decoding happens after releasing this lock.
-Separate queries can observe intervening changes.
+`read_many`, `read_metric` and `read_selection` share the
+[capture path](../src/engine/query_read.rs). Hold one visibility read
+lock from the clock and lifecycle check through identity resolution,
+source capture, applicable masks and stored value families. Use the same
+cutoff for every key. Release the lock before decoding. A returned
+iterator owns its inputs and accounting reference. A later independent
+call takes a new view.
+
+`read_selection` also plans candidates inside that fence. An exact
+summary can establish membership. A coarse overlap can hide a gap.
+For an ambiguous key, capture the membership inputs alongside the output
+inputs and test for a visible sample after dropping the fence. Identical
+ranges use the output cursor once. A positive match can still have empty
+output for a different range. No step after capture can re-resolve a
+label set, consult current masks, reread the clock or depend on a live
+registry binding. Any future repeatable view must preserve these
+invariants across all reads using that view.
 
 ## From chunks to immutable segments
 
@@ -185,6 +202,13 @@ first flushes earlier batches and retires their WAL records. Otherwise
 replay could bring back a deleted sample after the edit removes its last
 segment checkpoint.
 
+An [edit target](../src/engine/deletion.rs) is either a compiled selection
+or an exact key and range. Validate the request before draining. Resolve
+the ID and check for visible points after acquiring the writer permits,
+so a concurrent full removal and reintroduction cannot redirect the edit.
+Exact replacements borrow the key for each point. Their validation,
+admission and publication are shared with row replacements.
+
 A disk edit holds the compaction lock through publication. It rewrites
 affected segments at their existing level, stages additions at L0 and
 commits [both inventories together](storage-format.md#segment-inventory-and-contents).
@@ -204,6 +228,8 @@ currently visible matches and publishes changed shards in one manifest
 across both lanes. Holding all writer permits through publication prevents
 an insert from passing validation against an outdated mask. The mask keeps
 the key and family even after compaction removes its final point.
+`masked_ranges` resolves the complete key under shared visibility and
+copies the normalized manifest intervals, bypassing live-series filtering.
 
 Retention uses wall time by default. With future skew enabled the engine
 tracks the next timestamp that could advance the reference, up to the
@@ -217,6 +243,45 @@ rewrites mixed segments, checking for a clock rollback before publication.
 In memory, writers periodically trim active heads and sealed chunks under
 the same locks used to install a batch.
 Readers that already captured a view retain the original blocks.
+
+With retention and a finite cardinality limit, [reclamation](../src/engine/maintenance/reclamation.rs)
+separates physical removal from releasing a binding. Logical expiry,
+including a temporary cutoff driven by a future sample, cannot release
+a slot by itself. Unlimited cardinality keeps the previous type binding
+until an explicit full removal or recovery.
+
+* In memory, a sweep queues the IDs whose heads or sealed chunks changed.
+  A sole writer can take the remaining permits without waiting, before
+  resolving its batch. Pressure relief after resolution can trim samples
+  but leaves the binding for a later drained pass. An edit first validates
+  types and the retention window. Its private plan protects its own IDs
+  during the sweep. Keep those candidates queued in case the edit then
+  fails admission. An explicit flush drains all writers and retries pending
+  work.
+* On disk, installing a new inventory queues IDs that lost their last
+  persisted reference. Include inventory repair and compaction in that
+  check. The worker holds the compaction gate and tries to drain writers
+  without waiting. A writer may depend on it to relieve memory pressure.
+  Foreground flush takes the permits first and runs pending maintenance.
+  Defer removal while the inventory is dirty or any WAL data can replay.
+  Even a log record for a different key delays this batch of removals.
+
+With registration excluded, check active points, sealed chunks,
+persisted references and permanent masks again. Empty heads and frozen
+reader references need no binding. On disk, confirm the empty WAL boundary
+when logging is enabled, then checkpoint the retained definitions and
+retire the old additive deltas. This checkpoint visits the registry
+once per cleanup batch. It compacts dictionary references in the private
+copy and preserves series IDs and their high-water mark. A failed sync
+leaves the in-memory slot occupied for retry.
+
+Finally, under the same binding and visibility locks as an edit, remove
+the cached metadata, postings and registry entries. Decrement admission
+once per removed entry. Trimming unused dictionary tails usually suffices.
+Interleaved live strings can require rebuilding the surviving dictionary.
+Readers use their captured keys and sources, so a later registration can
+use a fresh ID while they finish. Reopening replays the WAL before pruning
+and checkpoints stale bindings before accepting a new writer.
 
 Opening checks the [file versions and inventories](storage-format.md)
 and excludes retired inputs from the recovery view. The engine validates

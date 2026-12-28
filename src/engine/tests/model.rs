@@ -8,6 +8,8 @@ use proptest::test_runner::{Config as RunnerConfig, RngSeed};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
+mod exact;
+
 const KEEP: i64 = 16;
 const SKEW: i64 = 15 * 60;
 const SERIES: u8 = 6;

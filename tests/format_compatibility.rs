@@ -90,6 +90,11 @@ fn check_snapshot(db: &Database) -> Result<()> {
         db.query("offset").collect()?,
         [DataPoint::new(1, i64::MIN), DataPoint::new(3, i64::MAX),]
     );
+    let offset = tsink::MetricSeries {
+        name: "offset".into(),
+        labels: vec![],
+    };
+    assert_eq!(db.masked_ranges(&offset)?, vec![2..3]);
     assert_eq!(
         db.query("packets").collect()?,
         [DataPoint::new(1, u64::MAX - 1), DataPoint::new(2, u64::MAX),]
