@@ -27,7 +27,9 @@ pub(in crate::engine::storage_engine) struct WriteResolveContext<'a> {
 #[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct WritePrepareContext<'a> {
     pub(in crate::engine::storage_engine) series_validation: WriteSeriesValidationContext<'a>,
-    pub(in crate::engine::storage_engine) config: WritePrepareConfigContext,
+    pub(in crate::engine::storage_engine) partition_window: i64,
+    pub(in crate::engine::storage_engine) max_active_partition_heads_per_series: usize,
+    pub(in crate::engine::storage_engine) reject_late_writes: bool,
     pub(in crate::engine::storage_engine) visibility: WritePrepareVisibilityContext<'a>,
     pub(in crate::engine::storage_engine) wal: WritePrepareWalContext<'a>,
     pub(in crate::engine::storage_engine) memory_budget: &'a MemoryAccountingState,
@@ -82,14 +84,6 @@ impl ChunkStorage {
             current_time_override: &self.current_time_override,
             #[cfg(not(test))]
             marker: std::marker::PhantomData,
-        }
-    }
-
-    pub(in crate::engine::storage_engine) fn materialized_series_read_context(
-        &self,
-    ) -> MaterializedSeriesReadContext<'_> {
-        MaterializedSeriesReadContext {
-            materialized_series: &self.visibility.materialized_series,
         }
     }
 
@@ -189,17 +183,15 @@ impl ChunkStorage {
     ) -> WritePrepareContext<'_> {
         WritePrepareContext {
             series_validation: self.write_series_validation_context(),
-            config: WritePrepareConfigContext {
-                partition_window: self.runtime.partition_window,
-                reject_late_writes: self.runtime.reject_late_writes,
-                max_active_partition_heads_per_series: self
-                    .runtime
-                    .max_active_partition_heads_per_series,
-            },
+            partition_window: self.runtime.partition_window,
+            reject_late_writes: self.runtime.reject_late_writes,
+            max_active_partition_heads_per_series: self
+                .runtime
+                .max_active_partition_heads_per_series,
             visibility: WritePrepareVisibilityContext {
                 clock: self.clock_context(),
                 pending_series_ids: &self.catalog.pending_series_ids,
-                materialized_series: self.materialized_series_read_context(),
+                materialized_series: &self.visibility.materialized_series,
                 visibility_cache: self.visibility_cache_read_context(),
                 retention: self.retention(),
             },

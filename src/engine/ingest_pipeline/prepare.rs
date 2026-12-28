@@ -39,9 +39,10 @@ impl<'a> WritePrepareVisibilityContext<'a> {
         let registry_pending = self.pending_series_ids.read();
         let bounded_cutoff = self.clock.current_future_skew_cutoff();
 
-        let new_live = self.materialized_series.with_materialized_series(|live| {
+        let new_live = {
+            let live = self.materialized_series.read();
             grouped.keys().filter(|id| !live.contains(id)).count()
-        });
+        };
         let mut metadata_bytes = self
             .visibility_cache
             .growth_bytes(grouped.iter().map(|(&id, (_, indexes))| {
@@ -280,7 +281,7 @@ impl<'a> WritePrepareContext<'a> {
             let bounded_partition_heads = state
                 .partition_head_count()
                 .saturating_add(additional_partitions)
-                .min(self.config.max_active_partition_heads_per_series);
+                .min(self.max_active_partition_heads_per_series);
             (
                 0,
                 bounded_partition_heads.saturating_sub(state.partition_head_count()),
@@ -290,7 +291,7 @@ impl<'a> WritePrepareContext<'a> {
                 1,
                 pending_partitions
                     .len()
-                    .min(self.config.max_active_partition_heads_per_series),
+                    .min(self.max_active_partition_heads_per_series),
             )
         }
     }
@@ -402,7 +403,7 @@ impl<'a> WritePreparer<'a> {
         points: &[PendingPoint],
         grouped: &BTreeMap<SeriesId, (ValueLane, Vec<usize>)>,
     ) -> Result<()> {
-        if !self.engine.config.reject_late_writes {
+        if !self.engine.reject_late_writes {
             return Ok(());
         }
         for (series_id, (_, indexes)) in grouped {
@@ -419,12 +420,12 @@ impl<'a> WritePreparer<'a> {
                 .unwrap_or_default();
             for idx in indexes {
                 let ts = points[*idx].ts;
-                let id = partition_id_for_timestamp(ts, self.engine.config.partition_window);
+                let id = partition_id_for_timestamp(ts, self.engine.partition_window);
                 if let Some(oldest) = state::partition_to_evict(
                     &heads,
                     id,
                     ts,
-                    self.engine.config.max_active_partition_heads_per_series,
+                    self.engine.max_active_partition_heads_per_series,
                     false,
                 )? {
                     heads.remove(&oldest);
@@ -464,7 +465,7 @@ impl<'a> WritePreparer<'a> {
             for idx in indexes {
                 pending_partitions.insert(partition_id_for_timestamp(
                     points[*idx].ts,
-                    self.engine.config.partition_window,
+                    self.engine.partition_window,
                 ));
             }
 

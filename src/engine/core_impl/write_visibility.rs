@@ -50,21 +50,6 @@ impl<'a> ClockContext<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::engine::storage_engine) struct MaterializedSeriesReadContext<'a> {
-    pub(in crate::engine::storage_engine) materialized_series: &'a RwLock<BTreeSet<SeriesId>>,
-}
-
-impl<'a> MaterializedSeriesReadContext<'a> {
-    pub(in crate::engine::storage_engine) fn with_materialized_series<R>(
-        self,
-        f: impl FnOnce(&BTreeSet<SeriesId>) -> R,
-    ) -> R {
-        let materialized_series = self.materialized_series.read();
-        f(&materialized_series)
-    }
-}
-
-#[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct VisibilityCacheReadContext<'a> {
     pub(in crate::engine::storage_engine) series_visibility_summaries:
         &'a RwLock<HashMap<SeriesId, SeriesVisibilitySummary>>,

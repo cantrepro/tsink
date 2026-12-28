@@ -1,17 +1,10 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-pub(in crate::engine::storage_engine) struct WritePrepareConfigContext {
-    pub(in crate::engine::storage_engine) partition_window: i64,
-    pub(in crate::engine::storage_engine) max_active_partition_heads_per_series: usize,
-    pub(in crate::engine::storage_engine) reject_late_writes: bool,
-}
-
-#[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct WritePrepareVisibilityContext<'a> {
     pub(in crate::engine::storage_engine) clock: ClockContext<'a>,
     pub(in crate::engine::storage_engine) pending_series_ids: &'a RwLock<BTreeSet<SeriesId>>,
-    pub(in crate::engine::storage_engine) materialized_series: MaterializedSeriesReadContext<'a>,
+    pub(in crate::engine::storage_engine) materialized_series: &'a RwLock<BTreeSet<SeriesId>>,
     pub(in crate::engine::storage_engine) visibility_cache: VisibilityCacheReadContext<'a>,
     pub(in crate::engine::storage_engine) retention: Option<Retention<'a>>,
 }
