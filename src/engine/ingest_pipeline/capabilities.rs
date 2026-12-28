@@ -1,16 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(test)]
-use std::sync::atomic::Ordering;
 
 use super::super::super::{
     ActiveSeriesState, Chunk, ChunkStorage, MemoryAccountingState, MemoryDeltaBytes, Result,
     SeriesId, SeriesRegistry, SeriesResolution, SeriesValueFamily, TsinkError, ValueLane,
-    WriteApplyPublicationContext, WriteApplyShardMutationContext, WriteCommitStageContext,
-    WriteCommitWalCompletionContext, WriteSeriesValidationContext, IN_MEMORY_SHARD_COUNT,
+    WriteApplyPublicationContext, WriteApplyShardMutationContext, WriteCommitContext,
+    WriteSeriesValidationContext, IN_MEMORY_SHARD_COUNT,
 };
 use super::super::lane_name;
 use super::phases::{PendingPoint, PreparedShard, PreparedWalWrite, StagedWalWrite};
-use crate::WriteAcknowledgement;
 
 fn collect_pending_series_lanes(points: &[PendingPoint]) -> Result<BTreeMap<SeriesId, ValueLane>> {
     let mut series_lanes = BTreeMap::new();
@@ -366,7 +363,7 @@ impl<'a> WriteApplyShardMutationContext<'a> {
     }
 }
 
-impl<'a> WriteCommitStageContext<'a> {
+impl<'a> WriteCommitContext<'a> {
     fn synchronize_series_lanes_before_wal_stage(self, points: &[PendingPoint]) -> Result<()> {
         let series_lanes = collect_pending_series_lanes(points)?;
         if series_lanes.is_empty() {
@@ -383,7 +380,7 @@ impl<'a> WriteCommitStageContext<'a> {
 
         let mut shard_guards = Vec::with_capacity(lanes_by_shard.len());
         for (shard_idx, entries) in lanes_by_shard {
-            shard_guards.push((entries, self.chunks.active_builders[shard_idx].write()));
+            shard_guards.push((entries, self.active_builders[shard_idx].write()));
         }
 
         for (entries, active) in &shard_guards {
@@ -424,7 +421,14 @@ impl<'a> WriteCommitStageContext<'a> {
         #[cfg(test)]
         if !prepared_wal.encoded_series_definition_payloads.is_empty() {
             wal_write.flush_pending()?;
-            self.test_hooks.invoke_post_series_definitions_append_hook();
+            if let Some(hook) = self
+                .test_hooks
+                .post_series_definitions_append_hook
+                .read()
+                .clone()
+            {
+                hook();
+            }
         }
 
         if let Some(payload) = prepared_wal.encoded_samples_payload.as_deref() {
@@ -435,30 +439,5 @@ impl<'a> WriteCommitStageContext<'a> {
             wal_write,
             committed_highwater,
         }))
-    }
-}
-
-impl<'a> WriteCommitWalCompletionContext<'a> {
-    pub(super) fn publish_wal_write(
-        self,
-        staged_wal: &mut Option<StagedWalWrite<'a>>,
-    ) -> Result<WriteAcknowledgement> {
-        #[cfg(test)]
-        if self.crash_before_publish_persisted.load(Ordering::SeqCst) {
-            if let Some(staged) = staged_wal.take() {
-                staged.wal_write.abandon();
-            }
-            panic!("simulated crash after staging before WAL publish");
-        }
-        let (Some(wal), Some(staged)) = (self.wal, staged_wal) else {
-            return Ok(WriteAcknowledgement::Volatile);
-        };
-        let published = staged.wal_write.publish()?;
-        debug_assert_eq!(published, staged.committed_highwater);
-        Ok(if wal.current_durable_highwater() >= published {
-            WriteAcknowledgement::Durable
-        } else {
-            WriteAcknowledgement::Appended
-        })
     }
 }

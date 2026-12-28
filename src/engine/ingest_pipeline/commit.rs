@@ -16,7 +16,7 @@ impl<'a> WriteCommitter<'a> {
         &self,
         prepared: PreparedWrite,
     ) -> std::result::Result<StagedWrite<'a>, StagePreparedWriteError> {
-        let staged_wal = match self.engine.stage.stage_wal_write(
+        let staged_wal = match self.engine.stage_wal_write(
             &prepared.resolved.pending_points,
             prepared.prepared_wal.as_ref(),
         ) {
@@ -51,10 +51,22 @@ impl<'a> WriteCommitter<'a> {
         applier: &WriteApplier<'a>,
         mut applied: AppliedWrite<'a>,
     ) -> Result<WriteAcknowledgement> {
-        let result = self
+        #[cfg(test)]
+        if self
             .engine
-            .wal_completion
-            .publish_wal_write(&mut applied.staged.staged_wal);
+            .test_hooks
+            .crash_before_publish_persisted
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            if let Some(staged) = applied.staged.staged_wal.take() {
+                staged.wal_write.abandon();
+            }
+            panic!("simulated crash after staging before WAL publish");
+        }
+        let result = match (self.engine.wal, &mut applied.staged.staged_wal) {
+            (Some(wal), Some(staged)) => staged.publish(wal),
+            _ => Ok(WriteAcknowledgement::Volatile),
+        };
         match result {
             Ok(acknowledgement) => {
                 #[cfg(test)]

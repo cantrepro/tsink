@@ -1,25 +1,5 @@
 use super::*;
 
-#[cfg(test)]
-#[derive(Clone, Copy)]
-pub(in crate::engine::storage_engine) struct WriteCommitTestHooksContext<'a> {
-    pub(in crate::engine::storage_engine) hooks: &'a PersistTestHooks,
-}
-
-#[cfg(test)]
-impl<'a> WriteCommitTestHooksContext<'a> {
-    pub(in crate::engine::storage_engine) fn invoke_post_series_definitions_append_hook(self) {
-        if let Some(hook) = self
-            .hooks
-            .post_series_definitions_append_hook
-            .read()
-            .clone()
-        {
-            hook();
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct WritePrepareConfigContext {
     pub(in crate::engine::storage_engine) partition_window: i64,
@@ -71,22 +51,6 @@ pub(in crate::engine::storage_engine) struct WriteApplyPublicationContext<'a> {
     pub(in crate::engine::storage_engine) runtime_metadata_delta:
         RuntimeMetadataDeltaWriteContext<'a>,
     pub(in crate::engine::storage_engine) sealed_chunks: SealedChunkPublishContext<'a>,
-}
-
-#[derive(Clone, Copy)]
-pub(in crate::engine::storage_engine) struct WriteCommitStageContext<'a> {
-    pub(in crate::engine::storage_engine) wal_size_limit_bytes: u64,
-    pub(in crate::engine::storage_engine) chunks: ChunkContext<'a>,
-    pub(in crate::engine::storage_engine) wal: Option<&'a FramedWal>,
-    #[cfg(test)]
-    pub(in crate::engine::storage_engine) test_hooks: WriteCommitTestHooksContext<'a>,
-}
-
-#[derive(Clone, Copy)]
-pub(in crate::engine::storage_engine) struct WriteCommitWalCompletionContext<'a> {
-    pub(in crate::engine::storage_engine) wal: Option<&'a FramedWal>,
-    #[cfg(test)]
-    pub(in crate::engine::storage_engine) crash_before_publish_persisted: &'a AtomicBool,
 }
 
 #[derive(Clone, Copy)]

@@ -83,9 +83,8 @@ pub(in crate::engine::storage_engine) use core_impl::{
     persisted_chunk_payload, saturating_u64_from_usize, CatalogContext, ChunkContext,
     LifecyclePublicationContext, MemoryDeltaBytes, WriteAdmissionControlContext, WriteApplyContext,
     WriteApplyPublicationContext, WriteApplyShardMutationContext, WriteCommitContext,
-    WriteCommitStageContext, WriteCommitWalCompletionContext, WritePrepareContext,
-    WritePrepareVisibilityContext, WritePrepareWalContext, WriteResolveContext,
-    WriteSeriesValidationContext,
+    WritePrepareContext, WritePrepareVisibilityContext, WritePrepareWalContext,
+    WriteResolveContext, WriteSeriesValidationContext,
 };
 use maintenance::MemoryRetention;
 use metrics::EngineMetrics;

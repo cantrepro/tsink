@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use super::super::super::{
     SeriesId, SeriesResolution, SeriesValueFamily, TsinkError, Value, ValueLane, WalHighWatermark,
 };
-use crate::engine::wal::LogicalWalWrite;
+use crate::engine::wal::{FramedWal, LogicalWalWrite};
+use crate::{Result, WriteAcknowledgement};
 
 #[derive(Debug)]
 pub(super) struct PendingPoint {
@@ -43,6 +44,16 @@ pub(super) struct StagedWalWrite<'a> {
 }
 
 impl StagedWalWrite<'_> {
+    pub(super) fn publish(&mut self, wal: &FramedWal) -> Result<WriteAcknowledgement> {
+        let published = self.wal_write.publish()?;
+        debug_assert_eq!(published, self.committed_highwater);
+        Ok(if wal.current_durable_highwater() >= published {
+            WriteAcknowledgement::Durable
+        } else {
+            WriteAcknowledgement::Appended
+        })
+    }
+
     pub(super) fn abort(self, err: TsinkError) -> TsinkError {
         match self.wal_write.abort() {
             Ok(()) => err,

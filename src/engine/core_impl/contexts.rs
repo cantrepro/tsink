@@ -52,8 +52,12 @@ pub(in crate::engine::storage_engine) struct WriteApplyContext<'a> {
 
 #[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct WriteCommitContext<'a> {
-    pub(in crate::engine::storage_engine) stage: WriteCommitStageContext<'a>,
-    pub(in crate::engine::storage_engine) wal_completion: WriteCommitWalCompletionContext<'a>,
+    pub(in crate::engine::storage_engine) wal_size_limit_bytes: u64,
+    pub(in crate::engine::storage_engine) active_builders:
+        &'a [ActiveBuilderShard; IN_MEMORY_SHARD_COUNT],
+    pub(in crate::engine::storage_engine) wal: Option<&'a FramedWal>,
+    #[cfg(test)]
+    pub(in crate::engine::storage_engine) test_hooks: &'a PersistTestHooks,
 }
 
 impl ChunkStorage {
@@ -183,13 +187,6 @@ impl ChunkStorage {
         }
     }
 
-    #[cfg(test)]
-    fn write_commit_test_hooks_context(&self) -> WriteCommitTestHooksContext<'_> {
-        WriteCommitTestHooksContext {
-            hooks: &self.persist_test_hooks,
-        }
-    }
-
     pub(in crate::engine::storage_engine) fn write_resolve_context(
         &self,
     ) -> WriteResolveContext<'_> {
@@ -264,20 +261,11 @@ impl ChunkStorage {
 
     pub(in crate::engine::storage_engine) fn write_commit_context(&self) -> WriteCommitContext<'_> {
         WriteCommitContext {
-            stage: WriteCommitStageContext {
-                wal_size_limit_bytes: self.runtime.wal_size_limit_bytes,
-                chunks: self.chunk_context(),
-                wal: self.persisted.wal.as_ref(),
-                #[cfg(test)]
-                test_hooks: self.write_commit_test_hooks_context(),
-            },
-            wal_completion: WriteCommitWalCompletionContext {
-                wal: self.persisted.wal.as_ref(),
-                #[cfg(test)]
-                crash_before_publish_persisted: &self
-                    .persist_test_hooks
-                    .crash_before_publish_persisted,
-            },
+            wal_size_limit_bytes: self.runtime.wal_size_limit_bytes,
+            active_builders: &self.chunks.active_builders,
+            wal: self.persisted.wal.as_ref(),
+            #[cfg(test)]
+            test_hooks: &self.persist_test_hooks,
         }
     }
 
