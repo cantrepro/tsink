@@ -1,4 +1,11 @@
-use super::*;
+#[cfg(test)]
+use super::super::IngestCommitHook;
+use super::super::{
+    Arc, AtomicU64, BTreeSet, Chunk, ChunkStorage, HashMap, MemoryAccountingState, Mutex, Ordering,
+    PersistedChunkRef, PersistedIndexState, RwLock, SealedChunkKey, SealedChunkShard, SeriesId,
+    IN_MEMORY_SHARD_COUNT,
+};
+use super::MemoryDeltaBytes;
 
 pub(super) fn with_included_memory_delta<T, R>(
     accounting_enabled: bool,

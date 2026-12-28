@@ -1,4 +1,9 @@
-use super::*;
+#[cfg(test)]
+use super::saturating_u64_from_usize;
+use super::{
+    Arc, Chunk, ChunkStorage, HashMap, Ordering, Path, PathBuf, Result, SegmentWriter, SeriesId,
+    SeriesRegistry, TsinkError, ValueLane, WalHighWatermark,
+};
 use std::sync::atomic::AtomicU64;
 
 use parking_lot::RwLock;

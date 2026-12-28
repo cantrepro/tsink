@@ -1,6 +1,8 @@
 //! Resource accounting and worker health for Database::stats.
 
-use super::*;
+#[cfg(test)]
+use super::test_metrics;
+use super::{AtomicBool, AtomicU64, ChunkStorage, FramedWal, Ordering, RwLock, TsinkError};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct MemoryUsage {
