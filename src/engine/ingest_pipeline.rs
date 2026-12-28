@@ -1,3 +1,5 @@
+//! Coordinate live batches and WAL replay. Each phase gets only its own state.
+
 use super::super::{ChunkStorage, Result, Row, SamplesBatchFrame};
 use crate::WriteAcknowledgement;
 
@@ -16,41 +18,33 @@ mod resolve;
 
 use phases::PendingPoint;
 
-// Internal coordinator for live writes and WAL replay.
-pub(super) struct IngestPipeline<'a> {
-    storage: &'a ChunkStorage,
-}
-
-impl<'a> IngestPipeline<'a> {
-    pub(super) fn new(storage: &'a ChunkStorage) -> Self {
-        Self { storage }
-    }
-
-    pub(super) fn insert_rows(&self, rows: &[Row]) -> Result<WriteAcknowledgement> {
-        self.storage.ensure_open()?;
+impl ChunkStorage {
+    pub(in crate::engine::storage_engine) fn insert_rows_impl(
+        &self,
+        rows: &[Row],
+    ) -> Result<WriteAcknowledgement> {
+        self.ensure_open()?;
         if rows.is_empty() {
             return Ok(WriteAcknowledgement::Durable);
         }
         // Keep the permit through post-commit pressure relief. It may still
         // publish segments and must finish before close releases the lock.
         let write_permit = self
-            .storage
             .runtime
             .write_limiter
-            .try_acquire_for(self.storage.runtime.write_timeout)?;
+            .try_acquire_for(self.runtime.write_timeout)?;
         // A write may pass the first lifecycle check and then block on permits while close starts.
         // Re-check after acquiring a permit so shutdown cannot race new writes through.
-        self.storage.ensure_open()?;
+        self.ensure_open()?;
         // Check the complete batch before hashing identities, taking registry
         // locks, or assigning an ID. This also bounds work for invalid input.
         crate::validation::validate_batch(rows)?;
-        self.storage
-            .check_masked_rows(rows.iter().map(Row::parts))?;
-        if let Some(retention) = self.storage.memory_retention() {
+        self.check_masked_rows(rows.iter().map(Row::parts))?;
+        if let Some(retention) = self.memory_retention() {
             retention.reclaim_if_due()?;
-            if self.storage.retention_prune_pending() {
+            if self.retention_prune_pending() {
                 if let Some(_drain) = write_permit.try_drain_others() {
-                    self.storage.reclaim_after_drain(|_| false)?;
+                    self.reclaim_after_drain(|_| false)?;
                 }
             }
         }
@@ -58,17 +52,17 @@ impl<'a> IngestPipeline<'a> {
             // This outer transaction lock is only about series-definition visibility. Once a
             // writer creates a series id, same-shard followers must stay behind it until the
             // defining WAL entry is either published or rolled back.
-            let _registry_write_txn = self.storage.catalog.lock_write_shards_for_rows(rows);
+            let _registry_write_txn = self.catalog.lock_write_shards_for_rows(rows);
 
-            let resolver = self.storage.write_resolve_context();
-            let preparer = self.storage.write_prepare_context();
-            let applier = self.storage.write_apply_context();
-            let committer = self.storage.write_commit_context();
+            let resolver = self.write_resolve_context();
+            let preparer = self.write_prepare_context();
+            let applier = self.write_apply_context();
+            let committer = self.write_commit_context();
 
             let resolved = resolver.resolve(rows)?;
             #[cfg(test)]
             super::super::test_hooks::invoke_commit_hook(
-                &self.storage.persist_test_hooks.post_resolve_hook,
+                &self.persist_test_hooks.post_resolve_hook,
             );
             let prepared = preparer.prepare_or_rollback(resolved)?;
             let staged = committer.stage_or_rollback(&applier, prepared)?;
@@ -76,10 +70,9 @@ impl<'a> IngestPipeline<'a> {
             committer.publish(&applier, applied)?
         };
 
-        if self.storage.memory_budget_value() != usize::MAX {
-            if let Err(err) = self.storage.enforce_memory_budget_if_needed() {
-                self.storage
-                    .observability
+        if self.memory_budget_value() != usize::MAX {
+            if let Err(err) = self.enforce_memory_budget_if_needed() {
+                self.observability
                     .record_maintenance_error("post-commit memory budget enforcement", &err);
                 tracing::warn!(
                     error = %err,
@@ -91,13 +84,13 @@ impl<'a> IngestPipeline<'a> {
         // Logged writes are checked together on the next worker tick.
         // Admission can still request an immediate pass. Without a WAL,
         // keep the prompt handoff of completed chunks to the disk worker.
-        if self.storage.persisted.wal.is_none() && self.storage.persisted.has_lanes() {
-            self.storage.notify_flush_thread();
+        if self.persisted.wal.is_none() && self.persisted.has_lanes() {
+            self.notify_flush_thread();
         }
         Ok(acknowledgement)
     }
 
-    pub(super) fn replay_wal_sample_batches(
+    pub(in crate::engine::storage_engine) fn replay_wal_sample_batches(
         &self,
         sample_batches: Vec<SamplesBatchFrame>,
     ) -> Result<()> {
@@ -120,6 +113,6 @@ impl<'a> IngestPipeline<'a> {
             }));
         }
 
-        self.storage.write_apply_context().replay(pending_points)
+        self.write_apply_context().replay(pending_points)
     }
 }
