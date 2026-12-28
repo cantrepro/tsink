@@ -164,21 +164,25 @@ replacement can create it. A point outside the range returns
 `ReplacementOutsideSelection` with its zero-based index. One invalid or
 masked point rejects the whole change. See the [working example](../examples/safe_edit.rs).
 
+To edit only the unlabeled `temperature` series, pass an empty label set.
+A selection by metric name alone would also include every labeled sensor.
+
 ```rust
 # fn main() -> tsink::Result<()> {
-use tsink::{DataPoint, Database, SeriesSelection, TsinkError};
+use tsink::{DataPoint, Database, MetricSeries, TsinkError};
 let db = Database::in_memory()?;
-db.insert("temperature", 10, 99.0)?;
-let bad = SeriesSelection::new().with_metric("temperature").with_range(10..20);
-assert_eq!(db.delete(&bad)?.matched_series, 1);
-db.insert("temperature", 10, 21.0)?;
-db.upsert("temperature", 10, 20.5)?;
-assert_eq!(db.query("temperature").collect()?, [DataPoint::new(10, 20.5)]);
+let metric = "temperature";
+let key = MetricSeries { name: metric.into(), labels: vec![] };
+db.insert(metric, 10, 99.0)?;
+assert_eq!(db.delete_exact(&key, 10..20)?.matched_series, 1);
+db.insert(metric, 10, 21.0)?; // Deletion allows a backfill.
+db.upsert(metric, 10, 20.5)?;
+assert_eq!(db.query(metric).collect()?, [DataPoint::new(10, 20.5)]);
 
-db.mask(&bad)?;
-assert!(matches!(db.insert("temperature", 15, 22.0),
+db.mask_exact(&key, 10..20)?;
+assert!(matches!(db.insert(metric, 15, 22.0),
     Err(TsinkError::RangeMasked { timestamp: 15 })));
-db.insert("temperature", 20, 21.5)?; // The end is excluded.
+db.insert(metric, 20, 21.5)?; // The end is excluded.
 # db.close() }
 ```
 
@@ -197,12 +201,15 @@ owns the returned vector.
 
 Preview with `db.series(&selection)` or use `read_selection` to see
 the values too. If matches or values must stay fixed until the edit,
-coordinate writers between the two calls. For `replace_range`,
-all replacement rows must match the metric, label predicates and range.
-The selection can include new series. `ReplacementOutsideSelection`
-identifies the first mismatched row by zero-based index. An empty batch
-acts like `delete`. Use an explicit range unless you intend to replace
-the full history of the selected series.
+coordinate writers between the two calls.
+
+`replace_range` removes points from every matching series in the range,
+even those with no replacement rows. An empty batch acts like `delete`.
+Use an explicit range unless you intend to replace the full history of
+the selected series. Replacement rows can create new series, but each
+row must match the metric, label predicates and range.
+`ReplacementOutsideSelection` gives the first mismatched row's zero-based
+index.
 
 All rows must pass type and retention checks. Removing the final stored
 point releases the series identity and its cardinality slot unless a

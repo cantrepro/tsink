@@ -31,14 +31,6 @@ tsink = { version = "1.2.0", features = ["serde"] }
 To build against a local checkout, use `tsink = { path = "../tsink" }`.
 Try this example with `cargo run --example basic` in the repository.
 
-**New in 1.2.0.** Use `Config::open_existing` when
-the directory must already contain a database. `read_selection` discovers
-series and reads their samples in one call. To inspect exclusions or
-correct a single key, run `cargo run --example safe_edit`. The
-[example](examples/safe_edit.rs) previews two routes and edits a restored
-copy. See [when expired series free a slot](docs/configuration.md#timestamps-and-expiry)
-if you use retention with a cardinality limit.
-
 ```rust
 use tsink::{DataPoint, Database, Result};
 
@@ -55,7 +47,10 @@ fn main() -> Result<()> {
 
 To keep the samples across restarts, use `Database::open("./metrics")?`.
 It creates or reopens a dedicated directory, recovers committed writes
-and synchronizes each new batch by default.
+and synchronizes each new batch by default. When the directory must
+already contain a database, use
+`tsink::Config::new().open_existing("./metrics")?`. It fails on a missing path
+and can write files during recovery.
 
 Timestamps are signed integers in nanoseconds by default. A range includes
 its start and excludes its end, so adjacent queries share no samples.
@@ -91,34 +86,54 @@ fn main() -> Result<()> {
 `downsample` returns one point at the start of each nonempty window.
 Use `aggregate` for a single result or `iter` to stream a stable view of
 the series. A query without labels reads only the unlabeled series.
-Use `read_metric` for all rooms, or `series` with label matchers followed
-by `read_many` for a subset. The [query guide](docs/queries.md) explains
-how to choose a read. See the [monitoring](examples/monitoring.rs) and
-[market data](examples/market_data.rs) examples.
+Use `read_metric` for every room. For a subset, `read_selection` matches
+labels and reads points in one consistent view. Use `series` for discovery
+alone and `read_many` when you already have the keys. The [query guide](docs/queries.md)
+explains how to choose a read. See the [monitoring](examples/monitoring.rs)
+and [market data](examples/market_data.rs) examples.
 
 ## Correct readings
 
-`delete` removes the matching samples. You can import corrected readings
-at those timestamps immediately. Use `replace_range` to make a correction
-visible in one step, including across multiple series.
+Use `upsert_labeled` to correct one timestamp. For an interval, give
+`replace_exact_range` the metric name and its complete set of labels.
+It removes every point for that key in the interval and inserts the
+supplied points in one step. Here only the lab readings in `10..20` change.
 
 ```rust
-use tsink::{DataPoint, Database, Result, Row, SeriesSelection};
+use tsink::{DataPoint, Database, Label, MetricSeries, Result};
 
 fn main() -> Result<()> {
     let db = Database::in_memory()?;
-    db.insert("temperature", 10, 99.0)?;
-    let bad = SeriesSelection::new().with_metric("temperature").with_range(10..20);
-    db.replace_range(&bad, &[Row::new("temperature", DataPoint::new(10, 21.5))])?;
-    assert_eq!(db.query("temperature").latest()?, Some(DataPoint::new(10, 21.5)));
+    let metric = "temperature";
+    let lab = MetricSeries {
+        name: metric.into(),
+        labels: vec![Label::new("room", "lab")],
+    };
+    let office = [Label::new("room", "office")];
+    db.insert_labeled(metric, &lab.labels, 10, 99.0)?;
+    db.insert_labeled(metric, &lab.labels, 15, 98.0)?;
+    db.insert_labeled(metric, &office, 10, 18.0)?;
+
+    let corrected = [DataPoint::new(10, 21.5), DataPoint::new(15, 21.0)];
+    let edit = db.replace_exact_range(&lab, 10..20, &corrected)?;
+    assert_eq!(edit.matched_series, 1);
+    assert_eq!(db.query(metric).labels(&lab.labels).collect()?, corrected);
+    assert_eq!(db.query(metric).labels(&office).collect()?, [DataPoint::new(10, 18.0)]);
     db.close()
 }
 ```
 
-**Migration for callers of `delete`** — use `mask` to permanently exclude
-a range for the matched series. Existing masks remain in force. A write
-into a mask now fails with `RangeMasked`. See [editing data](docs/queries.md#deletion)
-for costs, matching rules and examples.
+Use `replace_range` to edit **all matching series** atomically.
+Selecting only a metric name includes every label set. The edit removes
+points in the selected range even for series with no replacement rows.
+
+`delete` and `delete_exact` allow backfills. To permanently exclude
+future writes, use `mask` or `mask_exact` on a range with visible points.
+Writes into a mask fail with `RangeMasked`. Inspect exclusions with
+`masked_ranges`. Run `cargo run --example safe_edit`
+to [preview a correction on a restored copy](examples/safe_edit.rs).
+See [editing data](docs/queries.md#deletion) for matching rules and costs
+and [the recovery guide](docs/recovery.md) for the change to `delete` in 1.1.
 
 ## Keep a week of data and verify a backup
 
@@ -146,7 +161,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let restored = root.path().join("restored");
     Database::restore(&backup, &restored)?;
-    let copy = config.open(restored)?;
+    let copy = config.open_existing(restored)?;
     assert_eq!(copy.query("packets").latest()?, Some(DataPoint::new(now, 42_u64)));
     copy.close()?;
     Ok(())
@@ -162,12 +177,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   lose recently acknowledged batches on a crash. `NoWal` leaves buffered
   writes at risk until a successful flush, sync or close. Read the
   [durability guarantees](docs/durability.md) and [recovery guide](docs/recovery.md).
-- **Visibility.** `read_many` and `read_metric` each capture a common
-  view across series. Separate calls can observe intervening writes.
+- **Visibility.** Each call to `read_selection`, `read_many` or `read_metric`
+  captures a common view. Separate calls can observe intervening writes.
   Use a [snapshot](examples/backup.rs) for a consistent on-disk copy.
 - **Resources.** [Configure](docs/configuration.md) retention, writer limits,
   series count and memory budgets for your workload. Use `db.stats()` to
   track usage.
+- **Upgrading from 1.1.1.** With retention and a finite series limit,
+  [physical expiry](docs/configuration.md#timestamps-and-expiry) can free
+  an unmasked key's slot and type binding. The key can then return with
+  a different value type. Without a limit, expiry preserves the type
+  while the database is open. As in 1.1.1, reopening after physical
+  expiry can drop the binding. A permanent mask protects the key in
+  either case.
 
 In a [warm-cache benchmark on Linux](docs/performance.md#inserts-and-queries),
 tsink 1.2.0 read one million stored floating-point samples into a reused

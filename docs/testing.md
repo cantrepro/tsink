@@ -178,7 +178,7 @@ cargo test --locked --manifest-path target/package/tsink-1.2.0/Cargo.toml
 
 ## Compare with 1.1.1
 
-Run [the downstream check](../scripts/c12/check.sh) from a Git checkout
+Run `scripts/c12/check.sh` from a Git checkout
 containing commit `5e66d31779fa507d8d444ee2ff0e0c4b27da5ad6`. It builds
 the old basic example and an unchanged consumer against both versions
 with default features, compares their output and opens a copy of the old
@@ -207,8 +207,8 @@ The script also runs the unlimited control on the tag by copying only
 the test harness into the disposable archive. The tag cannot complete
 the capped case. Set `TMPDIR` to a directory on the intended filesystem.
 A memory-backed temporary directory can hide the cost of syncing files.
-The [1.2.0 verification report](releases/1.2.0-verification.md) in the
-Git checkout records the measurements and remaining platform checks.
+In the Git checkout, see `docs/releases/1.2.0-verification.md` for the
+measurements and remaining platform checks.
 
 For measurement commands, datasets and limitations see
 [Performance](performance.md). Run timings separately from correctness tests.

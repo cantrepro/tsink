@@ -1,5 +1,5 @@
 //! Verify a backup independently while the original database stays online.
-use tsink::{DataPoint, Database, Result};
+use tsink::{Config, DataPoint, Database, Result};
 
 fn main() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -11,7 +11,7 @@ fn main() -> Result<()> {
 
     let destination = root.path().join("restored");
     Database::restore(&backup, &destination)?;
-    let copy = Database::open(destination)?;
+    let copy = Config::new().open_existing(destination)?;
     assert_eq!(copy.query("power").collect()?, [DataPoint::new(1, true)]);
     assert_eq!(live.query("power").collect()?.len(), 2);
     println!("Restored the state at the snapshot boundary.");
