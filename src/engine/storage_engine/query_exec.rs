@@ -27,6 +27,24 @@ impl ChunkStorage {
 }
 
 impl ChunkStorage {
+    pub(super) fn metric_series_for_ids<I>(&self, series_ids: I) -> Vec<MetricSeries>
+    where
+        I: IntoIterator<Item = SeriesId>,
+    {
+        let registry = self.catalog.registry.read();
+        series_ids
+            .into_iter()
+            .filter_map(|series_id| {
+                registry
+                    .decode_series_key(series_id)
+                    .map(|series_key| MetricSeries {
+                        name: series_key.metric,
+                        labels: series_key.labels,
+                    })
+            })
+            .collect()
+    }
+
     pub(super) fn resolve_series_batch(
         &self,
         series: &[MetricSeries],

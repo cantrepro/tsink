@@ -64,3 +64,63 @@ impl EngineMetrics {
         *self.health.last_maintenance_error.write() = Some(format!("{operation}: {error}"));
     }
 }
+
+impl ChunkStorage {
+    pub(crate) fn stats(&self) -> crate::Stats {
+        let memory = self.memory_observability_snapshot();
+        let series = self.catalog.registry.read().series_count();
+        let segments = self.persisted.persisted_index.read().segments_by_root.len();
+        let retention_cutoff = self.active_retention_cutoff().unwrap_or_else(|err| {
+            self.observability
+                .record_maintenance_error("refresh retention cutoff", &err);
+            None
+        });
+        crate::Stats {
+            series,
+            segments,
+            retention_cutoff,
+            memory_bytes: memory.budgeted_bytes,
+            reserved_write_bytes: *self.memory.write_reservations.lock(),
+            query_memory_bytes: self.memory.queries.used(),
+            buffer_bytes: memory.active_and_sealed_bytes,
+            index_bytes: memory
+                .registry_bytes
+                .saturating_add(memory.metadata_cache_bytes)
+                .saturating_add(memory.persisted_index_bytes)
+                .saturating_add(memory.tombstone_bytes),
+            mapped_bytes: if cfg!(windows) {
+                0
+            } else {
+                memory.persisted_mmap_bytes
+            },
+            owned_segment_bytes: if cfg!(windows) {
+                memory.persisted_mmap_bytes
+            } else {
+                0
+            },
+            wal_bytes: self
+                .persisted
+                .wal
+                .as_ref()
+                .map_or(0, |wal| wal.total_size_bytes()),
+            wal_sync_pending: self
+                .persisted
+                .wal
+                .as_ref()
+                .is_some_and(FramedWal::sync_pending),
+            compactions: self.observability.compactions.load(Ordering::Relaxed),
+            background_error: self
+                .observability
+                .health
+                .last_background_error
+                .read()
+                .clone(),
+            maintenance_error: self
+                .observability
+                .health
+                .last_maintenance_error
+                .read()
+                .clone(),
+        }
+    }
+}
