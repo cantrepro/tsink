@@ -4,9 +4,10 @@ use std::time::Instant;
 
 use super::super::super::{
     partition_id_for_timestamp, state, ActiveSeriesState, ChunkPoint, FlushRequest, FramedWal,
-    MemoryAccountingState, Result, SeriesDefinitionFrame, SeriesId, SeriesRegistry,
-    SeriesResolution, SeriesValueFamily, TsinkError, ValueLane, WriteAdmissionControlContext,
-    WritePrepareContext, WritePrepareVisibilityContext, WritePrepareWalContext, STORAGE_OPEN,
+    MemoryAccountingState, Result, SamplesBatchFrame, SeriesDefinitionFrame, SeriesId,
+    SeriesRegistry, SeriesResolution, SeriesValueFamily, TsinkError, ValueLane,
+    WriteAdmissionControlContext, WritePrepareContext, WritePrepareVisibilityContext,
+    WritePrepareWalContext, STORAGE_OPEN,
 };
 use super::phases::{
     PendingPoint, PrepareResolvedWriteError, PreparedWalWrite, PreparedWrite, ResolvedWrite,
@@ -60,6 +61,31 @@ impl<'a> WritePrepareVisibilityContext<'a> {
 }
 
 impl<'a> WritePrepareWalContext<'a> {
+    fn encode_batches(
+        points: &[PendingPoint],
+        grouped: &BTreeMap<SeriesId, (ValueLane, Vec<usize>)>,
+    ) -> Result<Vec<SamplesBatchFrame>> {
+        let mut batches = Vec::with_capacity(grouped.len());
+        for (series_id, (lane, indexes)) in grouped {
+            for group in indexes.chunks(usize::from(u16::MAX)) {
+                let point_refs = group
+                    .iter()
+                    .map(|&idx| {
+                        let point = &points[idx];
+                        (point.ts, &point.value)
+                    })
+                    .collect::<Vec<_>>();
+                batches.push(SamplesBatchFrame::from_points(
+                    *series_id,
+                    *lane,
+                    &point_refs,
+                )?);
+            }
+        }
+
+        Ok(batches)
+    }
+
     fn size_shortfall(self, estimated_growth_bytes: u64) -> Option<(u64, u64)> {
         let limit = self.wal_size_limit_bytes;
         if limit == u64::MAX || estimated_growth_bytes == 0 {

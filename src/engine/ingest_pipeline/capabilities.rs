@@ -28,8 +28,132 @@ fn collect_pending_series_lanes(points: &[PendingPoint]) -> Result<BTreeMap<Seri
     Ok(series_lanes)
 }
 
+impl PendingPoint {
+    pub(super) fn group_indexes_by_series(
+        points: &[PendingPoint],
+    ) -> Result<BTreeMap<SeriesId, (ValueLane, Vec<usize>)>> {
+        let mut grouped: BTreeMap<SeriesId, (ValueLane, Vec<usize>)> = BTreeMap::new();
+
+        for (idx, point) in points.iter().enumerate() {
+            let entry = grouped
+                .entry(point.series_id)
+                .or_insert_with(|| (point.lane, Vec::new()));
+
+            if entry.0 != point.lane {
+                return Err(TsinkError::ValueTypeMismatch {
+                    expected: lane_name(entry.0).to_string(),
+                    actual: lane_name(point.lane).to_string(),
+                });
+            }
+
+            entry.1.push(idx);
+        }
+
+        Ok(grouped)
+    }
+}
+
 impl<'a> WriteSeriesValidationContext<'a> {
-    pub(super) fn active_lane(self, series_id: SeriesId) -> Option<ValueLane> {
+    pub(super) fn validate_lane(self, series_id: SeriesId, lane: ValueLane) -> Result<()> {
+        if let Some(active_lane) = self.active_lane(series_id) {
+            if active_lane != lane {
+                return Err(TsinkError::ValueTypeMismatch {
+                    expected: lane_name(active_lane).to_string(),
+                    actual: lane_name(lane).to_string(),
+                });
+            }
+        }
+
+        if let Some(sealed_lane) = self.sealed_lane(series_id) {
+            if sealed_lane != lane {
+                return Err(TsinkError::ValueTypeMismatch {
+                    expected: lane_name(sealed_lane).to_string(),
+                    actual: lane_name(lane).to_string(),
+                });
+            }
+        }
+
+        if let Some(persisted_lane) = self.persisted_lane(series_id) {
+            if persisted_lane != lane {
+                return Err(TsinkError::ValueTypeMismatch {
+                    expected: lane_name(persisted_lane).to_string(),
+                    actual: lane_name(lane).to_string(),
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn validate_families(
+        self,
+        points: &[PendingPoint],
+        grouped: &BTreeMap<SeriesId, (ValueLane, Vec<usize>)>,
+    ) -> Result<BTreeMap<SeriesId, SeriesValueFamily>> {
+        let mut pending_series_families = BTreeMap::new();
+        self.with_registry(|registry| -> Result<()> {
+            for (series_id, (lane, indexes)) in grouped {
+                let Some((&first_idx, remaining)) = indexes.split_first() else {
+                    continue;
+                };
+
+                let first_point = &points[first_idx];
+                let first_family = SeriesValueFamily::from_value(&first_point.value, *lane)?;
+
+                if registry.get_by_id(*series_id).is_none() {
+                    return Err(TsinkError::DataCorruption(format!(
+                        "series id {} missing from registry during family validation",
+                        series_id
+                    )));
+                }
+                let registered_family = registry.series_value_family(*series_id);
+
+                for idx in remaining {
+                    let point = &points[*idx];
+                    let family = SeriesValueFamily::from_value(&point.value, *lane)?;
+                    if family != first_family {
+                        return Err(TsinkError::ValueTypeMismatch {
+                            expected: first_family.name().to_string(),
+                            actual: point.value.kind().to_string(),
+                        });
+                    }
+                }
+
+                if let Some(existing_family) = registered_family {
+                    if existing_family != first_family {
+                        return Err(TsinkError::ValueTypeMismatch {
+                            expected: existing_family.name().to_string(),
+                            actual: first_point.value.kind().to_string(),
+                        });
+                    }
+                    continue;
+                }
+
+                self.with_active_series(*series_id, |state| -> Result<()> {
+                    if let Some(state) = state {
+                        for existing_point in state.points_in_partition_order() {
+                            let existing_family =
+                                SeriesValueFamily::from_value(&existing_point.value, *lane)?;
+                            if existing_family != first_family {
+                                return Err(TsinkError::ValueTypeMismatch {
+                                    expected: existing_family.name().to_string(),
+                                    actual: first_point.value.kind().to_string(),
+                                });
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+
+                pending_series_families.insert(*series_id, first_family);
+            }
+            Ok(())
+        })?;
+
+        Ok(pending_series_families)
+    }
+
+    fn active_lane(self, series_id: SeriesId) -> Option<ValueLane> {
         self.chunks
             .active_shard(series_id)
             .read()
@@ -37,7 +161,7 @@ impl<'a> WriteSeriesValidationContext<'a> {
             .map(|state| state.lane)
     }
 
-    pub(super) fn sealed_lane(self, series_id: SeriesId) -> Option<ValueLane> {
+    fn sealed_lane(self, series_id: SeriesId) -> Option<ValueLane> {
         self.chunks
             .sealed_shard(series_id)
             .read()
@@ -46,7 +170,7 @@ impl<'a> WriteSeriesValidationContext<'a> {
             .map(|chunk| chunk.header.lane)
     }
 
-    pub(super) fn persisted_lane(self, series_id: SeriesId) -> Option<ValueLane> {
+    fn persisted_lane(self, series_id: SeriesId) -> Option<ValueLane> {
         self.persisted_index
             .read()
             .chunk_refs
@@ -55,7 +179,7 @@ impl<'a> WriteSeriesValidationContext<'a> {
             .map(|chunk_ref| chunk_ref.lane)
     }
 
-    pub(super) fn with_active_series<R>(
+    fn with_active_series<R>(
         self,
         series_id: SeriesId,
         f: impl FnOnce(Option<&ActiveSeriesState>) -> R,
