@@ -16,7 +16,9 @@ fn rolling(now: i64, limit: usize) -> Config {
 
 fn open(config: Config, disk: Option<&Path>) -> Result<(Arc<ChunkStorage>, Database)> {
     let config = match disk {
-        Some(path) => config.with_data_path(path),
+        // Opening without workers bypasses Config::build. Resolve parent links
+        // as it does so directory syncs match the fault hooks' canonical paths.
+        Some(path) => config.with_data_path(crate::engine::fs_utils::absolute_root(path)?),
         None => config,
     };
     let storage = super::super::bootstrap::open(config, false)?;
@@ -285,6 +287,14 @@ fn partial_flush_defers_reclamation_until_log_retirement() -> Result<()> {
 #[test]
 fn failed_checkpoint_keeps_the_slot_until_a_successful_retry() -> Result<()> {
     let dir = TempDir::new()?;
+    // Exercise a symlinked TMPDIR even on runners with a direct path.
+    #[cfg(unix)]
+    let dir = {
+        let alias = dir.path().join("tmp");
+        std::fs::create_dir(dir.path().join("real"))?;
+        std::os::unix::fs::symlink("real", &alias)?;
+        TempDir::new_in(alias)?
+    };
     let (storage, db) = open(rolling(100, 1), Some(dir.path()))?;
     db.insert("a", 20, 20)?;
     db.flush()?;
