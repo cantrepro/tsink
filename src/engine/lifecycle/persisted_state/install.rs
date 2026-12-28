@@ -104,6 +104,9 @@ impl ChunkStorage {
                 let affected_series = Self::normalize_series_ids(affected_series);
                 let fully_removed_series =
                     fully_removed_series.into_iter().collect::<Vec<SeriesId>>();
+                // This also covers a retry that installs an already committed
+                // retention inventory after an interrupted publication.
+                self.queue_retention_candidates(fully_removed_series.iter().copied());
                 self.remove_series_ids_from_merged_postings(
                     persisted_index,
                     &fully_removed_series,

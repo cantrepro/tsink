@@ -101,6 +101,12 @@ impl ChunkStorage {
             return Ok(0);
         }
         let _compaction = self.compaction_gate();
+        let expired = self.sweep_under_gate()?;
+        self.try_reclaim_disk_series()?;
+        Ok(expired)
+    }
+
+    fn sweep_under_gate(&self) -> Result<usize> {
         self.apply_known_dirty_persisted_refresh_if_pending()?;
         let cutoff = self.reclamation_cutoff(self.current_timestamp_units());
         if !self.persisted.persisted_index_dirty.load(Ordering::Acquire)

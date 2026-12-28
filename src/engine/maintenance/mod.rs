@@ -5,6 +5,7 @@ mod catalog_refresh;
 mod memory_accounting;
 mod memory_retention;
 mod post_flush;
+mod reclamation;
 mod registry_persistence;
 
 pub(super) use memory_retention::MemoryRetention;

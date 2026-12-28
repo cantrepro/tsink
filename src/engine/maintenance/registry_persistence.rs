@@ -51,8 +51,7 @@ impl ChunkStorage {
             checkpoint || projected >= REGISTRY_INCREMENTAL_CHECKPOINT_MAX_SERIES as u64;
 
         if checkpoint {
-            self.checkpoint_registry_files(path)?;
-            self.catalog.delta_series_count.store(0, Ordering::Release);
+            self.checkpoint_registry_files(path, &BTreeSet::new())?;
         } else if !pending.is_empty() {
             let delta = self
                 .catalog
@@ -82,10 +81,21 @@ impl ChunkStorage {
         self.persist_catalog(path, added)
     }
 
-    fn checkpoint_registry_files(&self, path: &Path) -> Result<()> {
+    pub(super) fn checkpoint_registry_files(
+        &self,
+        path: &Path,
+        excluded: &BTreeSet<SeriesId>,
+    ) -> Result<()> {
         let dir = SeriesRegistry::incremental_dir(path);
         SeriesRegistry::incremental_segment_paths(path)?;
-        self.catalog.registry.read().persist_to_path(path)?;
-        remove_path_if_exists_and_sync_parent(&dir)
+        self.catalog
+            .registry
+            .read()
+            .persist_excluding(path, excluded)?;
+        #[cfg(test)]
+        crate::engine::interruption::hit("registry.checkpoint");
+        remove_path_if_exists_and_sync_parent(&dir)?;
+        self.catalog.delta_series_count.store(0, Ordering::Release);
+        Ok(())
     }
 }

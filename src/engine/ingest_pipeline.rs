@@ -37,7 +37,7 @@ impl<'a> IngestPipeline<'a> {
         }
         // Keep the permit through post-commit pressure relief. It may still
         // publish segments and must finish before close releases the lock.
-        let _write_permit = self
+        let write_permit = self
             .storage
             .runtime
             .write_limiter
@@ -48,9 +48,15 @@ impl<'a> IngestPipeline<'a> {
         // Check the complete batch before hashing identities, taking registry
         // locks, or assigning an ID. This also bounds work for invalid input.
         crate::validation::validate_batch(rows)?;
-        self.storage.check_masked_rows(rows)?;
+        self.storage
+            .check_masked_rows(rows.iter().map(Row::parts))?;
         if let Some(retention) = self.storage.memory_retention() {
             retention.reclaim_if_due()?;
+            if self.storage.retention_prune_pending() {
+                if let Some(_drain) = write_permit.try_drain_others() {
+                    self.storage.reclaim_after_drain(|_| false)?;
+                }
+            }
         }
         let acknowledgement = {
             // This outer transaction lock is only about series-definition visibility. Once a
@@ -64,6 +70,10 @@ impl<'a> IngestPipeline<'a> {
             let committer = self.committer();
 
             let resolved = resolver.resolve_write_rows(rows)?;
+            #[cfg(test)]
+            super::super::test_hooks::invoke_commit_hook(
+                &self.storage.persist_test_hooks.post_resolve_hook,
+            );
             let prepared = preparer.prepare_resolved_write_or_rollback(&resolver, resolved)?;
             let staged = committer.stage_prepared_write_or_rollback(&applier, prepared)?;
             let applied = applier.apply_staged_write_or_rollback(staged)?;

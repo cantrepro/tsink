@@ -452,12 +452,61 @@ impl SeriesRegistry {
     }
 
     pub(crate) fn rollback_created_series(&mut self, created: &[SeriesResolution]) {
-        if created.is_empty() {
-            return;
-        }
+        self.unregister_series(created);
+    }
 
+    /// The caller has excluded every writer. Most short-lived labels are
+    /// at the ends of the dictionaries, so removing their postings and
+    /// trimming the tails costs only the affected keys. Interleaved live
+    /// keys can leave holes that require renumbering dictionary entries.
+    pub(in crate::engine) fn remove_expired_series(
+        &mut self,
+        ids: &BTreeSet<SeriesId>,
+    ) -> Result<()> {
+        let expired = ids
+            .iter()
+            .filter_map(|&id| self.get_by_id(id))
+            .map(|entry| SeriesResolution {
+                series_id: entry.series_id,
+                metric_id: entry.metric_id,
+                label_pairs: entry.label_pairs,
+                created: false,
+            })
+            .collect::<Vec<_>>();
+        self.unregister_series(&expired);
+        let metrics = self.metric_dict.get_mut().len();
+        let names = self.label_name_dict.get_mut().len();
+        let values = self.label_value_dict.get_mut().len();
+        let needs_compaction = expired.iter().any(|entry| {
+            let metric = entry.metric_id;
+            if (metric as usize) < metrics
+                && !self.metric_postings_shards[Self::metric_postings_shard_idx(metric)]
+                    .get_mut()
+                    .metric_postings
+                    .contains_key(&metric)
+            {
+                return true;
+            }
+            entry.label_pairs.iter().any(|pair| {
+                let shard = self.label_postings_shards
+                    [Self::label_postings_shard_idx(pair.name_id)]
+                .get_mut();
+                // A value shared with another label name can cause a
+                // conservative rebuild. No unreferenced string accumulates.
+                ((pair.name_id as usize) < names
+                    && !shard.label_name_states.contains_key(&pair.name_id))
+                    || ((pair.value_id as usize) < values && !shard.postings.contains_key(pair))
+            })
+        });
+        if needs_compaction {
+            self.install(self.series_subset(self.all_series_ids())?);
+        }
+        Ok(())
+    }
+
+    fn unregister_series(&mut self, removed: &[SeriesResolution]) {
         let mut removed_any = false;
-        for resolution in created {
+        for resolution in removed {
             let key = SeriesKeyIds {
                 metric_id: resolution.metric_id,
                 label_pairs: resolution.label_pairs.clone(),

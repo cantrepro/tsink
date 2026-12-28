@@ -12,6 +12,7 @@ pub(super) type IngestCommitHook = dyn Fn() + Send + Sync + 'static;
 
 #[derive(Default)]
 pub(super) struct PersistTestHooks {
+    pub(super) post_resolve_hook: RwLock<Option<Arc<IngestCommitHook>>>,
     pub(super) post_publish_hook: RwLock<Option<Arc<PersistPostPublishHook>>>,
     pub(super) post_series_definitions_append_hook: RwLock<Option<Arc<IngestCommitHook>>>,
     pub(super) post_samples_append_hook: RwLock<Option<Arc<IngestCommitHook>>>,
@@ -45,7 +46,7 @@ impl std::fmt::Debug for PersistTestHooks {
     }
 }
 
-fn invoke_commit_hook(slot: &RwLock<Option<Arc<IngestCommitHook>>>) {
+pub(super) fn invoke_commit_hook(slot: &RwLock<Option<Arc<IngestCommitHook>>>) {
     let hook = slot.read().clone();
     if let Some(hook) = hook {
         hook();

@@ -34,7 +34,13 @@ impl ChunkStorage {
         let _drain = self.drain_writers_and_maintenance()?;
         self.ensure_open()?;
         self.sync_tombstones()?;
-        self.flush_pipeline_once()
+        self.flush_pipeline_once()?;
+        // Provide a deterministic retry boundary to callers with a hard
+        // series limit. Ordinary disk flushes still schedule work asynchronously.
+        if self.reclaims_expired_identities() && self.persisted.has_lanes() {
+            self.run_post_flush_maintenance_if_pending()?;
+        }
+        self.reclaim_after_drain(|_| false)
     }
 
     pub(crate) fn sync(&self) -> Result<()> {

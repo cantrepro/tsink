@@ -71,6 +71,81 @@ impl ChunkStorage {
         self.collect_snapshots(snapshots, output)
     }
 
+    pub(super) fn read_selection_together(
+        &self,
+        filter: &crate::query_matcher::CompiledSelection<'_>,
+        start: i64,
+        end: i64,
+    ) -> Result<Vec<crate::SeriesPoints>> {
+        let mut output = self.memory.queries.charge();
+        let mut snapshots = Vec::new();
+        let mut checks = Vec::new();
+        let mut membership = output.separate();
+        let same_range = filter.range == Some((start, end));
+        {
+            // One fence covers planning, key bindings, visibility summaries,
+            // masks and BOTH sets of inputs. A concurrent provisional key has
+            // no published points and therefore cannot qualify.
+            let (_visibility, cutoff) = self.visibility_with_retention()?;
+            let (from, until) = filter.range.unwrap_or((i64::MIN, i64::MAX));
+            let from = from.max(cutoff.unwrap_or(i64::MIN));
+            if from >= until {
+                return Ok(Vec::new());
+            }
+            for id in self.selection_candidates(filter) {
+                let qualifies = self.summary_match_locked(id, from, until);
+                if qualifies == Some(false) {
+                    continue;
+                }
+                let Some(key) = self.catalog.registry.read().decode_series_key(id) else {
+                    continue;
+                };
+                if !filter.matches_key(&key.metric, &key.labels) {
+                    continue;
+                }
+                if qualifies.is_none() && !same_range {
+                    // Coarse bounds can straddle a gap. Pin only the two
+                    // requested ranges, never their intervening history.
+                    let check = self.snapshot_series_locked(id, from, until, cutoff)?;
+                    if check.is_empty() {
+                        continue;
+                    }
+                    membership.add(size_of::<(usize, snapshot::SeriesReadSnapshot)>())?;
+                    checks.push((snapshots.len(), check));
+                }
+                let series = MetricSeries {
+                    name: key.metric,
+                    labels: key.labels,
+                };
+                output.series(&series)?;
+                output.add(size_of::<snapshot::SeriesReadSnapshot>())?;
+                let view = self.snapshot_series_locked(id, start, end, cutoff)?;
+                snapshots.push((series, Some(view)));
+            }
+        }
+
+        // Decode outside all engine locks, even for ambiguous membership.
+        // Mark nonmembers before compacting so check indices stay valid.
+        if !checks.is_empty() {
+            for (index, check) in checks {
+                if self.cursor_from_snapshot(check).next_visible()?.is_none() {
+                    snapshots[index].1 = None;
+                }
+            }
+            snapshots.retain(|(_, view)| view.is_some());
+        }
+        drop(membership);
+        let mut result = self.collect_snapshots(snapshots, output)?;
+        if same_range {
+            result.retain(|item| !item.points.is_empty());
+        }
+        // Unrestricted discovery walks materialized IDs in increasing order.
+        if filter.selection != &SeriesSelection::default() {
+            result.sort_unstable_by(|a, b| a.series.cmp(&b.series));
+        }
+        Ok(result)
+    }
+
     pub(super) fn read_metric_together(
         &self,
         metric: &str,

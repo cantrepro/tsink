@@ -87,11 +87,18 @@ impl ChunkStorage {
         }
     }
 
-    fn live_candidates(&self, filter: &CompiledSelection<'_>) -> Result<RoaringTreemap> {
+    pub(in crate::engine::storage_engine) fn selection_candidates(
+        &self,
+        filter: &CompiledSelection<'_>,
+    ) -> RoaringTreemap {
         let plan = self.runtime_metadata_candidate_plan(filter.selection, &filter.matchers);
         #[cfg(test)]
         self.record_runtime_metadata_candidate_plan_hooks(&plan, &filter.matchers);
-        let mut ids = self.live_series_postings(plan.candidate_series_ids, true)?;
+        plan.candidate_series_ids
+    }
+
+    fn live_candidates(&self, filter: &CompiledSelection<'_>) -> Result<RoaringTreemap> {
+        let mut ids = self.live_series_postings(self.selection_candidates(filter), true)?;
         if let Some((start, end)) = filter.range {
             #[cfg(test)]
             if !ids.is_empty() {

@@ -1,25 +1,69 @@
 use super::*;
 use crate::engine::tombstone::{self, TombstoneMap, TombstoneRange};
+use crate::query_matcher::CompiledSelection;
+use std::ops::Range;
 
-impl TombstoneRange {
-    pub(super) fn from_selection(filter: &crate::query_matcher::CompiledSelection<'_>) -> Self {
-        let (start, end) = filter.range.unwrap_or((i64::MIN, i64::MAX));
-        Self { start, end }
+// Validation can precede the writer drain. Resolving the key cannot: an
+// intervening delete and backfill may give the same key a different ID.
+pub(super) enum EditTarget<'a> {
+    Selection(CompiledSelection<'a>),
+    Exact(&'a MetricSeries, TombstoneRange),
+}
+
+impl<'a> EditTarget<'a> {
+    pub(super) fn exact(series: &'a MetricSeries, range: Range<i64>) -> Result<Self> {
+        let Range { start, end } = range;
+        ChunkStorage::validate_select_request(&series.name, &series.labels, start, end)?;
+        Ok(Self::Exact(series, TombstoneRange { start, end }))
+    }
+
+    pub(super) fn range(&self) -> TombstoneRange {
+        match self {
+            Self::Selection(filter) => {
+                let (start, end) = filter.range.unwrap_or((i64::MIN, i64::MAX));
+                TombstoneRange { start, end }
+            }
+            Self::Exact(_, range) => *range,
+        }
+    }
+
+    pub(super) fn matching_ids(&self, storage: &ChunkStorage) -> Result<Vec<SeriesId>> {
+        match self {
+            Self::Selection(filter) => storage.matching_series_ids(filter),
+            Self::Exact(key, range) => {
+                let resolved = storage
+                    .catalog
+                    .registry
+                    .read()
+                    .resolve_existing(&key.name, &key.labels);
+                let Some(series) = resolved else {
+                    return Ok(Vec::new());
+                };
+                let ids = std::iter::once(series.series_id).collect();
+                Ok(storage
+                    .series_postings_with_data_in_time_range(ids, range.start, range.end)?
+                    .into_iter()
+                    .collect())
+            }
+        }
     }
 }
 
 impl ChunkStorage {
     // Live writers hold a permit. Mask changes and edits require all permits.
     // Replay may contain legitimate writes committed before a durable mask.
-    pub(super) fn check_masked_rows(&self, rows: &[Row]) -> Result<()> {
-        if rows.is_empty() || self.visibility.tombstones.read().is_empty() {
+    pub(super) fn check_masked_rows<'a>(
+        &self,
+        rows: impl ExactSizeIterator<Item = crate::SampleRef<'a>>,
+    ) -> Result<()> {
+        if rows.len() == 0 || self.visibility.tombstones.read().is_empty() {
             return Ok(());
         }
         let registry = self.catalog.registry.read();
         let masks = self.visibility.tombstones.read();
-        for row in rows {
-            let timestamp = row.data_point().timestamp;
-            if let Some(series) = registry.resolve_existing(row.metric(), row.labels()) {
+        for (metric, labels, point) in rows {
+            let timestamp = point.timestamp;
+            if let Some(series) = registry.resolve_existing(metric, labels) {
                 if !Self::timestamp_survives_tombstones(
                     timestamp,
                     masks.get(&series.series_id).map(Vec::as_slice),
@@ -80,8 +124,46 @@ impl ChunkStorage {
     }
     pub fn mask_series(&self, selection: &SeriesSelection) -> Result<DeleteSeriesResult> {
         self.ensure_open()?;
-        let filter = selection.compile()?;
-        let tombstone = TombstoneRange::from_selection(&filter);
+        self.mask_target(EditTarget::Selection(selection.compile()?))
+    }
+
+    pub(crate) fn mask_exact(
+        &self,
+        series: &MetricSeries,
+        range: Range<i64>,
+    ) -> Result<DeleteSeriesResult> {
+        self.ensure_open()?;
+        self.mask_target(EditTarget::exact(series, range)?)
+    }
+
+    pub(crate) fn masked_ranges(&self, series: &MetricSeries) -> Result<Vec<Range<i64>>> {
+        self.ensure_open()?;
+        crate::validation::validate_metric(&series.name)?;
+        crate::validation::validate_labels(&series.labels)?;
+        // Discovery omits fully hidden keys. Resolve directly under the
+        // same fence as mask publication. Both load and merge normalize
+        // the intervals, including adjacency at the timestamp extremes.
+        let _visibility = self.visibility_read_fence();
+        self.ensure_open()?;
+        let Some(binding) = self
+            .catalog
+            .registry
+            .read()
+            .resolve_existing(&series.name, &series.labels)
+        else {
+            return Ok(Vec::new());
+        };
+        let masks = self.visibility.tombstones.read();
+        Ok(masks
+            .get(&binding.series_id)
+            .into_iter()
+            .flatten()
+            .map(|r| r.start..r.end)
+            .collect())
+    }
+
+    fn mask_target(&self, target: EditTarget<'_>) -> Result<DeleteSeriesResult> {
+        let tombstone = target.range();
         #[cfg(test)]
         self.invoke_tombstone_pre_publication_hook();
         // No insert may validate against the previous mask and then commit
@@ -91,7 +173,7 @@ impl ChunkStorage {
             .write_limiter
             .acquire_all(self.runtime.write_timeout)?;
         self.ensure_open()?;
-        let series_ids = self.matching_series_ids(&filter)?;
+        let series_ids = target.matching_ids(self)?;
         if series_ids.is_empty() {
             return Ok(DeleteSeriesResult::default());
         }

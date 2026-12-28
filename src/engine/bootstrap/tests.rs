@@ -273,3 +273,32 @@ fn registry_cache_checks_value_families_and_heals_bad_cache_files() {
         db.close().unwrap();
     }
 }
+
+#[test]
+fn existing_open_rechecks_ownership_after_preflight() -> Result<()> {
+    use std::fs;
+    let parent = TempDir::new()?;
+    let path = parent.path().join("db");
+    let config = startup_builder(&path);
+    let policy = CreationPolicy::ExistingOnly;
+    config.clone().build()?.close()?;
+
+    // Simulate a rename between preflight and opening the lock file.
+    directory::preflight(&config, policy)?;
+    fs::rename(&path, parent.path().join("moved"))?;
+    assert!(policy.lock(&path).is_err());
+    assert!(!path.exists());
+    fs::create_dir(&path)?;
+    assert!(policy.lock(&path).is_err());
+    assert_eq!(fs::read_dir(&path)?.count(), 0);
+
+    // Even a lock and a staged identity would normally permit initialization.
+    // A prior successful identity check cannot authorize that branch.
+    let _lock = DataPathProcessLock::acquire(&path)?;
+    let staged = path.join(".tsink.meta.tmp-1-0000000000000001");
+    fs::write(&staged, b"partial")?;
+    assert!(directory::validate_locked(&config, policy).is_err());
+    assert!(!path.join(directory::IDENTITY).exists());
+    assert_eq!(fs::read(staged)?, b"partial");
+    Ok(())
+}

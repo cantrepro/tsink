@@ -289,8 +289,11 @@ impl ChunkStorage {
         self.bump_live_series_pruning_generation();
     }
 
-    pub(super) fn clear_series_visible_timestamp_cache<I>(&self, series_ids: I)
-    where
+    pub(in crate::engine::storage_engine) fn clear_series_visible_timestamp_cache<I>(
+        &self,
+        series_ids: I,
+        shrink: bool,
+    ) where
         I: IntoIterator<Item = SeriesId>,
     {
         let _recency_guard = self.visibility.recency_state_lock.lock();
@@ -319,6 +322,13 @@ impl ChunkStorage {
                     if bounded_cache.remove(&series_id).flatten() == Some(current_bounded) {
                         repair_needed = true;
                     }
+                }
+                if shrink {
+                    // A permanent removal can free a large fraction of these
+                    // tables. Include the change in the same accounting delta.
+                    summaries.shrink_to_fit();
+                    cache.shrink_to_fit();
+                    bounded_cache.shrink_to_fit();
                 }
             },
         );

@@ -15,6 +15,31 @@ enum SeriesVisibilitySummaryDecision {
 }
 
 impl ChunkStorage {
+    // A read already holding the visibility fence must not recursively
+    // acquire it or refresh the clock. Unknown and coarse summaries require
+    // an exact check against the captured sources after releasing the fence.
+    pub(in crate::engine::storage_engine) fn summary_match_locked(
+        &self,
+        id: SeriesId,
+        start: i64,
+        end: i64,
+    ) -> Option<bool> {
+        self.with_series_visibility_summaries(|summaries| {
+            let summary = summaries.get(&id)?;
+            if summary
+                .latest_visible_timestamp
+                .is_some_and(|ts| (start..end).contains(&ts))
+            {
+                return Some(true);
+            }
+            match Self::series_visibility_summary_decision_for_time_range(summary, start, end) {
+                SeriesVisibilitySummaryDecision::Match => Some(true),
+                SeriesVisibilitySummaryDecision::Reject => Some(false),
+                SeriesVisibilitySummaryDecision::NeedsExactScan => None,
+            }
+        })
+    }
+
     fn series_visibility_summary_decision_for_time_range(
         summary: &SeriesVisibilitySummary,
         start: i64,
@@ -224,7 +249,7 @@ impl ChunkStorage {
         Ok(false)
     }
 
-    pub(super) fn series_postings_with_data_in_time_range(
+    pub(in crate::engine::storage_engine) fn series_postings_with_data_in_time_range(
         &self,
         series_ids: RoaringTreemap,
         start: i64,

@@ -143,7 +143,7 @@ impl ChunkStorage {
             return Vec::new();
         }
 
-        self.clear_series_visible_timestamp_cache(series_ids.iter().copied());
+        self.clear_series_visible_timestamp_cache(series_ids.iter().copied(), false);
         series_ids
     }
 

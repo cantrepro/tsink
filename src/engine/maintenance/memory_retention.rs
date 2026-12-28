@@ -124,6 +124,9 @@ impl MemoryRetention<'_> {
         if !affected.is_empty() {
             storage.bump_visibility_state_generation();
             storage.refresh_series_visible_timestamp_cache_locked(affected.iter().copied())?;
+            // A pressure sweep can run after a writer resolved an ID.
+            // Defer the binding change to a separate, drained phase.
+            storage.queue_retention_candidates(affected.iter().copied());
             storage.prune_unpopulated_series_locked(affected.into_iter().collect());
         }
         last.store(now, Ordering::Release);

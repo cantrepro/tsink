@@ -4175,3 +4175,100 @@ fn backfill_after_truncation_preserves_range_selection_and_deletion() -> crate::
     assert!(reopened.query("temp").range(10..11).collect()?.is_empty());
     reopened.close()
 }
+
+#[test]
+fn selection_pins_membership_sources_masks_and_cutoff_while_writers_progress() -> crate::Result<()>
+{
+    use std::sync::{mpsc, Mutex};
+    use std::thread;
+
+    for disk in [false, true] {
+        for change in ["insert", "delete", "replace", "mask", "expire"] {
+            let dir = TempDir::new()?;
+            let mut cfg = Config::new()
+                .with_current_time_override_for_tests(300)
+                .with_timestamp_precision(TimestampPrecision::Seconds)
+                .with_retention(Duration::from_secs(300))
+                .with_cardinality_limit(4)
+                .with_query_memory_budget(1 << 20);
+            if disk {
+                cfg = cfg.with_data_path(dir.path());
+            }
+            let storage = super::super::bootstrap::open(cfg, false)?;
+            let db = crate::Database::from_storage(Arc::clone(&storage));
+            let row = |host: &str, t: i64| {
+                Row::with_labels("load", vec![Label::new("host", host)], DataPoint::new(t, t))
+            };
+            db.insert_batch(&[
+                row("C", 50),
+                row("C", 200),
+                row("B", 150),
+                row("A", 50),
+                row("A", 150),
+                row("A", 250),
+            ])?;
+            db.flush()?;
+            db.insert_batch(&[row("A", 55), row("B", 51)])?;
+            let all = SeriesSelection::new().with_metric("load");
+            db.mask(&all.clone().with_range(51..52))?;
+            let filter = all.clone().with_range(100..200);
+            let before = db.read_many(&db.series(&filter)?, 0..100)?;
+            assert_eq!(before.len(), 2);
+            assert_eq!(
+                before[0].points,
+                [DataPoint::new(50, 50), DataPoint::new(55, 55)]
+            );
+            assert!(before[1].points.is_empty());
+
+            let (entered, captured) = mpsc::channel();
+            let (resume, waiting) = mpsc::channel();
+            let pause = Mutex::new(Some(waiting));
+            let hook = move || {
+                if let Some(rx) = pause.lock().unwrap().take() {
+                    entered.send(()).unwrap();
+                    rx.recv_timeout(Duration::from_secs(10))
+                        .expect("writer blocked during decoding");
+                }
+            };
+            if disk {
+                storage.set_query_persisted_chunk_decode_hook(hook);
+            } else {
+                storage.set_query_merge_in_memory_source_snapshot_hook(hook);
+            }
+            let reader = db.clone();
+            let selection = filter.clone();
+            let read = thread::spawn(move || reader.read_selection(&selection, 0..100));
+            captured
+                .recv_timeout(Duration::from_secs(10))
+                .expect("read should reach decode");
+            match change {
+                "insert" => db.insert_batch(&[row("B", 60), row("C", 160), row("D", 170)])?,
+                "delete" => {
+                    db.delete(&all)?;
+                }
+                "replace" => {
+                    db.replace_range(&all, &[row("A", 70), row("A", 160), row("C", 170)])?;
+                }
+                "mask" => {
+                    db.mask(&all.clone().with_range(0..160))?;
+                }
+                "expire" => {
+                    storage.set_current_time_override(510);
+                    assert_eq!(db.stats().retention_cutoff, Some(210));
+                    db.flush()?;
+                }
+                _ => unreachable!(),
+            }
+            resume.send(()).unwrap();
+            assert_eq!(read.join().unwrap()?, before, "{disk} {change}");
+            storage.clear_query_merge_in_memory_source_snapshot_hook();
+            storage.clear_query_persisted_chunk_decode_hook();
+            let after = db.read_many(&db.series(&filter)?, 0..100)?;
+            assert_ne!(before, after, "{disk} {change}");
+            assert_eq!(db.read_selection(&filter, 0..100)?, after);
+            assert_eq!(db.stats().query_memory_bytes, 0);
+            db.close()?;
+        }
+    }
+    Ok(())
+}

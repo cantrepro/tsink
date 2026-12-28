@@ -9,18 +9,26 @@ mod tests;
 
 use super::config::StoragePathLayout;
 
-pub(super) fn build_storage(config: Config) -> Result<Arc<ChunkStorage>> {
-    open(config, true)
+pub(crate) fn build_storage(config: Config, policy: CreationPolicy) -> Result<Arc<ChunkStorage>> {
+    open_with_policy(config, true, policy)
 }
 
 /// Staged copies are validated without launching background workers.
 pub(super) fn open(config: Config, start_workers: bool) -> Result<Arc<ChunkStorage>> {
-    directory::preflight(&config)?;
+    open_with_policy(config, start_workers, CreationPolicy::CreateOrOpen)
+}
+
+fn open_with_policy(
+    config: Config,
+    start_workers: bool,
+    policy: CreationPolicy,
+) -> Result<Arc<ChunkStorage>> {
+    directory::preflight(&config, policy)?;
     let lock = config
         .data_path()
-        .map(DataPathProcessLock::acquire)
+        .map(|path| policy.lock(path))
         .transpose()?;
-    let stale = directory::validate_locked(&config)?;
+    let stale = directory::validate_locked(&config, policy)?;
 
     let paths = StoragePathLayout::from(&config);
     if let (Some(numeric), Some(blob)) = (&paths.numeric_lane_path, &paths.blob_lane_path) {
@@ -72,6 +80,8 @@ pub(super) fn open(config: Config, start_workers: bool) -> Result<Arc<ChunkStora
         }
         storage.apply_loaded_segment_indexes(recovered.segments, reconcile)?;
         storage.replay_from_wal(replay_from)?;
+        #[cfg(test)]
+        crate::engine::interruption::hit("recovery.replayed");
         // A delta can add a definition but cannot revoke a stale binding.
         // Checkpoint removals before a new write can assign another ID to
         // the same key and leave the next WAL replay with both definitions.

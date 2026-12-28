@@ -102,9 +102,6 @@ impl ChunkStorage {
         let retention = self
             .memory_retention()
             .filter(|_| !edit.additions.is_empty());
-        if let Some(retention) = retention {
-            retention.reclaim_if_due()?;
-        }
         let StagedMemoryEdit { freed, mut changes } =
             match (self.stage_memory_edit(&edit), retention) {
                 (Err(TsinkError::MemoryBudgetExceeded { .. }), Some(retention)) => {

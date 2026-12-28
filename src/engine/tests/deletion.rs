@@ -1048,3 +1048,103 @@ fn missing_or_damaged_mask_state_does_not_resurrect_points() {
     assert!(reopened.select("hidden", &[], 0, 5).unwrap().is_empty());
     reopened.close().unwrap();
 }
+
+#[test]
+fn exact_mask_resolves_a_reintroduced_key_after_draining_writers() -> crate::Result<()> {
+    use std::sync::{mpsc, Mutex};
+    for disk in [false, true] {
+        let root = TempDir::new()?;
+        let mut cfg = Config::new().with_cardinality_limit(1);
+        if disk {
+            cfg = cfg.with_data_path(root.path());
+        }
+        let storage = super::super::bootstrap::open(cfg, false)?;
+        let db = crate::Database::from_storage(storage.clone());
+        let key = MetricSeries {
+            name: "m".into(),
+            labels: vec![Label::new("a", "")],
+        };
+        db.insert_labeled("m", &key.labels, 10, 1_i64)?;
+        let old = db.query("m").labels(&key.labels).iter()?;
+
+        let timeout = Duration::from_secs(10);
+        let (ready, started) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let paused = Mutex::new(paused);
+        storage.set_tombstone_pre_publication_hook(move || {
+            ready.send(()).unwrap();
+            paused.lock().unwrap().recv_timeout(timeout).unwrap();
+        });
+        let masker = db.clone();
+        let target = key.clone();
+        let task = std::thread::spawn(move || masker.mask_exact(&target, 10..20));
+        started.recv_timeout(timeout).unwrap();
+        assert_eq!(db.delete_exact(&key, 10..20)?.matched_series, 1);
+        assert_eq!(db.stats().series, 0);
+        db.insert_labeled("m", &key.labels, 11, "new")?;
+        resume.send(()).unwrap();
+        assert_eq!(task.join().unwrap()?.matched_series, 1);
+        storage.clear_tombstone_pre_publication_hook();
+
+        assert_eq!(db.masked_ranges(&key)?, vec![10..20]);
+        assert!(db.query("m").labels(&key.labels).collect()?.is_empty());
+        assert!(matches!(
+            db.insert_labeled("m", &key.labels, 19, "again"),
+            Err(TsinkError::RangeMasked { timestamp: 19 })
+        ));
+        assert_eq!(
+            old.collect::<crate::Result<Vec<_>>>()?,
+            [DataPoint::new(10, 1_i64)]
+        );
+        db.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn compaction_preserves_masked_identities_without_visible_samples() -> crate::Result<()> {
+    let dir = TempDir::new()?;
+    let config = Config::new()
+        .with_cardinality_limit(3)
+        .with_data_path(dir.path());
+    let storage = super::super::bootstrap::open(config.clone(), false)?;
+    let db = crate::Database::from_storage(Arc::clone(&storage));
+    let keys = ["amount", "note"].map(|metric| MetricSeries {
+        name: metric.to_owned(),
+        labels: vec![Label::new("a", "")],
+    });
+    for ts in 0..8 {
+        db.insert_labeled("amount", &keys[0].labels, ts, ts)?;
+        db.insert_labeled("note", &keys[1].labels, ts, "secret")?;
+        db.insert("amount", ts, ts)?;
+        db.flush()?;
+    }
+    for key in &keys {
+        db.mask_exact(key, 4..8)?;
+        db.mask_exact(key, 0..4)?;
+    }
+    storage.compact_until_settled()?;
+    storage.sync_persisted_segments_from_disk_if_dirty()?;
+    assert!(db.stats().compactions > 0);
+    let verify = |db: &crate::Database| -> crate::Result<()> {
+        assert_eq!(db.stats().series, 3);
+        assert_eq!(db.series(&SeriesSelection::new())?.len(), 1);
+        assert_eq!(
+            db.query("amount").collect()?,
+            (0..8).map(|ts| DataPoint::new(ts, ts)).collect::<Vec<_>>()
+        );
+        for key in &keys {
+            assert_eq!(db.masked_ranges(key)?, vec![0..8]);
+            assert!(matches!(
+                db.insert_labeled(&key.name, &key.labels, 7, true),
+                Err(TsinkError::RangeMasked { timestamp: 7 })
+            ));
+        }
+        Ok(())
+    };
+    verify(&db)?;
+    db.close()?;
+    let reopened = config.open(dir.path())?;
+    verify(&reopened)?;
+    reopened.close()
+}

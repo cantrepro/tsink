@@ -136,6 +136,8 @@ impl ChunkStorage {
     fn measure_metadata(&self) -> usize {
         let pending =
             Self::btree_set_series_id_memory_usage_bytes(&self.catalog.pending_series_ids.read());
+        let expiring =
+            Self::btree_set_series_id_memory_usage_bytes(&self.catalog.retention_candidates.lock());
         let materialized = Self::btree_set_series_id_memory_usage_bytes(
             &self.visibility.materialized_series.read(),
         );
@@ -147,6 +149,7 @@ impl ChunkStorage {
             &self.visibility.series_visible_bounded_max_timestamps.read(),
         );
         pending
+            .saturating_add(expiring)
             .saturating_add(materialized)
             .saturating_add(watermarks)
             .saturating_add(visibility)

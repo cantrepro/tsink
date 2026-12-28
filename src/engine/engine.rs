@@ -137,6 +137,8 @@ struct CatalogState {
     edit_publication: RwLock<()>,
     registry: RwLock<SeriesRegistry>,
     pending_series_ids: RwLock<BTreeSet<SeriesId>>,
+    // Physical cleanup may outpace writer quiescence or WAL retirement.
+    retention_candidates: Mutex<BTreeSet<SeriesId>>,
     delta_series_count: AtomicU64,
     write_txn_shards: [Mutex<()>; REGISTRY_TXN_SHARD_COUNT],
 }
@@ -312,9 +314,8 @@ impl Drop for ChunkStorage {
     }
 }
 
-pub fn build_storage(builder: Config) -> Result<Arc<ChunkStorage>> {
-    bootstrap::build_storage(builder)
-}
+pub(crate) use bootstrap::build_storage;
+pub(crate) use directory::CreationPolicy;
 
 pub fn restore_storage_from_snapshot(snapshot_path: &Path, data_path: &Path) -> Result<()> {
     backup::restore(snapshot_path, data_path)

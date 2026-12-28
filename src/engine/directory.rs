@@ -4,7 +4,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::{BLOB_LANE_ROOT, NUMERIC_LANE_ROOT, SERIES_INDEX_FILE_NAME, WAL_DIR_NAME};
+use super::{
+    DataPathProcessLock, BLOB_LANE_ROOT, NUMERIC_LANE_ROOT, SERIES_INDEX_FILE_NAME, WAL_DIR_NAME,
+};
 use crate::engine::fs_utils::{
     canonical_counter, path_exists_no_follow, tmp_target, write_file_atomically_and_sync_parent,
 };
@@ -12,6 +14,21 @@ use crate::{Config, Result, TimestampPrecision, TsinkError};
 
 pub(super) use crate::engine::identity::{identity, IDENTITY};
 use crate::engine::identity::{HAS_DELETIONS, HAS_INVENTORY, HAS_LOG, MAGIC, SIZE, VERSION};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CreationPolicy {
+    CreateOrOpen,
+    ExistingOnly,
+}
+
+impl CreationPolicy {
+    pub(super) fn lock(self, path: &Path) -> Result<DataPathProcessLock> {
+        match self {
+            Self::CreateOrOpen => DataPathProcessLock::acquire(path),
+            Self::ExistingOnly => DataPathProcessLock::existing(path),
+        }
+    }
+}
 
 fn precision_code(precision: TimestampPrecision) -> u8 {
     match precision {
@@ -143,11 +160,17 @@ pub(super) fn check_new_root(root: &Path) -> Result<()> {
 
 /// Check identity before creating a lock in a possibly unrelated directory. Recheck
 /// under the lock because another opener might have won a race to initialize it.
-pub(super) fn preflight(config: &Config) -> Result<()> {
+pub(super) fn preflight(config: &Config, policy: CreationPolicy) -> Result<()> {
     let Some(root) = config.data_path() else {
         return Ok(());
     };
     if !check_root(root)? {
+        if policy == CreationPolicy::ExistingOnly {
+            return Err(TsinkError::IoWithPath {
+                path: root.into(),
+                source: io::Error::new(io::ErrorKind::NotFound, "missing database directory"),
+            });
+        }
         return check_new_root(root);
     }
     let lock = root.join(super::process_lock::DATA_PATH_LOCK_FILE_NAME);
@@ -155,7 +178,7 @@ pub(super) fn preflight(config: &Config) -> Result<()> {
         return Err(unsupported(&lock, "invalid lock file"));
     }
     if read_identity(root, config.timestamp_precision)?.is_none() {
-        check_uninitialized(root)?;
+        check_uninitialized(root, policy)?;
         check_new_root(root)?;
     }
     Ok(())
@@ -163,7 +186,7 @@ pub(super) fn preflight(config: &Config) -> Result<()> {
 
 /// An interrupted first open can leave only the lock and a staged identity.
 /// Never interpret a partial database or an unrelated directory as empty.
-fn check_uninitialized(root: &Path) -> Result<()> {
+fn check_uninitialized(root: &Path, policy: CreationPolicy) -> Result<()> {
     let mut unrecognized = None;
     for entry in fs::read_dir(root)? {
         let entry = entry?;
@@ -192,6 +215,9 @@ fn check_uninitialized(root: &Path) -> Result<()> {
     }
     if let Some(path) = unrecognized {
         return Err(unsupported(&path, "cannot initialize a nonempty directory"));
+    }
+    if policy == CreationPolicy::ExistingOnly {
+        return Err(unsupported(root, "missing database identity"));
     }
     Ok(())
 }
@@ -263,7 +289,7 @@ fn collect_temporary_files(
     Ok(())
 }
 
-pub(super) fn validate_locked(config: &Config) -> Result<Vec<PathBuf>> {
+pub(super) fn validate_locked(config: &Config, policy: CreationPolicy) -> Result<Vec<PathBuf>> {
     let mut stale = Vec::new();
     let Some(path) = config.data_path() else {
         return Ok(stale);
@@ -272,7 +298,7 @@ pub(super) fn validate_locked(config: &Config) -> Result<Vec<PathBuf>> {
     if flags.is_none() {
         // Identify a new directory before creating WAL files so an interrupted
         // first open is recognizable even if it left an empty log.
-        check_uninitialized(path)?;
+        check_uninitialized(path, policy)?;
         write_identity(path, config.timestamp_precision, false)?;
     } else {
         check_tree(path)?;
@@ -327,9 +353,13 @@ pub(super) fn validate_locked(config: &Config) -> Result<Vec<PathBuf>> {
 
 pub(super) fn record_identity(config: &Config) -> Result<()> {
     if let Some(root) = config.data_path() {
-        let previous = read_identity(root, config.timestamp_precision)?;
-        let logged = config.wal_enabled() || previous.is_some_and(|flags| flags & HAS_LOG != 0);
-        if previous != Some(u8::from(logged) | HAS_INVENTORY | HAS_DELETIONS) {
+        // validate_locked has already identified even a newly created store.
+        // Recovery can upgrade its flags but must never recreate a lost identity.
+        let previous = read_identity(root, config.timestamp_precision)?.ok_or_else(|| {
+            TsinkError::DataCorruption(format!("lost database identity in {}", root.display()))
+        })?;
+        let logged = config.wal_enabled() || previous & HAS_LOG != 0;
+        if previous != (u8::from(logged) | HAS_INVENTORY | HAS_DELETIONS) {
             write_identity(root, config.timestamp_precision, logged)?;
         }
     }

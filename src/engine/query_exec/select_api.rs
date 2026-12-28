@@ -1,7 +1,9 @@
 use super::ChunkStorage;
 use crate::query_aggregation::aggregate;
 use crate::validation::{validate_labels, validate_metric};
-use crate::{DataPoint, Label, MetricSeries, QueryOptions, Result, SeriesPoints, TsinkError};
+use crate::{
+    DataPoint, Label, MetricSeries, QueryOptions, Result, SeriesPoints, SeriesSelection, TsinkError,
+};
 
 impl ChunkStorage {
     fn prepare_read(&self, metric: &str, opts: &QueryOptions) -> Result<()> {
@@ -169,6 +171,21 @@ impl ChunkStorage {
         self.read_series_together(series, start, end)
     }
 
+    pub(crate) fn read_selection(
+        &self,
+        selection: &SeriesSelection,
+        start: i64,
+        end: i64,
+    ) -> Result<Vec<SeriesPoints>> {
+        self.ensure_open()?;
+        if start >= end {
+            return Err(TsinkError::InvalidTimeRange { start, end });
+        }
+        let filter = selection.compile()?;
+        self.request_background_persisted_refresh_if_needed();
+        self.read_selection_together(&filter, start, end)
+    }
+
     pub fn select_all(&self, metric: &str, start: i64, end: i64) -> Result<Vec<SeriesPoints>> {
         self.ensure_open()?;
         validate_metric(metric)?;
@@ -184,7 +201,7 @@ impl ChunkStorage {
         Ok(result)
     }
 
-    pub(super) fn validate_select_request(
+    pub(in crate::engine::storage_engine) fn validate_select_request(
         metric: &str,
         labels: &[Label],
         start: i64,

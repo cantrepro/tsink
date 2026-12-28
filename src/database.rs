@@ -146,6 +146,22 @@ impl Database {
             .select_many(series, range.start, range.end)
     }
 
+    /// Discover matching series and read them at one instant, including one
+    /// retention cutoff. Returns the order of [`series`](Self::series).
+    ///
+    /// The selection's range determines membership. Only `range` determines
+    /// which points to return for each qualifying key. A key with no points
+    /// in `range` has an empty vector. Both ranges require `start < end`.
+    pub fn read_selection(
+        &self,
+        selection: &SeriesSelection,
+        range: Range<i64>,
+    ) -> Result<Vec<SeriesPoints>> {
+        self.handle
+            .storage
+            .read_selection(selection, range.start, range.end)
+    }
+
     /// Read one consistent view of every series for a metric, sorted by label
     /// set and omitting empty results.
     pub fn read_metric(&self, metric: &str, range: Range<i64>) -> Result<Vec<SeriesPoints>> {
@@ -180,12 +196,42 @@ impl Database {
         self.handle.storage.edit_rows(Some(selection), &[])
     }
 
+    /// Remove existing points in `range` for just this metric and complete
+    /// label set. Label order is irrelevant. An absent label differs from
+    /// an empty one. Like [`delete`](Self::delete), this permits backfills.
+    pub fn delete_exact(
+        &self,
+        series: &MetricSeries,
+        range: Range<i64>,
+    ) -> Result<DeleteSeriesResult> {
+        self.replace_exact_range(series, range, &[])
+    }
+
     /// Permanently hide the selected range for each series with a matching
     /// visible point. Future writes into those ranges return
     /// [`crate::TsinkError::RangeMasked`]. Masks do not extend to new series.
     /// This is the exclusion behavior of earlier versions of [`delete`](Self::delete).
     pub fn mask(&self, selection: &SeriesSelection) -> Result<DeleteSeriesResult> {
         self.handle.storage.mask_series(selection)
+    }
+
+    /// Permanently exclude a half-open range for this exact key. Like
+    /// [`mask`](Self::mask), this requires a visible point in the range.
+    /// A missing key or an empty match leaves the database unchanged.
+    pub fn mask_exact(
+        &self,
+        series: &MetricSeries,
+        range: Range<i64>,
+    ) -> Result<DeleteSeriesResult> {
+        self.handle.storage.mask_exact(series, range)
+    }
+
+    /// Inspect permanent exclusions for this exact key, even when all its
+    /// points are hidden. The half-open ranges are sorted, with adjacent
+    /// and overlapping ranges merged. Unknown and unmasked keys return an
+    /// empty vector. Ordinary deletes and retention never create exclusions.
+    pub fn masked_ranges(&self, series: &MetricSeries) -> Result<Vec<Range<i64>>> {
+        self.handle.storage.masked_ranges(series)
     }
 
     /// Atomically delete the selected points and insert the replacement rows.
@@ -200,6 +246,20 @@ impl Database {
         rows: &[Row],
     ) -> Result<DeleteSeriesResult> {
         self.handle.storage.edit_rows(Some(selection), rows)
+    }
+
+    /// Atomically replace one exact series' points in a half-open range.
+    /// The points all belong to `series`. A missing key can be created.
+    /// An empty slice deletes. Distinct values at a timestamp survive.
+    /// A masked, out-of-range or incompatible point rejects the entire edit.
+    /// See [`replace_range`](Self::replace_range) for cost and recovery.
+    pub fn replace_exact_range(
+        &self,
+        series: &MetricSeries,
+        range: Range<i64>,
+        points: &[DataPoint],
+    ) -> Result<DeleteSeriesResult> {
+        self.handle.storage.edit_exact(series, range, points)
     }
 
     /// Replace every value at this timestamp for an unlabeled series.
@@ -235,6 +295,10 @@ impl Database {
     /// Seal all active partition heads, freeing their slots for later writes.
     /// On disk, publish the immutable segments. In memory, also reclaim
     /// expired samples when retention is enabled.
+    ///
+    /// With retention and a finite cardinality limit, run pending cleanup
+    /// and retire eligible identities before returning. On disk this can
+    /// require a registry checkpoint. Permanent masks retain their slots.
     pub fn flush(&self) -> Result<()> {
         self.handle.storage.flush()
     }
