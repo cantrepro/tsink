@@ -8,7 +8,6 @@ use super::super::super::{
     SeriesResolution, SeriesValueFamily, TsinkError, ValueLane, WriteAdmissionControlContext,
     WritePrepareContext, WritePrepareVisibilityContext, WritePrepareWalContext, STORAGE_OPEN,
 };
-use super::apply::WriteApplier;
 use super::phases::{
     PendingPoint, PrepareResolvedWriteError, PreparedWalWrite, PreparedWrite, ResolvedWrite,
 };
@@ -108,7 +107,7 @@ impl<'a> WritePrepareWalContext<'a> {
         drop(registry);
         let mut encoded_samples_payload = None;
         if !grouped.is_empty() {
-            let batches = WriteApplier::encode_wal_batches(points, grouped)?;
+            let batches = Self::encode_batches(points, grouped)?;
             let payload = FramedWal::encode_samples_frame_payload(&batches)?;
             encoded_bytes = encoded_bytes
                 .saturating_add(FramedWal::frame_size_bytes_for_payload_len(payload.len()));
@@ -326,25 +325,24 @@ impl<'a> WritePreparer<'a> {
         resolved: ResolvedWrite,
     ) -> std::result::Result<PreparedWrite, PrepareResolvedWriteError> {
         for point in &resolved.pending_points {
-            if let Err(err) = WriteApplier::validate_series_lane_compatible(
-                self.engine.series_validation,
-                point.series_id,
-                point.lane,
-            ) {
+            if let Err(err) = self
+                .engine
+                .series_validation
+                .validate_lane(point.series_id, point.lane)
+            {
                 return Err(Box::new((resolved, err)));
             }
         }
 
-        let grouped_points =
-            match WriteApplier::group_pending_point_indexes_by_series(&resolved.pending_points) {
-                Ok(grouped_points) => grouped_points,
-                Err(err) => return Err(Box::new((resolved, err))),
-            };
-        let pending_series_families = match WriteApplier::validate_pending_point_families(
-            self.engine.series_validation,
-            &resolved.pending_points,
-            &grouped_points,
-        ) {
+        let grouped_points = match PendingPoint::group_indexes_by_series(&resolved.pending_points) {
+            Ok(grouped_points) => grouped_points,
+            Err(err) => return Err(Box::new((resolved, err))),
+        };
+        let pending_series_families = match self
+            .engine
+            .series_validation
+            .validate_families(&resolved.pending_points, &grouped_points)
+        {
             Ok(pending_series_families) => pending_series_families,
             Err(err) => return Err(Box::new((resolved, err))),
         };

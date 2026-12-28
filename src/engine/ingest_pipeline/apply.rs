@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use super::super::super::{
     Result, SamplesBatchFrame, SeriesId, SeriesValueFamily, TsinkError, ValueLane,
-    WriteApplyContext, WriteSeriesValidationContext,
+    WriteApplyContext, WritePrepareWalContext, WriteSeriesValidationContext,
 };
 use super::super::lane_name;
 use super::phases::{
@@ -149,13 +149,11 @@ impl<'a> WriteApplier<'a> {
             }
         }
     }
+}
 
-    pub(super) fn validate_series_lane_compatible(
-        engine: WriteSeriesValidationContext<'a>,
-        series_id: SeriesId,
-        lane: ValueLane,
-    ) -> Result<()> {
-        if let Some(active_lane) = engine.active_lane(series_id) {
+impl WriteSeriesValidationContext<'_> {
+    pub(super) fn validate_lane(self, series_id: SeriesId, lane: ValueLane) -> Result<()> {
+        if let Some(active_lane) = self.active_lane(series_id) {
             if active_lane != lane {
                 return Err(TsinkError::ValueTypeMismatch {
                     expected: lane_name(active_lane).to_string(),
@@ -164,7 +162,7 @@ impl<'a> WriteApplier<'a> {
             }
         }
 
-        if let Some(sealed_lane) = engine.sealed_lane(series_id) {
+        if let Some(sealed_lane) = self.sealed_lane(series_id) {
             if sealed_lane != lane {
                 return Err(TsinkError::ValueTypeMismatch {
                     expected: lane_name(sealed_lane).to_string(),
@@ -173,7 +171,7 @@ impl<'a> WriteApplier<'a> {
             }
         }
 
-        if let Some(persisted_lane) = engine.persisted_lane(series_id) {
+        if let Some(persisted_lane) = self.persisted_lane(series_id) {
             if persisted_lane != lane {
                 return Err(TsinkError::ValueTypeMismatch {
                     expected: lane_name(persisted_lane).to_string(),
@@ -184,8 +182,10 @@ impl<'a> WriteApplier<'a> {
 
         Ok(())
     }
+}
 
-    pub(super) fn group_pending_point_indexes_by_series(
+impl PendingPoint {
+    pub(super) fn group_indexes_by_series(
         points: &[PendingPoint],
     ) -> Result<BTreeMap<SeriesId, (ValueLane, Vec<usize>)>> {
         let mut grouped: BTreeMap<SeriesId, (ValueLane, Vec<usize>)> = BTreeMap::new();
@@ -207,14 +207,16 @@ impl<'a> WriteApplier<'a> {
 
         Ok(grouped)
     }
+}
 
-    pub(super) fn validate_pending_point_families(
-        engine: WriteSeriesValidationContext<'a>,
+impl WriteSeriesValidationContext<'_> {
+    pub(super) fn validate_families(
+        self,
         points: &[PendingPoint],
         grouped: &BTreeMap<SeriesId, (ValueLane, Vec<usize>)>,
     ) -> Result<BTreeMap<SeriesId, SeriesValueFamily>> {
         let mut pending_series_families = BTreeMap::new();
-        engine.with_registry(|registry| -> Result<()> {
+        self.with_registry(|registry| -> Result<()> {
             for (series_id, (lane, indexes)) in grouped {
                 let Some((&first_idx, remaining)) = indexes.split_first() else {
                     continue;
@@ -252,7 +254,7 @@ impl<'a> WriteApplier<'a> {
                     continue;
                 }
 
-                engine.with_active_series(*series_id, |state| -> Result<()> {
+                self.with_active_series(*series_id, |state| -> Result<()> {
                     if let Some(state) = state {
                         for existing_point in state.points_in_partition_order() {
                             let existing_family =
@@ -275,8 +277,10 @@ impl<'a> WriteApplier<'a> {
 
         Ok(pending_series_families)
     }
+}
 
-    pub(super) fn encode_wal_batches(
+impl WritePrepareWalContext<'_> {
+    pub(super) fn encode_batches(
         points: &[PendingPoint],
         grouped: &BTreeMap<SeriesId, (ValueLane, Vec<usize>)>,
     ) -> Result<Vec<SamplesBatchFrame>> {
@@ -300,7 +304,9 @@ impl<'a> WriteApplier<'a> {
 
         Ok(batches)
     }
+}
 
+impl<'a> WriteApplier<'a> {
     pub(super) fn ingest_replayed_pending_points(
         &self,
         pending_points: Vec<PendingPoint>,
@@ -309,19 +315,16 @@ impl<'a> WriteApplier<'a> {
             return Ok(());
         }
 
-        let grouped_points = Self::group_pending_point_indexes_by_series(&pending_points)?;
+        let grouped_points = PendingPoint::group_indexes_by_series(&pending_points)?;
         for (series_id, (lane, _)) in &grouped_points {
-            Self::validate_series_lane_compatible(
-                self.engine.series_validation,
-                *series_id,
-                *lane,
-            )?;
+            self.engine
+                .series_validation
+                .validate_lane(*series_id, *lane)?;
         }
-        let pending_series_families = Self::validate_pending_point_families(
-            self.engine.series_validation,
-            &pending_points,
-            &grouped_points,
-        )?;
+        let pending_series_families = self
+            .engine
+            .series_validation
+            .validate_families(&pending_points, &grouped_points)?;
         let reserved_series = self
             .engine
             .shard_mutation
