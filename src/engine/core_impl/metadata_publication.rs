@@ -1,14 +1,5 @@
+use super::utilities::normalized_series_ids;
 use super::*;
-
-fn normalized_series_ids<I>(series_ids: I) -> Vec<SeriesId>
-where
-    I: IntoIterator<Item = SeriesId>,
-{
-    let mut series_ids = series_ids.into_iter().collect::<Vec<_>>();
-    series_ids.sort_unstable();
-    series_ids.dedup();
-    series_ids
-}
 
 #[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct RuntimeMetadataDeltaWriteContext<'a> {
