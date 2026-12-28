@@ -16,7 +16,7 @@ once, before taking the lock. Subsequent changes to either cannot move
 the writer to another directory. Use a dedicated root. The engine rejects
 a symlink at the root and refuses to create a store inside a directory
 with a database identity. Initialization requires a new or empty directory.
-The [creation policy](../src/engine/directory.rs) travels through preflight,
+The [creation policy](../src/engine/storage_engine/directory.rs) travels through preflight,
 lock acquisition and locked validation. An existing-only open requires
 the published identity on both checks and uses a non-creating lock open.
 It then shares normal recovery and worker startup.
@@ -55,7 +55,7 @@ is involved.
 
 ## Coordinating writers and maintenance
 
-Writers hold the [identity locks](../src/engine/memory_shards.rs) through
+Writers hold the [identity locks](../src/engine/storage_engine/memory_shards.rs) through
 publication or rollback. This keeps a second writer from relying on
 an uncommitted series definition. During preparation and installation,
 writers share a batch lock. Registration holds a shared registry guard
@@ -78,7 +78,7 @@ any additional space. Rollback and publication both release reservations.
 Physical memory can vary with allocator behavior, cache growth, concurrent
 maintenance, temporary copies and resident pages of mapped files.
 
-A foreground flush [drains writer permits](../src/engine/core_impl/utilities.rs)
+A foreground flush [drains writer permits](../src/engine/storage_engine/core_impl/utilities.rs)
 before taking the maintenance lock shared by flush and refresh workers.
 Otherwise a writer waiting for space could be waiting for a paused
 worker. Operations that also need to exclude compaction take its lock
@@ -122,7 +122,7 @@ accounts for snapshots, decoding and results during collection. A cursor
 holds its accounting reference even after the last database handle closes.
 
 `read_many`, `read_metric` and `read_selection` share the
-[capture path](../src/engine/query_read.rs). Hold one visibility read
+[capture path](../src/engine/storage_engine/query_read.rs). Hold one visibility read
 lock from the clock and lifecycle check through identity resolution,
 source capture, applicable masks and stored value families. Use the same
 cutoff for every key. Release the lock before decoding. A returned
@@ -194,7 +194,7 @@ file changes during use violate the ownership contract.
 ## Deletion, retention and recovery
 
 Ordinary deletion, range replacement and upserts share an
-[edit pipeline](../src/engine/edits.rs). It drains writers and maintenance
+[edit pipeline](../src/engine/storage_engine/edits.rs). It drains writers and maintenance
 and validates corrections privately. In memory, it filters only the
 selected active heads and sealed chunks. Unrelated heads stay open.
 One visibility lock publishes the replacements. On disk the engine
@@ -202,7 +202,7 @@ first flushes earlier batches and retires their WAL records. Otherwise
 replay could bring back a deleted sample after the edit removes its last
 segment checkpoint.
 
-An [edit target](../src/engine/deletion.rs) is either a compiled selection
+An [edit target](../src/engine/storage_engine/deletion.rs) is either a compiled selection
 or an exact key and range. Validate the request before draining. Resolve
 the ID and check for visible points after acquiring the writer permits,
 so a concurrent full removal and reintroduction cannot redirect the edit.
@@ -244,7 +244,7 @@ In memory, writers periodically trim active heads and sealed chunks under
 the same locks used to install a batch.
 Readers that already captured a view retain the original blocks.
 
-With retention and a finite cardinality limit, [reclamation](../src/engine/maintenance/reclamation.rs)
+With retention and a finite cardinality limit, [reclamation](../src/engine/storage_engine/maintenance/reclamation.rs)
 separates physical removal from releasing a binding. Logical expiry,
 including a temporary cutoff driven by a future sample, cannot release
 a slot by itself. Unlimited cardinality keeps the previous type binding

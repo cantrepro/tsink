@@ -210,5 +210,4 @@ fn measure_maintenance() -> Result<()> {
     reopened.close()
 }
 
-#[path = "performance/churn.rs"]
 mod churn;

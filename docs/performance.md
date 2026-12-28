@@ -184,7 +184,7 @@ cargo test --release --locked --lib tests::performance:: \
 
 The first three commands measure concurrent series creation, write
 latency and label matchers over 250,000 series. The final command runs
-[internal measurements](../src/engine/tests/performance.rs) for column
+[internal measurements](../src/engine/storage_engine/tests/performance.rs) for column
 codecs, Zstandard compression, log replay, compaction and retention. Codec
 sizes cover only the encoded payload. The maintenance test checks that
 replaying and compacting overlapping batches preserve the expected

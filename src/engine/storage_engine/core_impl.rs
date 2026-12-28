@@ -1,17 +1,11 @@
 use super::*;
 use crate::engine::tombstone;
 
-#[path = "core_impl/contexts.rs"]
 mod contexts;
-#[path = "core_impl/metadata_publication.rs"]
 mod metadata_publication;
-#[path = "core_impl/utilities.rs"]
 mod utilities;
-#[path = "core_impl/write_capabilities.rs"]
 mod write_capabilities;
-#[path = "core_impl/write_memory.rs"]
 mod write_memory;
-#[path = "core_impl/write_visibility.rs"]
 mod write_visibility;
 
 pub(super) use self::contexts::{

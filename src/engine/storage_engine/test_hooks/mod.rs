@@ -1,10 +1,7 @@
 use super::*;
 
-#[path = "ingest.rs"]
 mod ingest;
-#[path = "query_exec.rs"]
 mod query_exec;
-#[path = "snapshot.rs"]
 mod snapshot;
 
 type PersistPostPublishHook = dyn Fn(&[PathBuf]) + Send + Sync + 'static;

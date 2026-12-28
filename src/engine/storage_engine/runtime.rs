@@ -4,7 +4,6 @@ use super::{
     STORAGE_CLOSED, STORAGE_CLOSING, STORAGE_OPEN,
 };
 
-#[path = "runtime/supervision.rs"]
 mod supervision;
 
 use self::supervision::BackgroundThreadKind;

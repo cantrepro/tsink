@@ -39,7 +39,7 @@ public reads after writes, retries, expiry, edits, masks, flushes,
 compactions and reopens. It also reconciles the storage memory counters
 after each step. In memory, cleanup takes the place of disk maintenance.
 
-The [exact-key model](../src/engine/tests/model/exact.rs) uses five
+The [exact-key model](../src/engine/storage_engine/tests/model/exact.rs) uses five
 identities, a fixed limit and an integer clock in Unix seconds. It stores
 float bits and excluded seconds independently, derives merged intervals
 and checks disjoint discovery and sample windows after each operation.
@@ -55,7 +55,7 @@ TSINK_MODEL_SEED=2432378 TSINK_MODEL_CASES=2048 \
 ```
 
 On failure, save the minimized operation history printed by proptest and
-turn it into a regression case in `src/engine/tests/model.rs`. The runner
+turn it into a regression case in `src/engine/storage_engine/tests/model.rs`. The runner
 does not write local regression files.
 
 ## Persistence failures

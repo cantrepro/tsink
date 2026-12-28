@@ -25,55 +25,31 @@ use crate::{
 };
 use parking_lot::{Mutex, MutexGuard, RwLock};
 
-#[path = "backup.rs"]
 mod backup;
-#[path = "bootstrap.rs"]
 mod bootstrap;
-#[path = "config.rs"]
 mod config;
-#[path = "construction.rs"]
 mod construction;
-#[path = "core_impl.rs"]
 mod core_impl;
-#[path = "deletion.rs"]
 mod deletion;
-#[path = "directory.rs"]
 mod directory;
-#[path = "edits.rs"]
 mod edits;
-#[path = "ingest/mod.rs"]
 mod ingest;
-#[path = "inventory.rs"]
 mod inventory;
-#[path = "lifecycle.rs"]
 mod lifecycle;
-#[path = "maintenance/mod.rs"]
 mod maintenance;
-#[path = "memory_shards.rs"]
 mod memory_shards;
-#[path = "metrics.rs"]
 mod metrics;
-#[path = "process_lock.rs"]
 mod process_lock;
-#[path = "query_exec.rs"]
 mod query_exec;
-#[path = "query_read.rs"]
 mod query_read;
-#[path = "registry_catalog.rs"]
 mod registry_catalog;
-#[path = "runtime.rs"]
 mod runtime;
-#[path = "state.rs"]
 mod state;
 #[cfg(test)]
-#[path = "test_hooks/mod.rs"]
 mod test_hooks;
 #[cfg(test)]
-#[path = "test_metrics.rs"]
 mod test_metrics;
-#[path = "visibility.rs"]
 mod visibility;
-#[path = "write_buffer.rs"]
 mod write_buffer;
 
 use config::ChunkStorageOptions;

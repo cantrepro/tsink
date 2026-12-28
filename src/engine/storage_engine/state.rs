@@ -1,10 +1,6 @@
-#[path = "state/active.rs"]
 mod active;
-#[path = "state/persisted.rs"]
 mod persisted;
-#[path = "state/sealed.rs"]
 mod sealed;
-#[path = "state/snapshot.rs"]
 mod snapshot;
 
 pub(super) use active::{partition_to_evict, ActivePartitionHead, ActiveSeriesState};

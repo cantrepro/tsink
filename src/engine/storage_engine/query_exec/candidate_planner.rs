@@ -3,11 +3,8 @@ use roaring::RoaringTreemap;
 use crate::query_matcher::CompiledSelection;
 use crate::SeriesSelection;
 
-#[path = "candidate_planner/bitmap_ops.rs"]
 mod bitmap_ops;
-#[path = "candidate_planner/matcher_eval.rs"]
 mod matcher_eval;
-#[path = "candidate_planner/seed_plan.rs"]
 mod seed_plan;
 
 use self::bitmap_ops::intersect_candidates;

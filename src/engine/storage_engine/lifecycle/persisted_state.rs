@@ -1,10 +1,6 @@
-#[path = "persisted_state/install.rs"]
 mod install;
-#[path = "persisted_state/postings.rs"]
 mod postings;
-#[path = "persisted_state/validation.rs"]
 mod validation;
-#[path = "persisted_state/visibility.rs"]
 mod visibility;
 
 use std::collections::{BTreeMap, BTreeSet};

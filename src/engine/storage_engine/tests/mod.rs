@@ -10,8 +10,8 @@
 //! changes an engine invariant, tighten the narrowest affected suite before
 //! broadening an end-to-end fixture.
 //!
-//! `src/engine/tests/mod.rs` is the shared test prelude and suite registry.
-//! Reusable storage-shape fixtures live under `src/engine/tests/fixtures/`.
+//! `src/engine/storage_engine/tests/mod.rs` is the shared test prelude and suite registry.
+//! Reusable storage-shape fixtures live under `src/engine/storage_engine/tests/fixtures/`.
 
 pub(super) use std::collections::HashMap;
 pub(super) use std::path::Path;
@@ -43,7 +43,6 @@ pub(super) use crate::{
     TimestampPrecision, TsinkError, Value,
 };
 
-#[path = "fixtures/mod.rs"]
 mod fixtures;
 
 pub(in crate::engine::storage_engine::tests) use self::fixtures::{

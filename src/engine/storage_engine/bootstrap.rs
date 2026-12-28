@@ -1,10 +1,8 @@
 use super::*;
 use crate::engine::segment::{LoadedSegmentIndexes, WalHighWatermark};
 
-#[path = "bootstrap/recovery.rs"]
 mod recovery;
 #[cfg(test)]
-#[path = "bootstrap/tests.rs"]
 mod tests;
 
 use super::config::StoragePathLayout;

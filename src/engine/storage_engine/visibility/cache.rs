@@ -1,8 +1,6 @@
 use super::*;
 
-#[path = "cache/materialized_series.rs"]
 mod materialized_series;
-#[path = "cache/summaries.rs"]
 mod summaries;
 
 impl ChunkStorage {

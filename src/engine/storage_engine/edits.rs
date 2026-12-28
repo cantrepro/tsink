@@ -8,9 +8,7 @@ use crate::engine::compactor::encode_compacted_chunk;
 use crate::engine::encoder::{variable_bytes, ROLL_VARIABLE_BYTES};
 use crate::engine::tombstone::{self, TombstoneMap, TombstoneRange};
 
-#[path = "edits/disk.rs"]
 mod disk;
-#[path = "edits/memory.rs"]
 mod memory;
 
 struct Edit {

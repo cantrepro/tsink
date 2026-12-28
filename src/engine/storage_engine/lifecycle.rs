@@ -1,15 +1,11 @@
 //! Lifecycle orchestration for flush, replay, persisted-state install, and shutdown.
 //!
 //! This parent stays as the lifecycle entry point while detailed stages live
-//! under `src/engine/lifecycle/`.
+//! under `src/engine/storage_engine/lifecycle/`.
 
-#[path = "lifecycle/flush.rs"]
 mod flush;
-#[path = "lifecycle/persisted_state.rs"]
 mod persisted_state;
-#[path = "lifecycle/replay.rs"]
 mod replay;
-#[path = "lifecycle/shutdown.rs"]
 mod shutdown;
 
 use super::{

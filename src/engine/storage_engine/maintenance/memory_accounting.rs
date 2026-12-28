@@ -1,4 +1,3 @@
-#[path = "memory_accounting/context.rs"]
 mod context;
 
 use roaring::RoaringTreemap;

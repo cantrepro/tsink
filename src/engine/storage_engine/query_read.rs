@@ -6,14 +6,11 @@ use crate::query_memory::ReadCharge;
 use super::state::{ActiveSeriesSnapshot, ActiveSeriesSnapshotCursor};
 use super::*;
 
-#[path = "query_read/cursor.rs"]
 mod cursor;
 use cursor::SeriesCursor;
-#[path = "query_read/snapshot.rs"]
 mod snapshot;
 
 #[cfg(test)]
-#[path = "query_read/tests.rs"]
 mod tests;
 
 impl ChunkStorage {

@@ -74,7 +74,7 @@ if (( churn_runs > 0 )); then
     tests="$work/source/src/engine/tests"
     mkdir -p "$tests/performance"
     printf '\nmod churn;\n' >> "$tests/performance.rs"
-    cp "$candidate/src/engine/tests/performance/churn.rs" "$tests/performance/"
+    cp "$candidate/src/engine/storage_engine/tests/performance/churn.rs" "$tests/performance/"
     cat >> "$tests/performance/churn.rs" <<'RUST'
 
 #[test]

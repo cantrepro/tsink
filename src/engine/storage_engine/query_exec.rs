@@ -10,19 +10,12 @@ use super::{
     SeriesVisibilitySummary,
 };
 
-#[path = "query_exec/candidate_planner.rs"]
 mod candidate_planner;
-#[path = "query_exec/metadata_api.rs"]
 mod metadata_api;
-#[path = "query_exec/metadata_postings.rs"]
 mod metadata_postings;
-#[path = "query_exec/metadata_series_selection.rs"]
 mod metadata_series_selection;
-#[path = "query_exec/select_api.rs"]
 mod select_api;
-#[path = "query_exec/time_range_filter.rs"]
 mod time_range_filter;
-#[path = "query_exec/time_range_planner.rs"]
 mod time_range_planner;
 
 impl ChunkStorage {
