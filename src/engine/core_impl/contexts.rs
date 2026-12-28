@@ -43,7 +43,8 @@ pub(in crate::engine::storage_engine) struct WritePrepareContext<'a> {
 #[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct WriteApplyContext<'a> {
     pub(in crate::engine::storage_engine) series_validation: WriteSeriesValidationContext<'a>,
-    pub(in crate::engine::storage_engine) wal: WriteApplyWalContext<'a>,
+    #[cfg(test)]
+    pub(in crate::engine::storage_engine) test_hooks: &'a PersistTestHooks,
     pub(in crate::engine::storage_engine) shard_mutation: WriteApplyShardMutationContext<'a>,
     pub(in crate::engine::storage_engine) memory: &'a MemoryAccountingState,
     pub(in crate::engine::storage_engine) publication: WriteApplyPublicationContext<'a>,
@@ -183,13 +184,6 @@ impl ChunkStorage {
     }
 
     #[cfg(test)]
-    fn write_apply_test_hooks_context(&self) -> WriteApplyTestHooksContext<'_> {
-        WriteApplyTestHooksContext {
-            hooks: &self.persist_test_hooks,
-        }
-    }
-
-    #[cfg(test)]
     fn write_commit_test_hooks_context(&self) -> WriteCommitTestHooksContext<'_> {
         WriteCommitTestHooksContext {
             hooks: &self.persist_test_hooks,
@@ -244,19 +238,10 @@ impl ChunkStorage {
     }
 
     pub(in crate::engine::storage_engine) fn write_apply_context(&self) -> WriteApplyContext<'_> {
-        let series_validation = self.write_series_validation_context();
         WriteApplyContext {
-            series_validation,
-            wal: WriteApplyWalContext {
-                #[cfg(test)]
-                test_hooks: self.write_apply_test_hooks_context(),
-                #[cfg(test)]
-                crash_after_samples_persisted: &self
-                    .persist_test_hooks
-                    .crash_after_samples_persisted,
-                #[cfg(not(test))]
-                marker: std::marker::PhantomData,
-            },
+            series_validation: self.write_series_validation_context(),
+            #[cfg(test)]
+            test_hooks: &self.persist_test_hooks,
             shard_mutation: WriteApplyShardMutationContext {
                 chunks: self.chunk_context(),
                 timestamps: self.series_timestamp_write_context(),

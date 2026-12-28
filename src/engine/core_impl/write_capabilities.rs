@@ -2,21 +2,6 @@ use super::*;
 
 #[cfg(test)]
 #[derive(Clone, Copy)]
-pub(in crate::engine::storage_engine) struct WriteApplyTestHooksContext<'a> {
-    pub(in crate::engine::storage_engine) hooks: &'a PersistTestHooks,
-}
-
-#[cfg(test)]
-impl<'a> WriteApplyTestHooksContext<'a> {
-    pub(in crate::engine::storage_engine) fn invoke_post_samples_append_hook(self) {
-        if let Some(hook) = self.hooks.post_samples_append_hook.read().clone() {
-            hook();
-        }
-    }
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct WriteCommitTestHooksContext<'a> {
     pub(in crate::engine::storage_engine) hooks: &'a PersistTestHooks,
 }
@@ -67,16 +52,6 @@ pub(in crate::engine::storage_engine) struct WriteAdmissionControlContext<'a> {
     pub(in crate::engine::storage_engine) write_timeout: Duration,
     pub(in crate::engine::storage_engine) admission_poll_interval: Duration,
     pub(in crate::engine::storage_engine) admission_backpressure_lock: &'a Mutex<()>,
-}
-
-#[derive(Clone, Copy)]
-pub(in crate::engine::storage_engine) struct WriteApplyWalContext<'a> {
-    #[cfg(test)]
-    pub(in crate::engine::storage_engine) test_hooks: WriteApplyTestHooksContext<'a>,
-    #[cfg(test)]
-    pub(in crate::engine::storage_engine) crash_after_samples_persisted: &'a AtomicBool,
-    #[cfg(not(test))]
-    pub(in crate::engine::storage_engine) marker: std::marker::PhantomData<&'a ()>,
 }
 
 #[derive(Clone, Copy)]

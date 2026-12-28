@@ -5,9 +5,8 @@ use std::sync::atomic::Ordering;
 use super::super::super::{
     ActiveSeriesState, Chunk, ChunkStorage, MemoryAccountingState, MemoryDeltaBytes, Result,
     SeriesId, SeriesRegistry, SeriesResolution, SeriesValueFamily, TsinkError, ValueLane,
-    WriteApplyPublicationContext, WriteApplyShardMutationContext, WriteApplyWalContext,
-    WriteCommitStageContext, WriteCommitWalCompletionContext, WriteSeriesValidationContext,
-    IN_MEMORY_SHARD_COUNT,
+    WriteApplyPublicationContext, WriteApplyShardMutationContext, WriteCommitStageContext,
+    WriteCommitWalCompletionContext, WriteSeriesValidationContext, IN_MEMORY_SHARD_COUNT,
 };
 use super::super::lane_name;
 use super::phases::{PendingPoint, PreparedShard, PreparedWalWrite, StagedWalWrite};
@@ -119,36 +118,6 @@ impl<'a> WriteSeriesValidationContext<'a> {
                 registry.clear_series_value_family(*series_id);
             }
         });
-    }
-}
-
-impl<'a> WriteApplyWalContext<'a> {
-    pub(super) fn abort_staged_wal_write(
-        self,
-        staged_wal: StagedWalWrite<'a>,
-        err: TsinkError,
-    ) -> TsinkError {
-        match staged_wal.wal_write.abort() {
-            Ok(()) => err,
-            Err(abort_err) => TsinkError::Wal {
-                operation: "abort staged logical write".to_string(),
-                details: format!("write failed: {err}; WAL rollback failed: {abort_err}"),
-            },
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn observe_post_samples_persisted(
-        self,
-        staged_wal: &mut Option<StagedWalWrite<'a>>,
-    ) {
-        self.test_hooks.invoke_post_samples_append_hook();
-        if self.crash_after_samples_persisted.load(Ordering::SeqCst) {
-            if let Some(staged_wal) = staged_wal.take() {
-                staged_wal.wal_write.abandon();
-            }
-            panic!("simulated crash after WAL persistence before in-memory ingest");
-        }
     }
 }
 

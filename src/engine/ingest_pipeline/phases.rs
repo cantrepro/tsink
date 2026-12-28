@@ -42,6 +42,18 @@ pub(super) struct StagedWalWrite<'a> {
     pub(super) committed_highwater: WalHighWatermark,
 }
 
+impl StagedWalWrite<'_> {
+    pub(super) fn abort(self, err: TsinkError) -> TsinkError {
+        match self.wal_write.abort() {
+            Ok(()) => err,
+            Err(abort_err) => TsinkError::Wal {
+                operation: "abort staged logical write".to_string(),
+                details: format!("write failed: {err}; WAL rollback failed: {abort_err}"),
+            },
+        }
+    }
+}
+
 pub(super) struct StagedWrite<'a> {
     pub(super) prepared: PreparedWrite,
     pub(super) staged_wal: Option<StagedWalWrite<'a>>,

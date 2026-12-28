@@ -45,7 +45,7 @@ impl<'a> WriteApplier<'a> {
             assigned_series_families,
         } = staged;
         let err = if let Some(staged_wal) = staged_wal {
-            self.engine.wal.abort_staged_wal_write(staged_wal, err)
+            staged_wal.abort(err)
         } else {
             err
         };
@@ -74,9 +74,19 @@ impl<'a> WriteApplier<'a> {
 
         #[cfg(test)]
         if staged.prepared.prepared_wal.is_some() {
-            self.engine
-                .wal
-                .observe_post_samples_persisted(&mut staged.staged_wal);
+            let hooks = self.engine.test_hooks;
+            if let Some(hook) = hooks.post_samples_append_hook.read().clone() {
+                hook();
+            }
+            if hooks
+                .crash_after_samples_persisted
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                if let Some(wal) = staged.staged_wal.take() {
+                    wal.wal_write.abandon();
+                }
+                panic!("simulated crash after WAL persistence before in-memory ingest");
+            }
         }
 
         staged.assigned_series_families = match self
