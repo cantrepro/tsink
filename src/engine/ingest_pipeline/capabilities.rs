@@ -9,26 +9,31 @@ use super::super::super::{
 use super::super::lane_name;
 use super::phases::{PendingPoint, PreparedShard, PreparedWalWrite, StagedWalWrite};
 
-fn collect_pending_series_lanes(points: &[PendingPoint]) -> Result<BTreeMap<SeriesId, ValueLane>> {
-    let mut series_lanes = BTreeMap::new();
-
-    for point in points {
-        if let Some(existing_lane) = series_lanes.get(&point.series_id) {
-            if *existing_lane != point.lane {
+impl PendingPoint {
+    fn lanes_by_shard(
+        points: &[PendingPoint],
+    ) -> Result<BTreeMap<usize, Vec<(SeriesId, ValueLane)>>> {
+        let mut series_lanes = BTreeMap::new();
+        for point in points {
+            let lane = series_lanes.entry(point.series_id).or_insert(point.lane);
+            if *lane != point.lane {
                 return Err(TsinkError::ValueTypeMismatch {
-                    expected: lane_name(*existing_lane).to_string(),
+                    expected: lane_name(*lane).to_string(),
                     actual: lane_name(point.lane).to_string(),
                 });
             }
-        } else {
-            series_lanes.insert(point.series_id, point.lane);
         }
+        let mut lanes_by_shard = BTreeMap::<usize, Vec<(SeriesId, ValueLane)>>::new();
+        for (series_id, lane) in series_lanes {
+            lanes_by_shard
+                .entry(ChunkStorage::series_shard_idx(series_id))
+                .or_default()
+                .push((series_id, lane));
+        }
+
+        Ok(lanes_by_shard)
     }
 
-    Ok(series_lanes)
-}
-
-impl PendingPoint {
     pub(super) fn group_indexes_by_series(
         points: &[PendingPoint],
     ) -> Result<BTreeMap<SeriesId, (ValueLane, Vec<usize>)>> {
@@ -288,15 +293,7 @@ impl<'a> WriteApplyShardMutationContext<'a> {
         memory: &'a MemoryAccountingState,
         points: &[PendingPoint],
     ) -> Result<Vec<SeriesId>> {
-        let series_lanes = collect_pending_series_lanes(points)?;
-        let mut lanes_by_shard = BTreeMap::<usize, Vec<(SeriesId, ValueLane)>>::new();
-        for (series_id, lane) in series_lanes {
-            lanes_by_shard
-                .entry(ChunkStorage::series_shard_idx(series_id))
-                .or_default()
-                .push((series_id, lane));
-        }
-
+        let lanes_by_shard = PendingPoint::lanes_by_shard(points)?;
         let mut shard_guards = Vec::with_capacity(lanes_by_shard.len());
         for (shard_idx, entries) in lanes_by_shard {
             shard_guards.push((entries, self.chunks.active_builders[shard_idx].write()));
@@ -489,17 +486,9 @@ impl<'a> WriteApplyShardMutationContext<'a> {
 
 impl<'a> WriteCommitContext<'a> {
     fn synchronize_series_lanes_before_wal_stage(&self, points: &[PendingPoint]) -> Result<()> {
-        let series_lanes = collect_pending_series_lanes(points)?;
-        if series_lanes.is_empty() {
+        let lanes_by_shard = PendingPoint::lanes_by_shard(points)?;
+        if lanes_by_shard.is_empty() {
             return Ok(());
-        }
-
-        let mut lanes_by_shard = BTreeMap::<usize, Vec<(SeriesId, ValueLane)>>::new();
-        for (series_id, lane) in series_lanes {
-            lanes_by_shard
-                .entry(ChunkStorage::series_shard_idx(series_id))
-                .or_default()
-                .push((series_id, lane));
         }
 
         let mut shard_guards = Vec::with_capacity(lanes_by_shard.len());
