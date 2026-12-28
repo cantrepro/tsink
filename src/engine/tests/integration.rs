@@ -1019,6 +1019,70 @@ fn wal_acknowledgement_matches_sync_policy() {
 }
 
 #[test]
+fn concurrent_writers_report_the_boundary_of_each_batch() -> crate::Result<()> {
+    for (mode, expected) in [
+        (crate::Durability::NoWal, WriteAcknowledgement::Volatile),
+        (crate::Durability::Sync, WriteAcknowledgement::Durable),
+        (
+            crate::Durability::Periodic(Duration::from_secs(3600)),
+            WriteAcknowledgement::Appended,
+        ),
+    ] {
+        let root = TempDir::new()?;
+        let storage = Config::new()
+            .with_data_path(root.path())
+            .with_max_writers(4)
+            .with_durability(mode)
+            .build()?;
+        let start = std::sync::Barrier::new(4);
+        thread::scope(|scope| {
+            for writer in 0..4 {
+                let storage = &storage;
+                let start = &start;
+                scope.spawn(move || {
+                    let metric = format!("ack_{writer}");
+                    start.wait();
+                    for ts in 0..8_i64 {
+                        let row = Row::new(&metric, DataPoint::new(ts, ts));
+                        assert_eq!(
+                            storage.insert_rows_impl(&[row]).unwrap(),
+                            expected,
+                            "{mode:?}"
+                        );
+                    }
+                });
+            }
+        });
+
+        // An empty batch has no work to synchronize, even with a pending tail.
+        assert_eq!(
+            storage.insert_rows_impl(&[])?,
+            WriteAcknowledgement::Durable
+        );
+        if let Some(wal) = &storage.persisted.wal {
+            assert_eq!(
+                wal.sync_pending(),
+                expected == WriteAcknowledgement::Appended
+            );
+        }
+        storage.sync()?;
+        storage.close()?;
+        let reopened = Config::new()
+            .with_data_path(root.path())
+            .with_durability(mode)
+            .build()?;
+        let points: Vec<_> = (0..8_i64).map(|ts| DataPoint::new(ts, ts)).collect();
+        for writer in 0..4 {
+            assert_eq!(
+                reopened.select(&format!("ack_{writer}"), &[], 0, 8)?,
+                points
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn close_preserves_unrelated_files_in_the_database_root() {
     let temp_dir = TempDir::new().unwrap();
     let storage = Config::new()
