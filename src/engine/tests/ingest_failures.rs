@@ -553,6 +553,77 @@ fn post_wal_append_failure_aborts_staged_frames_and_does_not_survive_reopen() {
 }
 
 #[test]
+fn failed_staged_abort_preserves_both_errors_and_disables_the_writer() -> crate::Result<()> {
+    use crate::engine::interruption::Fault;
+    use std::sync::mpsc;
+
+    let dir = TempDir::new()?;
+    let wal = FramedWal::open(dir.path(), WalSyncMode::PerAppend)?;
+    let storage = Arc::new(ChunkStorage::new(2, Some(wal)));
+    let (sender, events) = mpsc::channel();
+    let weak = Arc::downgrade(&storage);
+    let definitions = sender.clone();
+    storage.set_ingest_post_series_definitions_hook(move || {
+        let storage = weak.upgrade().unwrap();
+        assert!(storage
+            .persist_test_hooks
+            .post_series_definitions_append_hook
+            .try_write()
+            .is_none());
+        definitions.send("definitions").unwrap();
+    });
+    let weak = Arc::downgrade(&storage);
+    storage.set_ingest_post_samples_hook(move || {
+        let storage = weak.upgrade().unwrap();
+        assert!(storage
+            .persist_test_hooks
+            .post_samples_append_hook
+            .try_write()
+            .is_none());
+        sender.send("samples").unwrap();
+        // Make apply fail after persistence, before publishing either lane.
+        let id = storage
+            .catalog
+            .registry
+            .read()
+            .resolve_existing("cpu", &[])
+            .unwrap()
+            .series_id;
+        storage.active_shard(id).write().get_mut(&id).unwrap().lane = ValueLane::Blob;
+    });
+
+    let rows = [Row::new("cpu", DataPoint::new(1, 1.0))];
+    let err = Fault::WalTruncate
+        .during(|| storage.insert_rows(&rows))
+        .unwrap_err();
+    storage.clear_ingest_post_series_definitions_hook();
+    storage.clear_ingest_post_samples_hook();
+    assert_eq!(
+        events.try_iter().collect::<Vec<_>>(),
+        ["definitions", "samples"]
+    );
+    let TsinkError::Wal { operation, details } = err else {
+        panic!("expected a combined WAL error, got {err:?}");
+    };
+    assert_eq!(operation, "abort staged logical write");
+    assert!(
+        details.contains("Value type mismatch: expected blob, found numeric"),
+        "{details}"
+    );
+    assert!(
+        details.contains("injected WAL truncation failure"),
+        "{details}"
+    );
+    assert_eq!(storage.stats().reserved_write_bytes, 0);
+    assert_eq!(storage.stats().series, 0);
+    assert!(storage.persisted.wal.as_ref().unwrap().sync().is_err());
+    drop(storage);
+    let wal = FramedWal::open(dir.path(), WalSyncMode::PerAppend)?;
+    assert!(wal.replay_committed_writes()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn crash_after_wal_persist_before_memory_ingest_does_not_resurrect_write() {
     let temp_dir = TempDir::new().unwrap();
     super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
