@@ -441,6 +441,15 @@ mod tests {
             Some(Arc::new(|| {})),
         );
 
+        let both = bitmap(&[persisted.series_id, runtime.series_id]);
+        let mut candidates = hybrid.all_series_postings();
+        assert_eq!(candidates, both);
+        candidates.remove(runtime.series_id);
+        assert_eq!(hybrid.missing_label_postings_for_name("absent"), Some(both));
+        assert_eq!(
+            persisted_index.runtime_metadata_delta_series_ids,
+            bitmap(&[runtime.series_id])
+        );
         assert_eq!(
             hybrid
                 .series_id_postings_for_metric("cpu")

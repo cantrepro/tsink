@@ -587,6 +587,40 @@ fn select_series_broad_negative_regex_filter_avoids_live_series_snapshot() {
 }
 
 #[test]
+fn all_series_lookup_and_seed_reporting_have_distinct_lock_boundaries() -> crate::Result<()> {
+    use std::sync::mpsc;
+
+    let storage = Arc::new(ChunkStorage::new(2, None));
+    storage.insert_rows(&[Row::new("cpu", DataPoint::new(1, 1.0))])?;
+    let (sender, events) = mpsc::channel();
+    let weak = Arc::downgrade(&storage);
+    let lookup = sender.clone();
+    storage.set_metadata_all_series_postings_hook(move || {
+        let storage = weak.upgrade().unwrap();
+        assert!(storage.catalog.registry.try_write().is_none());
+        assert!(storage.persisted.persisted_index.try_write().is_none());
+        lookup.send("lookup").unwrap();
+    });
+    let weak = Arc::downgrade(&storage);
+    storage.set_metadata_all_series_seed_hook(move || {
+        let storage = weak.upgrade().unwrap();
+        assert!(storage.persisted.persisted_index.try_write().is_some());
+        assert!(storage.catalog.registry.try_write().is_some());
+        sender.send("seed").unwrap();
+    });
+
+    // An unknown label matches every key here, but the seed is the matcher.
+    let absent = SeriesSelection::new().with_matcher(SeriesMatcher::equal("absent", ""));
+    assert_eq!(storage.select_series(&absent)?.len(), 1);
+    assert_eq!(events.try_iter().collect::<Vec<_>>(), ["lookup"]);
+    assert_eq!(storage.select_series(&SeriesSelection::new())?.len(), 1);
+    assert_eq!(events.try_iter().collect::<Vec<_>>(), ["lookup", "seed"]);
+    storage.clear_metadata_all_series_postings_hook();
+    storage.clear_metadata_all_series_seed_hook();
+    Ok(())
+}
+
+#[test]
 fn select_series_without_metric_or_matchers_reports_all_series_seed() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
