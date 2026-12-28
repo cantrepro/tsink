@@ -3,17 +3,11 @@
 use super::super::{ChunkStorage, Result, Row, SamplesBatchFrame};
 use crate::WriteAcknowledgement;
 
-#[path = "ingest_pipeline/apply.rs"]
 mod apply;
-#[path = "ingest_pipeline/capabilities.rs"]
 mod capabilities;
-#[path = "ingest_pipeline/commit.rs"]
 mod commit;
-#[path = "ingest_pipeline/phases.rs"]
 mod phases;
-#[path = "ingest_pipeline/prepare.rs"]
 mod prepare;
-#[path = "ingest_pipeline/resolve.rs"]
 mod resolve;
 
 use phases::PendingPoint;

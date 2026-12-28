@@ -41,7 +41,7 @@ mod deletion;
 mod directory;
 #[path = "edits.rs"]
 mod edits;
-#[path = "ingest.rs"]
+#[path = "ingest/mod.rs"]
 mod ingest;
 #[path = "inventory.rs"]
 mod inventory;
