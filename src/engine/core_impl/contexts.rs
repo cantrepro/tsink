@@ -17,14 +17,12 @@ pub(in crate::engine::storage_engine) struct WriteSeriesValidationContext<'a> {
     pub(in crate::engine::storage_engine) persisted_index: &'a RwLock<PersistedIndexState>,
 }
 
-#[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct WriteResolveContext<'a> {
     pub(in crate::engine::storage_engine) registry: &'a RwLock<SeriesRegistry>,
     pub(in crate::engine::storage_engine) cardinality_limit: usize,
     pub(in crate::engine::storage_engine) memory: &'a MemoryAccountingState,
 }
 
-#[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct WritePrepareContext<'a> {
     pub(in crate::engine::storage_engine) series_validation: WriteSeriesValidationContext<'a>,
     pub(in crate::engine::storage_engine) partition_window: i64,
@@ -36,7 +34,6 @@ pub(in crate::engine::storage_engine) struct WritePrepareContext<'a> {
     pub(in crate::engine::storage_engine) admission: WriteAdmissionControlContext<'a>,
 }
 
-#[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct WriteApplyContext<'a> {
     pub(in crate::engine::storage_engine) series_validation: WriteSeriesValidationContext<'a>,
     #[cfg(test)]
@@ -46,7 +43,6 @@ pub(in crate::engine::storage_engine) struct WriteApplyContext<'a> {
     pub(in crate::engine::storage_engine) publication: WriteApplyPublicationContext<'a>,
 }
 
-#[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct WriteCommitContext<'a> {
     pub(in crate::engine::storage_engine) wal_size_limit_bytes: u64,
     pub(in crate::engine::storage_engine) active_builders:

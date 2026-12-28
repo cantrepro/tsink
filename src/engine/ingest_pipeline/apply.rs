@@ -3,35 +3,13 @@ use super::phases::{
     AppliedWrite, ApplyStagedWriteError, PendingPoint, PreparedWrite, StagedWrite,
 };
 
-pub(super) struct WriteApplier<'a> {
-    engine: WriteApplyContext<'a>,
-}
-
-impl<'a> WriteApplier<'a> {
-    pub(super) fn new(engine: WriteApplyContext<'a>) -> Self {
-        Self { engine }
-    }
-
-    pub(super) fn rollback_prepared_write(&self, prepared: PreparedWrite) {
-        self.engine
-            .series_validation
+impl<'a> WriteApplyContext<'a> {
+    pub(super) fn rollback_prepared(&self, prepared: PreparedWrite) {
+        self.series_validation
             .rollback_created_series(&prepared.resolved.created_series);
     }
 
-    pub(super) fn rollback_prepared_write_error(
-        &self,
-        prepared: PreparedWrite,
-        err: TsinkError,
-    ) -> TsinkError {
-        self.rollback_prepared_write(prepared);
-        err
-    }
-
-    pub(super) fn rollback_staged_write(
-        &self,
-        staged: StagedWrite<'a>,
-        err: TsinkError,
-    ) -> TsinkError {
+    pub(super) fn rollback_staged(&self, staged: StagedWrite<'a>, err: TsinkError) -> TsinkError {
         let StagedWrite {
             prepared,
             staged_wal,
@@ -43,24 +21,21 @@ impl<'a> WriteApplier<'a> {
         } else {
             err
         };
-        self.engine
-            .series_validation
+        self.series_validation
             .rollback_series_value_family_reservations(&assigned_series_families);
-        self.engine
-            .shard_mutation
-            .rollback_empty_series_lane_reservations(self.engine.memory, &reserved_series);
-        self.rollback_prepared_write(prepared);
+        self.shard_mutation
+            .rollback_empty_series_lane_reservations(self.memory, &reserved_series);
+        self.rollback_prepared(prepared);
         err
     }
 
-    pub(super) fn apply_staged_write(
+    pub(super) fn apply(
         &self,
         mut staged: StagedWrite<'a>,
     ) -> std::result::Result<AppliedWrite<'a>, ApplyStagedWriteError<'a>> {
         staged.reserved_series = match self
-            .engine
             .shard_mutation
-            .reserve_series_lanes(self.engine.memory, &staged.prepared.resolved.pending_points)
+            .reserve_series_lanes(self.memory, &staged.prepared.resolved.pending_points)
         {
             Ok(reserved_series) => reserved_series,
             Err(err) => return Err(Box::new((staged, err))),
@@ -68,7 +43,7 @@ impl<'a> WriteApplier<'a> {
 
         #[cfg(test)]
         if staged.prepared.prepared_wal.is_some() {
-            let hooks = self.engine.test_hooks;
+            let hooks = self.test_hooks;
             if let Some(hook) = hooks.post_samples_append_hook.read().clone() {
                 hook();
             }
@@ -84,7 +59,6 @@ impl<'a> WriteApplier<'a> {
         }
 
         staged.assigned_series_families = match self
-            .engine
             .series_validation
             .reserve_series_value_families(&staged.prepared.pending_series_families)
         {
@@ -92,7 +66,7 @@ impl<'a> WriteApplier<'a> {
             Err(err) => return Err(Box::new((staged, err))),
         };
 
-        let mutation = self.engine.shard_mutation;
+        let mutation = self.shard_mutation;
         let stable = mutation.chunks.batch_gate.read();
         let points = std::mem::take(&mut staged.prepared.resolved.pending_points);
         let changes = match mutation.prepare_changes(points, false) {
@@ -103,7 +77,7 @@ impl<'a> WriteApplier<'a> {
             let growth = mutation
                 .buffer_growth(&changes)
                 .saturating_add(staged.prepared.metadata_growth);
-            if let Err(error) = self.engine.memory.resize_write(reservation, growth) {
+            if let Err(error) = self.memory.resize_write(reservation, growth) {
                 return Err(Box::new((staged, error)));
             }
         }
@@ -117,83 +91,63 @@ impl<'a> WriteApplier<'a> {
     pub(super) fn install(&self, applied: AppliedWrite<'a>) {
         let created = &applied.staged.prepared.resolved.created_series;
         if !created.is_empty() {
-            self.engine.series_validation.with_registry(|registry| {
+            self.series_validation.with_registry(|registry| {
                 registry.commit_created_series(created);
             });
         }
-        self.engine.shard_mutation.install_changes(
-            self.engine.memory,
-            self.engine.publication,
-            applied.changes,
-        );
-        self.engine
-            .publication
+        self.shard_mutation
+            .install_changes(self.memory, self.publication, applied.changes);
+        self.publication
             .mark_series_pending(created.iter().map(|resolution| resolution.series_id));
     }
 
-    pub(super) fn apply_staged_write_or_rollback(
-        &self,
-        staged: StagedWrite<'a>,
-    ) -> Result<AppliedWrite<'a>> {
-        match self.apply_staged_write(staged) {
+    pub(super) fn apply_or_rollback(&self, staged: StagedWrite<'a>) -> Result<AppliedWrite<'a>> {
+        match self.apply(staged) {
             Ok(applied) => Ok(applied),
             Err(err) => {
                 let (staged, err) = *err;
-                Err(self.rollback_staged_write(staged, err))
+                Err(self.rollback_staged(staged, err))
             }
         }
     }
-    pub(super) fn ingest_replayed_pending_points(
-        &self,
-        pending_points: Vec<PendingPoint>,
-    ) -> Result<()> {
+    pub(super) fn replay(&self, pending_points: Vec<PendingPoint>) -> Result<()> {
         if pending_points.is_empty() {
             return Ok(());
         }
 
         let grouped_points = PendingPoint::group_indexes_by_series(&pending_points)?;
         for (series_id, (lane, _)) in &grouped_points {
-            self.engine
-                .series_validation
-                .validate_lane(*series_id, *lane)?;
+            self.series_validation.validate_lane(*series_id, *lane)?;
         }
         let pending_series_families = self
-            .engine
             .series_validation
             .validate_families(&pending_points, &grouped_points)?;
         let reserved_series = self
-            .engine
             .shard_mutation
-            .reserve_series_lanes(self.engine.memory, &pending_points)?;
+            .reserve_series_lanes(self.memory, &pending_points)?;
         // Recovery is replaying already-committed WAL writes, so it must rebuild the in-memory
         // state without re-running admission-control or retention rejections from live ingest.
         let assigned_series_families = match self
-            .engine
             .series_validation
             .reserve_series_value_families(&pending_series_families)
         {
             Ok(assigned_series_families) => assigned_series_families,
             Err(err) => {
-                self.engine
-                    .shard_mutation
-                    .rollback_empty_series_lane_reservations(self.engine.memory, &reserved_series);
+                self.shard_mutation
+                    .rollback_empty_series_lane_reservations(self.memory, &reserved_series);
                 return Err(err);
             }
         };
 
-        let mutation = self.engine.shard_mutation;
+        let mutation = self.shard_mutation;
         let _stable = mutation.chunks.batch_gate.read();
         match mutation.prepare_changes(pending_points, true) {
-            Ok(changes) => {
-                mutation.install_changes(self.engine.memory, self.engine.publication, changes)
-            }
+            Ok(changes) => mutation.install_changes(self.memory, self.publication, changes),
             Err(err) => {
-                self.engine
-                    .series_validation
+                self.series_validation
                     .rollback_series_value_family_reservations(&assigned_series_families);
-                self.engine
-                    .shard_mutation
-                    .rollback_empty_series_lane_reservations(self.engine.memory, &reserved_series);
+                self.shard_mutation
+                    .rollback_empty_series_lane_reservations(self.memory, &reserved_series);
                 return Err(err);
             }
         }
@@ -204,10 +158,6 @@ impl<'a> WriteApplier<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::commit::WriteCommitter;
-    use super::super::prepare::WritePreparer;
-    use super::super::resolve::WriteResolver;
-    use super::WriteApplier;
     use crate::engine::storage_engine::{
         ChunkStorage, ChunkStorageOptions, ValueLane, WAL_DIR_NAME,
     };
@@ -272,24 +222,20 @@ mod tests {
             })
             .sum();
 
-        let resolver = WriteResolver::new(storage.write_resolve_context());
-        let preparer = WritePreparer::new(storage.write_prepare_context());
-        let applier = WriteApplier::new(storage.write_apply_context());
-        let committer = WriteCommitter::new(storage.write_commit_context());
+        let resolver = storage.write_resolve_context();
+        let preparer = storage.write_prepare_context();
+        let applier = storage.write_apply_context();
+        let committer = storage.write_commit_context();
 
         let resolved = resolver
-            .resolve_write_rows(&[Row::with_labels(
+            .resolve(&[Row::with_labels(
                 metric,
                 labels.clone(),
                 DataPoint::new(2, 2.0),
             )])
             .unwrap();
-        let prepared = preparer
-            .prepare_resolved_write(resolved)
-            .expect("prepare should succeed");
-        let staged = committer
-            .stage_prepared_write(prepared)
-            .expect("stage should succeed");
+        let prepared = preparer.prepare(resolved).expect("prepare should succeed");
+        let staged = committer.stage(prepared).expect("stage should succeed");
 
         let series_id = storage
             .catalog
@@ -305,7 +251,7 @@ mod tests {
             .unwrap()
             .lane = ValueLane::Blob;
 
-        let err = match applier.apply_staged_write_or_rollback(staged) {
+        let err = match applier.apply_or_rollback(staged) {
             Ok(_) => panic!("apply should fail after the injected lane drift"),
             Err(err) => err,
         };

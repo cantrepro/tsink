@@ -1,22 +1,13 @@
-use super::super::super::{Result, WriteCommitContext};
-use super::apply::WriteApplier;
+use super::super::super::{Result, WriteApplyContext, WriteCommitContext};
 use super::phases::{AppliedWrite, PreparedWrite, StagePreparedWriteError, StagedWrite};
 use crate::WriteAcknowledgement;
 
-pub(super) struct WriteCommitter<'a> {
-    engine: WriteCommitContext<'a>,
-}
-
-impl<'a> WriteCommitter<'a> {
-    pub(super) fn new(engine: WriteCommitContext<'a>) -> Self {
-        Self { engine }
-    }
-
-    pub(super) fn stage_prepared_write(
+impl<'a> WriteCommitContext<'a> {
+    pub(super) fn stage(
         &self,
         prepared: PreparedWrite,
     ) -> std::result::Result<StagedWrite<'a>, StagePreparedWriteError> {
-        let staged_wal = match self.engine.stage_wal_write(
+        let staged_wal = match self.stage_wal_write(
             &prepared.resolved.pending_points,
             prepared.prepared_wal.as_ref(),
         ) {
@@ -32,28 +23,28 @@ impl<'a> WriteCommitter<'a> {
         })
     }
 
-    pub(super) fn stage_prepared_write_or_rollback(
+    pub(super) fn stage_or_rollback(
         &self,
-        applier: &WriteApplier<'a>,
+        applier: &WriteApplyContext<'a>,
         prepared: PreparedWrite,
     ) -> Result<StagedWrite<'a>> {
-        match self.stage_prepared_write(prepared) {
+        match self.stage(prepared) {
             Ok(staged) => Ok(staged),
             Err(err) => {
                 let (prepared, err) = *err;
-                Err(applier.rollback_prepared_write_error(prepared, err))
+                applier.rollback_prepared(prepared);
+                Err(err)
             }
         }
     }
 
-    pub(super) fn publish_applied_write(
+    pub(super) fn publish(
         &self,
-        applier: &WriteApplier<'a>,
+        applier: &WriteApplyContext<'a>,
         mut applied: AppliedWrite<'a>,
     ) -> Result<WriteAcknowledgement> {
         #[cfg(test)]
         if self
-            .engine
             .test_hooks
             .crash_before_publish_persisted
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -63,7 +54,7 @@ impl<'a> WriteCommitter<'a> {
             }
             panic!("simulated crash after staging before WAL publish");
         }
-        let result = match (self.engine.wal, &mut applied.staged.staged_wal) {
+        let result = match (self.wal, &mut applied.staged.staged_wal) {
             (Some(wal), Some(staged)) => staged.publish(wal),
             _ => Ok(WriteAcknowledgement::Volatile),
         };
@@ -82,19 +73,17 @@ impl<'a> WriteCommitter<'a> {
                 applier.install(applied);
                 Err(err)
             }
-            Err(err) => Err(applier.rollback_staged_write(applied.staged, err)),
+            Err(err) => Err(applier.rollback_staged(applied.staged, err)),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::prepare::WritePreparer;
-    use super::super::resolve::WriteResolver;
-    use super::*;
     use crate::engine::storage_engine::{ChunkStorage, WAL_DIR_NAME};
     use crate::engine::wal::FramedWal;
     use crate::engine::wal::WalSyncMode;
+    use crate::WriteAcknowledgement;
     use crate::{DataPoint, Label, Row};
     use tempfile::TempDir;
 
@@ -107,23 +96,23 @@ mod tests {
         let labels = vec![Label::new("host", "a")];
         let metric = "phase_boundary_metric";
 
-        let resolver = WriteResolver::new(storage.write_resolve_context());
-        let preparer = WritePreparer::new(storage.write_prepare_context());
-        let applier = WriteApplier::new(storage.write_apply_context());
-        let committer = WriteCommitter::new(storage.write_commit_context());
+        let resolver = storage.write_resolve_context();
+        let preparer = storage.write_prepare_context();
+        let applier = storage.write_apply_context();
+        let committer = storage.write_commit_context();
 
         let resolved = resolver
-            .resolve_write_rows(&[Row::with_labels(
+            .resolve(&[Row::with_labels(
                 metric,
                 labels.clone(),
                 DataPoint::new(1, 1.0),
             )])
             .unwrap();
         let prepared = preparer
-            .prepare_resolved_write_or_rollback(&resolver, resolved)
+            .prepare_or_rollback(resolved)
             .expect("prepare should succeed");
         let staged = committer
-            .stage_prepared_write_or_rollback(&applier, prepared)
+            .stage_or_rollback(&applier, prepared)
             .expect("stage should succeed");
 
         assert!(storage
@@ -135,7 +124,7 @@ mod tests {
             .unwrap()
             .is_empty());
 
-        let applied = match applier.apply_staged_write_or_rollback(staged) {
+        let applied = match applier.apply_or_rollback(staged) {
             Ok(applied) => applied,
             Err(_) => panic!("apply should succeed before publish"),
         };
@@ -166,7 +155,7 @@ mod tests {
             "the stage phase should persist WAL bytes before publish"
         );
 
-        let committed = committer.publish_applied_write(&applier, applied).unwrap();
+        let committed = committer.publish(&applier, applied).unwrap();
         assert_eq!(
             storage.select(metric, &labels, 0, 10).unwrap(),
             vec![DataPoint::new(1, 1.0)]

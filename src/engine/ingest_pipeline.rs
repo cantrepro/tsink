@@ -14,11 +14,7 @@ mod prepare;
 #[path = "ingest_pipeline/resolve.rs"]
 mod resolve;
 
-use apply::WriteApplier;
-use commit::WriteCommitter;
 use phases::PendingPoint;
-use prepare::WritePreparer;
-use resolve::WriteResolver;
 
 // Internal coordinator for live writes and WAL replay.
 pub(super) struct IngestPipeline<'a> {
@@ -64,20 +60,20 @@ impl<'a> IngestPipeline<'a> {
             // defining WAL entry is either published or rolled back.
             let _registry_write_txn = self.storage.catalog.lock_write_shards_for_rows(rows);
 
-            let resolver = self.resolver();
-            let preparer = self.preparer();
-            let applier = self.applier();
-            let committer = self.committer();
+            let resolver = self.storage.write_resolve_context();
+            let preparer = self.storage.write_prepare_context();
+            let applier = self.storage.write_apply_context();
+            let committer = self.storage.write_commit_context();
 
-            let resolved = resolver.resolve_write_rows(rows)?;
+            let resolved = resolver.resolve(rows)?;
             #[cfg(test)]
             super::super::test_hooks::invoke_commit_hook(
                 &self.storage.persist_test_hooks.post_resolve_hook,
             );
-            let prepared = preparer.prepare_resolved_write_or_rollback(&resolver, resolved)?;
-            let staged = committer.stage_prepared_write_or_rollback(&applier, prepared)?;
-            let applied = applier.apply_staged_write_or_rollback(staged)?;
-            committer.publish_applied_write(&applier, applied)?
+            let prepared = preparer.prepare_or_rollback(resolved)?;
+            let staged = committer.stage_or_rollback(&applier, prepared)?;
+            let applied = applier.apply_or_rollback(staged)?;
+            committer.publish(&applier, applied)?
         };
 
         if self.storage.memory_budget_value() != usize::MAX {
@@ -124,23 +120,6 @@ impl<'a> IngestPipeline<'a> {
             }));
         }
 
-        self.applier()
-            .ingest_replayed_pending_points(pending_points)
-    }
-
-    fn resolver(&self) -> WriteResolver<'a> {
-        WriteResolver::new(self.storage.write_resolve_context())
-    }
-
-    fn preparer(&self) -> WritePreparer<'a> {
-        WritePreparer::new(self.storage.write_prepare_context())
-    }
-
-    fn applier(&self) -> WriteApplier<'a> {
-        WriteApplier::new(self.storage.write_apply_context())
-    }
-
-    fn committer(&self) -> WriteCommitter<'a> {
-        WriteCommitter::new(self.storage.write_commit_context())
+        self.storage.write_apply_context().replay(pending_points)
     }
 }

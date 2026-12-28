@@ -6,31 +6,20 @@ use super::super::super::{
 use super::phases::{PendingPoint, ResolvedWrite};
 use crate::engine::series::SeriesKey;
 
-impl<'a> WriteResolveContext<'a> {
-    fn with_registry<R>(self, f: impl FnOnce(&SeriesRegistry) -> R) -> R {
+impl WriteResolveContext<'_> {
+    fn with_registry<R>(&self, f: impl FnOnce(&SeriesRegistry) -> R) -> R {
         let registry = self.registry.read();
         f(&registry)
     }
 
-    fn rollback_created_series(self, created: &[SeriesResolution]) {
+    fn rollback_created_series(&self, created: &[SeriesResolution]) {
         if created.is_empty() {
             return;
         }
 
         self.registry.write().rollback_created_series(created);
     }
-}
-
-pub(super) struct WriteResolver<'a> {
-    engine: WriteResolveContext<'a>,
-}
-
-impl<'a> WriteResolver<'a> {
-    pub(super) fn new(engine: WriteResolveContext<'a>) -> Self {
-        Self { engine }
-    }
-
-    pub(super) fn resolve_write_rows(&self, rows: &[Row]) -> Result<ResolvedWrite> {
+    pub(super) fn resolve(&self, rows: &[Row]) -> Result<ResolvedWrite> {
         let mut pending_points = Vec::with_capacity(rows.len());
         let mut created_series = Vec::<SeriesResolution>::new();
         let mut registry_growth_bytes = 0;
@@ -38,7 +27,7 @@ impl<'a> WriteResolver<'a> {
         let mut pending_new_series_plans = Vec::<SeriesKey>::new();
         let mut pending_new_point_refs = Vec::<(usize, usize)>::new();
 
-        self.engine.with_registry(|registry| {
+        self.with_registry(|registry| {
             for row in rows {
                 let data_point = row.data_point();
                 let lane = lane_for_value(&data_point.value);
@@ -82,18 +71,18 @@ impl<'a> WriteResolver<'a> {
         if !pending_new_series_plans.is_empty() {
             // Once registered, the provisional keys are charged directly
             // to the registry counter until publication or rollback.
-            let _reservation = if self.engine.memory.budget() == usize::MAX {
+            let _reservation = if self.memory.budget() == usize::MAX {
                 None
             } else {
-                registry_growth_bytes = self.engine.with_registry(|registry| {
+                registry_growth_bytes = self.with_registry(|registry| {
                     registry.estimate_new_series_memory_growth_bytes(&pending_new_series_plans)
                 })?;
-                self.engine.memory.reserve_write(registry_growth_bytes)?
+                self.memory.reserve_write(registry_growth_bytes)?
             };
             let mut pending_plan_series_ids = vec![0; pending_new_series_plans.len()];
             let mut newly_created_series = Vec::<SeriesResolution>::new();
 
-            if let Err(err) = self.engine.with_registry(|registry| -> Result<()> {
+            if let Err(err) = self.with_registry(|registry| -> Result<()> {
                 let mut missing_plan_indexes = Vec::new();
                 for (plan_idx, plan) in pending_new_series_plans.iter().enumerate() {
                     if let Some(existing) = registry.resolve_existing(&plan.metric, &plan.labels) {
@@ -104,7 +93,7 @@ impl<'a> WriteResolver<'a> {
                 }
 
                 let mut reservation = registry.reserve_new_series_capacity(
-                    self.engine.cardinality_limit,
+                    self.cardinality_limit,
                     missing_plan_indexes.len(),
                 )?;
 
@@ -128,7 +117,7 @@ impl<'a> WriteResolver<'a> {
 
                 Ok(())
             }) {
-                self.engine.rollback_created_series(&newly_created_series);
+                self.rollback_created_series(&newly_created_series);
                 return Err(err);
             }
 
@@ -143,10 +132,5 @@ impl<'a> WriteResolver<'a> {
             created_series,
             registry_growth_bytes,
         })
-    }
-
-    pub(super) fn rollback_resolved_write(&self, resolved: ResolvedWrite) {
-        self.engine
-            .rollback_created_series(&resolved.created_series);
     }
 }

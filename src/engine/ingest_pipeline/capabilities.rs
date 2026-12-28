@@ -488,7 +488,7 @@ impl<'a> WriteApplyShardMutationContext<'a> {
 }
 
 impl<'a> WriteCommitContext<'a> {
-    fn synchronize_series_lanes_before_wal_stage(self, points: &[PendingPoint]) -> Result<()> {
+    fn synchronize_series_lanes_before_wal_stage(&self, points: &[PendingPoint]) -> Result<()> {
         let series_lanes = collect_pending_series_lanes(points)?;
         if series_lanes.is_empty() {
             return Ok(());
@@ -524,7 +524,7 @@ impl<'a> WriteCommitContext<'a> {
     }
 
     pub(super) fn stage_wal_write(
-        self,
+        &self,
         points: &[PendingPoint],
         prepared_wal: Option<&PreparedWalWrite>,
     ) -> Result<Option<StagedWalWrite<'a>>> {

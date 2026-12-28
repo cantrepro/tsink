@@ -12,7 +12,6 @@ use super::super::super::{
 use super::phases::{
     PendingPoint, PrepareResolvedWriteError, PreparedWalWrite, PreparedWrite, ResolvedWrite,
 };
-use super::resolve::WriteResolver;
 
 impl<'a> WritePrepareVisibilityContext<'a> {
     fn validate_points_against_retention(self, points: &[PendingPoint]) -> Result<()> {
@@ -291,9 +290,9 @@ impl<'a> WriteAdmissionControlContext<'a> {
     }
 }
 
-impl<'a> WritePrepareContext<'a> {
+impl WritePrepareContext<'_> {
     fn planned_additional_partition_heads(
-        self,
+        &self,
         series_id: SeriesId,
         pending_partitions: &BTreeSet<i64>,
     ) -> (usize, usize) {
@@ -320,39 +319,24 @@ impl<'a> WritePrepareContext<'a> {
             )
         }
     }
-}
-
-pub(super) struct WritePreparer<'a> {
-    engine: WritePrepareContext<'a>,
-}
-
-impl<'a> WritePreparer<'a> {
-    pub(super) fn new(engine: WritePrepareContext<'a>) -> Self {
-        Self { engine }
-    }
-
-    pub(super) fn prepare_resolved_write_or_rollback(
-        &self,
-        resolver: &WriteResolver<'a>,
-        resolved: ResolvedWrite,
-    ) -> Result<PreparedWrite> {
-        match self.prepare_resolved_write(resolved) {
+    pub(super) fn prepare_or_rollback(&self, resolved: ResolvedWrite) -> Result<PreparedWrite> {
+        match self.prepare(resolved) {
             Ok(prepared) => Ok(prepared),
             Err(err) => {
                 let (resolved, err) = *err;
-                resolver.rollback_resolved_write(resolved);
+                self.series_validation
+                    .rollback_created_series(&resolved.created_series);
                 Err(err)
             }
         }
     }
 
-    pub(super) fn prepare_resolved_write(
+    pub(super) fn prepare(
         &self,
         resolved: ResolvedWrite,
     ) -> std::result::Result<PreparedWrite, PrepareResolvedWriteError> {
         for point in &resolved.pending_points {
             if let Err(err) = self
-                .engine
                 .series_validation
                 .validate_lane(point.series_id, point.lane)
             {
@@ -365,7 +349,6 @@ impl<'a> WritePreparer<'a> {
             Err(err) => return Err(Box::new((resolved, err))),
         };
         let pending_series_families = match self
-            .engine
             .series_validation
             .validate_families(&resolved.pending_points, &grouped_points)
         {
@@ -373,7 +356,6 @@ impl<'a> WritePreparer<'a> {
             Err(err) => return Err(Box::new((resolved, err))),
         };
         if let Err(err) = self
-            .engine
             .visibility
             .validate_points_against_retention(&resolved.pending_points)
         {
@@ -384,8 +366,8 @@ impl<'a> WritePreparer<'a> {
         {
             return Err(Box::new((resolved, err)));
         }
-        let prepared_wal = match self.engine.wal.prepare_wal_write(
-            self.engine.series_validation.registry,
+        let prepared_wal = match self.wal.prepare_wal_write(
+            self.series_validation.registry,
             &resolved.pending_points,
             &grouped_points,
         ) {
@@ -402,9 +384,9 @@ impl<'a> WritePreparer<'a> {
             .as_ref()
             .map(|prepared| prepared.encoded_bytes)
             .unwrap_or(0);
-        let reservation = match self.engine.admission.enforce_admission_controls(
-            self.engine.memory_budget,
-            self.engine.wal,
+        let reservation = match self.admission.enforce_admission_controls(
+            self.memory_budget,
+            self.wal,
             estimated_memory_growth,
             resolved.registry_growth_bytes,
             estimated_wal_growth,
@@ -427,14 +409,13 @@ impl<'a> WritePreparer<'a> {
         points: &[PendingPoint],
         grouped: &BTreeMap<SeriesId, (ValueLane, Vec<usize>)>,
     ) -> Result<()> {
-        if !self.engine.reject_late_writes {
+        if !self.reject_late_writes {
             return Ok(());
         }
         for (series_id, (_, indexes)) in grouped {
             // Full builders roll within their existing partition. Only
             // partition membership can affect admission of a later row.
             let mut heads: BTreeMap<i64, ()> = self
-                .engine
                 .series_validation
                 .chunks
                 .active_shard(*series_id)
@@ -444,12 +425,12 @@ impl<'a> WritePreparer<'a> {
                 .unwrap_or_default();
             for idx in indexes {
                 let ts = points[*idx].ts;
-                let id = partition_id_for_timestamp(ts, self.engine.partition_window);
+                let id = partition_id_for_timestamp(ts, self.partition_window);
                 if let Some(oldest) = state::partition_to_evict(
                     &heads,
                     id,
                     ts,
-                    self.engine.max_active_partition_heads_per_series,
+                    self.max_active_partition_heads_per_series,
                     false,
                 )? {
                     heads.remove(&oldest);
@@ -468,7 +449,7 @@ impl<'a> WritePreparer<'a> {
         created_series: &[SeriesResolution],
         pending_series_families: &BTreeMap<SeriesId, SeriesValueFamily>,
     ) -> (usize, usize) {
-        if self.engine.memory_budget.budget() == usize::MAX {
+        if self.memory_budget.budget() == usize::MAX {
             return (0, 0);
         }
         let per_point_bytes = std::mem::size_of::<ChunkPoint>();
@@ -489,13 +470,12 @@ impl<'a> WritePreparer<'a> {
             for idx in indexes {
                 pending_partitions.insert(partition_id_for_timestamp(
                     points[*idx].ts,
-                    self.engine.partition_window,
+                    self.partition_window,
                 ));
             }
 
-            let (additional_active_series, additional_partition_heads) = self
-                .engine
-                .planned_additional_partition_heads(*series_id, &pending_partitions);
+            let (additional_active_series, additional_partition_heads) =
+                self.planned_additional_partition_heads(*series_id, &pending_partitions);
             new_active_series = new_active_series.saturating_add(additional_active_series);
             new_partition_heads = new_partition_heads.saturating_add(additional_partition_heads);
         }
@@ -508,8 +488,7 @@ impl<'a> WritePreparer<'a> {
             .saturating_mul(SeriesRegistry::value_family_entry_bytes());
 
         let metadata_bytes =
-            self.engine
-                .visibility
+            self.visibility
                 .estimate_metadata_growth_bytes(points, grouped, created_series);
 
         (
