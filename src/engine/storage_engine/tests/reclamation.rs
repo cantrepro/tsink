@@ -75,10 +75,7 @@ fn expired_identity_releases_one_slot_only_after_cleanup() -> Result<()> {
         db.flush()?;
         assert_eq!(db.stats().series, 0, "{mode:?}");
         assert!(db
-            .masked_ranges(&MetricSeries {
-                name: "a".into(),
-                labels: vec![]
-            })?
+            .masked_ranges(&MetricSeries::new("a", vec![]))?
             .is_empty());
         assert!(storage.catalog.pending_series_ids.read().is_empty());
         assert!(storage.chunks.persisted_chunk_watermarks.read().is_empty());
@@ -110,6 +107,32 @@ fn expired_identity_releases_one_slot_only_after_cleanup() -> Result<()> {
 }
 
 #[test]
+fn exact_masks_ignore_expired_keys_before_and_after_cleanup() -> Result<()> {
+    let key = MetricSeries::new("expired", vec![]);
+    for disk in [false, true] {
+        let dir = TempDir::new()?;
+        let (storage, db) = open(rolling(100, 1), disk.then_some(dir.path()))?;
+        db.insert("expired", 20, 1)?;
+        db.flush()?;
+        storage.set_current_time_override(101);
+        assert_eq!(db.stats().series, 1);
+        for expected in [1, 0] {
+            assert!(matches!(
+                db.mask_exact(&key, 20..120),
+                Err(TsinkError::SeriesNotFound)
+            ));
+            assert!(db.masked_ranges(&key)?.is_empty());
+            assert_eq!(db.stats().series, expected);
+            db.flush()?;
+        }
+        db.insert("replacement", 101, true)?;
+        assert_engine_memory_usage_reconciled(&storage);
+        db.close()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn retention_keeps_a_live_point_or_permanent_mask() -> Result<()> {
     for disk in [false, true] {
         for mask in [false, true] {
@@ -128,10 +151,7 @@ fn retention_keeps_a_live_point_or_permanent_mask() -> Result<()> {
             let verify = |db: &Database| -> Result<()> {
                 full(db, 101);
                 if mask {
-                    let key = MetricSeries {
-                        name: "a".into(),
-                        labels: vec![],
-                    };
+                    let key = MetricSeries::new("a", vec![]);
                     assert_eq!(db.masked_ranges(&key)?, vec![20..21]);
                     assert!(matches!(
                         db.insert("a", 20, 20),
@@ -286,47 +306,57 @@ fn partial_flush_defers_reclamation_until_log_retirement() -> Result<()> {
 
 #[test]
 fn failed_checkpoint_keeps_the_slot_until_a_successful_retry() -> Result<()> {
-    let dir = TempDir::new()?;
-    // Exercise a symlinked TMPDIR even on runners with a direct path.
-    #[cfg(unix)]
-    let dir = {
-        let alias = dir.path().join("tmp");
-        std::fs::create_dir(dir.path().join("real"))?;
-        std::os::unix::fs::symlink("real", &alias)?;
-        TempDir::new_in(alias)?
-    };
-    let (storage, db) = open(rolling(100, 1), Some(dir.path()))?;
-    db.insert("a", 20, 20)?;
-    db.flush()?;
-    let first = id(&storage, "a");
-    storage.set_current_time_override(101);
-    {
-        let _writer = storage.runtime.write_limiter.acquire();
-        assert_eq!(storage.sweep_expired_persisted_segments()?, 1);
-    }
-    assert!(storage.retention_prune_pending());
-    let root = dir.path().canonicalize()?;
-    for (path, message) in [
-        (root.join(WAL_DIR_NAME), "empty WAL boundary fault"),
-        (root, "prune checkpoint fault"),
-    ] {
-        let fault = crate::engine::fs_utils::fail_directory_sync_once(path, message);
-        let err = storage.sweep_expired_persisted_segments().unwrap_err();
-        drop(fault);
-        assert!(err.to_string().contains(message), "{err}");
+    for limit in [1, usize::MAX] {
+        let dir = TempDir::new()?;
+        // Exercise a symlinked TMPDIR even on runners with a direct path.
+        #[cfg(unix)]
+        let dir = {
+            let alias = dir.path().join("tmp");
+            std::fs::create_dir(dir.path().join("real"))?;
+            std::os::unix::fs::symlink("real", &alias)?;
+            TempDir::new_in(alias)?
+        };
+        let (storage, db) = open(rolling(100, limit), Some(dir.path()))?;
+        db.insert("a", 20, 20)?;
+        db.flush()?;
+        let first = id(&storage, "a");
+        storage.set_current_time_override(101);
+        {
+            let _writer = storage.runtime.write_limiter.acquire();
+            assert_eq!(storage.sweep_expired_persisted_segments()?, 1);
+        }
         assert!(storage.retention_prune_pending());
-        assert_eq!(id(&storage, "a"), first);
-        full(&db, 101);
+        let root = dir.path().canonicalize()?;
+        for (path, message) in [
+            (root.join(WAL_DIR_NAME), "empty WAL boundary fault"),
+            (root, "prune checkpoint fault"),
+        ] {
+            let fault = crate::engine::fs_utils::fail_directory_sync_once(path, message);
+            let err = storage.sweep_expired_persisted_segments().unwrap_err();
+            drop(fault);
+            assert!(err.to_string().contains(message), "{err}");
+            assert!(storage.retention_prune_pending());
+            assert_eq!(id(&storage, "a"), first);
+            if limit == 1 {
+                full(&db, 101);
+            }
+            assert!(matches!(
+                db.insert("a", 101, true),
+                Err(TsinkError::ValueTypeMismatch { .. })
+            ));
+            assert_engine_memory_usage_reconciled(&storage);
+        }
+        assert_eq!(storage.sweep_expired_persisted_segments()?, 0);
+        assert_eq!(db.stats().series, 0);
+        assert!(!storage.retention_prune_pending());
+        db.insert("a", 101, true)?;
+        assert!(id(&storage, "a") > first);
+        db.close()?;
+        let db = rolling(101, limit).open(dir.path())?;
+        assert_eq!(db.query("a").collect()?, [DataPoint::new(101, true)]);
+        db.close()?;
     }
-    assert_eq!(storage.sweep_expired_persisted_segments()?, 0);
-    assert_eq!(db.stats().series, 0);
-    assert!(!storage.retention_prune_pending());
-    db.insert("a", 101, true)?;
-    assert!(id(&storage, "a") > first);
-    db.close()?;
-    let db = rolling(101, 1).open(dir.path())?;
-    assert_eq!(db.query("a").collect()?, [DataPoint::new(101, true)]);
-    db.close()
+    Ok(())
 }
 
 #[test]
@@ -417,10 +447,7 @@ fn a_write_after_a_failed_retirement_is_recoverable_before_retry() -> Result<()>
 
 #[test]
 fn rejected_edits_do_not_trigger_expiry_before_validation() -> Result<()> {
-    let key = MetricSeries {
-        name: "a".into(),
-        labels: vec![],
-    };
+    let key = MetricSeries::new("a", vec![]);
     for limit in [usize::MAX, 1] {
         let (storage, db) = open(rolling(100, limit), None)?;
         db.insert("a", 20, 7_i64)?;
@@ -452,7 +479,7 @@ fn rejected_edits_do_not_trigger_expiry_before_validation() -> Result<()> {
         storage.set_current_time_override(191);
         db.upsert("b", 191, true)?;
         assert_eq!(db.query("b").collect()?, [DataPoint::new(191, true)]);
-        assert_eq!(db.stats().series, if limit == 1 { 1 } else { 2 });
+        assert_eq!(db.stats().series, 1);
         assert_engine_memory_usage_reconciled(&storage);
         db.close()?;
     }
@@ -517,17 +544,14 @@ fn scheduled_cleanup_reuses_a_slot_before_write_resolution() -> Result<()> {
 }
 
 #[test]
-fn scheduled_and_explicit_cleanup_cannot_forget_temporarily_hidden_samples() -> Result<()> {
+fn scheduled_and_explicit_cleanup_keep_the_boundary_with_future_samples() -> Result<()> {
     for disk in [false, true] {
         let dir = TempDir::new()?;
-        let (storage, db) = open(
-            rolling(100, 2).with_retention_future_skew(Duration::from_secs(10)),
-            disk.then_some(dir.path()),
-        )?;
+        let (storage, db) = open(rolling(100, 2), disk.then_some(dir.path()))?;
         db.insert("old", 20, 7)?;
         db.insert("clock", 110, 8)?;
         db.flush()?;
-        assert!(db.query("old").collect()?.is_empty());
+        assert_eq!(db.query("old").collect()?, [DataPoint::new(20, 7)]);
         assert!(matches!(
             db.insert("new", 110, 9),
             Err(TsinkError::CardinalityLimitExceeded { current: 2, .. })
@@ -670,4 +694,238 @@ fn removing_interior_dictionary_entries_preserves_other_bindings() -> Result<()>
         db.close()?;
     }
     Ok(())
+}
+
+#[test]
+fn type_lifetime_depends_on_physical_references_at_any_limit() -> Result<()> {
+    let masked = MetricSeries::new("masked", vec![]);
+    for disk in [false, true] {
+        for limit in [2, usize::MAX] {
+            let dir = TempDir::new()?;
+            let path = disk.then_some(dir.path());
+            let (storage, db) = open(rolling(100, limit), path)?;
+            db.insert("a", 20, 1_i64)?;
+            db.insert("a", 21, 2_i64)?;
+            db.insert("masked", 20, 3_i64)?;
+            db.mask_exact(&masked, 110..120)?;
+            db.flush()?;
+            let pinned = db.query("a").iter()?;
+            let first = id(&storage, "a");
+
+            storage.set_current_time_override(101);
+            db.flush()?;
+            assert_eq!(db.query("a").collect()?, [DataPoint::new(21, 2_i64)]);
+            assert_eq!(db.stats().series, 2);
+            assert_engine_memory_usage_reconciled(&storage);
+
+            storage.set_current_time_override(102);
+            assert!(db.series(&SeriesSelection::new())?.is_empty());
+            assert!(matches!(
+                db.insert("a", 102, true),
+                Err(TsinkError::ValueTypeMismatch { .. })
+            ));
+            assert_eq!(id(&storage, "a"), first);
+            db.flush()?;
+            assert_eq!(db.stats().series, 1);
+            db.insert("a", 102, true)?;
+            assert!(id(&storage, "a") > first);
+            assert_eq!(
+                pinned.collect::<Result<Vec<_>>>()?,
+                [DataPoint::new(20, 1_i64), DataPoint::new(21, 2_i64)]
+            );
+            let check = |db: &Database| -> Result<()> {
+                assert_eq!(db.stats().series, 2);
+                assert_eq!(db.query("a").collect()?, [DataPoint::new(102, true)]);
+                assert_eq!(db.masked_ranges(&masked)?, vec![110..120]);
+                assert!(matches!(
+                    db.upsert("masked", 102, true),
+                    Err(TsinkError::ValueTypeMismatch { .. })
+                ));
+                assert!(matches!(
+                    db.insert("masked", 110, 4_i64),
+                    Err(TsinkError::RangeMasked { .. })
+                ));
+                if limit == 2 {
+                    assert!(matches!(
+                        db.insert("new", 102, true),
+                        Err(TsinkError::CardinalityLimitExceeded { current: 2, .. })
+                    ));
+                }
+                Ok(())
+            };
+            check(&db)?;
+            assert_engine_memory_usage_reconciled(&storage);
+            db.close()?;
+            if let Some(path) = path {
+                let reopened = rolling(102, limit).open(path)?;
+                check(&reopened)?;
+                reopened.close()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn reopening_above_the_limit_keeps_existing_keys_writable() -> Result<()> {
+    let dir = TempDir::new()?;
+    let db = rolling(100, usize::MAX).open(dir.path())?;
+    db.insert("a", 100, 1)?;
+    db.insert("b", 100, 2)?;
+    db.close()?;
+
+    let db = rolling(100, 1).open(dir.path())?;
+    assert_eq!(db.stats().series, 2);
+    db.insert("a", 101, 3)?;
+    db.upsert("b", 100, 4)?;
+    for result in [db.insert("c", 101, 5), db.upsert("c", 101, 5)] {
+        assert!(matches!(
+            result,
+            Err(TsinkError::CardinalityLimitExceeded {
+                current: 2,
+                limit: 1,
+                requested: 1
+            })
+        ));
+    }
+    db.close()?;
+    let db = rolling(100, 1).open(dir.path())?;
+    assert_eq!(db.stats().series, 2);
+    assert_eq!(
+        db.query("a").collect()?,
+        [DataPoint::new(100, 1), DataPoint::new(101, 3)]
+    );
+    assert_eq!(db.query("b").collect()?, [DataPoint::new(100, 4)]);
+    assert!(db.query("c").collect()?.is_empty());
+    db.close()
+}
+
+#[test]
+fn disk_correction_does_not_queue_replaced_keys_for_expiry() -> Result<()> {
+    for limit in [100, usize::MAX] {
+        let dir = TempDir::new()?;
+        let (storage, db) = open(rolling(100, limit), Some(dir.path()))?;
+        let rows = (0..100)
+            .map(|i| Row::new(format!("sample_{i}"), DataPoint::new(100, i)))
+            .collect::<Vec<_>>();
+        db.upsert_batch(&rows)?;
+
+        // Use exactly the admission estimate for one identical correction.
+        storage.memory.budget_bytes.store(1, Ordering::Release);
+        let Err(TsinkError::MemoryBudgetExceeded { required, .. }) = db.upsert_batch(&rows) else {
+            panic!("expected rejection under the one-byte budget")
+        };
+        storage
+            .memory
+            .budget_bytes
+            .store(required as u64, Ordering::Release);
+        db.upsert_batch(&rows)?;
+        db.upsert_batch(&rows)?;
+        assert!(storage.catalog.retention_candidates.lock().is_empty());
+        assert_eq!(db.stats().series, rows.len());
+        assert_engine_memory_usage_reconciled(&storage);
+
+        // Later removal of the actual last references must still retire the keys.
+        storage.set_current_time_override(181);
+        db.flush()?;
+        assert_eq!(db.stats().series, 0);
+        assert_engine_memory_usage_reconciled(&storage);
+        db.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_disk_corrections_reuse_timestamp_and_segment_tables() -> Result<()> {
+    let dir = TempDir::new()?;
+    let (storage, db) = open(Config::new().with_memory_budget(2 << 20), Some(dir.path()))?;
+    // Fill both tables. Each key contributes one multi-timestamp chunk.
+    let rows: Vec<_> = (0..224)
+        .flat_map(|i| (1..=2).map(move |t| Row::new(format!("s{i}"), DataPoint::new(t, i))))
+        .collect();
+    for group in rows.chunks(16) {
+        db.upsert_batch(group)?;
+    }
+    assert_eq!(db.stats().segments, 28);
+    let before = db.stats().memory_bytes;
+    for _ in 0..3 {
+        db.upsert_batch(&rows[..16])?;
+        assert_engine_memory_usage_reconciled(&storage);
+        assert!(db.stats().memory_bytes <= before);
+    }
+    for i in [0, 223] {
+        assert_eq!(
+            db.query(&format!("s{i}")).collect()?,
+            [DataPoint::new(1, i), DataPoint::new(2, i)]
+        );
+    }
+    db.close()
+}
+
+#[test]
+fn discovery_during_rejected_inserts_does_not_retain_visibility_summaries() -> Result<()> {
+    for disk in [false, true] {
+        let dir = TempDir::new()?;
+        let (storage, db) = open(rolling(100, usize::MAX), disk.then_some(dir.path()))?;
+        let reader = db.clone();
+        let filter = SeriesSelection::new().with_metric("uncommitted");
+        // The registry can expose a provisional ID to filtered discovery.
+        *storage.persist_test_hooks.post_resolve_hook.write() = Some(Arc::new(move || {
+            assert!(reader.series(&filter).unwrap().is_empty());
+        }));
+        for _ in 0..16 {
+            assert!(matches!(
+                db.insert("uncommitted", 1, 5),
+                Err(TsinkError::OutOfRetention { .. })
+            ));
+        }
+        storage.persist_test_hooks.post_resolve_hook.write().take();
+        db.flush()?;
+        assert_eq!(db.stats().series, 0);
+        assert!(storage
+            .visibility
+            .series_visibility_summaries
+            .read()
+            .is_empty());
+        assert_engine_memory_usage_reconciled(&storage);
+        db.insert("uncommitted", 100, true)?;
+        assert_eq!(
+            db.query("uncommitted").collect()?,
+            [DataPoint::new(100, true)]
+        );
+        db.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn compaction_releases_overlapping_input_and_output_capacity() -> Result<()> {
+    let dir = TempDir::new()?;
+    let config = Config::new()
+        .with_chunk_points(2)
+        .with_memory_budget(2 << 20);
+    let (storage, db) = open(config, Some(dir.path()))?;
+    // Each series has three chunks before and after the merge.
+    let rows: Vec<_> = (0..112)
+        .flat_map(|i| (0..5).map(move |t| Row::new(format!("s{i}"), DataPoint::new(t, i))))
+        .collect();
+    for group in rows.chunks(111 * 5) {
+        db.upsert_batch(group)?;
+    }
+    let before = db.stats();
+    assert_eq!(before.segments, 2);
+    storage.compact_until_settled()?;
+    storage.sync_persisted_segments_from_disk_if_dirty()?;
+    let after = db.stats();
+    assert_eq!(after.segments, 1);
+    assert_eq!(after.series, before.series);
+    assert_engine_memory_usage_reconciled(&storage);
+    assert!(after.memory_bytes <= before.memory_bytes);
+    for i in [0, 111] {
+        assert_eq!(
+            db.query(&format!("s{i}")).collect()?,
+            (0..5).map(|t| DataPoint::new(t, i)).collect::<Vec<_>>()
+        );
+    }
+    db.close()
 }

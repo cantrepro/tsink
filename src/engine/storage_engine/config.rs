@@ -3,7 +3,6 @@ use super::*;
 pub(super) struct ChunkStorageOptions {
     pub(super) timestamp_precision: TimestampPrecision,
     pub(super) retention_window: i64,
-    pub(super) future_skew_window: i64,
     pub(super) retention_enforced: bool,
     pub(super) partition_window: i64,
     pub(super) reject_late_writes: bool,
@@ -59,11 +58,6 @@ impl From<&Config> for ChunkStorageOptions {
             retention_window: builder.retention.map_or(i64::MAX, |d| {
                 duration_to_timestamp_units(d, timestamp_precision)
             }),
-            future_skew_window: duration_to_timestamp_units(
-                builder.retention_future_skew,
-                timestamp_precision,
-            )
-            .max(0),
             retention_enforced: builder.retention.is_some(),
             reject_late_writes: builder.reject_late_writes,
             partition_window: duration_to_timestamp_units(

@@ -20,12 +20,6 @@ struct PreparedLoadedPersistedSegments {
     series: Vec<PersistedSeries>,
 }
 
-#[derive(Default)]
-struct PersistedSegmentsStateUpdate {
-    affected_series: Vec<SeriesId>,
-    loaded_max_timestamp: Option<i64>,
-}
-
 struct PersistedSegmentRemovalStateUpdate {
     removed_any: bool,
     affected_series: Vec<SeriesId>,
@@ -34,14 +28,12 @@ struct PersistedSegmentRemovalStateUpdate {
 struct PreparedPersistedIndexInstall {
     persisted_index: PersistedIndexState,
     persisted_series_ids: Vec<SeriesId>,
-    loaded_max_timestamp: Option<i64>,
     next_segment_id: u64,
 }
 
 struct PersistedVisibleStateInstall {
     refresh_series_ids: Vec<SeriesId>,
     mark_refreshed_series_materialized: bool,
-    loaded_max_timestamp: Option<i64>,
     next_segment_id: Option<u64>,
 }
 
@@ -59,11 +51,11 @@ impl ChunkStorage {
         };
 
         self.register_persisted_series(&series)?;
-        let state_update = self.apply_loaded_segments_state_update(indexed_segments, &series)?;
+        let refresh_series_ids =
+            self.apply_loaded_segments_state_update(indexed_segments, &series)?;
         self.install_visible_persisted_state(PersistedVisibleStateInstall {
-            refresh_series_ids: state_update.affected_series,
+            refresh_series_ids,
             mark_refreshed_series_materialized: true,
-            loaded_max_timestamp: state_update.loaded_max_timestamp,
             next_segment_id: None,
         })
     }
@@ -80,7 +72,6 @@ impl ChunkStorage {
         self.install_visible_persisted_state(PersistedVisibleStateInstall {
             refresh_series_ids: state_update.affected_series,
             mark_refreshed_series_materialized: false,
-            loaded_max_timestamp: None,
             next_segment_id: None,
         })?;
         Ok(state_update.removed_any)

@@ -46,9 +46,8 @@ pub(super) use crate::{
 mod fixtures;
 
 pub(in crate::engine::storage_engine::tests) use self::fixtures::{
-    base_storage_test_options, builder_at_time, default_future_skew_window,
-    live_numeric_storage_with_config, make_persisted_numeric_chunk,
-    open_raw_numeric_storage_from_data_path,
+    base_storage_test_options, builder_at_time, live_numeric_storage_with_config,
+    make_persisted_numeric_chunk, open_raw_numeric_storage_from_data_path,
     open_raw_numeric_storage_from_data_path_with_background_fail_fast,
     open_raw_numeric_storage_with_registry_snapshot_from_data_path, persistent_numeric_storage,
     reopen_persistent_numeric_storage,

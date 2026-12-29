@@ -276,7 +276,8 @@ impl SeriesRegistry {
             let value = label_value_dict.get_value(pair.value_id)?;
             labels.push(Label::new(name, value));
         }
-        labels.sort();
+        // Segment validation and WAL definitions also need lexical order.
+        labels.sort_unstable();
         Some(SeriesKey { metric, labels })
     }
 

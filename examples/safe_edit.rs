@@ -10,13 +10,10 @@ fn main() -> Result<()> {
     let config = Config::new().with_timestamp_precision(TimestampPrecision::Seconds);
     let source = config.clone().open(temp.path().join("source"))?;
     let metric = "http_requests_total";
-    let orders = MetricSeries {
-        name: metric.into(),
-        labels: vec![Label::new("route", "/orders")],
-    };
+    let orders = MetricSeries::new(metric, vec![Label::new("route", "/orders")]);
     let health = [Label::new("route", "/health")];
     for (second, count) in [(0, 0_u64), (10, 10), (20, 30), (30, 40)] {
-        source.insert_labeled(metric, &orders.labels, second, count)?;
+        source.insert_labeled(metric, orders.labels(), second, count)?;
         source.insert_labeled(metric, &health, second, second as u64)?;
     }
     let backup = temp.path().join("snapshot");
@@ -29,7 +26,7 @@ fn main() -> Result<()> {
     let routes = SeriesSelection::new().with_metric(metric);
     let before = db.read_selection(&routes, 10..30)?;
     for row in &before {
-        println!("{} had {:?}", row.series.labels[0].value, row.points);
+        println!("{} had {:?}", row.series.labels()[0].value, row.points);
     }
 
     // A matcher can include keys with extra labels. Pass the complete key
@@ -47,13 +44,14 @@ fn main() -> Result<()> {
     assert_eq!(after[1].series, orders);
     assert_eq!(after[1].points, [DataPoint::new(10, 10_u64), correction]);
 
-    // delete_exact allows backfill. Use mask_exact only for a permanent ban.
-    db.mask_exact(&orders, 0..1)?;
+    // delete_exact allows backfill. An exact mask can permanently exclude
+    // a gap even when there are no readings in it.
+    db.mask_exact(&orders, 11..20)?;
     let exclusions = db.masked_ranges(&orders)?;
     println!("Corrected /orders and verified /health. Permanent exclusions {exclusions:?}");
     assert!(matches!(
-        db.insert_labeled(metric, &orders.labels, 0, 0_u64),
-        Err(TsinkError::RangeMasked { timestamp: 0 })
+        db.insert_labeled(metric, orders.labels(), 15, 0_u64),
+        Err(TsinkError::RangeMasked { timestamp: 15 })
     ));
     db.close()
 }

@@ -2,20 +2,6 @@
 
 use super::*;
 
-pub(super) struct RetentionCounters {
-    pub(super) future_skew_points_total: AtomicU64,
-    pub(super) future_skew_max_timestamp: AtomicI64,
-}
-
-impl Default for RetentionCounters {
-    fn default() -> Self {
-        Self {
-            future_skew_points_total: AtomicU64::new(0),
-            future_skew_max_timestamp: AtomicI64::new(i64::MIN),
-        }
-    }
-}
-
 #[derive(Default)]
 pub(super) struct FlushCounters {
     pub(super) admission_backpressure_delays_total: AtomicU64,
@@ -35,18 +21,9 @@ pub(super) struct QueryCounters {
 #[derive(Debug)]
 pub(super) struct EngineSnapshot {
     pub(super) memory: metrics::MemoryUsage,
-    pub(super) retention: RetentionSnapshot,
     pub(super) flush: FlushSnapshot,
     pub(super) query: QuerySnapshot,
     pub(super) health: HealthSnapshot,
-}
-
-#[derive(Debug)]
-pub(super) struct RetentionSnapshot {
-    pub(super) max_observed_timestamp: Option<i64>,
-    pub(super) recency_reference_timestamp: Option<i64>,
-    pub(super) future_skew_points_total: u64,
-    pub(super) future_skew_max_timestamp: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -80,23 +57,14 @@ pub(super) struct HealthSnapshot {
 impl ChunkStorage {
     pub(super) fn observability_snapshot(&self) -> EngineSnapshot {
         let counters = &self.observability;
-        let retention = &counters.retention;
         let flush = &counters.flush;
         let query = &counters.query;
         let health = &counters.health;
         let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        let future = retention.future_skew_max_timestamp.load(Ordering::Relaxed);
         let background_errors_total = read(&health.background_errors_total);
         let maintenance_errors_total = read(&health.maintenance_errors_total);
         EngineSnapshot {
             memory: self.memory_observability_snapshot(),
-            retention: RetentionSnapshot {
-                max_observed_timestamp: self.max_observed_timestamp(),
-                recency_reference_timestamp: self
-                    .retention_reference_at(self.current_timestamp_units()),
-                future_skew_points_total: read(&retention.future_skew_points_total),
-                future_skew_max_timestamp: (future != i64::MIN).then_some(future),
-            },
             flush: FlushSnapshot {
                 admission_backpressure_delays_total: read(
                     &flush.admission_backpressure_delays_total,

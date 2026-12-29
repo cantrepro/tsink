@@ -21,14 +21,47 @@ pub enum TimestampPrecision {
 }
 
 /// An exact series key returned by [`crate::Database::series`].
-/// Label order has no effect on lookup.
+/// Labels are ordered by name and value, so permutations are the same
+/// key for lookup, comparison and hashing.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MetricSeries {
     /// Metric name shared by all label sets of this metric.
     pub name: String,
-    /// Complete set of labels identifying the series.
-    pub labels: Vec<Label>,
+    #[cfg_attr(feature = "serde", serde(deserialize_with = "deserialize_labels"))]
+    labels: Vec<Label>,
+}
+
+impl MetricSeries {
+    /// Build a key from labels in any order. As with [`Label::new`], database
+    /// operations validate names, byte limits and duplicate label names.
+    pub fn new(name: impl Into<String>, mut labels: Vec<Label>) -> Self {
+        order_labels(&mut labels);
+        Self {
+            name: name.into(),
+            labels,
+        }
+    }
+
+    /// The complete label set in canonical order.
+    pub fn labels(&self) -> &[Label] {
+        &self.labels
+    }
+}
+
+fn order_labels(labels: &mut [Label]) {
+    if !labels.is_sorted() {
+        labels.sort_unstable();
+    }
+}
+
+#[cfg(feature = "serde")]
+fn deserialize_labels<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<Label>, D::Error> {
+    let mut labels = <Vec<Label> as serde::Deserialize>::deserialize(deserializer)?;
+    order_labels(&mut labels);
+    Ok(labels)
 }
 
 /// A series and its ordered samples for one multi-series read.
@@ -234,7 +267,7 @@ pub(crate) enum WriteAcknowledgement {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DeleteSeriesResult {
-    /// Series matched by the selection before applying deletion ranges.
+    /// Series matched before the edit. A successful exact mask always matches one.
     pub matched_series: u64,
     /// Series from which points were removed, or whose permanent mask changed.
     /// The field keeps its historical name for compatibility. Only
@@ -267,6 +300,8 @@ pub enum Aggregation {
     /// First sample in storage order, including its original value type.
     First,
     /// Last sample in storage order, also available through [`crate::Query::latest`].
+    /// Value order breaks ties. Inserting 100 then 90 at one timestamp gives
+    /// 100. Use [`crate::Database::upsert`] to replace both with 90.
     Last,
     /// Number of non-NaN samples as a `u64`.
     Count,

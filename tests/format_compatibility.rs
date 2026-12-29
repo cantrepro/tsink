@@ -66,7 +66,7 @@ fn check_snapshot(db: &Database) -> Result<()> {
     assert_eq!(keys.len(), 1);
     assert_eq!(keys[0].name, "temperature");
     let labels = [Label::new("__name__", "sensor"), Label::new("host", "a")];
-    assert_eq!(keys[0].labels, labels);
+    assert_eq!(keys[0].labels(), labels);
     let floats = db.query("temperature").labels(&labels).collect()?;
     let actual: Vec<_> = floats
         .into_iter()
@@ -90,10 +90,7 @@ fn check_snapshot(db: &Database) -> Result<()> {
         db.query("offset").collect()?,
         [DataPoint::new(1, i64::MIN), DataPoint::new(3, i64::MAX),]
     );
-    let offset = tsink::MetricSeries {
-        name: "offset".into(),
-        labels: vec![],
-    };
+    let offset = tsink::MetricSeries::new("offset", vec![]);
     assert_eq!(db.masked_ranges(&offset)?, vec![2..3]);
     assert_eq!(
         db.query("packets").collect()?,

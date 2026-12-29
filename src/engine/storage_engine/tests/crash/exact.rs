@@ -10,10 +10,7 @@ fn settings() -> Config {
 }
 
 fn key() -> MetricSeries {
-    MetricSeries {
-        name: "n".into(),
-        labels: vec![],
-    }
+    MetricSeries::new("n", vec![])
 }
 
 pub(super) fn child(root: &Path, scenario: &str, target: &str) -> Result<()> {
@@ -84,13 +81,10 @@ fn interrupt(root: &Path, scenario: &str, target: &str) -> Result<()> {
 }
 
 fn check_neighbors(db: &Database) -> Result<()> {
-    let labeled = MetricSeries {
-        name: "n".into(),
-        labels: vec![Label::new("a", "")],
-    };
+    let labeled = MetricSeries::new("n", vec![Label::new("a", "")]);
     assert!(db.masked_ranges(&labeled)?.is_empty());
     assert_eq!(
-        db.query("n").labels(&labeled.labels).collect()?,
+        db.query("n").labels(labeled.labels()).collect()?,
         [DataPoint::new(3, 33_i64)]
     );
     assert_eq!(db.query("s").collect()?, [DataPoint::new(4, "keep")]);

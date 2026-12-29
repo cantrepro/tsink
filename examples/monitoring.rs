@@ -27,13 +27,13 @@ fn main() -> Result<()> {
     for host in hosts {
         let mean = db
             .query(&host.name)
-            .labels(&host.labels)
+            .labels(host.labels())
             .range(10..30)
             .aggregate(Aggregation::Mean)?;
         if let Some(fraction) = mean.and_then(|point| point.value_as_f64()) {
             println!(
                 "{} averaged {:.1}% CPU",
-                host.labels[0].value,
+                host.labels()[0].value,
                 100.0 * fraction
             );
         }

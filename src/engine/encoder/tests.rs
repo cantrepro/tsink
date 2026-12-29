@@ -278,11 +278,12 @@ fn indexed_timestamp_blocks_match_full_reads_across_the_signed_range() {
             let expected = times.iter().rposition(|ts| *ts <= ceiling);
             let found = idx.candidate_block_for_ceiling(times.len(), ceiling);
             assert_eq!(found, expected.map(|n| n / 64), "{codec:?} at {ceiling}");
-            assert_eq!(
-                idx.first_after(times.len(), payload, ceiling).unwrap(),
-                times.iter().copied().find(|ts| *ts > ceiling),
-                "{codec:?} after {ceiling}"
-            );
+            // Check the successor across block boundaries and duplicate runs.
+            let next = expected.map_or(0, |n| n + 1);
+            if next < times.len() {
+                let block = idx.decode_block(times.len(), payload, next / 64).unwrap();
+                assert_eq!(block[next % 64], times[next], "{codec:?} after {ceiling}");
+            }
             if let Some(block) = found {
                 let start = block * 64;
                 assert_eq!(

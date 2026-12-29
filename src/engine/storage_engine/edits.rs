@@ -54,7 +54,7 @@ impl ChunkStorage {
         let target = EditTarget::exact(series, range)?;
         let rows = points
             .iter()
-            .map(|p| (series.name.as_str(), series.labels.as_slice(), p));
+            .map(|p| (series.name.as_str(), series.labels(), p));
         crate::validation::validate_samples(rows.clone())?;
         self.apply_edit(Some(target), rows)
     }
@@ -120,10 +120,11 @@ impl ChunkStorage {
         target: Option<&EditTarget<'_>>,
         rows: impl ExactSizeIterator<Item = crate::SampleRef<'a>> + Clone,
     ) -> Result<Edit> {
+        let cutoff = self.active_retention_cutoff();
         let mut remove = TombstoneMap::new();
         if let Some(target) = target {
             let range = target.range();
-            for id in target.matching_ids(self)? {
+            for id in target.matching_ids(self, cutoff.unwrap_or(i64::MIN))? {
                 remove.insert(id, vec![range]);
             }
         }
@@ -162,12 +163,7 @@ impl ChunkStorage {
         }
         drop(registry);
 
-        if let Some(retention) = self.retention().filter(|_| rows.len() != 0) {
-            let cutoff = retention.admission_cutoff(
-                by_id
-                    .iter()
-                    .flat_map(|(&id, points)| points.iter().map(move |p| (id, p.ts))),
-            )?;
+        if let Some(cutoff) = cutoff {
             for (_, _, point) in rows {
                 let timestamp = point.timestamp;
                 if timestamp < cutoff {
@@ -283,13 +279,14 @@ impl ChunkStorage {
                 .saturating_add(new_keys.len().saturating_mul(
                     SeriesRegistry::value_family_entry_bytes() + 2 * size_of::<SeriesId>(),
                 ))
-                .saturating_add(
-                    self.visibility_cache_read_context().growth_bytes(
+                .saturating_add(self.with_series_visibility_summaries(|summaries| {
+                    Self::visibility_growth_bytes(
+                        summaries,
                         edit.additions
                             .iter()
-                            .map(|(&id, chunks)| (id, chunks.len(), true)),
-                    ),
-                )
+                            .map(|(&id, chunks)| (id, chunks.len())),
+                    )
+                }))
                 .saturating_add(index_growth);
             for chunk in edit.additions.values().flatten() {
                 growth = growth.saturating_add(Self::chunk_memory_usage_bytes(chunk));

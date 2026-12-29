@@ -37,10 +37,7 @@ impl ChunkStorage {
             .filter_map(|series_id| {
                 registry
                     .decode_series_key(series_id)
-                    .map(|series_key| MetricSeries {
-                        name: series_key.metric,
-                        labels: series_key.labels,
-                    })
+                    .map(|series_key| MetricSeries::new(series_key.metric, series_key.labels))
             })
             .collect()
     }
@@ -55,7 +52,7 @@ impl ChunkStorage {
         for item in series {
             output.series(item)?;
             let series_id = registry
-                .resolve_existing(&item.name, &item.labels)
+                .resolve_existing(&item.name, item.labels())
                 .map(|resolution| resolution.series_id);
             resolved.push((item.clone(), series_id));
         }

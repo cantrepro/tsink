@@ -11,10 +11,9 @@ use std::ops::Range;
 mod exact;
 
 const KEEP: i64 = 16;
-const SKEW: i64 = 15 * 60;
 const SERIES: u8 = 6;
 
-fn series(key: u8) -> MetricSeries {
+fn raw_series(key: u8) -> (&'static str, Vec<Label>) {
     let name = if key < 4 { "load" } else { "note" };
     let labels = match key {
         0 | 4 => vec![],
@@ -23,10 +22,12 @@ fn series(key: u8) -> MetricSeries {
         3 => vec![Label::new("id", "2"), Label::new("zone", "west")],
         _ => vec![Label::new("id", "1"), Label::new("zone", "east")],
     };
-    MetricSeries {
-        name: name.into(),
-        labels,
-    }
+    (name, labels)
+}
+
+fn series(key: u8) -> MetricSeries {
+    let (name, labels) = raw_series(key);
+    MetricSeries::new(name, labels)
 }
 
 fn value(key: u8, v: i8) -> Value {
@@ -113,12 +114,10 @@ fn operation() -> impl Strategy<Value = Op> {
 
 // A set models exact retries. At equal timestamps both the signed integers
 // and our fixed-width text values are ordered by their generated number.
-// Negative ages include points just outside the skew window. They can become
-// eligible as the clock advances. Deleting an anchor can lower the cutoff.
+// Negative ages exercise future writes without changing the retention cutoff.
 #[derive(Default)]
 struct Reference {
     now: i64,
-    skew: i64,
     samples: BTreeMap<u8, BTreeSet<(i64, i8)>>,
     deleted: BTreeMap<u8, Vec<Range<i64>>>,
 }
@@ -138,19 +137,8 @@ impl Reference {
             .any(|r| r.contains(&ts))
     }
 
-    fn reference(&self) -> i64 {
-        self.samples
-            .iter()
-            .flat_map(|(&key, samples)| {
-                samples.iter().filter_map(move |&(ts, _)| {
-                    (ts <= self.now + self.skew && self.unmasked(key, ts)).then_some(ts)
-                })
-            })
-            .fold(self.now, i64::max)
-    }
-
     fn points(&self, key: u8, range: Range<i64>) -> Vec<DataPoint> {
-        let cutoff = self.reference() - KEEP;
+        let cutoff = self.now - KEEP;
         self.samples
             .get(&key)
             .into_iter()
@@ -163,13 +151,13 @@ impl Reference {
     fn write(&mut self, db: &Database, samples: &[Sample], kind: WriteKind) -> Result<()> {
         let mut rows = Vec::new();
         for s in samples {
-            let mut identity = series(s.key);
+            let (name, mut labels) = raw_series(s.key);
             if s.reversed {
-                identity.labels.reverse();
+                labels.reverse();
             }
             rows.push(Row::with_labels(
-                identity.name,
-                identity.labels,
+                name,
+                labels,
                 DataPoint::new(self.now - i64::from(s.age), value(s.key, s.value)),
             ));
         }
@@ -193,14 +181,7 @@ impl Reference {
             }
             WriteKind::Insert => db.insert_batch(&rows).map(|_| None),
         };
-        let cutoff = samples
-            .iter()
-            .filter_map(|s| {
-                let ts = self.now - i64::from(s.age);
-                (ts <= self.now + self.skew && self.unmasked(s.key, ts)).then_some(ts)
-            })
-            .fold(self.reference(), i64::max)
-            - KEEP;
+        let cutoff = self.now - KEEP;
         if samples
             .iter()
             .any(|s| !self.unmasked(s.key, self.now - i64::from(s.age)))
@@ -277,7 +258,7 @@ impl Reference {
         for key in 0..SERIES {
             let id = series(key);
             let want = self.points(key, i64::MIN..i64::MAX);
-            let q = db.query(&id.name).labels(&id.labels);
+            let q = db.query(&id.name).labels(id.labels());
             assert_eq!(q.clone().collect()?, want, "step {step}, {id:?}");
             assert_eq!(
                 q.latest()?,
@@ -298,7 +279,7 @@ impl Reference {
     fn check_range(&self, db: &Database, key: u8, range: Range<i64>, offset: usize) -> Result<()> {
         let want = self.points(key, range.clone());
         let id = series(key);
-        let q = db.query(&id.name).labels(&id.labels).range(range.clone());
+        let q = db.query(&id.name).labels(id.labels()).range(range.clone());
         let page = q.clone().offset(offset).limit(3);
         let expected: Vec<_> = want.iter().skip(offset).take(3).cloned().collect();
         assert_eq!(page.clone().collect()?, expected);
@@ -344,7 +325,6 @@ impl Reference {
 fn open(root: Option<&Path>, model: &Reference) -> Result<(Arc<ChunkStorage>, Database)> {
     let mut config = Config::new()
         .with_current_time_override_for_tests(model.now)
-        .with_retention_future_skew(Duration::from_secs(model.skew as u64))
         .with_max_active_partition_heads_per_series(2)
         .with_memory_budget(4 * 1024 * 1024)
         .with_timestamp_precision(TimestampPrecision::Seconds)
@@ -360,20 +340,13 @@ fn open(root: Option<&Path>, model: &Reference) -> Result<(Arc<ChunkStorage>, Da
 }
 
 fn history(ops: &[Op]) -> Result<u64> {
-    let mut compactions = 0;
-    for skew in [0, SKEW] {
-        run_history(ops, None, skew)?;
-        let dir = TempDir::new()?;
-        compactions += run_history(ops, Some(dir.path()), skew)?;
-    }
-    Ok(compactions)
+    run_history(ops, None)?;
+    let dir = TempDir::new()?;
+    run_history(ops, Some(dir.path()))
 }
 
-fn run_history(ops: &[Op], root: Option<&Path>, skew: i64) -> Result<u64> {
-    let mut model = Reference {
-        skew,
-        ..Reference::default()
-    };
+fn run_history(ops: &[Op], root: Option<&Path>) -> Result<u64> {
+    let mut model = Reference::default();
     let mut last = Vec::new();
     let mut compactions = 0;
     let (mut storage, mut db) = open(root, &model)?;
@@ -460,7 +433,7 @@ proptest! {
 }
 
 #[test]
-fn deleting_a_future_sample_after_maintenance_restores_the_prior_window() {
+fn deleting_a_future_sample_after_maintenance_preserves_the_prior_window() {
     let write = |key, age| {
         Op::Write(vec![Sample {
             key,

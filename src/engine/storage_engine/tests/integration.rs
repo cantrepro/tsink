@@ -1,5 +1,6 @@
 //! Integration tests for tsink.
 
+use super::builder_at_time;
 use crate::engine::wal::{FramedWal, SeriesDefinitionFrame};
 use crate::{
     Config, DataPoint, Label, MetricSeries, QueryOptions, Row, SeriesMatcher, SeriesSelection,
@@ -344,22 +345,19 @@ fn test_out_of_order_inserts() {
 
 #[test]
 fn test_future_data_is_not_expired_by_partition_age() {
-    let storage = Config::new()
+    let now = 1_000;
+    let storage = builder_at_time(now)
         .with_retention(Duration::from_secs(1))
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .build()
         .unwrap();
 
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
     let future_ts = now + 24 * 3600;
     storage
         .insert_rows(&[Row::new("future_metric", DataPoint::new(future_ts, 1.0))])
         .unwrap();
 
-    thread::sleep(Duration::from_secs(2));
+    storage.set_current_time_override(now + 2);
 
     let points = storage.select("future_metric", &[], 0, i64::MAX).unwrap();
     assert_eq!(points.len(), 1);
@@ -368,33 +366,30 @@ fn test_future_data_is_not_expired_by_partition_age() {
 
 #[test]
 fn test_far_future_write_does_not_reject_current_data_or_hide_history() {
-    let storage = Config::new()
+    let now = 1_000;
+    let storage = builder_at_time(now)
         .with_retention(Duration::from_secs(12 * 3600))
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .build()
         .unwrap();
 
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
     let current = now;
     let older = now - 60;
     let future = now + 30 * 24 * 3600;
 
     storage
-        .insert_rows(&[Row::new("future_skew_metric", DataPoint::new(future, 3.0))])
+        .insert_rows(&[Row::new("future_metric", DataPoint::new(future, 3.0))])
         .unwrap();
     storage
         .insert_rows(&[
-            Row::new("future_skew_metric", DataPoint::new(older, 1.0)),
-            Row::new("future_skew_metric", DataPoint::new(current, 2.0)),
+            Row::new("future_metric", DataPoint::new(older, 1.0)),
+            Row::new("future_metric", DataPoint::new(current, 2.0)),
         ])
         .unwrap();
 
     assert_eq!(
         storage
-            .select("future_skew_metric", &[], older - 1, future + 1)
+            .select("future_metric", &[], older - 1, future + 1)
             .unwrap(),
         vec![
             DataPoint::new(older, 1.0),
@@ -403,96 +398,77 @@ fn test_far_future_write_does_not_reject_current_data_or_hide_history() {
         ]
     );
 
-    let snapshot = storage.observability_snapshot();
-    assert_eq!(snapshot.retention.max_observed_timestamp, Some(future));
-    assert_eq!(
-        snapshot.retention.recency_reference_timestamp,
-        Some(current)
-    );
-    assert_eq!(snapshot.retention.future_skew_points_total, 1);
-    assert_eq!(snapshot.retention.future_skew_max_timestamp, Some(future));
+    assert_eq!(storage.active_retention_cutoff(), Some(current - 12 * 3600));
 }
 
 #[test]
-fn test_full_delete_recomputes_retention_reference_across_series() {
-    let storage = Config::new()
-        .with_retention_future_skew(Duration::from_secs(900))
+fn test_mask_does_not_change_retention_across_series() {
+    let now = 1_000;
+    let storage = builder_at_time(now)
         .with_retention(Duration::from_secs(60))
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .build()
         .unwrap();
 
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
-    let hidden = now - 30;
-    let anchor = now + 31;
-    let hidden_labels = vec![Label::new("host", "hidden")];
-    let anchor_labels = vec![Label::new("host", "anchor")];
+    let recent = now - 30;
+    let future = now + 31;
+    let recent_labels = vec![Label::new("host", "recent")];
+    let future_labels = vec![Label::new("host", "future")];
 
     storage
         .insert_rows(&[Row::with_labels(
             "delete_retention_metric",
-            hidden_labels.clone(),
-            DataPoint::new(hidden, 1.0),
+            recent_labels.clone(),
+            DataPoint::new(recent, 1.0),
         )])
         .unwrap();
     storage
         .insert_rows(&[Row::with_labels(
             "delete_retention_metric",
-            anchor_labels.clone(),
-            DataPoint::new(anchor, 2.0),
+            future_labels.clone(),
+            DataPoint::new(future, 2.0),
         )])
         .unwrap();
 
-    assert!(storage
-        .select(
-            "delete_retention_metric",
-            &hidden_labels,
-            hidden - 1,
-            anchor + 1
-        )
-        .unwrap()
-        .is_empty());
     assert_eq!(
         storage
-            .observability_snapshot()
-            .retention
-            .recency_reference_timestamp,
-        Some(anchor)
+            .select(
+                "delete_retention_metric",
+                &recent_labels,
+                recent - 1,
+                future + 1
+            )
+            .unwrap(),
+        [DataPoint::new(recent, 1.0)]
     );
+    assert_eq!(storage.active_retention_cutoff(), Some(now - 60));
 
     storage
         .mask_series(
             &SeriesSelection::new()
                 .with_metric("delete_retention_metric")
-                .with_matcher(SeriesMatcher::equal("host", "anchor")),
+                .with_matcher(SeriesMatcher::equal("host", "future")),
         )
         .unwrap();
 
-    assert!(storage
-        .observability_snapshot()
-        .retention
-        .recency_reference_timestamp
-        .is_some_and(|ts| ts < anchor));
+    assert_eq!(storage.active_retention_cutoff(), Some(now - 60));
     assert_eq!(
         storage
             .select(
                 "delete_retention_metric",
-                &hidden_labels,
-                hidden - 1,
-                anchor + 1
+                &recent_labels,
+                recent - 1,
+                future + 1
             )
             .unwrap(),
-        vec![DataPoint::new(hidden, 1.0)]
+        vec![DataPoint::new(recent, 1.0)]
     );
     assert!(storage
         .select(
             "delete_retention_metric",
-            &anchor_labels,
-            hidden - 1,
-            anchor + 1
+            &future_labels,
+            recent - 1,
+            future + 1
         )
         .unwrap()
         .is_empty());
@@ -736,18 +712,12 @@ fn test_list_metrics_deduplicates_across_disk_memory_and_wal() {
 
     let metrics = storage.list_metrics().unwrap();
     let expected = vec![
-        MetricSeries {
-            name: "cpu".to_string(),
-            labels: Vec::new(),
-        },
-        MetricSeries {
-            name: "http_requests".to_string(),
-            labels: vec![Label::new("method", "GET"), Label::new("status", "200")],
-        },
-        MetricSeries {
-            name: "queue_depth".to_string(),
-            labels: vec![Label::new("queue", "critical")],
-        },
+        MetricSeries::new("cpu", Vec::new()),
+        MetricSeries::new(
+            "http_requests",
+            vec![Label::new("method", "GET"), Label::new("status", "200")],
+        ),
+        MetricSeries::new("queue_depth", vec![Label::new("queue", "critical")]),
     ];
 
     assert_eq!(metrics, expected);

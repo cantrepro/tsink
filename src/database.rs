@@ -67,13 +67,21 @@ impl Database {
     }
 
     /// Insert a point into the unlabeled series for `metric`.
+    ///
+    /// At one timestamp, distinct values survive in deterministic value order.
+    /// Bit-identical retries collapse. Inserting 100 then 90 gives 90 and 100,
+    /// and [`Query::latest`] returns 100. Use [`upsert`](Self::upsert) to correct
+    /// the point. Disk corrections pause writers, flush and rewrite affected
+    /// segments. Group corrections with [`upsert_batch`](Self::upsert_batch).
     pub fn insert(&self, metric: &str, timestamp: i64, value: impl Into<Value>) -> Result<()> {
         self.insert_batch(&[Row::new(metric, DataPoint::new(timestamp, value))])
     }
 
     /// Insert a point identified by a metric and an unordered set of labels.
     ///
-    /// Duplicate label names and empty names are rejected.
+    /// Duplicate label names and empty names are rejected. Ties follow
+    /// [`insert`](Self::insert). Use [`upsert_labeled`](Self::upsert_labeled)
+    /// for a correction.
     pub fn insert_labeled(
         &self,
         metric: &str,
@@ -215,9 +223,11 @@ impl Database {
         self.handle.storage.mask_series(selection)
     }
 
-    /// Permanently exclude a half-open range for this exact key. Like
-    /// [`mask`](Self::mask), this requires a visible point in the range.
-    /// A missing key or an empty match leaves the database unchanged.
+    /// Permanently exclude a half-open range for this exact key, including
+    /// gaps and future timestamps. The key must have a live point anywhere
+    /// or a permanent mask, otherwise this returns [`crate::TsinkError::SeriesNotFound`].
+    /// Success matches one series. `tombstones_applied` is one if coverage
+    /// grew and zero if the whole interval was already excluded.
     pub fn mask_exact(
         &self,
         series: &MetricSeries,
@@ -293,12 +303,10 @@ impl Database {
     }
 
     /// Seal all active partition heads, freeing their slots for later writes.
-    /// On disk, publish the immutable segments. In memory, also reclaim
-    /// expired samples when retention is enabled.
-    ///
-    /// With retention and a finite cardinality limit, run pending cleanup
-    /// and retire eligible identities before returning. On disk this can
-    /// require a registry checkpoint. Permanent masks retain their slots.
+    /// On disk, publish the immutable segments. With retention enabled,
+    /// run pending cleanup and retire eligible identities in either store.
+    /// This can require a registry checkpoint on disk. Permanent masks
+    /// retain their slots and value families.
     pub fn flush(&self) -> Result<()> {
         self.handle.storage.flush()
     }
@@ -457,8 +465,9 @@ impl Query<'_> {
             .collect_into(self.metric, self.options, out)
     }
 
-    /// Read the last point in the range, if any. Ties follow the same
-    /// deterministic value order as [`collect`](Self::collect).
+    /// Read the last point in the range, if any. Ties follow the deterministic
+    /// value order of [`collect`](Self::collect). For example, inserting 100
+    /// then 90 at one timestamp returns 100 here. Arrival order is not stored.
     pub fn latest(self) -> Result<Option<DataPoint>> {
         self.aggregate(Aggregation::Last)
     }
@@ -469,9 +478,12 @@ impl Query<'_> {
         Ok(self.collect()?.pop())
     }
 
-    /// Reduce each non-empty window to a point at its start. The interval is
-    /// positive and measured in timestamp units. Windows start at the query's
-    /// lower bound. The final window can be shorter.
+    /// Reduce each nonempty half-open window to a point at its start. The
+    /// interval is positive and measured in timestamp units. Windows align
+    /// to Unix epoch zero, including before 1970. An explicit lower bound
+    /// sets the origin unless it is `i64::MIN` (unbounded).
+    /// A window starting below the first valid tick is labeled `i64::MIN + 1`.
+    /// The last window can be shorter. Pagination applies to the results.
     ///
     /// ```
     /// # fn main() -> tsink::Result<()> {

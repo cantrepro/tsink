@@ -8,7 +8,6 @@ impl ChunkStorage {
         let PersistedVisibleStateInstall {
             refresh_series_ids,
             mark_refreshed_series_materialized,
-            loaded_max_timestamp,
             next_segment_id,
         } = install;
         let refresh_series_ids = Self::normalize_series_ids(refresh_series_ids);
@@ -25,9 +24,6 @@ impl ChunkStorage {
                     .runtime_metadata_delta
                     .reconcile_series_ids(inserted_series_ids.iter().copied());
             }
-        }
-        if let Some(loaded_max_timestamp) = loaded_max_timestamp {
-            self.update_max_observed_timestamp(loaded_max_timestamp);
         }
         if let Some(next_segment_id) = next_segment_id {
             self.persisted

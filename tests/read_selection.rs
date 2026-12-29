@@ -5,10 +5,7 @@ use tsink::{
 };
 
 fn host(name: &str) -> MetricSeries {
-    MetricSeries {
-        name: "load".into(),
-        labels: vec![Label::new("host", name)],
-    }
+    MetricSeries::new("load", vec![Label::new("host", name)])
 }
 
 fn compare(db: &Database) -> Result<()> {
@@ -80,7 +77,7 @@ fn selection_qualifies_separately_from_returned_points() -> Result<()> {
         // Reverse insertion order to distinguish filtered from unfiltered discovery.
         for (name, times) in [("C", &[50, 200][..]), ("B", &[150]), ("A", &[50, 150, 250])] {
             for &ts in times {
-                db.insert_labeled("load", &host(name).labels, ts, ts)?;
+                db.insert_labeled("load", host(name).labels(), ts, ts)?;
             }
         }
         compare(&db)?;
@@ -88,9 +85,9 @@ fn selection_qualifies_separately_from_returned_points() -> Result<()> {
         // Coarse bounds on C overlap the qualification range but it has a gap.
         compare(&db)?;
         db.insert("other", 150, "ok")?;
-        db.insert_labeled("load", &host("A").labels, 160, 12)?;
+        db.insert_labeled("load", host("A").labels(), 160, 12)?;
         db.mask_exact(&host("A"), 155..165)?;
-        db.insert_labeled("load", &host("C").labels, 180, 18)?;
+        db.insert_labeled("load", host("C").labels(), 180, 18)?;
         db.mask_exact(&host("C"), 175..185)?;
         compare(&db)?;
         db.close()?;

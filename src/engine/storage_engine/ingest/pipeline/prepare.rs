@@ -3,8 +3,8 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use super::super::super::{
-    partition_id_for_timestamp, state, ActiveSeriesState, ChunkPoint, FlushRequest, FramedWal,
-    MemoryAccountingState, Result, SamplesBatchFrame, SeriesDefinitionFrame, SeriesId,
+    partition_id_for_timestamp, state, ActiveSeriesState, ChunkPoint, ChunkStorage, FlushRequest,
+    FramedWal, MemoryAccountingState, Result, SamplesBatchFrame, SeriesDefinitionFrame, SeriesId,
     SeriesRegistry, SeriesResolution, SeriesValueFamily, TsinkError, ValueLane,
     WriteAdmissionControlContext, WritePrepareContext, WritePrepareVisibilityContext,
     WritePrepareWalContext, STORAGE_OPEN,
@@ -15,10 +15,9 @@ use super::phases::{
 
 impl<'a> WritePrepareVisibilityContext<'a> {
     fn validate_points_against_retention(self, points: &[PendingPoint]) -> Result<()> {
-        let Some(retention) = self.retention else {
+        let Some(cutoff) = self.retention_cutoff else {
             return Ok(());
         };
-        let cutoff = retention.admission_cutoff(points.iter().map(|p| (p.series_id, p.ts)))?;
         for point in points {
             if point.ts < cutoff {
                 return Err(TsinkError::OutOfRetention {
@@ -31,24 +30,21 @@ impl<'a> WritePrepareVisibilityContext<'a> {
 
     fn estimate_metadata_growth_bytes(
         self,
-        points: &[PendingPoint],
         grouped: &BTreeMap<SeriesId, (ValueLane, Vec<usize>)>,
         created_series: &[SeriesResolution],
     ) -> usize {
-        let registry_pending = self.pending_series_ids.read();
-        let bounded_cutoff = self.clock.current_future_skew_cutoff();
-
         let new_live = {
             let live = self.materialized_series.read();
             grouped.keys().filter(|id| !live.contains(id)).count()
         };
-        let mut metadata_bytes = self
-            .visibility_cache
-            .growth_bytes(grouped.iter().map(|(&id, (_, indexes))| {
-                let bounded = indexes.iter().any(|&idx| points[idx].ts <= bounded_cutoff);
-                (id, indexes.len(), bounded)
-            }))
-            .saturating_add(new_live.saturating_mul(size_of::<SeriesId>()));
+        let mut metadata_bytes = ChunkStorage::visibility_growth_bytes(
+            &self.series_visibility_summaries.read(),
+            grouped
+                .iter()
+                .map(|(&id, (_, indexes))| (id, indexes.len())),
+        )
+        .saturating_add(new_live.saturating_mul(size_of::<SeriesId>()));
+        let registry_pending = self.pending_series_ids.read();
         for series in created_series {
             if !registry_pending.contains(&series.series_id) {
                 metadata_bytes = metadata_bytes.saturating_add(std::mem::size_of::<SeriesId>());
@@ -487,9 +483,9 @@ impl WritePrepareContext<'_> {
             .len()
             .saturating_mul(SeriesRegistry::value_family_entry_bytes());
 
-        let metadata_bytes =
-            self.visibility
-                .estimate_metadata_growth_bytes(points, grouped, created_series);
+        let metadata_bytes = self
+            .visibility
+            .estimate_metadata_growth_bytes(grouped, created_series);
 
         (
             point_storage_bytes

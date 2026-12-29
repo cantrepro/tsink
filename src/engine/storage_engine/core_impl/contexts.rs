@@ -7,10 +7,7 @@ use super::super::{
 use super::write_memory::{
     PersistedSealedBudgetContext, RegistryBookkeepingContext, SealedChunkPublishContext,
 };
-use super::write_visibility::{
-    ClockContext, MaterializedSeriesWriteContext, SeriesTimestampWriteContext,
-    VisibilityCacheReadContext,
-};
+use super::write_visibility::{MaterializedSeriesWriteContext, SeriesTimestampWriteContext};
 use super::{
     LifecyclePublicationContext, WriteAdmissionControlContext, WriteApplyPublicationContext,
     WriteApplyShardMutationContext, WritePrepareVisibilityContext, WritePrepareWalContext,
@@ -88,29 +85,6 @@ impl ChunkStorage {
         }
     }
 
-    pub(in crate::engine::storage_engine) fn clock_context(&self) -> ClockContext<'_> {
-        ClockContext {
-            timestamp_precision: self.runtime.timestamp_precision,
-            future_skew_window: self.runtime.future_skew_window,
-            #[cfg(test)]
-            current_time_override: &self.current_time_override,
-            #[cfg(not(test))]
-            marker: std::marker::PhantomData,
-        }
-    }
-
-    pub(in crate::engine::storage_engine) fn visibility_cache_read_context(
-        &self,
-    ) -> VisibilityCacheReadContext<'_> {
-        VisibilityCacheReadContext {
-            series_visibility_summaries: &self.visibility.series_visibility_summaries,
-            series_visible_max_timestamps: &self.visibility.series_visible_max_timestamps,
-            series_visible_bounded_max_timestamps: &self
-                .visibility
-                .series_visible_bounded_max_timestamps,
-        }
-    }
-
     pub(in crate::engine::storage_engine) fn registry_bookkeeping_context(
         &self,
     ) -> RegistryBookkeepingContext<'_> {
@@ -138,19 +112,8 @@ impl ChunkStorage {
         &self,
     ) -> SeriesTimestampWriteContext<'_> {
         SeriesTimestampWriteContext {
-            clock: self.clock_context(),
-            #[cfg(test)]
-            retention_metrics: &self.observability.retention,
             tombstones: &self.visibility.tombstones,
             series_visibility_summaries: &self.visibility.series_visibility_summaries,
-            series_visible_max_timestamps: &self.visibility.series_visible_max_timestamps,
-            series_visible_bounded_max_timestamps: &self
-                .visibility
-                .series_visible_bounded_max_timestamps,
-            recency_state_lock: &self.visibility.recency_state_lock,
-            max_observed_timestamp: &self.visibility.max_observed_timestamp,
-            max_bounded_observed_timestamp: &self.visibility.max_bounded_observed_timestamp,
-            next_skew_timestamp: &self.visibility.next_skew_timestamp,
             live_series_pruning_generation: &self.visibility.live_series_pruning_generation,
             accounting_enabled: self.memory.accounting_enabled,
             metadata_used_bytes: &self.memory.metadata_used_bytes,
@@ -201,11 +164,10 @@ impl ChunkStorage {
                 .runtime
                 .max_active_partition_heads_per_series,
             visibility: WritePrepareVisibilityContext {
-                clock: self.clock_context(),
                 pending_series_ids: &self.catalog.pending_series_ids,
                 materialized_series: &self.visibility.materialized_series,
-                visibility_cache: self.visibility_cache_read_context(),
-                retention: self.retention(),
+                series_visibility_summaries: &self.visibility.series_visibility_summaries,
+                retention_cutoff: self.active_retention_cutoff(),
             },
             wal: WritePrepareWalContext {
                 wal: self.persisted.wal.as_ref(),

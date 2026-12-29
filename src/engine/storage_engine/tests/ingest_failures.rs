@@ -96,7 +96,7 @@ fn failed_insert_rolls_back_new_series_metadata_immediately() {
         .list_metrics()
         .unwrap()
         .into_iter()
-        .any(|series| series.name == "phantom_metric" && series.labels == labels);
+        .any(|series| series.name == "phantom_metric" && series.labels() == labels);
     assert!(!has_phantom_metric);
 }
 
@@ -188,7 +188,7 @@ fn failed_mixed_numeric_insert_does_not_resurrect_series_after_reopen() {
         .list_metrics()
         .unwrap()
         .into_iter()
-        .any(|series| series.name == "mixed_metric" && series.labels == labels);
+        .any(|series| series.name == "mixed_metric" && series.labels() == labels);
     assert!(!has_mixed_metric);
 
     reopened.close().unwrap();
@@ -524,7 +524,7 @@ fn post_wal_append_failure_aborts_staged_frames_and_does_not_survive_reopen() {
                 .list_metrics()
                 .unwrap()
                 .into_iter()
-                .any(|series| series.name == metric && series.labels == labels),
+                .any(|series| series.name == metric && series.labels() == labels),
             "staged WAL metadata must stay hidden when the write aborts"
         );
 
@@ -545,7 +545,7 @@ fn post_wal_append_failure_aborts_staged_frames_and_does_not_survive_reopen() {
             .list_metrics()
             .unwrap()
             .into_iter()
-            .any(|series| series.name == metric && series.labels == labels),
+            .any(|series| series.name == metric && series.labels() == labels),
         "recovery must not resurrect a write that failed after WAL append"
     );
 
@@ -689,7 +689,7 @@ fn crash_after_wal_persist_before_memory_ingest_does_not_resurrect_write() {
             .list_metrics()
             .unwrap()
             .into_iter()
-            .any(|series| series.name == metric && series.labels == labels),
+            .any(|series| series.name == metric && series.labels() == labels),
         "restart recovery must ignore a write that crashed before memory ingest"
     );
 
@@ -777,7 +777,7 @@ fn crash_after_staging_before_wal_publish_does_not_resurrect_write() {
             .list_metrics()
             .unwrap()
             .into_iter()
-            .any(|series| series.name == metric && series.labels == labels),
+            .any(|series| series.name == metric && series.labels() == labels),
         "restart recovery must ignore a write that crashed before publish"
     );
 

@@ -79,7 +79,7 @@ fn verify(db: &Database) -> Result<()> {
     let readings = selected(db)?;
     assert_eq!(readings.len(), 2);
     for (reading, name, end) in [(&readings[0], HEALTH, 20_u64), (&readings[1], ORDERS, 30)] {
-        assert_eq!(reading.series.labels, route(name));
+        assert_eq!(reading.series.labels(), route(name));
         assert_eq!(
             reading.points,
             [

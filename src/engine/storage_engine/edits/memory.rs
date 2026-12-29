@@ -112,7 +112,6 @@ impl ChunkStorage {
                 }
                 (result, _) => result?,
             };
-        let mut max_added = None::<i64>;
         for (id, chunks) in edit.additions.drain() {
             let next = changes.entry(id).or_insert_with(|| {
                 self.sealed_shard(id)
@@ -122,7 +121,6 @@ impl ChunkStorage {
                     .unwrap_or_default()
             });
             for chunk in chunks {
-                max_added = Some(max_added.unwrap_or(i64::MIN).max(chunk.header.max_ts));
                 self.stage_chunk(next, chunk);
             }
         }
@@ -149,9 +147,6 @@ impl ChunkStorage {
             .insert_materialized_series_ids(edit.definitions.all_series_ids());
         self.runtime_metadata_delta_write_context()
             .reconcile_series_ids(inserted);
-        if let Some(timestamp) = max_added {
-            self.update_max_observed_timestamp(timestamp);
-        }
         self.bump_visibility_state_generation();
         self.finish_edit_locked(&edit, &freed)
     }

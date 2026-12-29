@@ -72,13 +72,10 @@ use state::{
 };
 #[cfg(test)]
 use test_hooks::{IngestCommitHook, PersistTestHooks};
-use visibility::Retention;
 
 const STORAGE_OPEN: u8 = 0;
 const STORAGE_CLOSING: u8 = 1;
 const STORAGE_CLOSED: u8 = 2;
-#[cfg(test)]
-const LEGACY_FUTURE_SKEW_ALLOWANCE: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_COMPACTION_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 const DEFAULT_ADMISSION_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -102,8 +99,6 @@ type SealedChunkShard = RwLock<HashMap<SeriesId, SealedChunkSeriesMap>>;
 //   file work before acquiring that fence and keep the critical section short.
 // - `write_txn_shards` are ingest-only identity fences; they must not be held
 //   across background maintenance or persisted publication.
-// - `recency_state_lock` only protects visibility-summary cache recomputation
-//   and should stay disjoint from slow I/O.
 
 /// Catalog, registry, and registry-persistence coordination state.
 struct CatalogState {
@@ -139,15 +134,8 @@ struct VisibilityState {
     delete_pending_sync: Mutex<bool>,
     materialized_series: RwLock<BTreeSet<SeriesId>>,
     series_visibility_summaries: RwLock<HashMap<SeriesId, state::SeriesVisibilitySummary>>,
-    series_visible_max_timestamps: RwLock<HashMap<SeriesId, Option<i64>>>,
-    series_visible_bounded_max_timestamps: RwLock<HashMap<SeriesId, Option<i64>>>,
     visibility_state_generation: AtomicU64,
     live_series_pruning_generation: AtomicU64,
-    max_observed_timestamp: AtomicI64,
-    max_bounded_observed_timestamp: AtomicI64,
-    // Earliest possible change as the clock advances, or MAX if none.
-    next_skew_timestamp: AtomicI64,
-    recency_state_lock: Mutex<()>,
     flush_visibility_lock: RwLock<()>,
 }
 
@@ -175,7 +163,6 @@ impl PersistedStorageState {
 struct RuntimeConfigState {
     timestamp_precision: TimestampPrecision,
     retention_window: i64,
-    future_skew_window: i64,
     retention_enforced: bool,
     partition_window: i64,
     reject_late_writes: bool,

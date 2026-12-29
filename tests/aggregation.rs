@@ -109,6 +109,59 @@ fn integer_reductions_are_exact_or_fail_explicitly() -> Result<()> {
 }
 
 #[test]
+fn unbounded_windows_use_the_epoch_and_keep_negative_ticks() -> Result<()> {
+    let db = tsink::Config::new()
+        .with_timestamp_precision(tsink::TimestampPrecision::Seconds)
+        .in_memory()?;
+    for (name, ticks, width, expected) in [
+        ("two", vec![1, 2], 10, vec![(0, 2)]),
+        ("minute", vec![51, 52], 60, vec![(0, 2)]),
+        (
+            "negative",
+            vec![-11, -10, -1, 0, 9, 10],
+            10,
+            vec![(-20, 1), (-10, 2), (0, 2), (10, 1)],
+        ),
+        ("edge", vec![i64::MIN + 1], 10, vec![(i64::MIN + 1, 1)]),
+        (
+            "wide",
+            vec![i64::MIN + 1, i64::MAX - 1],
+            i64::MAX,
+            vec![(-9223372036854775807, 1), (0, 1)],
+        ),
+    ] {
+        for t in ticks {
+            db.insert(name, t, t)?;
+        }
+        let expected = expected
+            .into_iter()
+            .map(|(t, n): (i64, u64)| DataPoint::new(t, n))
+            .collect::<Vec<_>>();
+        let q = db.query(name);
+        assert_eq!(q.clone().downsample(width, Count)?, expected, "{name}");
+        assert_eq!(
+            q.range(i64::MIN..i64::MAX).downsample(width, Count)?,
+            expected
+        );
+    }
+    for t in [4, 5, 14, 15, 24, 25, 29, 30] {
+        db.insert("bounded", t, t)?;
+    }
+    assert_eq!(
+        db.query("bounded").range(5..30).downsample(10, Count)?,
+        [5, 15, 25].map(|t| DataPoint::new(t, 2_u64))
+    );
+    assert!(db.query("missing").downsample(10, Count)?.is_empty());
+    for invalid in [0, -1] {
+        assert!(matches!(
+            db.query("missing").downsample(invalid, Count),
+            Err(TsinkError::InvalidConfiguration(_))
+        ));
+    }
+    db.close()
+}
+
+#[test]
 fn sparse_windows_keep_the_query_origin_and_skip_empty_intervals() -> Result<()> {
     let db = Database::in_memory()?;
     for ts in [-6_i64, -5, -3, 0, 1, 6, 7] {
@@ -142,8 +195,8 @@ fn sparse_windows_keep_the_query_origin_and_skip_empty_intervals() -> Result<()>
     assert_eq!(
         db.query("extreme").downsample(i64::MAX, Sum)?,
         [
-            DataPoint::new(i64::MIN, 5_u64),
-            DataPoint::new(i64::MAX - 1, 8_u64)
+            DataPoint::new(i64::MIN + 1, 5_u64),
+            DataPoint::new(0, 8_u64)
         ]
     );
     db.close()

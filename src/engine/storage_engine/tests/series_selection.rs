@@ -58,7 +58,7 @@ fn select_series_supports_matcher_intersections() {
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].name, "cpu");
     assert_eq!(
-        selected[0].labels,
+        selected[0].labels(),
         vec![Label::new("host", "a"), Label::new("region", "use1")]
     );
 
@@ -71,7 +71,7 @@ fn select_series_supports_matcher_intersections() {
         .unwrap();
     assert_eq!(not_equal.len(), 1);
     assert_eq!(
-        not_equal[0].labels,
+        not_equal[0].labels(),
         vec![Label::new("host", "b"), Label::new("region", "usw2")]
     );
 }
@@ -154,10 +154,7 @@ fn select_series_racing_revival_write_does_not_prune_materialized_series() {
                     .with_matcher(SeriesMatcher::equal("host", "a")),
             )
             .unwrap(),
-        vec![MetricSeries {
-            name: metric.to_string(),
-            labels,
-        }],
+        vec![MetricSeries::new(metric, labels)],
     );
 }
 
@@ -182,7 +179,7 @@ fn select_series_treats_missing_labels_as_empty_strings() {
         )
         .unwrap();
     assert_eq!(equal_empty.len(), 1);
-    assert_eq!(equal_empty[0].labels, missing_zone);
+    assert_eq!(equal_empty[0].labels(), missing_zone);
 
     let not_equal_empty = storage
         .select_series(
@@ -192,7 +189,7 @@ fn select_series_treats_missing_labels_as_empty_strings() {
         )
         .unwrap();
     assert_eq!(not_equal_empty.len(), 1);
-    assert_eq!(not_equal_empty[0].labels, with_zone);
+    assert_eq!(not_equal_empty[0].labels(), with_zone);
 }
 
 #[test]
@@ -234,7 +231,7 @@ fn select_series_handles_regex_matchers_that_match_or_reject_empty_labels() {
         )
         .unwrap();
     assert_eq!(regex_requires_present_value.len(), 1);
-    assert_eq!(regex_requires_present_value[0].labels, with_zone);
+    assert_eq!(regex_requires_present_value[0].labels(), with_zone);
 
     let regex_keeps_missing = storage
         .select_series(
@@ -244,7 +241,7 @@ fn select_series_handles_regex_matchers_that_match_or_reject_empty_labels() {
         )
         .unwrap();
     assert_eq!(regex_keeps_missing.len(), 1);
-    assert_eq!(regex_keeps_missing[0].labels, missing_zone);
+    assert_eq!(regex_keeps_missing[0].labels(), missing_zone);
 }
 
 fn seeded_cpu_rows(
@@ -298,13 +295,7 @@ fn select_series_exact_seeded_regex_filter_avoids_live_series_snapshot() {
         )
         .unwrap();
 
-    assert_eq!(
-        selected,
-        vec![MetricSeries {
-            name: "cpu".to_string(),
-            labels: target_labels,
-        }],
-    );
+    assert_eq!(selected, vec![MetricSeries::new("cpu", target_labels)],);
     assert_eq!(
         snapshots.load(Ordering::SeqCst),
         0,
@@ -344,13 +335,7 @@ fn select_series_exact_seeded_negative_filter_avoids_live_series_snapshot() {
         )
         .unwrap();
 
-    assert_eq!(
-        selected,
-        vec![MetricSeries {
-            name: "cpu".to_string(),
-            labels: target_labels,
-        }],
-    );
+    assert_eq!(selected, vec![MetricSeries::new("cpu", target_labels)],);
     assert_eq!(
         snapshots.load(Ordering::SeqCst),
         0,
@@ -397,7 +382,7 @@ fn select_series_broad_regex_filter_avoids_live_series_snapshot() {
     assert_eq!(selected.len(), 8);
     assert!(selected.iter().all(|series| {
         series
-            .labels
+            .labels()
             .iter()
             .find(|label| label.name == "job")
             .is_some_and(|label| label.value == "job-08" || label.value == "job-09")
@@ -456,7 +441,7 @@ fn select_series_broad_negative_regex_filter_avoids_live_series_snapshot() {
     assert_eq!(selected.len(), 56);
     assert!(selected.iter().all(|series| {
         series
-            .labels
+            .labels()
             .iter()
             .find(|label| label.name == "job")
             .is_none_or(|label| label.value != "job-03" && label.value != "job-04")
@@ -808,11 +793,11 @@ fn select_series_high_cardinality_broad_empty_and_negative_matchers_preserve_emp
     assert_eq!(missing_selected.len(), missing_count);
     assert!(missing_selected
         .iter()
-        .all(|series| { series.labels.iter().all(|label| label.name != "job") }));
+        .all(|series| { series.labels().iter().all(|label| label.name != "job") }));
     assert_eq!(broad_exact_selected.len(), broad_exact_count);
     assert!(broad_exact_selected.iter().all(|series| {
         series
-            .labels
+            .labels()
             .iter()
             .find(|label| label.name == "tenant")
             .is_some_and(|label| label.value == "tenant-03")
@@ -820,7 +805,7 @@ fn select_series_high_cardinality_broad_empty_and_negative_matchers_preserve_emp
     assert_eq!(regex_selected.len(), regex_match_count);
     assert!(regex_selected.iter().all(|series| {
         series
-            .labels
+            .labels()
             .iter()
             .find(|label| label.name == "job")
             .is_some_and(|label| label.value.starts_with("job-2"))
@@ -832,7 +817,7 @@ fn select_series_high_cardinality_broad_empty_and_negative_matchers_preserve_emp
     );
     assert!(negative_selected.iter().all(|series| {
         series
-            .labels
+            .labels()
             .iter()
             .find(|label| label.name == "job")
             .is_none_or(|label| !label.value.starts_with("job-1"))
@@ -903,7 +888,7 @@ fn select_series_metric_broad_negative_regex_uses_bounded_candidate_scan() {
     assert_eq!(selected.len(), series_count - excluded_present_count);
     assert!(selected.iter().all(|series| {
         series
-            .labels
+            .labels()
             .iter()
             .find(|label| label.name == "job")
             .is_none_or(|label| !label.value.starts_with("job-1"))
@@ -944,7 +929,6 @@ fn retention_sweep_reconciles_live_metadata_indexes() {
         ChunkStorageOptions {
             timestamp_precision: TimestampPrecision::Seconds,
             retention_window: 5,
-            future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
             retention_enforced: true,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
@@ -993,24 +977,18 @@ fn retention_sweep_reconciles_live_metadata_indexes() {
 
     assert_eq!(
         storage.list_metrics().unwrap(),
-        vec![MetricSeries {
-            name: "cpu".to_string(),
-            labels: live_labels.clone(),
-        }]
+        vec![MetricSeries::new("cpu", live_labels.clone())]
     );
     assert_eq!(
         storage
             .select_series(&SeriesSelection::new().with_metric("cpu"))
             .unwrap(),
-        vec![MetricSeries {
-            name: "cpu".to_string(),
-            labels: live_labels,
-        }]
+        vec![MetricSeries::new("cpu", live_labels)]
     );
 }
 
 #[test]
-fn deleting_the_retention_anchor_restores_discovery() -> crate::Result<()> {
+fn deleting_a_future_series_preserves_discovery() -> crate::Result<()> {
     let db = builder_at_time(100)
         .with_timestamp_precision(TimestampPrecision::Seconds)
         .with_retention(Duration::from_secs(10))
@@ -1022,8 +1000,16 @@ fn deleting_the_retention_anchor_restores_discovery() -> crate::Result<()> {
     assert_eq!(expected.len(), 1);
 
     db.insert("ahead", 120, 2)?;
-    assert_eq!(db.stats().retention_cutoff, Some(110));
-    assert_eq!(db.series(&all)?, db.series(&anchor)?);
+    assert_eq!(db.stats().retention_cutoff, Some(90));
+    let mut both = db.series(&all)?;
+    both.sort();
+    assert_eq!(
+        both,
+        [
+            MetricSeries::new("ahead", vec![]),
+            MetricSeries::new("current", vec![])
+        ]
+    );
     assert_eq!(db.delete(&anchor)?.matched_series, 1);
     assert_eq!(db.stats().retention_cutoff, Some(90));
     assert_eq!(db.query("current").latest()?, Some(DataPoint::new(100, 1)));

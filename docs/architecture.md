@@ -89,14 +89,19 @@ capturing their view.
 
 ## Reading and indexing
 
-An exact lookup resolves one series key. Discovery can start from metric,
+An exact lookup resolves one series key. `MetricSeries` owns its labels
+in name and value order, including after deserialization. Equality, hashing
+and ordering use that representation directly. Discovery can start from metric,
 label name or label pair postings, intersect candidate bitmaps, then
 check live time bounds and deletion ranges. Regex selection can visit
 many distinct label values. Narrow predicates reduce both the candidate
 set and the cost of constructing result keys.
 
-Time-range pruning passes candidate series IDs to the exact check.
-For each candidate, the reader looks up chunk references and timestamp
+Each visibility summary records the latest unmasked timestamp and a bounded
+list of ranges. Its timestamp suffices for the retention check. Ranges can
+answer time-bounded discovery directly. Ambiguous overlaps and gaps in
+truncated history still need an exact check. For those candidates the
+reader looks up chunk references and timestamp
 indexes under one read lock. Compaction can replace segments between
 candidates without invalidating the next lookup.
 
@@ -223,32 +228,28 @@ A fully removed series with no mask releases its slot. The registry keeps
 its ID high-water mark and checkpoints removals before writers can reuse
 an old key. Old files can then be reclaimed.
 
-Permanent masks use a separate path. `mask` combines half-open ranges for
-currently visible matches and publishes changed shards in one manifest
+Permanent masks use a separate path. After draining writers, `mask`
+selects visible range matches. `mask_exact` resolves one complete key
+with a live sample anywhere or an existing mask. Both merge adjacent
+and overlapping intervals and publish changed shards in one manifest
 across both lanes. Holding all writer permits through publication prevents
 an insert from passing validation against an outdated mask. The mask keeps
 the key and family even after compaction removes its final point.
 `masked_ranges` resolves the complete key under shared visibility and
 copies the normalized manifest intervals, bypassing live-series filtering.
 
-Retention uses wall time by default. With future skew enabled the engine
-tracks the next timestamp that could advance the reference, up to the
-configured allowance. It refreshes affected series at that boundary or
-when a clock rollback excludes the current reference. Under that policy
-deleting a future point can reveal older data.
-
-Both storage modes use wall time alone to decide which samples they can
-discard permanently. Disk maintenance retires expired segments and
+Reads, admission and physical cleanup use wall time minus the retention
+duration in database ticks. The cutoff is inclusive. A read or write
+batch captures the clock once for its decision. A future point has no
+effect on the cutoff. Disk maintenance retires expired segments and
 rewrites mixed segments, checking for a clock rollback before publication.
 In memory, writers periodically trim active heads and sealed chunks under
 the same locks used to install a batch.
 Readers that already captured a view retain the original blocks.
 
-With retention and a finite cardinality limit, [reclamation](../src/engine/storage_engine/maintenance/reclamation.rs)
-separates physical removal from releasing a binding. Logical expiry,
-including a temporary cutoff driven by a future sample, cannot release
-a slot by itself. Unlimited cardinality keeps the previous type binding
-until an explicit full removal or recovery.
+With retention enabled, [reclamation](../src/engine/storage_engine/maintenance/reclamation.rs)
+separates physical removal from releasing a binding. Logical expiry alone
+cannot release a slot. The cardinality limit controls admission only.
 
 * In memory, a sweep queues the IDs whose heads or sealed chunks changed.
   A sole writer can take the remaining permits without waiting, before

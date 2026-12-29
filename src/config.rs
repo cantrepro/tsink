@@ -45,7 +45,6 @@ pub enum Durability {
 pub struct Config {
     data_path: Option<PathBuf>,
     pub(crate) retention: Option<Duration>,
-    pub(crate) retention_future_skew: Duration,
     pub(crate) reject_late_writes: bool,
     pub(crate) timestamp_precision: TimestampPrecision,
     pub(crate) chunk_points: usize,
@@ -69,7 +68,6 @@ impl Default for Config {
         Self {
             data_path: None,
             retention: None,
-            retention_future_skew: Duration::ZERO,
             reject_late_writes: false,
             timestamp_precision: TimestampPrecision::Nanoseconds,
             chunk_points: DEFAULT_CHUNK_POINTS,
@@ -138,24 +136,15 @@ impl Config {
     }
 
     /// Hide points older than this duration and reject writes before the cutoff.
-    /// The cutoff is inclusive and uses wall time by default. A sensor with
-    /// a fast clock cannot expire other sensors' samples. Physical cleanup
-    /// always uses wall time. An in-memory database runs cleanup during
-    /// writes and on [flush](crate::Database::flush) or [sync](crate::Database::sync).
+    /// The cutoff is wall time minus the duration, in timestamp units. Points
+    /// at the cutoff survive. Future points cannot advance it.
+    /// In memory, writes, [flush](crate::Database::flush) and [sync](crate::Database::sync)
+    /// run cleanup. A key keeps its value family until cleanup safely retires
+    /// the final stored point and its binding. A permanent mask keeps the binding.
     /// The duration must contain at least one whole timestamp unit.
     #[must_use]
     pub fn with_retention(mut self, retention: Duration) -> Self {
         self.retention = Some(retention);
-        self
-    }
-
-    /// Let visible future samples advance the retention cutoff by at most
-    /// this duration. Zero (the default) uses wall time alone. Applications
-    /// that need the earlier data-dependent policy can set 15 minutes.
-    /// With a nonzero allowance, removing a future sample may reveal older data.
-    #[must_use]
-    pub fn with_retention_future_skew(mut self, allowance: Duration) -> Self {
-        self.retention_future_skew = allowance;
         self
     }
 
@@ -266,12 +255,11 @@ impl Config {
         self
     }
 
-    /// Sets a hard upper bound for total series cardinality.
+    /// Limit admission of new metric and label combinations.
     ///
-    /// New metric+label combinations are rejected once the limit is reached.
-    /// With a finite limit and retention, physical expiry of the final point
-    /// can free the slot and its type binding. Permanent masks keep the slot.
-    /// [`Database::flush`] runs pending cleanup before a retry.
+    /// Existing keys remain writable even when reopening above the limit.
+    /// Permanent masks occupy slots. With retention, [`Database::flush`]
+    /// runs pending cleanup before a retry.
     #[must_use]
     pub fn with_cardinality_limit(mut self, series: usize) -> Self {
         self.cardinality_limit = series;
@@ -341,11 +329,6 @@ impl Config {
         {
             return Err(TsinkError::InvalidConfiguration(
                 "retention must fit in 1..=i64::MAX timestamp units".into(),
-            ));
-        }
-        if units(self.retention_future_skew) > i64::MAX as u128 {
-            return Err(TsinkError::InvalidConfiguration(
-                "retention future skew exceeds i64::MAX timestamp units".into(),
             ));
         }
         if !(1..=u16::MAX as usize).contains(&self.chunk_points) {

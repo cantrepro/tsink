@@ -117,6 +117,14 @@ pub(in crate::engine::storage_engine) struct PersistedIndexState {
     pub(in crate::engine::storage_engine) next_chunk_sequence: u64,
 }
 
+impl PersistedIndexState {
+    pub(in crate::engine::storage_engine) fn shrink_reference_tables(&mut self) {
+        self.chunk_refs.shrink_to_fit();
+        self.chunk_timestamp_indexes.shrink_to_fit();
+        self.segment_maps.shrink_to_fit();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

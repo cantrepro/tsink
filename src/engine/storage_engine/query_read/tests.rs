@@ -9,15 +9,10 @@ use super::*;
 use crate::engine::chunk::ChunkHeader;
 use crate::engine::tombstone;
 
-fn default_future_skew_window(precision: TimestampPrecision) -> i64 {
-    super::super::duration_to_timestamp_units(super::super::LEGACY_FUTURE_SKEW_ALLOWANCE, precision)
-}
-
 fn test_options(current_time_override: Option<i64>) -> ChunkStorageOptions {
     ChunkStorageOptions {
         timestamp_precision: TimestampPrecision::Nanoseconds,
         retention_window: i64::MAX,
-        future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
         retention_enforced: false,
         partition_window: i64::MAX,
         max_active_partition_heads_per_series:

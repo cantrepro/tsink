@@ -27,7 +27,6 @@ pub(super) struct SeriesVisibilityRangeSummary {
 #[derive(Debug, Clone, Default)]
 pub(super) struct SeriesVisibilitySummary {
     pub(super) latest_visible_timestamp: Option<i64>,
-    pub(super) latest_bounded_visible_timestamp: Option<i64>,
     pub(super) exhaustive_floor_inclusive: Option<i64>,
     pub(super) truncated_before_floor: bool,
     pub(super) ranges: Vec<SeriesVisibilityRangeSummary>,

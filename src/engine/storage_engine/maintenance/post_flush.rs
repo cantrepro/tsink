@@ -35,7 +35,7 @@ impl ChunkStorage {
             .write() = None;
     }
 
-    fn retention_enabled(&self) -> bool {
+    pub(in super::super) fn disk_retention_enabled(&self) -> bool {
         self.runtime.retention_enforced && self.persisted.has_lanes()
     }
 
@@ -43,7 +43,7 @@ impl ChunkStorage {
         self.coordination
             .startup_metadata_reconcile_pending
             .store(true, Ordering::Release);
-        if self.retention_enabled() {
+        if self.disk_retention_enabled() {
             self.coordination
                 .post_flush_maintenance_pending
                 .store(true, Ordering::Release);
@@ -51,7 +51,7 @@ impl ChunkStorage {
     }
 
     pub(in super::super) fn schedule_post_flush_maintenance(&self) -> Result<()> {
-        if self.retention_enabled() {
+        if self.disk_retention_enabled() {
             self.coordination
                 .post_flush_maintenance_pending
                 .store(true, Ordering::Release);
@@ -97,7 +97,7 @@ impl ChunkStorage {
     }
 
     pub(in super::super) fn sweep_expired_persisted_segments(&self) -> Result<usize> {
-        if !self.retention_enabled() {
+        if !self.disk_retention_enabled() {
             return Ok(0);
         }
         let _compaction = self.compaction_gate();
@@ -108,7 +108,7 @@ impl ChunkStorage {
 
     fn sweep_under_gate(&self) -> Result<usize> {
         self.apply_known_dirty_persisted_refresh_if_pending()?;
-        let cutoff = self.reclamation_cutoff(self.current_timestamp_units());
+        let cutoff = self.retention_cutoff_at(self.current_timestamp_units());
         if !self.persisted.persisted_index_dirty.load(Ordering::Acquire)
             && self.retention_plan(cutoff).is_empty()
         {
@@ -142,7 +142,7 @@ impl ChunkStorage {
         crate::engine::interruption::hit("retention.staged");
         // Discard a stale rewrite if the wall clock went backwards during I/O.
         let deletion = self.visibility.delete_pending_sync.lock();
-        if self.reclamation_cutoff(self.current_timestamp_units()) < cutoff {
+        if self.retention_cutoff_at(self.current_timestamp_units()) < cutoff {
             drop(deletion);
             for root in rewrite.outputs {
                 retire_segment(&root)?

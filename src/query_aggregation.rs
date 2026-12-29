@@ -354,6 +354,11 @@ pub(crate) fn aggregate(
     let mut charge = budget.charge();
     let mut output = Vec::new();
     let mut skip = opts.offset;
+    let origin = if opts.start == i64::MIN {
+        0
+    } else {
+        i128::from(opts.start)
+    };
     let mut window_start = None;
     let mut reducer = Reducer::new(op, budget);
     let mut emit = |point: Option<DataPoint>| -> Result<bool> {
@@ -369,15 +374,12 @@ pub(crate) fn aggregate(
     for point in points {
         let point = point?;
         if let Some(window) = opts.downsample {
-            let origin = i128::from(opts.start);
             let width = i128::from(window.interval);
-            if width <= 0 {
-                return Err(TsinkError::InvalidConfiguration(
-                    "window interval must be positive".into(),
-                ));
-            }
             let offset = (i128::from(point.timestamp) - origin).div_euclid(width);
-            let bucket = i64::try_from(origin + offset * width).map_err(|_| overflow(op))?;
+            // A bucket starts at or before its point. Only the first one
+            // can cross the lower storage boundary. Clip just its label.
+            let start = origin + offset * width;
+            let bucket = start.max(i128::from(i64::MIN + 1)) as i64;
             if window_start.is_some_and(|previous| bucket != previous) {
                 if emit(reducer.finish(window_start)?)? {
                     return Ok(output);

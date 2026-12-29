@@ -49,7 +49,6 @@ impl ChunkStorage {
             let _registry_write_txn = self.catalog.lock_write_shards_for_rows(rows);
 
             let resolver = self.write_resolve_context();
-            let preparer = self.write_prepare_context();
             let applier = self.write_apply_context();
             let committer = self.write_commit_context();
 
@@ -58,7 +57,7 @@ impl ChunkStorage {
             super::super::test_hooks::invoke_commit_hook(
                 &self.persist_test_hooks.post_resolve_hook,
             );
-            let prepared = preparer.prepare_or_rollback(resolved)?;
+            let prepared = self.write_prepare_context().prepare_or_rollback(resolved)?;
             let staged = committer.stage_or_rollback(&applier, prepared)?;
             let applied = applier.apply_or_rollback(staged)?;
             committer.publish(&applier, applied)?

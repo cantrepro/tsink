@@ -15,7 +15,6 @@ retention policy can permanently remove data.
 | `with_timestamp_precision` | Nanoseconds | Also accepts microseconds, milliseconds and seconds. All time arguments and downsampling intervals use this unit. |
 | `with_durability` | `Sync` | Selects when disk writes return. Read the [failure guarantees](durability.md) before changing it. |
 | `with_retention` | Disabled | Hides old samples, rejects expired writes and lets the engine reclaim memory or disk space. |
-| `with_retention_future_skew` | Zero | Optionally let visible future samples within this allowance advance the cutoff. |
 | `with_chunk_points` | 2,048 | Accepts 1 through 65,535. Smaller chunks trade more index entries for less decoding on narrow reads. |
 | `with_partition_duration` | One hour | Sets the width of time partitions, aligned to zero. |
 | `with_max_active_partition_heads_per_series` | 8 | Bounds open builders for out-of-order writes. Must be positive. |
@@ -24,7 +23,7 @@ retention policy can permanently remove data.
 | `with_write_timeout` | 30 seconds | Bounds waiting for admission. A running operation can take longer. |
 | `with_memory_budget` | Unlimited | Sets an approximate admission budget in bytes. |
 | `with_query_memory_budget` | Unlimited | Limits estimated bytes shared by simultaneous point reads and iterators. |
-| `with_cardinality_limit` | Unlimited | Bounds allocated identities. With a finite limit, physical expiry can free slots. Permanent masks keep theirs. |
+| `with_cardinality_limit` | Unlimited | Limits admission of new identities. Permanent masks occupy slots. |
 | `with_wal_size_limit` | Unlimited | Limits active log bytes including repeated series definitions and frame overhead. |
 
 All duration settings use `std::time::Duration`. Retention and partition
@@ -100,31 +99,32 @@ open-ended query bounds. Ranges require `start < end`. They include
 the start and exclude the end. A valid range with no samples returns
 no points. Negative timestamps are legal.
 
-For retention, write Unix timestamps. The default cutoff is **wall time
-minus the retention duration**. A point exactly at the cutoff survives.
-A future-dated reading cannot expire an older reading on another sensor.
-Check `stats().retention_cutoff` when diagnosing `OutOfRetention`.
+For retention, write Unix timestamps. The cutoff is **wall time minus the
+retention duration** in database ticks, saturating at `i64::MIN`.
+At the cutoff a point survives. Earlier points are hidden and earlier
+writes fail with `OutOfRetention`. With a 60-second window and the clock
+at 1000 seconds, the cutoff is 940 even if another sensor writes 1120.
+Check `stats().retention_cutoff` for the current boundary. With retention
+disabled there is no cutoff.
 
-To restore the previous policy, set
-`with_retention_future_skew(Duration::from_secs(900))`. With a nonzero
-allowance the reference is the later of wall time and the latest visible
-timestamp at or before wall time plus the allowance. This includes new
-points in the same batch. A future point can become eligible as time
-advances. Removing or masking it can make older samples visible again.
+Each read captures its cutoff. An iterator keeps its original view while
+the clock moves or cleanup runs. A system clock rollback can reveal hidden
+samples that are still stored. Physical cleanup is permanent.
 
-Physical cleanup always uses wall time minus the duration. Disk maintenance
-runs in the background. In memory, writes periodically reclaim expired
-samples. Admission pressure, `flush()` and `sync()` can run cleanup sooner.
-An idle in-memory database has no timer. Existing iterators retain captured
-data until dropped.
+Disk maintenance retires expired data in the background. In memory,
+writes periodically reclaim samples. Admission pressure, `flush()` and
+`sync()` can run in-memory cleanup sooner. An idle in-memory database
+has no timer.
 
-With **a finite cardinality limit**, an expired series frees its slot
-after the last stored point disappears and the engine can safely retire
-the identity. A partially live series, temporary hiding by clock skew,
-a pending writer, a replayable log or a permanent mask can delay or prevent
-release. `stats().series` counts allocated identities, including invisible
-ones. A later write after release starts a fresh identity and can use a
-different value family.
+A series keeps its value family until its final point is physically
+removed and the binding can be retired safely. Pending writers, replayable
+log records or an incomplete checkpoint can delay retirement. A permanent
+mask keeps the key, type and slot. After retirement the key can return with
+a different value family. These rules apply with or without a series limit.
+
+`stats().series` counts allocated identities, including invisible ones.
+Reopening above a smaller limit preserves stored data. Existing keys
+remain writable subject to the usual checks. New keys require free slots.
 
 If a write returns `CardinalityLimitExceeded`, let other writers finish,
 call `flush()` to run cleanup, check the count and retry when space is
@@ -132,10 +132,6 @@ available. On disk this can wait for retention work, retire the WAL and
 write a registry checkpoint. A logged `sync()` alone only synchronizes
 the log and pending mask metadata. Cleanup errors can leave capacity
 occupied. Resolve the error and retry the flush.
-
-Unlimited cardinality preserves the 1.1 behavior. Expiry can leave the
-identity and its value family registered until reopen. Applications
-rotating through many distinct labels should set a finite limit.
 
 Expiry cannot guarantee erasure by a deadline. The [persistence
 example](../examples/persistent.rs) uses the system clock in seconds.

@@ -61,10 +61,29 @@ impl KeyState {
         let mut added = vec![];
         let result = match op {
             Edit::Delete => db.delete_exact(key, range.clone()).map(Some),
-            Edit::Mask => db.mask_exact(key, range.clone()).map(Some),
+            Edit::Mask => {
+                let result = db.mask_exact(key, range.clone());
+                if self.points.is_empty() && self.excluded.is_empty() {
+                    assert!(
+                        matches!(result, Err(TsinkError::SeriesNotFound)),
+                        "{result:?}"
+                    );
+                    return Ok(());
+                }
+                let changed = result?;
+                let before = self.excluded.len();
+                self.excluded.extend(range);
+                assert_eq!(changed.matched_series, 1);
+                assert_eq!(
+                    changed.tombstones_applied,
+                    u64::from(self.excluded.len() > before)
+                );
+                self.points.retain(|(t, _)| !self.excluded.contains(t));
+                return Ok(());
+            }
             Edit::Append => {
                 added.push((range.start, bits));
-                db.insert_labeled(&key.name, &key.labels, range.start, f64::from_bits(bits))
+                db.insert_labeled(&key.name, key.labels(), range.start, f64::from_bits(bits))
                     .map(|_| None)
             }
             Edit::Replace => {
@@ -100,9 +119,6 @@ impl KeyState {
             assert_eq!(changed.matched_series, u64::from(matched));
             assert_eq!(changed.tombstones_applied, u64::from(matched));
             self.points.retain(|(ts, _)| !range.contains(ts));
-            if matched && matches!(op, Edit::Mask) {
-                self.excluded.extend(range);
-            }
         }
         self.points.extend(added);
         self.points.sort_unstable_by(|(t, x), (u, y)| {
@@ -155,7 +171,7 @@ fn compare(
             data.intervals(),
             "masks at {index}, {key:?}"
         );
-        let points = db.query(&key.name).labels(&key.labels).collect()?;
+        let points = db.query(&key.name).labels(key.labels()).collect()?;
         assert_eq!(as_bits(points), data.points, "values at {index}, {key:?}");
         if data.points.iter().any(|(t, _)| membership.contains(t)) {
             let selected = data
@@ -205,9 +221,10 @@ fn run(steps: &[Step], path: Option<&Path>) -> Result<()> {
     {
         match *step {
             Step::Change(kind, k, age, width, bits) => {
-                let mut key = series(k);
+                let (name, mut labels) = raw_series(k);
+                labels.reverse();
+                let key = MetricSeries::new(name, labels);
                 let data = state.get_mut(&key).unwrap();
-                key.labels.reverse();
                 data.change(
                     &db,
                     &key,

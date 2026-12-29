@@ -17,7 +17,6 @@ fn chunk_storage_at_time(now: i64, retention_window: i64) -> ChunkStorage {
         ChunkStorageOptions {
             timestamp_precision: TimestampPrecision::Seconds,
             retention_window,
-            future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
             retention_enforced: true,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
@@ -77,7 +76,7 @@ fn chunk_storage_default_retention_enforcement_matches_builder_default() {
 }
 
 #[test]
-fn retention_window_hides_points_older_than_latest_minus_window() {
+fn retention_window_hides_points_older_than_now_minus_window() {
     let storage = chunk_storage_at_time(100, 1);
 
     storage
@@ -311,7 +310,6 @@ fn retention_sweep_reload_failure_keeps_existing_persisted_data_visible() {
         ChunkStorageOptions {
             timestamp_precision: TimestampPrecision::Nanoseconds,
             retention_window: 10,
-            future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: true,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
@@ -562,7 +560,7 @@ fn retention_pruned_restart_does_not_reuse_tombstoned_series_ids() {
 }
 
 #[test]
-fn retention_sweeper_uses_repaired_recency_after_deleting_anchor() {
+fn retention_sweeper_preserves_cutoff_after_masking_the_newest_point() {
     let temp_dir = TempDir::new().unwrap();
     super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let storage = ChunkStorage::new_with_data_path_and_options(
@@ -574,7 +572,6 @@ fn retention_sweeper_uses_repaired_recency_after_deleting_anchor() {
         ChunkStorageOptions {
             timestamp_precision: TimestampPrecision::Seconds,
             retention_window: 15,
-            future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
             retention_enforced: true,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
@@ -638,13 +635,7 @@ fn retention_sweeper_uses_repaired_recency_after_deleting_anchor() {
         )
         .unwrap()
         .is_empty());
-    assert_eq!(
-        storage
-            .observability_snapshot()
-            .retention
-            .recency_reference_timestamp,
-        Some(anchor)
-    );
+    assert_eq!(storage.active_retention_cutoff(), Some(anchor - 15));
 
     storage
         .mask_series(
@@ -654,13 +645,7 @@ fn retention_sweeper_uses_repaired_recency_after_deleting_anchor() {
         )
         .unwrap();
 
-    assert_eq!(
-        storage
-            .observability_snapshot()
-            .retention
-            .recency_reference_timestamp,
-        Some(anchor)
-    );
+    assert_eq!(storage.active_retention_cutoff(), Some(anchor - 15));
     assert!(storage
         .select(
             "retention_repair_metric",
@@ -700,13 +685,7 @@ fn retention_sweeper_uses_repaired_recency_after_deleting_anchor() {
         .build()
         .unwrap();
 
-    assert_eq!(
-        reopened
-            .observability_snapshot()
-            .retention
-            .recency_reference_timestamp,
-        Some(anchor)
-    );
+    assert_eq!(reopened.active_retention_cutoff(), Some(anchor - 15));
     assert!(reopened
         .select(
             "retention_repair_metric",
@@ -738,9 +717,9 @@ fn retention_sweeper_uses_repaired_recency_after_deleting_anchor() {
 }
 
 #[test]
-fn future_skew_rebuilds_bounded_recency_across_restart() {
+fn future_points_preserve_the_wall_clock_cutoff_across_restart() {
     let temp_dir = TempDir::new().unwrap();
-    let metric = "future_skew_restart_metric";
+    let metric = "future_restart_metric";
     let now = current_unix_seconds();
     let recent = now - 60;
     let current = now;
@@ -762,11 +741,7 @@ fn future_skew_rebuilds_bounded_recency_across_restart() {
             ])
             .unwrap();
 
-        let snapshot = storage.observability_snapshot();
-        assert_eq!(snapshot.retention.max_observed_timestamp, Some(future));
-        assert_eq!(snapshot.retention.recency_reference_timestamp, Some(now));
-        assert_eq!(snapshot.retention.future_skew_points_total, 1);
-        assert_eq!(snapshot.retention.future_skew_max_timestamp, Some(future));
+        assert_eq!(storage.active_retention_cutoff(), Some(now - 12 * 3600));
 
         storage.close().unwrap();
     }
@@ -788,9 +763,7 @@ fn future_skew_rebuilds_bounded_recency_across_restart() {
             DataPoint::new(future, 3.0),
         ]
     );
-    let snapshot = reopened.observability_snapshot();
-    assert_eq!(snapshot.retention.max_observed_timestamp, Some(future));
-    assert_eq!(snapshot.retention.recency_reference_timestamp, Some(now));
+    assert_eq!(reopened.active_retention_cutoff(), Some(now - 12 * 3600));
 
     reopened.close().unwrap();
 }
@@ -815,9 +788,7 @@ fn future_only_writes_still_enforce_retention_against_wall_clock() {
         )])
         .unwrap();
 
-    let snapshot = storage.observability_snapshot();
-    assert_eq!(snapshot.retention.max_observed_timestamp, Some(future));
-    assert_eq!(snapshot.retention.recency_reference_timestamp, Some(now));
+    assert_eq!(storage.active_retention_cutoff(), Some(now - 300));
 
     let err = storage
         .insert_rows(&[Row::new(
@@ -841,14 +812,14 @@ fn future_only_writes_still_enforce_retention_against_wall_clock() {
 }
 
 #[test]
-fn future_skew_does_not_expire_retained_segments() {
+fn future_data_does_not_expire_retained_segments() {
     let data_dir = TempDir::new().unwrap();
     super::identify_fixture(data_dir.path(), TimestampPrecision::Seconds);
     let lane_path = data_dir.path().join(NUMERIC_LANE_ROOT);
     let labels = vec![Label::new("host", "a")];
     let registry = SeriesRegistry::new();
     let series_id = registry
-        .resolve_or_insert("future_skew_persisted_metric", &labels)
+        .resolve_or_insert("future_persisted_metric", &labels)
         .unwrap()
         .series_id;
     let now = current_unix_seconds();
@@ -892,7 +863,7 @@ fn future_skew_does_not_expire_retained_segments() {
     let snapshot = storage.observability_snapshot();
     assert_eq!(snapshot.flush.expired_segments_total, 0);
     assert_eq!(snapshot.flush.segments_visible, 3);
-    assert_eq!(snapshot.retention.recency_reference_timestamp, Some(now),);
+    assert_eq!(storage.active_retention_cutoff(), Some(now - 7 * 24 * 3600));
 
     let local_l2 = load_segments_for_level(&lane_path, 2).unwrap();
     assert_eq!(local_l2.len(), 3);
@@ -909,7 +880,7 @@ fn future_skew_does_not_expire_retained_segments() {
     assert_eq!(
         storage
             .select(
-                "future_skew_persisted_metric",
+                "future_persisted_metric",
                 &labels,
                 now - 10_000,
                 future_timestamp(now) + 2
@@ -1006,10 +977,10 @@ fn masked_points_reject_the_batch_without_moving_the_cutoff() {
     let boundary = Row::new("sample", DataPoint::new(90, 42_i64));
     assert!(matches!(
         db.insert_rows(&[
-            boundary.clone(),
+            Row::new("sample", DataPoint::new(89, 41_i64)),
             Row::new("live", DataPoint::new(105, true))
         ]),
-        Err(TsinkError::OutOfRetention { timestamp: 90 })
+        Err(TsinkError::OutOfRetention { timestamp: 89 })
     ));
     assert!(matches!(
         db.insert_rows(&[
@@ -1019,13 +990,15 @@ fn masked_points_reject_the_batch_without_moving_the_cutoff() {
         Err(TsinkError::RangeMasked { timestamp: 105 })
     ));
     assert!(db.select("sample", &[], 0, 200).unwrap().is_empty());
-    db.insert_rows(&[boundary]).unwrap();
-    assert_eq!(db.active_retention_cutoff().unwrap(), Some(90));
+    assert!(db.select("live", &[], 0, 200).unwrap().is_empty());
+    db.insert_rows(&[boundary, Row::new("live", DataPoint::new(105, true))])
+        .unwrap();
+    assert_eq!(db.active_retention_cutoff(), Some(90));
     db.stop_workers_and_release().unwrap();
     drop(db);
 
     let db = open_without_workers(temp.path(), 100);
-    assert_eq!(db.active_retention_cutoff().unwrap(), Some(90));
+    assert_eq!(db.active_retention_cutoff(), Some(90));
     assert_eq!(
         db.select("sample", &[], 0, 200).unwrap(),
         [DataPoint::new(90, 42_i64)]
@@ -1091,10 +1064,11 @@ fn clock_rollback_while_staging_cancels_a_stale_retention_plan() {
     db.flush_pipeline_once().unwrap();
     db.insert_rows(&[Row::new("anchor", DataPoint::new(105, true))])
         .unwrap();
-    assert_eq!(db.active_retention_cutoff().unwrap(), Some(95));
+    assert_eq!(db.active_retention_cutoff(), Some(90));
     // The future sample alone must not cause a physical rewrite.
     assert_eq!(db.sweep_expired_persisted_segments().unwrap(), 0);
     db.set_current_time_override(105);
+    assert_eq!(db.active_retention_cutoff(), Some(95));
     let (tx, ready) = mpsc::sync_channel(1);
     let (resume, rx) = mpsc::sync_channel(1);
     let rx = Mutex::new(rx);
@@ -1111,7 +1085,7 @@ fn clock_rollback_while_staging_cancels_a_stale_retention_plan() {
     db.set_current_time_override(100);
     db.mask_series(&SeriesSelection::new().with_metric("anchor"))
         .unwrap();
-    assert_eq!(db.active_retention_cutoff().unwrap(), Some(90));
+    assert_eq!(db.active_retention_cutoff(), Some(90));
     resume.send(()).unwrap();
     assert_eq!(handle.join().unwrap().unwrap(), 0);
     db.clear_post_flush_maintenance_stage_hook();
@@ -1171,7 +1145,10 @@ fn a_new_batch_recovers_after_retention_even_without_registry_files() {
     drop(db);
     let checkpoint = dir.join(SERIES_INDEX_FILE_NAME);
     std::fs::remove_file(&checkpoint).unwrap();
-    std::fs::remove_dir_all(SeriesRegistry::incremental_dir(&checkpoint)).unwrap();
+    // The retirement checkpoint already discarded the old registry deltas.
+    assert!(!SeriesRegistry::incremental_dir(&checkpoint)
+        .try_exists()
+        .unwrap());
     let reopened = open_without_workers(dir, 120);
     assert_eq!(
         reopened.select("sensor", &labels, 0, 150).unwrap(),
@@ -1189,7 +1166,11 @@ fn replay_resolves_stored_series_ids_before_registry_pruning() {
         .unwrap();
     db.flush_pipeline_once().unwrap();
     db.set_current_time_override(120);
+    // A writer can still log the resolved ID after its last segment expires.
+    // Hold its permit until the legacy sample-only record is published.
+    let writer = db.runtime.write_limiter.acquire();
     assert_eq!(db.sweep_expired_persisted_segments().unwrap(), 1);
+    assert!(db.retention_prune_pending());
     let id = db
         .catalog
         .registry
@@ -1212,6 +1193,7 @@ fn replay_resolves_stored_series_ids_before_registry_pruning() {
         .unwrap()
         .append_samples(&[sample])
         .unwrap();
+    drop(writer);
     db.stop_workers_and_release().unwrap();
     drop(db);
     let reopened = open_without_workers(dir, 120);
@@ -1265,7 +1247,7 @@ fn concurrent_write_survives_retention_rewrite_and_log_recovery() {
 }
 
 #[test]
-fn crossing_the_skew_limit_has_the_same_effect_before_and_after_reopen() -> crate::Result<()> {
+fn expiry_has_the_same_effect_before_and_after_reopen() -> crate::Result<()> {
     use crate::Database;
     let temp = TempDir::new()?;
     let open = |now| {
@@ -1282,14 +1264,14 @@ fn crossing_the_skew_limit_has_the_same_effect_before_and_after_reopen() -> crat
     db.flush()?;
     assert_eq!(db.stats().retention_cutoff, Some(940));
     let mut pinned = db.query("sample").iter()?;
-    store.set_current_time_override(1001);
+    store.set_current_time_override(1061);
     let check = |db: &Database| -> crate::Result<()> {
-        // Admission must refresh the reference even before the first read.
+        // Admission uses the current clock even before the first read.
         assert!(matches!(
             db.insert("backfill", 1000, 3_i64),
             Err(TsinkError::OutOfRetention { timestamp: 1000 })
         ));
-        assert_eq!(db.stats().retention_cutoff, Some(1841));
+        assert_eq!(db.stats().retention_cutoff, Some(1001));
         assert!(db.query("sample").collect()?.is_empty());
         let old = SeriesSelection::new()
             .with_metric("sample")
@@ -1304,21 +1286,18 @@ fn crossing_the_skew_limit_has_the_same_effect_before_and_after_reopen() -> crat
         Some(DataPoint::new(1000, 1_i64))
     );
     db.close()?;
-    let db = Database::from_storage(open(1001)?);
+    let db = Database::from_storage(open(1061)?);
     check(&db)?;
     db.delete(&SeriesSelection::new().with_metric("future"))?;
-    assert_eq!(
-        db.query("sample").latest()?,
-        Some(DataPoint::new(1000, 1_i64))
-    );
+    assert_eq!(db.query("sample").latest()?, None);
     db.close()
 }
 
 #[test]
-fn skew_transitions_respect_clock_rollback_tombstones_and_gaps() -> crate::Result<()> {
+fn retention_respects_clock_rollback_tombstones_and_gaps() -> crate::Result<()> {
     use crate::Database;
     // Keep all three timestamps in one partition. Exercise a mutable head,
-    // a sealed chunk and a persisted chunk crossing the skew boundary.
+    // a sealed chunk and a persisted chunk with future points.
     for (chunk_points, disk) in [(10, false), (3, false), (3, true)] {
         let temp = TempDir::new()?;
         let mut config = builder_at_time(1000)
@@ -1339,9 +1318,9 @@ fn skew_transitions_respect_clock_rollback_tombstones_and_gaps() -> crate::Resul
         } else {
             (store, db)
         };
-        store.set_current_time_override(1001);
+        store.set_current_time_override(1061);
         assert!(db.query("old").latest()?.is_none());
-        assert_eq!(db.stats().retention_cutoff, Some(1841));
+        assert_eq!(db.stats().retention_cutoff, Some(1001));
         store.set_current_time_override(1000);
         assert_eq!(db.stats().retention_cutoff, Some(940));
         assert!(db.query("old").latest()?.is_some());
@@ -1355,15 +1334,96 @@ fn skew_transitions_respect_clock_rollback_tombstones_and_gaps() -> crate::Resul
         assert_eq!(db.stats().retention_cutoff, Some(944));
         store.set_current_time_override(1005);
         assert_eq!(
-            db.delete(&SeriesSelection::new().with_metric("old"))?
-                .matched_series,
+            db.delete(
+                &SeriesSelection::new()
+                    .with_metric("old")
+                    .with_range(900..950)
+            )?
+            .matched_series,
             0
         );
-        assert_eq!(db.stats().retention_cutoff, Some(1845));
+        assert_eq!(db.stats().retention_cutoff, Some(945));
         db.delete(&anchor.with_range(1905..1906))?;
         assert_eq!(db.stats().retention_cutoff, Some(945));
         assert!(db.query("old").latest()?.is_some());
         db.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn future_samples_never_move_the_retention_cutoff() -> crate::Result<()> {
+    use crate::Database;
+
+    for (reverse, batch) in [(false, false), (true, false), (false, true)] {
+        for (mask, all) in [(false, false), (true, false), (false, true)] {
+            let dir = TempDir::new()?;
+            let config = builder_at_time(1000)
+                .with_timestamp_precision(TimestampPrecision::Seconds)
+                .with_retention(Duration::from_secs(60))
+                .with_memory_budget(4 << 20)
+                .with_data_path(dir.path());
+            let storage = super::super::bootstrap::open(config.clone(), false)?;
+            let db = Database::from_storage(Arc::clone(&storage));
+            let mut rows = [
+                Row::new("A", DataPoint::new(1000, 1)),
+                Row::new("B", DataPoint::new(1120, 2)),
+            ];
+            if reverse {
+                rows.reverse();
+            }
+            if batch {
+                db.insert_batch(&rows)?;
+            } else {
+                for row in rows {
+                    db.insert(
+                        row.metric(),
+                        row.data_point().timestamp,
+                        row.data_point().value.clone(),
+                    )?;
+                }
+            }
+            let check = |db: &Database| -> crate::Result<()> {
+                assert_eq!(db.stats().retention_cutoff, Some(940));
+                assert_eq!(db.query("A").latest()?, Some(DataPoint::new(1000, 1)));
+                assert_eq!(db.query("B").latest()?, Some(DataPoint::new(1120, 2)));
+                assert!(matches!(
+                    db.insert("A", 939, 3),
+                    Err(TsinkError::OutOfRetention { timestamp: 939 })
+                ));
+                Ok(())
+            };
+            check(&db)?;
+            // Recover the batch directly from the WAL before editing it.
+            storage.stop_workers_and_release()?;
+            drop(db);
+            drop(storage);
+            let storage = super::super::bootstrap::open(config, false)?;
+            let db = Database::from_storage(Arc::clone(&storage));
+            check(&db)?;
+            let future = SeriesSelection::new().with_metric("B");
+            if all {
+                assert_eq!(db.delete(&SeriesSelection::new())?.matched_series, 2);
+                assert!(db.series(&SeriesSelection::new())?.is_empty());
+                assert_eq!(db.query("A").latest()?, None);
+            } else {
+                let result = if mask {
+                    db.mask(&future)?
+                } else {
+                    db.delete(&future)?
+                };
+                assert_eq!(result.matched_series, 1);
+                assert_eq!(db.stats().retention_cutoff, Some(940));
+                assert_eq!(db.query("A").latest()?, Some(DataPoint::new(1000, 1)));
+                storage.set_current_time_override(1060);
+                assert_eq!(db.query("A").latest()?, Some(DataPoint::new(1000, 1)));
+                storage.set_current_time_override(1061);
+                assert_eq!(db.query("A").latest()?, None);
+            }
+            assert_eq!(db.query("B").latest()?, None);
+            assert_engine_memory_usage_reconciled(&storage);
+            db.close()?;
+        }
     }
     Ok(())
 }

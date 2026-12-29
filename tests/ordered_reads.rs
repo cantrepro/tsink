@@ -41,6 +41,37 @@ fn an_iterator_keeps_one_view_across_insert_delete_flush_and_close() -> Result<(
 }
 
 #[test]
+fn latest_breaks_ties_by_value_and_upsert_replaces_them() -> Result<()> {
+    for [first, second] in [[100_i64, 90], [90, 100]] {
+        let dir = tempdir()?;
+        let db = Database::open(dir.path())?;
+        db.insert("price", 5, first)?;
+        db.insert("price", 5, second)?;
+        db.insert("price", 5, first)?;
+        let check = |db: &Database| -> Result<()> {
+            let query = db.query("price");
+            let points = query.clone().collect()?;
+            assert_eq!(points, [DataPoint::new(5, 90), DataPoint::new(5, 100)]);
+            let last = points.last().cloned();
+            assert_eq!(query.clone().latest()?, last);
+            assert_eq!(query.clone().iter()?.last().transpose()?, last);
+            assert_eq!(query.aggregate(Aggregation::Last)?, last);
+            Ok(())
+        };
+        check(&db)?;
+        db.flush()?;
+        check(&db)?;
+        db.close()?;
+        let db = Database::open(dir.path())?;
+        check(&db)?;
+        db.upsert("price", 5, 90_i64)?;
+        assert_eq!(db.query("price").collect()?, [DataPoint::new(5, 90)]);
+        db.close()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn same_timestamp_order_and_retries_survive_compaction_and_reopen() -> Result<()> {
     fn check(db: &Database) -> Result<()> {
         let expected = [-5_i64, 0, 3, 4, 6].map(|n| DataPoint::new(12, n));
@@ -210,13 +241,10 @@ fn streaming_skips_absent_series() -> Result<()> {
     let db = Database::in_memory()?;
     db.insert("here", 1, true)?;
     db.insert("here", 2, false)?;
-    let requested = ["missing", "here", "another"].map(|name| MetricSeries {
-        name: name.into(),
-        labels: Vec::new(),
-    });
+    let requested = ["missing", "here", "another"].map(|name| MetricSeries::new(name, Vec::new()));
     let mut points = Vec::new();
     for series in requested {
-        let read = db.query(&series.name).labels(&series.labels).range(0..3);
+        let read = db.query(&series.name).labels(series.labels()).range(0..3);
         points.extend(read.iter()?.collect::<Result<Vec<_>>>()?);
     }
     assert_eq!(points, [DataPoint::new(1, true), DataPoint::new(2, false)]);

@@ -475,9 +475,6 @@ impl<'a> WriteApplyShardMutationContext<'a> {
                 publication.publish_finalized_chunks(index, finalized);
             }
             memory.account_chunks(delta);
-            for (_, ts) in &timestamps {
-                self.timestamps.record_ingested_timestamp(*ts);
-            }
             self.timestamps.note_series_timestamps(timestamps);
         }
         publication.publish_materialized_series_ids(ids);

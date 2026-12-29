@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Run from a checkout with the v1.1.1 object. Everything writable is disposable.
+# Historical 1.1.1 vs 1.2.0 comparison. The consumer fixtures use the old API.
+# Run only at 69cf878f3884134e858db51522a7ac9ae154af36 with the v1.1.1 object.
+# See docs/testing.md for current measurements.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"

@@ -248,7 +248,7 @@ fn startup_lists_recovered_series_from_the_registry() {
     let metrics = reopened.list_metrics().unwrap();
     assert!(metrics
         .iter()
-        .any(|series| series.name == metric && series.labels == labels));
+        .any(|series| series.name == metric && series.labels() == labels));
     reopened.close().unwrap();
 }
 
@@ -376,7 +376,7 @@ fn startup_repairs_missing_segment_indexes_from_verified_registry_catalog() {
         .unwrap();
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].name, metric);
-    assert_eq!(selected[0].labels, labels);
+    assert_eq!(selected[0].labels(), labels);
     assert_eq!(
         std::fs::read(segment_root.join("series.bin")).unwrap(),
         original_series

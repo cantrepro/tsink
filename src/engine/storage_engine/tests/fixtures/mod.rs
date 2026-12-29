@@ -3,7 +3,7 @@ mod persisted;
 mod segments;
 
 pub(in crate::engine::storage_engine::tests) use self::builders::{
-    base_storage_test_options, builder_at_time, default_future_skew_window,
+    base_storage_test_options, builder_at_time,
 };
 pub(in crate::engine::storage_engine::tests) use self::persisted::{
     live_numeric_storage_with_config, open_raw_numeric_storage_from_data_path,

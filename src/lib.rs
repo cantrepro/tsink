@@ -21,10 +21,12 @@
 //!
 //! [`Database::delete`] removes existing points and allows later backfills.
 //! Use [`Database::replace_range`] for an atomic correction, [`Database::upsert`]
-//! to replace a single timestamp and [`Database::mask`] to exclude future writes.
+//! to replace a single timestamp and [`Database::mask`] to permanently exclude
+//! a range on series with visible points in it.
 //! To target just one [`MetricSeries`], use [`Database::delete_exact`],
-//! [`Database::replace_exact_range`] or [`Database::mask_exact`]. Inspect
-//! permanent exclusions with [`Database::masked_ranges`].
+//! [`Database::replace_exact_range`] or [`Database::mask_exact`]. An exact mask
+//! can cover an empty gap on an existing key. Inspect permanent exclusions
+//! with [`Database::masked_ranges`].
 //!
 //! [`Database::open`] uses synchronized writes and nanosecond timestamps.
 //! [`Config`] sets other units, retention, resource limits and [`Durability`].

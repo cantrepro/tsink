@@ -276,21 +276,19 @@ fn readers_see_complete_replacements_while_series_identities_change() -> tsink::
     // Each replacement frees both identities and creates a different pair,
     // spanning both storage lanes. The keys are reused on every other edit.
     let config = Config::new().with_cardinality_limit(2);
-    let keys = ["a", "b", "c", "d"].map(|id| MetricSeries {
-        name: "state".to_owned(),
-        labels: vec![Label::new("id", id)],
-    });
+    let keys =
+        ["a", "b", "c", "d"].map(|id| MetricSeries::new("state", vec![Label::new("id", id)]));
     let rows = |version: i64| {
         let offset = (version as usize % 2) * 2;
         [
             Row::with_labels(
                 "state",
-                keys[offset].labels.clone(),
+                keys[offset].labels().to_vec(),
                 DataPoint::new(1, version),
             ),
             Row::with_labels(
                 "state",
-                keys[offset + 1].labels.clone(),
+                keys[offset + 1].labels().to_vec(),
                 DataPoint::new(1, version.to_string()),
             ),
         ]
@@ -312,7 +310,7 @@ fn readers_see_complete_replacements_while_series_identities_change() -> tsink::
             loop {
                 for selection in [&all, &timed] {
                     let mut found = db.series(selection)?;
-                    found.sort_by(|a, b| a.labels.cmp(&b.labels));
+                    found.sort_by(|a, b| a.labels().cmp(b.labels()));
                     assert!(found == keys[..2] || found == keys[2..], "{found:?}");
                 }
                 let mut many = db.read_many(&keys, 1..2)?;
@@ -321,7 +319,7 @@ fn readers_see_complete_replacements_while_series_identities_change() -> tsink::
                     assert_eq!(series.len(), 2);
                     let version = series[0].points[0].value_as_f64().unwrap() as i64;
                     for (actual, expected) in series.iter().zip(rows(version)) {
-                        assert_eq!(actual.series.labels, expected.labels());
+                        assert_eq!(actual.series.labels(), expected.labels());
                         assert_eq!(actual.points, [expected.data_point().clone()]);
                     }
                 }

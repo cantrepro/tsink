@@ -226,11 +226,6 @@ impl ChunkStorage {
         current_unix_timestamp_units(self.runtime.timestamp_precision)
     }
 
-    pub(in crate::engine::storage_engine) fn current_future_skew_cutoff(&self) -> i64 {
-        self.current_timestamp_units()
-            .saturating_add(self.runtime.future_skew_window)
-    }
-
     #[cfg(test)]
     pub(in crate::engine::storage_engine) fn set_current_time_override(&self, timestamp: i64) {
         self.current_time_override

@@ -25,7 +25,7 @@ with `NoWal` refuses an outstanding log.
   log boundary. It also retries pending deletion metadata sync. Without a
   log it runs a flush. A concurrently running write can fall on either side.
 - **`flush()`** drains writers and publishes buffered samples as immutable
-  segments. With retention and a finite series limit it also runs pending
+  segments. With retention enabled it also runs pending
   physical cleanup and checkpoints eligible identity removals. It can
   involve substantially more I/O than syncing the log.
 - **`snapshot(path)`** captures a consistent, verified local copy. It
@@ -75,8 +75,11 @@ problem, close and reopen the database. The handle refuses further work
 when the decision needs recovery. Check the affected ranges before retrying.
 Repeated deletion could remove a backfill written by another producer.
 
-`mask` and `mask_exact` publish a separate synchronized manifest. After
-a post-rename directory error the mask can already be visible. Call `sync()` to retry
+`mask` and `mask_exact` publish a separate synchronized manifest.
+`mask` covers visible range matches only. A successful `mask_exact`
+covers the entire requested interval, even an empty gap. Both reject
+future writes into the mask. After a post-rename directory error the mask
+can already be visible. Check `masked_ranges` and call `sync()` to retry
 the pending metadata synchronization. A snapshot or restore can likewise
 leave a published copy. Verify the destination before retrying elsewhere.
 

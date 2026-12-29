@@ -55,9 +55,8 @@ impl ChunkStorage {
         self.ensure_open()?;
         self.sync_tombstones()?;
         self.flush_pipeline_once()?;
-        // Provide a deterministic retry boundary to callers with a hard
-        // series limit. Ordinary disk flushes still schedule work asynchronously.
-        if self.reclaims_expired_identities() && self.persisted.has_lanes() {
+        // Finish pending expiry before retrying retirement with writers drained.
+        if self.disk_retention_enabled() {
             self.run_post_flush_maintenance_if_pending()?;
         }
         self.reclaim_after_drain(|_| false)

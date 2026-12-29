@@ -166,7 +166,7 @@ impl ChunkStorage {
 
         for item in series {
             validate_metric(&item.name)?;
-            validate_labels(&item.labels)?;
+            validate_labels(item.labels())?;
         }
         self.read_series_together(series, start, end)
     }
@@ -197,7 +197,7 @@ impl ChunkStorage {
 
         let mut result = self.read_metric_together(metric, start, end)?;
         result.retain(|s| !s.points.is_empty());
-        result.sort_by(|a, b| a.series.labels.cmp(&b.series.labels));
+        result.sort_unstable_by(|a, b| a.series.labels().cmp(b.series.labels()));
         Ok(result)
     }
 
