@@ -3,6 +3,9 @@
 A metric name and a set of labels identify one series. For example,
 `temperature` with `room=lab` and `probe=a` is a different series from
 `temperature` with just `room=lab`. The order of the labels is irrelevant.
+Build a key with `MetricSeries::new(name, labels)` and borrow its sorted
+labels with `key.labels()`. Caller-built, deserialized and discovered keys
+compare and hash alike. Duplicate label names fail at the database boundary.
 
 Each series stores a single family of values. Choose floating point,
 signed integers, unsigned integers, booleans, or binary and text
@@ -17,8 +20,8 @@ types. An incompatible write rejects the entire batch.
 | The name and a time range | `db.read_metric(name, range)` | All nonempty series for the metric, sorted by label set. |
 | A subset of labels or a pattern | `db.series(&selection)` | Matching series identities, optionally restricted to a time range. |
 | A predicate and a range to read | `db.read_selection(&selection, range)` | Discover keys and read their points in one captured view, including empty results for qualifying keys. |
-| A list of series | `db.read_many(&series, range)` | One result per input series, in order. A missing series has an empty vector. |
-| A large result | `db.query(&key.name).labels(&key.labels).iter()?` | A lazy iterator for one series at a time. |
+| A list of series | `db.read_many(&series, range)` | One row per key in input order, including repeats. Missing keys have empty point vectors. |
+| A large result | `db.query(&key.name).labels(key.labels()).iter()?` | A lazy iterator for one series at a time. |
 
 `SeriesSelection` combines the metric, label matchers and time range.
 All predicates must match. A missing label compares as an empty string.
@@ -67,8 +70,14 @@ Reads order samples by timestamp and then by stored value. Exact retries
 collapse into one point. Distinct values at a timestamp survive, including
 both signs of zero and distinct NaN payloads. Floats use `f64::total_cmp`.
 Public equality treats the two zeros as equal and also treats NaNs as
-equal. Compare bits to check exact preservation. `latest` selects the last
-sample in storage order regardless of the order of insertion.
+equal. Compare bits to check exact preservation.
+
+Insert `100` and then `90` at one timestamp. The ordered values are `90`
+and `100`. The last collected point, iterator's last item, `latest()` and
+`aggregate(Aggregation::Last)` all give `100`. Arrival order is not stored,
+so ties cannot recover exchange order. To correct the reading, `upsert`
+of `90` leaves only `90`. Disk corrections pause writers, flush pending
+writes and rewrite affected segments. Use `upsert_batch` for many corrections.
 
 Use `iter` to capture one series and decode its chunks lazily. Each item
 is a `Result<DataPoint>`. Writes and deletions after capture leave that
@@ -95,7 +104,7 @@ db.insert("speed", 1, 15.0)?;
 db.insert("speed", 2, 18.0)?;
 let mut total = 0;
 for key in db.series(&SeriesSelection::new())? {
-    let mut points = db.query(&key.name).labels(&key.labels).range(0..10).iter()?;
+    let mut points = db.query(&key.name).labels(key.labels()).range(0..10).iter()?;
     loop {
         let batch = points.by_ref().take(1_000).collect::<tsink::Result<Vec<_>>>()?;
         if batch.is_empty() {
@@ -112,10 +121,16 @@ assert_eq!(total, 2);
 
 Use `aggregate` to reduce one range. `downsample` splits the range into
 windows, emits one point at each nonempty window's start and skips gaps.
-For example, on `5..30` an interval of 10 produces windows `5..15`,
-`15..25` and `25..30`. Both endpoints and intervals use the database's
-[timestamp unit](configuration.md). Set an explicit range to align the
-windows. Offset and limit apply to the reduced results.
+Intervals must be positive and use the database's [timestamp unit](configuration.md).
+With no lower bound, including an explicit `i64::MIN`, windows align
+to Unix epoch zero. In seconds, a width of 60 puts seconds 51 and 52
+in the same minute starting at 0. Second −1 belongs to the minute
+starting at −60. A window starting before the first valid timestamp
+is labeled `i64::MIN + 1`.
+
+A finite lower bound sets the origin. On `5..30` an interval of 10
+produces `5..15`, `15..25` and a partial `25..30`. Offset and limit
+apply after reduction.
 
 - `First` and `Last` preserve values, including NaNs. Other reductions
   skip NaNs. An all-NaN selection gives zero for `Count` and no point for
@@ -148,10 +163,10 @@ Choose the operation by what should happen to existing and future samples.
 | `upsert`, `upsert_labeled`, `upsert_batch` | Replace every value at each supplied series and timestamp. Insert missing points. The last input row wins on ties. |
 | `delete(&selection)` | Remove existing samples in the selection. Later backfills are visible. |
 | `replace_range(&selection, &rows)` | Atomically delete matching samples and insert the supplied rows. Distinct replacement values at one timestamp survive. |
-| `mask(&selection)` | Permanently hide the range for the matched series. A future insert, upsert or replacement in a mask rejects the whole batch with `RangeMasked`. |
+| `mask(&selection)` | Permanently exclude the range for series with a visible point in it. A future insert, upsert or replacement in a mask rejects the whole batch with `RangeMasked`. |
 | `delete_exact(&key, range)` | Remove points of one complete key. Allow later backfills. |
 | `replace_exact_range(&key, range, &points)` | Replace one key atomically. Each `DataPoint` belongs to that key. An empty slice deletes. |
-| `mask_exact(&key, range)` | Permanently exclude this range for one key with a visible match. |
+| `mask_exact(&key, range)` | Exclude the whole range for one existing key, including gaps and future intervals. |
 | `masked_ranges(&key)` | Inspect the permanent exclusions, even after all visible samples disappear. |
 
 Pass a complete `MetricSeries` to the exact calls. Labels can be in any
@@ -159,8 +174,14 @@ order. A key with no `room` label is distinct from one with `room=""`.
 A key with an extra label is also distinct. A matcher for `room=""` can
 select both absent and empty labels and allows extra labels.
 
-An unknown key returns zero matches on deletion or masking. A nonempty
-replacement can create it. A point outside the range returns
+`mask_exact` requires a live point anywhere on the key or a permanent
+mask. An unknown key or one with only expired, unmasked data returns
+`SeriesNotFound` without reserving a slot. Success matches one key and
+reports `tombstones_applied` of one when coverage grows or zero when
+already covered.
+
+`delete_exact` returns zero matches on a missing key. A nonempty
+`replace_exact_range` can create it. A point outside the range returns
 `ReplacementOutsideSelection` with its zero-based index. One invalid or
 masked point rejects the whole change. See the [working example](../examples/safe_edit.rs).
 
@@ -172,14 +193,15 @@ A selection by metric name alone would also include every labeled sensor.
 use tsink::{DataPoint, Database, MetricSeries, TsinkError};
 let db = Database::in_memory()?;
 let metric = "temperature";
-let key = MetricSeries { name: metric.into(), labels: vec![] };
+let key = MetricSeries::new(metric, vec![]);
 db.insert(metric, 10, 99.0)?;
 assert_eq!(db.delete_exact(&key, 10..20)?.matched_series, 1);
 db.insert(metric, 10, 21.0)?; // Deletion allows a backfill.
 db.upsert(metric, 10, 20.5)?;
 assert_eq!(db.query(metric).collect()?, [DataPoint::new(10, 20.5)]);
 
-db.mask_exact(&key, 10..20)?;
+db.mask_exact(&key, 11..20)?; // This interval is empty.
+assert_eq!(db.masked_ranges(&key)?, vec![11..20]);
 assert!(matches!(db.insert(metric, 15, 22.0),
     Err(TsinkError::RangeMasked { timestamp: 15 })));
 db.insert(metric, 20, 21.5)?; // The end is excluded.

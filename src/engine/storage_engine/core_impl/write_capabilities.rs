@@ -1,25 +1,22 @@
 use super::super::{
     AtomicU64, AtomicU8, BTreeSet, BackgroundWorkerSupervisorState, Duration, EngineMetrics,
-    FramedWal, MemoryRetention, Mutex, PersistedIndexState, Retention, RwLock, SeriesId,
-    SeriesRegistry,
+    FramedWal, HashMap, MemoryRetention, Mutex, PersistedIndexState, RwLock, SeriesId,
+    SeriesRegistry, SeriesVisibilitySummary,
 };
 use super::metadata_publication::RuntimeMetadataDeltaWriteContext;
 use super::write_memory::{
     PersistedSealedBudgetContext, RegistryBookkeepingContext, SealedChunkPublishContext,
 };
-use super::write_visibility::{
-    ClockContext, MaterializedSeriesWriteContext, SeriesTimestampWriteContext,
-    VisibilityCacheReadContext,
-};
+use super::write_visibility::{MaterializedSeriesWriteContext, SeriesTimestampWriteContext};
 use super::ChunkContext;
 
 #[derive(Clone, Copy)]
 pub(in crate::engine::storage_engine) struct WritePrepareVisibilityContext<'a> {
-    pub(in crate::engine::storage_engine) clock: ClockContext<'a>,
     pub(in crate::engine::storage_engine) pending_series_ids: &'a RwLock<BTreeSet<SeriesId>>,
     pub(in crate::engine::storage_engine) materialized_series: &'a RwLock<BTreeSet<SeriesId>>,
-    pub(in crate::engine::storage_engine) visibility_cache: VisibilityCacheReadContext<'a>,
-    pub(in crate::engine::storage_engine) retention: Option<Retention<'a>>,
+    pub(in crate::engine::storage_engine) series_visibility_summaries:
+        &'a RwLock<HashMap<SeriesId, SeriesVisibilitySummary>>,
+    pub(in crate::engine::storage_engine) retention_cutoff: Option<i64>,
 }
 
 #[derive(Clone, Copy)]

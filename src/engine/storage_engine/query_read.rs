@@ -110,10 +110,7 @@ impl ChunkStorage {
                     membership.add(size_of::<(usize, snapshot::SeriesReadSnapshot)>())?;
                     checks.push((snapshots.len(), check));
                 }
-                let series = MetricSeries {
-                    name: key.metric,
-                    labels: key.labels,
-                };
+                let series = MetricSeries::new(key.metric, key.labels);
                 output.series(&series)?;
                 output.add(size_of::<snapshot::SeriesReadSnapshot>())?;
                 let view = self.snapshot_series_locked(id, start, end, cutoff)?;
@@ -165,10 +162,7 @@ impl ChunkStorage {
                     continue;
                 }
                 if let Some(key) = self.catalog.registry.read().decode_series_key(id) {
-                    let series = MetricSeries {
-                        name: key.metric,
-                        labels: key.labels,
-                    };
+                    let series = MetricSeries::new(key.metric, key.labels);
                     output.series(&series)?;
                     output.add(size_of::<snapshot::SeriesReadSnapshot>())?;
                     snapshots.push((series, Some(view)));

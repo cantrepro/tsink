@@ -1,13 +1,31 @@
 use super::*;
 
+fn sorted_hosts(series: &[MetricSeries]) -> Vec<&str> {
+    let mut hosts = series
+        .iter()
+        .map(|s| {
+            s.labels()
+                .iter()
+                .find(|label| label.name == "host")
+                .unwrap()
+                .value
+                .as_str()
+        })
+        .collect::<Vec<_>>();
+    hosts.sort_unstable();
+    hosts
+}
+
 fn summary_needs_exact_scan(
     summary: &super::super::super::state::SeriesVisibilitySummary,
     start: i64,
     end: i64,
 ) -> bool {
+    // A latest tick below the exclusive end proves either a match or
+    // that all points precede the window. Neither case needs a scan.
     if summary
         .latest_visible_timestamp
-        .is_none_or(|latest| latest < start)
+        .is_none_or(|latest| latest < end)
     {
         return false;
     }
@@ -79,18 +97,18 @@ fn select_series_time_range_uses_chunk_indexes() {
         .unwrap();
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].name, "cpu");
-    assert_eq!(selected[0].labels, vec![Label::new("host", "new")]);
+    assert_eq!(selected[0].labels(), vec![Label::new("host", "new")]);
 
     let _ = reopened.close();
 }
 
 #[test]
-fn select_series_time_range_uses_visibility_summary_when_visible_cache_entries_are_missing() {
+fn select_series_time_range_uses_a_summary_without_rebuilding_it() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
     let storage = ChunkStorage::new(4, None);
-    let labels = vec![Label::new("host", "summary-cache-miss")];
+    let labels = vec![Label::new("host", "summary-hit")];
 
     storage
         .insert_rows(&[
@@ -100,24 +118,7 @@ fn select_series_time_range_uses_visibility_summary_when_visible_cache_entries_a
         ])
         .unwrap();
 
-    let series_id = storage
-        .catalog
-        .registry
-        .read()
-        .resolve_existing("cpu", &labels)
-        .unwrap()
-        .series_id;
-    storage
-        .visibility
-        .series_visible_max_timestamps
-        .write()
-        .remove(&series_id);
-    storage
-        .visibility
-        .series_visible_bounded_max_timestamps
-        .write()
-        .remove(&series_id);
-
+    let generation = storage.live_series_pruning_generation();
     let summary_uses = Arc::new(AtomicUsize::new(0));
     storage.set_metadata_time_range_summary_hook(count_calls(&summary_uses));
 
@@ -125,30 +126,17 @@ fn select_series_time_range_uses_visibility_summary_when_visible_cache_entries_a
         storage
             .select_series(&SeriesSelection::new().with_metric("cpu").with_range(2..3),)
             .unwrap(),
-        vec![MetricSeries {
-            name: "cpu".to_string(),
-            labels: labels.clone(),
-        }],
+        vec![MetricSeries::new("cpu", labels.clone())],
     );
-    assert!(
-        summary_uses.load(Ordering::SeqCst) > 0,
-        "time-range metadata selection should use maintained visibility summaries even when the visible cache entry is missing",
-    );
-    assert!(
-        storage
-            .visibility
-            .series_visible_max_timestamps
-            .read()
-            .get(&series_id)
-            .is_none(),
-        "cache misses should not require a foreground visibility refresh to answer metadata reads",
-    );
+    assert_eq!(summary_uses.load(Ordering::SeqCst), 1);
+    // Replacing a summary increments the pruning generation.
+    assert_eq!(storage.live_series_pruning_generation(), generation);
 
     storage.clear_metadata_time_range_summary_hook();
 }
 
 #[test]
-fn select_series_time_range_uses_visible_timestamp_cache_before_persisted_decode() {
+fn select_series_time_range_uses_summary_before_persisted_decode() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -187,10 +175,7 @@ fn select_series_time_range_uses_visible_timestamp_cache_before_persisted_decode
         reopened
             .select_series(&SeriesSelection::new().with_metric("cpu"))
             .unwrap(),
-        vec![MetricSeries {
-            name: "cpu".to_string(),
-            labels: labels.clone(),
-        }],
+        vec![MetricSeries::new("cpu", labels.clone())],
     );
     assert!(reopened
         .select_series(
@@ -203,7 +188,7 @@ fn select_series_time_range_uses_visible_timestamp_cache_before_persisted_decode
     assert_eq!(
         persisted_decodes.load(Ordering::SeqCst),
         0,
-        "visible max timestamp cache should reject out-of-range persisted series before decode",
+        "the latest visible timestamp should reject out-of-range persisted series before decode",
     );
 
     reopened.clear_query_persisted_chunk_decode_hook();
@@ -248,10 +233,7 @@ fn select_series_time_range_sees_encoded_only_sealed_chunks_before_persistence()
         storage
             .select_series(&SeriesSelection::new().with_metric("cpu").with_range(15..25),)
             .unwrap(),
-        vec![MetricSeries {
-            name: "cpu".to_string(),
-            labels,
-        }],
+        vec![MetricSeries::new("cpu", labels)],
     );
 
     storage.close().unwrap();
@@ -296,10 +278,7 @@ fn select_series_time_range_filters_multiple_encoded_series() {
     let selection = SeriesSelection::new().with_metric("cpu").with_range(15..25);
     assert_eq!(
         storage.select_series(&selection).unwrap(),
-        vec![MetricSeries {
-            name: "cpu".to_string(),
-            labels: target_labels,
-        }],
+        vec![MetricSeries::new("cpu", target_labels)],
     );
 
     storage.close().unwrap();
@@ -358,10 +337,7 @@ fn select_series_time_range_keeps_mixed_active_and_sealed_series_visible_across_
         storage
             .select_series(&SeriesSelection::new().with_metric("cpu").with_range(35..40),)
             .unwrap(),
-        vec![MetricSeries {
-            name: "cpu".to_string(),
-            labels: labels.clone(),
-        }],
+        vec![MetricSeries::new("cpu", labels.clone())],
     );
     assert!(storage
         .select_series(&SeriesSelection::new().with_metric("cpu").with_range(38..40),)
@@ -409,10 +385,7 @@ fn select_series_time_range_respects_tombstones_exactly_for_persisted_series() {
         reopened
             .select_series(&SeriesSelection::new().with_metric("cpu").with_range(0..2),)
             .unwrap(),
-        vec![MetricSeries {
-            name: "cpu".to_string(),
-            labels,
-        }],
+        vec![MetricSeries::new("cpu", labels)],
     );
 
     let _ = reopened.close();
@@ -466,10 +439,7 @@ fn select_series_time_range_respects_retention_cutoff_exactly() {
         storage
             .select_series(&SeriesSelection::new().with_metric("cpu").with_range(35..45),)
             .unwrap(),
-        vec![MetricSeries {
-            name: "cpu".to_string(),
-            labels,
-        }],
+        vec![MetricSeries::new("cpu", labels)],
     );
 
     storage.close().unwrap();
@@ -603,9 +573,23 @@ fn select_series_time_range_uses_timestamp_search_index_for_partial_persisted_ov
     let reopened =
         reopen_persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Seconds, 8);
 
+    let exact_scans = Arc::new(AtomicUsize::new(0));
+    reopened.set_metadata_time_range_persisted_exact_scan_hook(count_calls(&exact_scans));
     let persisted_decodes = Arc::new(AtomicUsize::new(0));
     reopened.set_query_persisted_chunk_decode_hook(count_calls(&persisted_decodes));
 
+    // The latest timestamp alone proves this match, despite the coarse range.
+    assert_eq!(
+        reopened
+            .select_series(
+                &SeriesSelection::new()
+                    .with_metric("cpu")
+                    .with_range(200..201)
+            )
+            .unwrap(),
+        [MetricSeries::new("cpu", labels.clone())]
+    );
+    assert_eq!(exact_scans.load(Ordering::SeqCst), 0);
     assert!(reopened
         .select_series(&SeriesSelection::new().with_metric("cpu").with_range(50..90),)
         .unwrap()
@@ -618,10 +602,7 @@ fn select_series_time_range_uses_timestamp_search_index_for_partial_persisted_ov
                     .with_range(90..101),
             )
             .unwrap(),
-        vec![MetricSeries {
-            name: "cpu".to_string(),
-            labels,
-        }],
+        vec![MetricSeries::new("cpu", labels)],
     );
     assert_eq!(
         persisted_decodes.load(Ordering::SeqCst),
@@ -629,6 +610,8 @@ fn select_series_time_range_uses_timestamp_search_index_for_partial_persisted_ov
         "partial overlapping persisted chunks should use the timestamp search index instead of full timestamp decode",
     );
 
+    assert_eq!(exact_scans.load(Ordering::SeqCst), 2);
+    reopened.clear_metadata_time_range_persisted_exact_scan_hook();
     reopened.clear_query_persisted_chunk_decode_hook();
     reopened.close().unwrap();
 }
@@ -639,7 +622,7 @@ fn reconcile_live_metadata_indexes_uses_timestamp_search_index_for_bounded_overl
     use std::sync::Arc;
 
     let temp_dir = TempDir::new().unwrap();
-    let now = -800;
+    let now = 100;
     let labels = vec![Label::new("host", "bounded-gap")];
     let open_storage = || {
         ChunkStorage::new_with_data_path_and_options(
@@ -651,7 +634,6 @@ fn reconcile_live_metadata_indexes_uses_timestamp_search_index_for_bounded_overl
             ChunkStorageOptions {
                 timestamp_precision: TimestampPrecision::Seconds,
                 retention_window: i64::MAX,
-                future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
                 retention_enforced: true,
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
@@ -700,15 +682,33 @@ fn reconcile_live_metadata_indexes_uses_timestamp_search_index_for_bounded_overl
     reopened.set_query_persisted_chunk_decode_hook(count_calls(&persisted_decodes));
 
     reopened.reconcile_live_metadata_indexes().unwrap();
+    let id = reopened
+        .catalog
+        .registry
+        .read()
+        .resolve_existing("cpu", &labels)
+        .unwrap()
+        .series_id;
     assert_eq!(
-        reopened.bounded_recency_reference_timestamp(),
-        Some(100),
-        "bounded recency should fall back to the latest timestamp at or below the future-skew cutoff",
+        reopened
+            .with_series_visibility_summaries(|summaries| summaries[&id].latest_visible_timestamp),
+        Some(200)
+    );
+    let selection = SeriesSelection::new().with_metric("cpu");
+    assert!(reopened
+        .select_series(&selection.clone().with_range(90..100))
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        reopened
+            .select_series(&selection.with_range(90..101))
+            .unwrap(),
+        [MetricSeries::new("cpu", labels)]
     );
     assert_eq!(
         persisted_decodes.load(Ordering::SeqCst),
         0,
-        "bounded overlap cache repair should use the timestamp search index instead of full timestamp decode",
+        "bounded overlap discovery should use the timestamp search index instead of full timestamp decode",
     );
 
     reopened.clear_query_persisted_chunk_decode_hook();
@@ -828,25 +828,15 @@ fn select_series_time_range_segment_prune_keeps_overlap_bitmap_bounded_to_candid
     storage.set_metadata_time_range_segment_spill_hook(count_calls(&segment_spills));
     storage.set_metadata_time_range_persisted_exact_scan_hook(count_calls(&persisted_exact_scans));
 
-    let mut selected_hosts = storage
+    let selected = storage
         .select_series(
             &SeriesSelection::new()
                 .with_metric("cpu")
                 .with_matcher(SeriesMatcher::equal("tenant", "tenant-target"))
                 .with_range(0..20),
         )
-        .unwrap()
-        .into_iter()
-        .map(|series| {
-            series
-                .labels
-                .into_iter()
-                .find(|label| label.name == "host")
-                .unwrap()
-                .value
-        })
-        .collect::<Vec<_>>();
-    selected_hosts.sort();
+        .unwrap();
+    let selected_hosts = sorted_hosts(&selected);
 
     let expected_hosts = (0..matching_series)
         .map(|series_idx| format!("host-{series_idx:04}"))
@@ -924,20 +914,10 @@ fn select_series_time_range_segment_prunes_persisted_exact_scans_at_high_cardina
     let persisted_exact_scans = Arc::new(AtomicUsize::new(0));
     reopened.set_metadata_time_range_persisted_exact_scan_hook(count_calls(&persisted_exact_scans));
 
-    let mut selected_hosts = reopened
+    let selected = reopened
         .select_series(&SeriesSelection::new().with_metric("cpu").with_range(0..20))
-        .unwrap()
-        .into_iter()
-        .map(|series| {
-            series
-                .labels
-                .into_iter()
-                .find(|label| label.name == "host")
-                .unwrap()
-                .value
-        })
-        .collect::<Vec<_>>();
-    selected_hosts.sort();
+        .unwrap();
+    let selected_hosts = sorted_hosts(&selected);
 
     let expected_hosts = (0..matching_series)
         .map(|series_idx| format!("host-{series_idx:04}"))
@@ -1026,20 +1006,10 @@ fn select_series_time_range_segment_series_summaries_prune_truncated_old_history
     let persisted_exact_scans = Arc::new(AtomicUsize::new(0));
     reopened.set_metadata_time_range_persisted_exact_scan_hook(count_calls(&persisted_exact_scans));
 
-    let mut selected_hosts = reopened
+    let selected = reopened
         .select_series(&SeriesSelection::new().with_metric("cpu").with_range(0..20))
-        .unwrap()
-        .into_iter()
-        .map(|series| {
-            series
-                .labels
-                .into_iter()
-                .find(|label| label.name == "host")
-                .unwrap()
-                .value
-        })
-        .collect::<Vec<_>>();
-    selected_hosts.sort();
+        .unwrap();
+    let selected_hosts = sorted_hosts(&selected);
 
     let expected_hosts = (0..matching_series)
         .map(|series_idx| format!("host-{series_idx:04}"))
@@ -1223,24 +1193,14 @@ fn select_series_time_range_segment_prune_respects_retention_cutoff() {
     let persisted_exact_scans = Arc::new(AtomicUsize::new(0));
     reopened.set_metadata_time_range_persisted_exact_scan_hook(count_calls(&persisted_exact_scans));
 
-    let mut selected_hosts = reopened
+    let selected = reopened
         .select_series(
             &SeriesSelection::new()
                 .with_metric("cpu")
                 .with_range(0..1_005),
         )
-        .unwrap()
-        .into_iter()
-        .map(|series| {
-            series
-                .labels
-                .into_iter()
-                .find(|label| label.name == "host")
-                .unwrap()
-                .value
-        })
-        .collect::<Vec<_>>();
-    selected_hosts.sort();
+        .unwrap();
+    let selected_hosts = sorted_hosts(&selected);
 
     let expected_hosts = (0..matching_series)
         .map(|series_idx| format!("host-{series_idx:04}"))
@@ -1329,24 +1289,14 @@ fn select_series_time_range_bucket_prunes_truncated_gap_history_at_high_cardinal
     let persisted_exact_scans = Arc::new(AtomicUsize::new(0));
     reopened.set_metadata_time_range_persisted_exact_scan_hook(count_calls(&persisted_exact_scans));
 
-    let mut selected_hosts = reopened
+    let selected = reopened
         .select_series(
             &SeriesSelection::new()
                 .with_metric("cpu")
                 .with_range(500..520),
         )
-        .unwrap()
-        .into_iter()
-        .map(|series| {
-            series
-                .labels
-                .into_iter()
-                .find(|label| label.name == "host")
-                .unwrap()
-                .value
-        })
-        .collect::<Vec<_>>();
-    selected_hosts.sort();
+        .unwrap();
+    let selected_hosts = sorted_hosts(&selected);
 
     let expected_hosts = (0..matching_series)
         .map(|series_idx| format!("host-{series_idx:04}"))

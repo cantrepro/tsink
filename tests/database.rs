@@ -240,7 +240,7 @@ fn streaming_series_preserves_input_order_and_can_reuse_the_output_buffer() -> R
         .flat_map(|s| {
             s.points
                 .into_iter()
-                .map(move |p| (s.series.labels.clone(), p))
+                .map(move |p| (s.series.labels().to_vec(), p))
         })
         .collect::<Vec<_>>();
     assert_eq!(expected.len(), 9);
@@ -249,17 +249,17 @@ fn streaming_series_preserves_input_order_and_can_reuse_the_output_buffer() -> R
     for item in &series {
         for point in db
             .query(&item.name)
-            .labels(&item.labels)
+            .labels(item.labels())
             .range(1..4)
             .iter()?
         {
-            rows.push((item.labels.clone(), point?));
+            rows.push((item.labels().to_vec(), point?));
         }
     }
     assert_eq!(rows, expected);
     let mut points = vec![DataPoint::new(-1, 3)];
     db.query("level")
-        .labels(&series[0].labels)
+        .labels(series[0].labels())
         .collect_into(&mut points)?;
     assert_eq!(points.len(), 3);
     db.query("missing").collect_into(&mut points)?;
@@ -430,7 +430,7 @@ fn indexed_matchers_agree_with_full_value_matching() -> Result<()> {
                                     return false;
                                 }
                                 let value = series
-                                    .labels
+                                    .labels()
                                     .iter()
                                     .find(|l| l.name == name)
                                     .map_or("", |l| l.value.as_str());

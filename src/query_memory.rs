@@ -86,7 +86,7 @@ impl ReadCharge {
 
     pub(crate) fn series(&mut self, key: &MetricSeries) -> Result<()> {
         if self.enabled() {
-            let bytes = key.labels.iter().fold(
+            let bytes = key.labels().iter().fold(
                 size_of::<crate::SeriesPoints>().saturating_add(key.name.len()),
                 |bytes, label| {
                     bytes

@@ -69,19 +69,13 @@ fn flush_pipeline_defers_unknown_dirty_reconcile_to_background_refresh() {
     );
     assert_eq!(
         storage.list_metrics().unwrap(),
-        vec![MetricSeries {
-            name: "flush_dirty_reconcile".to_string(),
-            labels: labels.clone(),
-        }]
+        vec![MetricSeries::new("flush_dirty_reconcile", labels.clone())]
     );
     assert_eq!(
         storage
             .select_series(&SeriesSelection::new().with_metric("flush_dirty_reconcile"))
             .unwrap(),
-        vec![MetricSeries {
-            name: "flush_dirty_reconcile".to_string(),
-            labels: labels.clone(),
-        }]
+        vec![MetricSeries::new("flush_dirty_reconcile", labels.clone())]
     );
     assert!(
         full_scans.load(Ordering::SeqCst) == 0,

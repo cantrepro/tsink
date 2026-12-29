@@ -15,10 +15,28 @@ can repair indexes, replay the WAL, finish interrupted edits and apply
 retention. Restore a backup to a disposable directory before inspection.
 Do not move the directory or replace its files while a handle owns it.
 
-The additions since 1.1.1 use the same v1 files. Keep the original unit
-and durability settings. Review [cardinality and expiry](configuration.md#timestamps-and-expiry)
-if your application depends on an expired key retaining its type under
-a finite limit. Back up first and close cleanly before switching binaries.
+### Breaking changes in 1.3.0
+
+The v1 storage format, checksums and existing masks are unchanged.
+Keep the original timestamp unit and durability settings. Back up first
+and close cleanly before switching binaries. Cargo requirements like
+`"1.1.1"` and `"1.2.0"` can select 1.3.0 on an update even though
+it breaks source compatibility. Test downstream callers before updating.
+
+- Replace key struct literals with `MetricSeries::new(name, labels)`.
+  Use `key.labels()` to borrow the canonical slice. To change labels,
+  build another key. Deserialization also orders labels.
+- Remove calls to `Config::with_retention_future_skew`. With retention,
+  the cutoff is always wall time minus the duration. [Cleanup](configuration.md#timestamps-and-expiry)
+  can retire an unmasked key and its value family even without a series limit.
+- Unbounded [downsampling](queries.md#aggregation-and-windows) aligns to
+  Unix epoch zero, including an explicit `i64::MIN`. A finite range start
+  still sets the origin.
+- `mask_exact` now excludes the whole interval on an existing key, even
+  across gaps. Handle `TsinkError::SeriesNotFound` if it has neither live
+  points nor a permanent mask. Use `mask` for visible range matches only.
+
+### Earlier v1 changes
 
 You can open a clean 1.0 directory directly in tsink 1.1. Previously recorded
 deletion ranges remain permanent masks. Change callers that need that behavior to
@@ -26,8 +44,6 @@ deletion ranges remain permanent masks. Change callers that need that behavior t
 batches. New calls to `db.delete(&selection)` allow backfills. Verify
 corrections using the [editing examples](queries.md#deletion).
 
-The default retention cutoff now uses wall time. To keep the earlier
-15-minute allowance, set `with_retention_future_skew(Duration::from_secs(900))`.
 To preserve rejection of older partitions at the active-head limit, set
 `with_reject_late_writes(true)`. Review the [memory budgets](configuration.md#memory-and-log-space)
 if admission previously depended on virtual mapping lengths.
@@ -65,9 +81,9 @@ For [batched reads](queries.md#order-and-visibility), keep one
    Call `close()` and reopen before comparing series, sample counts,
    time bounds and representative typed values against the export.
 4. Account for permanent masks separately. An export of visible points
-   omits exclusion rules. `mask` needs a matching visible point in the
-   range. Preserve rules in the application when the export contains no
-   such point. Verify backfills before switching over.
+   omits exclusion rules. Use `mask_exact` to restore exclusions on
+   imported keys, including gaps. Keep rules in the application for keys
+   with no live points or masks. Verify backfills before switching over.
 5. Reapply the intended retention, durability and resource limits on
    each open. Keep the original directory until the migration is verified.
 

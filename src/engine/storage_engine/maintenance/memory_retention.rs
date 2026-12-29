@@ -41,7 +41,7 @@ impl MemoryRetention<'_> {
         if !due(now) {
             return Ok(());
         }
-        let cutoff = storage.reclamation_cutoff(now);
+        let cutoff = storage.retention_cutoff_at(now);
         // Stage only boundary chunks. Fully expired chunks can be dropped
         // directly, even if an idle database has accumulated a large backlog.
         let mut replacements = BTreeMap::new();

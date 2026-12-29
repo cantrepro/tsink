@@ -39,7 +39,7 @@ fn list_metrics_hides_new_series_until_samples_are_committed() {
         .list_metrics()
         .unwrap()
         .into_iter()
-        .any(|series| series.name == metric && series.labels == labels);
+        .any(|series| series.name == metric && series.labels() == labels);
     assert!(!has_metric);
 
     release_hook.wait();
@@ -86,7 +86,7 @@ fn list_metrics_hides_staged_series_until_memory_ingest_finishes() {
         .list_metrics()
         .unwrap()
         .into_iter()
-        .any(|series| series.name == metric && series.labels == labels);
+        .any(|series| series.name == metric && series.labels() == labels);
     assert!(!has_metric);
 
     release_hook.wait();
@@ -189,7 +189,7 @@ fn listing_uses_live_registry_with_multiple_wal_segments() {
         .list_metrics()
         .unwrap()
         .into_iter()
-        .any(|series| series.name == metric && series.labels == labels);
+        .any(|series| series.name == metric && series.labels() == labels);
     assert!(!has_metric);
 
     release_hook.wait();
@@ -253,6 +253,9 @@ fn list_metrics_racing_revival_write_does_not_prune_materialized_series() {
     let reader = thread::spawn(move || reader_storage.list_metrics());
 
     entered_hook.wait();
+    // Keep the same ID bound during the sweep. With another admitted
+    // writer, the revival must defer retirement without waiting.
+    let other = storage.runtime.write_limiter.acquire();
     storage
         .insert_rows(&[Row::with_labels(
             metric,
@@ -260,6 +263,8 @@ fn list_metrics_racing_revival_write_does_not_prune_materialized_series() {
             DataPoint::new(30, 2.0),
         )])
         .unwrap();
+    assert!(storage.retention_prune_pending());
+    drop(other);
     release_hook.wait();
 
     let reader_result = reader.join().unwrap();
@@ -269,10 +274,7 @@ fn list_metrics_racing_revival_write_does_not_prune_materialized_series() {
     assert_eq!(storage.materialized_series_snapshot(), vec![series_id]);
     assert_eq!(
         storage.list_metrics().unwrap(),
-        vec![MetricSeries {
-            name: metric.to_string(),
-            labels,
-        }],
+        vec![MetricSeries::new(metric, labels)],
     );
 }
 
@@ -425,7 +427,7 @@ fn def_only_wal_series_stays_hidden_across_reopen() {
             .list_metrics()
             .unwrap()
             .into_iter()
-            .any(|series| series.name == metric && series.labels == labels);
+            .any(|series| series.name == metric && series.labels() == labels);
         assert!(!has_phantom);
 
         storage.close().unwrap();
@@ -442,7 +444,7 @@ fn def_only_wal_series_stays_hidden_across_reopen() {
         .list_metrics()
         .unwrap()
         .into_iter()
-        .any(|series| series.name == metric && series.labels == labels);
+        .any(|series| series.name == metric && series.labels() == labels);
     assert!(!has_phantom);
 
     reopened.close().unwrap();

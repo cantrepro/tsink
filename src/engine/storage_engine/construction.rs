@@ -159,7 +159,6 @@ impl ChunkStorage {
         RuntimeConfigState {
             timestamp_precision: options.timestamp_precision,
             retention_window: options.retention_window.max(0),
-            future_skew_window: options.future_skew_window.max(0),
             retention_enforced: options.retention_enforced,
             partition_window: options.partition_window.max(1),
             reject_late_writes: options.reject_late_writes,

@@ -1,5 +1,5 @@
 //! Time foreground cleanup separately from ingest and the initial flush.
-//! The unlimited control uses the 1.1 policy. Inputs are identical in each pair.
+//! Both admission limits use the same inputs and retirement policy.
 use super::*;
 
 fn disk_bytes(root: &Path) -> std::io::Result<u64> {
@@ -109,15 +109,7 @@ fn exercise(disk: bool, capped: bool, stable: usize, hot: i64) -> Result<()> {
             pinned.collect::<Result<Vec<_>>>()?,
             [DataPoint::new(now - 80, now)]
         );
-        assert_eq!(
-            db.stats().series,
-            stable
-                + if capped {
-                    0
-                } else {
-                    ROTATE * (round as usize + 1)
-                }
-        );
+        assert_eq!(db.stats().series, stable);
         if round == 0 {
             first = resources(&engine, root.path())?;
         }

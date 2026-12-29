@@ -112,10 +112,7 @@ fn check_masked_event(db: &Database) -> Result<()> {
     assert_eq!(db.query("event").collect()?, visible);
     assert_eq!(db.query("event").latest()?.as_ref(), visible.first());
     assert_eq!(db.read_metric("event", 0..20)?[0].points, visible);
-    let series = MetricSeries {
-        name: "event".into(),
-        labels: vec![],
-    };
+    let series = MetricSeries::new("event", vec![]);
     assert_eq!(db.read_many(&[series], 0..20)?[0].points, visible);
     Ok(())
 }
@@ -134,16 +131,10 @@ fn read_metric_does_not_charge_for_keys_of_hidden_series() -> Result<()> {
     assert!(db.read_metric("event", 10..11)?.is_empty());
     let visible = db.read_metric("event", 0..20)?;
     assert_eq!(visible.len(), 1);
-    assert!(visible[0].series.labels.is_empty());
+    assert!(visible[0].series.labels().is_empty());
     assert_eq!(visible[0].points, [DataPoint::new(11, 2)]);
     // read_many returns the requested key even when its point list is empty.
-    read_limit(db.read_many(
-        &[MetricSeries {
-            name: "event".into(),
-            labels: labels.to_vec(),
-        }],
-        0..20,
-    ));
+    read_limit(db.read_many(&[MetricSeries::new("event", labels.to_vec())], 0..20));
     assert_eq!(db.stats().query_memory_bytes, 0);
     db.close()
 }
@@ -282,13 +273,7 @@ fn streaming_reads_fit_when_collection_and_exact_median_do_not() -> Result<()> {
     read_limit(q.clone().downsample(1, Aggregation::First));
     read_limit(q.clone().aggregate(Aggregation::Median));
     read_limit(db.read_metric("n", 0..1024));
-    read_limit(db.read_many(
-        &[MetricSeries {
-            name: "n".into(),
-            labels: vec![],
-        }],
-        0..1024,
-    ));
+    read_limit(db.read_many(&[MetricSeries::new("n", vec![])], 0..1024));
     assert_eq!(db.stats().query_memory_bytes, 0);
     assert_eq!(q.clone().limit(4).collect()?.len(), 4);
     assert_eq!(q.clone().downsample(256, Aggregation::Mean)?.len(), 4);
@@ -326,7 +311,7 @@ fn compressed_repeated_payloads_reserve_decoded_bytes_before_expanding() -> Resu
 #[test]
 fn edit_admission_covers_new_indexes_and_full_deletion_releases_them() -> Result<()> {
     // Fill a typical hash table exactly so overwriting a key cannot
-    // accidentally double the size of the visibility caches.
+    // accidentally double the size of the visibility or chunk indexes.
     let rows = (0..224)
         .map(|sensor| {
             Row::with_labels(

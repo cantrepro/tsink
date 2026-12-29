@@ -479,7 +479,6 @@ fn background_flush_seals_rotated_partition_before_reaching_chunk_cap() {
         ChunkStorageOptions {
             timestamp_precision: TimestampPrecision::Nanoseconds,
             retention_window: i64::MAX,
-            future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
             partition_window: 1,
             max_active_partition_heads_per_series:

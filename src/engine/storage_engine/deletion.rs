@@ -13,7 +13,7 @@ pub(super) enum EditTarget<'a> {
 impl<'a> EditTarget<'a> {
     pub(super) fn exact(series: &'a MetricSeries, range: Range<i64>) -> Result<Self> {
         let Range { start, end } = range;
-        ChunkStorage::validate_select_request(&series.name, &series.labels, start, end)?;
+        ChunkStorage::validate_select_request(&series.name, series.labels(), start, end)?;
         Ok(Self::Exact(series, TombstoneRange { start, end }))
     }
 
@@ -27,21 +27,24 @@ impl<'a> EditTarget<'a> {
         }
     }
 
-    pub(super) fn matching_ids(&self, storage: &ChunkStorage) -> Result<Vec<SeriesId>> {
+    pub(super) fn matching_ids(
+        &self,
+        storage: &ChunkStorage,
+        cutoff: i64,
+    ) -> Result<Vec<SeriesId>> {
         match self {
-            Self::Selection(filter) => storage.matching_series_ids(filter),
+            Self::Selection(filter) => storage.matching_series_ids(filter, cutoff),
             Self::Exact(key, range) => {
-                let resolved = storage
-                    .catalog
-                    .registry
-                    .read()
-                    .resolve_existing(&key.name, &key.labels);
-                let Some(series) = resolved else {
+                let Some(id) = storage.resolve_exact_id(key) else {
                     return Ok(Vec::new());
                 };
-                let ids = std::iter::once(series.series_id).collect();
+                let ids = std::iter::once(id).collect();
                 Ok(storage
-                    .series_postings_with_data_in_time_range(ids, range.start, range.end)?
+                    .series_postings_with_data_in_time_range(
+                        ids,
+                        range.start.max(cutoff),
+                        range.end,
+                    )?
                     .into_iter()
                     .collect())
             }
@@ -50,6 +53,14 @@ impl<'a> EditTarget<'a> {
 }
 
 impl ChunkStorage {
+    fn resolve_exact_id(&self, key: &MetricSeries) -> Option<SeriesId> {
+        self.catalog
+            .registry
+            .read()
+            .resolve_existing(&key.name, key.labels())
+            .map(|series| series.series_id)
+    }
+
     // Live writers hold a permit. Mask changes and edits require all permits.
     // Replay may contain legitimate writes committed before a durable mask.
     pub(super) fn check_masked_rows<'a>(
@@ -139,23 +150,18 @@ impl ChunkStorage {
     pub(crate) fn masked_ranges(&self, series: &MetricSeries) -> Result<Vec<Range<i64>>> {
         self.ensure_open()?;
         crate::validation::validate_metric(&series.name)?;
-        crate::validation::validate_labels(&series.labels)?;
+        crate::validation::validate_labels(series.labels())?;
         // Discovery omits fully hidden keys. Resolve directly under the
         // same fence as mask publication. Both load and merge normalize
         // the intervals, including adjacency at the timestamp extremes.
         let _visibility = self.visibility_read_fence();
         self.ensure_open()?;
-        let Some(binding) = self
-            .catalog
-            .registry
-            .read()
-            .resolve_existing(&series.name, &series.labels)
-        else {
+        let Some(id) = self.resolve_exact_id(series) else {
             return Ok(Vec::new());
         };
         let masks = self.visibility.tombstones.read();
         Ok(masks
-            .get(&binding.series_id)
+            .get(&id)
             .into_iter()
             .flatten()
             .map(|r| r.start..r.end)
@@ -173,7 +179,22 @@ impl ChunkStorage {
             .write_limiter
             .acquire_all(self.runtime.write_timeout)?;
         self.ensure_open()?;
-        let series_ids = target.matching_ids(self)?;
+        let series_ids = match target {
+            EditTarget::Selection(filter) => self
+                .matching_series_ids(&filter, self.active_retention_cutoff().unwrap_or(i64::MIN))?,
+            EditTarget::Exact(key, _) => {
+                // Exact masks target a live or already masked identity, even
+                // when the requested interval contains no points.
+                let id = self
+                    .resolve_exact_id(key)
+                    .ok_or(TsinkError::SeriesNotFound)?;
+                let masked = self.visibility.tombstones.read().contains_key(&id);
+                if !masked && self.live_series_ids([id], false)?.is_empty() {
+                    return Err(TsinkError::SeriesNotFound);
+                }
+                vec![id]
+            }
+        };
         if series_ids.is_empty() {
             return Ok(DeleteSeriesResult::default());
         }

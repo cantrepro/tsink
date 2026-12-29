@@ -443,9 +443,10 @@ fn cached_missing_label_selector_sees_concurrent_new_series() {
 
     let missing_after = storage.select_series(&missing_selection).unwrap();
     assert_eq!(missing_after.len(), expected_missing);
-    assert!(missing_after.iter().all(
-        |series| series.name == metric && series.labels.iter().all(|label| label.name != "job")
-    ));
+    assert!(missing_after
+        .iter()
+        .all(|series| series.name == metric
+            && series.labels().iter().all(|label| label.name != "job")));
 }
 
 #[test]

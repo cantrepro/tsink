@@ -1,16 +1,6 @@
 use super::*;
 
 impl ChunkStorage {
-    pub(super) fn accumulate_max_timestamp(current: &mut Option<i64>, candidate: Option<i64>) {
-        if let Some(candidate) = candidate {
-            *current = Some(
-                current
-                    .map(|existing| existing.max(candidate))
-                    .unwrap_or(candidate),
-            );
-        }
-    }
-
     pub(super) fn normalize_series_ids(mut series_ids: Vec<SeriesId>) -> Vec<SeriesId> {
         series_ids.sort_unstable();
         series_ids.dedup();
@@ -46,38 +36,29 @@ impl ChunkStorage {
         &self,
         loaded_segments: Vec<IndexedSegment>,
         loaded_series: &[PersistedSeries],
-    ) -> Result<PersistedSegmentsStateUpdate> {
+    ) -> Result<Vec<SeriesId>> {
         let publication = self.lifecycle_publication_context();
         let metadata_delta = publication.runtime_metadata_delta;
-        let state_update = Self::with_lifecycle_persisted_index_publication(
-            publication,
-            move |persisted_index| -> Result<PersistedSegmentsStateUpdate> {
-                let mut state_update = PersistedSegmentsStateUpdate::default();
-                for segment in loaded_segments {
-                    let segment_lane = self.persisted_segment_location_for_root(&segment.root)?;
-                    let (segment_series, segment_max_ts) = Self::insert_indexed_segment_into_state(
-                        segment_lane,
-                        persisted_index,
-                        segment,
-                    );
-                    state_update.affected_series.extend(segment_series);
-                    Self::accumulate_max_timestamp(
-                        &mut state_update.loaded_max_timestamp,
-                        segment_max_ts,
-                    );
-                }
-
-                state_update.affected_series =
-                    Self::normalize_series_ids(state_update.affected_series);
-                Self::insert_loaded_series_into_merged_postings(persisted_index, loaded_series);
-                metadata_delta.reconcile_series_ids_locked(
+        Self::with_lifecycle_persisted_index_publication(publication, move |persisted_index| {
+            let mut affected_series = Vec::new();
+            for segment in loaded_segments {
+                let lane = self.persisted_segment_location_for_root(&segment.root)?;
+                affected_series.extend(Self::insert_indexed_segment_into_state(
+                    lane,
                     persisted_index,
-                    state_update.affected_series.iter().copied(),
-                );
-                Ok(state_update)
-            },
-        )?;
-        Ok(state_update)
+                    segment,
+                ));
+            }
+            // After a partial replacement, deleted buckets can make a full
+            // table grow even if no new series were added.
+            persisted_index.shrink_reference_tables();
+            let affected_series = Self::normalize_series_ids(affected_series);
+            self.cancel_retirement_for_persisted_ids(&affected_series);
+            Self::insert_loaded_series_into_merged_postings(persisted_index, loaded_series);
+            metadata_delta
+                .reconcile_series_ids_locked(persisted_index, affected_series.iter().copied());
+            Ok(affected_series)
+        })
     }
 
     pub(super) fn apply_segment_root_removal_state_update(
@@ -86,40 +67,37 @@ impl ChunkStorage {
     ) -> Result<PersistedSegmentRemovalStateUpdate> {
         let publication = self.lifecycle_publication_context();
         let metadata_delta = publication.runtime_metadata_delta;
-        let state_update = Self::with_lifecycle_persisted_index_publication(
-            publication,
-            |persisted_index| -> Result<PersistedSegmentRemovalStateUpdate> {
-                let mut affected_series = Vec::new();
-                let mut fully_removed_series = BTreeSet::new();
-                let mut removed_any = false;
+        Self::with_lifecycle_persisted_index_publication(publication, |persisted_index| {
+            let mut affected_series = Vec::new();
+            for root in roots {
+                Self::remove_segment_root_from_state(persisted_index, root, &mut affected_series);
+            }
 
-                for root in roots {
-                    let (removed_series, removed_from_postings) =
-                        Self::remove_segment_root_from_state(persisted_index, root);
-                    removed_any |= !removed_series.is_empty();
-                    affected_series.extend(removed_series);
-                    fully_removed_series.extend(removed_from_postings);
+            let affected_series = Self::normalize_series_ids(affected_series);
+            let mut fully_removed_series = Vec::new();
+            for &id in &affected_series {
+                match persisted_index.chunk_refs.get_mut(&id) {
+                    None => fully_removed_series.push(id),
+                    // Compaction installs outputs before removing inputs.
+                    // Release room for both generations once inputs are gone.
+                    Some(refs) if refs.capacity() / 2 >= refs.len() => refs.shrink_to_fit(),
+                    Some(_) => {}
                 }
-
-                let affected_series = Self::normalize_series_ids(affected_series);
-                let fully_removed_series =
-                    fully_removed_series.into_iter().collect::<Vec<SeriesId>>();
-                // This also covers a retry that installs an already committed
-                // retention inventory after an interrupted publication.
-                self.queue_retention_candidates(fully_removed_series.iter().copied());
-                self.remove_series_ids_from_merged_postings(
-                    persisted_index,
-                    &fully_removed_series,
-                )?;
-                metadata_delta
-                    .reconcile_series_ids_locked(persisted_index, affected_series.iter().copied());
-                Ok(PersistedSegmentRemovalStateUpdate {
-                    removed_any,
-                    affected_series,
-                })
-            },
-        )?;
-        Ok(state_update)
+            }
+            if fully_removed_series.len() < affected_series.len() {
+                persisted_index.shrink_reference_tables();
+            }
+            // This also covers a retry that installs an already committed
+            // retention inventory after an interrupted publication.
+            self.queue_retention_candidates(fully_removed_series.iter().copied());
+            self.remove_series_ids_from_merged_postings(persisted_index, &fully_removed_series)?;
+            metadata_delta
+                .reconcile_series_ids_locked(persisted_index, affected_series.iter().copied());
+            Ok(PersistedSegmentRemovalStateUpdate {
+                removed_any: !affected_series.is_empty(),
+                affected_series,
+            })
+        })
     }
 
     pub(super) fn prepare_persisted_index_install(
@@ -132,15 +110,13 @@ impl ChunkStorage {
             ..
         } = loaded;
         let mut persisted_index = PersistedIndexState::default();
-        let mut loaded_max_timestamp = None;
         for indexed_segment in indexed_segments {
             let segment_lane = self.persisted_segment_location_for_root(&indexed_segment.root)?;
-            let (_, segment_max_ts) = Self::insert_indexed_segment_into_state(
+            Self::insert_indexed_segment_into_state(
                 segment_lane,
                 &mut persisted_index,
                 indexed_segment,
             );
-            Self::accumulate_max_timestamp(&mut loaded_max_timestamp, segment_max_ts);
         }
 
         let persisted_series_ids =
@@ -148,7 +124,6 @@ impl ChunkStorage {
         Ok(PreparedPersistedIndexInstall {
             persisted_index,
             persisted_series_ids,
-            loaded_max_timestamp,
             next_segment_id: next_segment_id.max(1),
         })
     }
@@ -175,7 +150,6 @@ impl ChunkStorage {
         let PreparedPersistedIndexInstall {
             persisted_index,
             persisted_series_ids,
-            loaded_max_timestamp,
             next_segment_id,
         } = prepared;
         let publication = self.lifecycle_publication_context();
@@ -191,7 +165,6 @@ impl ChunkStorage {
         self.install_visible_persisted_state(PersistedVisibleStateInstall {
             refresh_series_ids: persisted_series_ids,
             mark_refreshed_series_materialized: true,
-            loaded_max_timestamp,
             next_segment_id: Some(next_segment_id),
         })
     }
@@ -200,7 +173,7 @@ impl ChunkStorage {
         segment_lane: SegmentLaneFamily,
         persisted_index: &mut PersistedIndexState,
         indexed_segment: IndexedSegment,
-    ) -> (Vec<SeriesId>, Option<i64>) {
+    ) -> Vec<SeriesId> {
         debug_assert!(
             indexed_segment.manifest.series_count == 0
                 || indexed_segment.postings.series_postings.is_empty()
@@ -210,7 +183,7 @@ impl ChunkStorage {
         );
         let root = indexed_segment.root;
         if persisted_index.segments_by_root.contains_key(&root) {
-            return (Vec::new(), None);
+            return Vec::new();
         }
         persisted_index.segment_maps.insert(
             persisted_index.next_segment_slot,
@@ -233,7 +206,7 @@ impl ChunkStorage {
         root: PathBuf,
         segment_manifest: crate::engine::segment::SegmentManifest,
         chunk_entries: &[crate::engine::index::ChunkIndexEntry],
-    ) -> (Vec<SeriesId>, Option<i64>) {
+    ) -> Vec<SeriesId> {
         let segment_level = segment_manifest.level;
         let segment_slot = persisted_index.next_segment_slot;
         let mut refs_by_series = HashMap::<SeriesId, Vec<PersistedChunkRef>>::new();
@@ -242,13 +215,11 @@ impl ChunkStorage {
             .zip(segment_manifest.max_ts)
             .map(|(min_ts, max_ts)| state::PersistedSegmentTimeBucketIndex::new(min_ts, max_ts));
         let mut affected_series = BTreeSet::new();
-        let mut loaded_max_timestamp: Option<i64> = None;
         let mut next_chunk_sequence = persisted_index.next_chunk_sequence.max(1);
 
         for entry in chunk_entries {
             let sequence = next_chunk_sequence;
             next_chunk_sequence = sequence.saturating_add(1);
-            Self::accumulate_max_timestamp(&mut loaded_max_timestamp, Some(entry.max_ts));
 
             let chunk_ref = PersistedChunkRef {
                 level: segment_level,
@@ -315,7 +286,7 @@ impl ChunkStorage {
             },
         );
 
-        (affected_series.into_iter().collect(), loaded_max_timestamp)
+        affected_series.into_iter().collect()
     }
 
     // Estimate net growth across the whole edit, including survivor
@@ -401,37 +372,41 @@ impl ChunkStorage {
     fn remove_segment_root_from_state(
         persisted_index: &mut PersistedIndexState,
         root: &Path,
-    ) -> (Vec<SeriesId>, Vec<SeriesId>) {
-        let Some(mut removed_segment) = persisted_index.segments_by_root.remove(root) else {
-            return (Vec::new(), Vec::new());
+        affected_series: &mut Vec<SeriesId>,
+    ) {
+        let Some(removed_segment) = persisted_index.segments_by_root.remove(root) else {
+            return;
         };
 
         persisted_index
             .segment_maps
             .remove(&removed_segment.segment_slot);
-        let mut affected_series = BTreeSet::new();
-        let mut fully_removed_series = Vec::new();
-        for (series_id, removed_refs) in std::mem::take(&mut removed_segment.chunk_refs_by_series) {
-            affected_series.insert(series_id);
+        if persisted_index.segments_by_root.is_empty() {
+            // The last segment owns all remaining references. Clearing the
+            // tables also frees deleted buckets for an equal-sized replacement.
+            persisted_index.chunk_refs.clear();
+            persisted_index.chunk_timestamp_indexes.clear();
+            affected_series.extend(removed_segment.chunk_refs_by_series.into_keys());
+            return;
+        }
+
+        for (series_id, removed_refs) in removed_segment.chunk_refs_by_series {
+            affected_series.push(series_id);
             for removed_ref in &removed_refs {
                 persisted_index
                     .chunk_timestamp_indexes
                     .remove(&removed_ref.sequence);
             }
-            let mut remove_series = false;
-            if let Some(existing_refs) = persisted_index.chunk_refs.get_mut(&series_id) {
-                // A slot identifies one root. Scan the list once even when
-                // the retired segment contained many chunks of this series.
-                existing_refs
-                    .retain(|candidate| candidate.segment_slot != removed_segment.segment_slot);
-                remove_series = existing_refs.is_empty();
-            }
-            if remove_series {
+            let Some(existing_refs) = persisted_index.chunk_refs.get_mut(&series_id) else {
+                continue;
+            };
+            // A slot identifies one root. Scan the list once even when
+            // the retired segment contained many chunks of this series.
+            existing_refs
+                .retain(|candidate| candidate.segment_slot != removed_segment.segment_slot);
+            if existing_refs.is_empty() {
                 persisted_index.chunk_refs.remove(&series_id);
-                fully_removed_series.push(series_id);
             }
         }
-
-        (affected_series.into_iter().collect(), fully_removed_series)
     }
 }

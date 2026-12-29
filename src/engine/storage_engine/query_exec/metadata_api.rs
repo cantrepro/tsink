@@ -9,6 +9,7 @@ impl ChunkStorage {
         self.ensure_open()?;
         self.request_background_persisted_refresh_if_needed();
         let generation_before = self.live_series_pruning_generation();
+        let cutoff = self.active_retention_cutoff().unwrap_or(i64::MIN);
         let mut listed = Vec::new();
         let mut dead_series_ids = Vec::new();
         let mut cursor = None;
@@ -20,7 +21,7 @@ impl ChunkStorage {
             }
 
             cursor = page.last().copied();
-            self.append_live_metric_series_page(&page, &mut listed, &mut dead_series_ids)?;
+            self.append_live_metric_series_page(&page, cutoff, &mut listed, &mut dead_series_ids)?;
 
             if page.len() < METADATA_LIST_PAGE_SIZE {
                 break;
@@ -36,16 +37,13 @@ impl ChunkStorage {
         let _bindings = self.catalog.edit_publication.read();
         self.ensure_open()?;
         self.request_background_persisted_refresh_if_needed();
-        #[cfg(test)]
-        if selection.normalized_time_range()?.is_some() {
-            self.invoke_metadata_time_range_summary_hook();
-        }
         self.select_series_impl(selection)
     }
 
     fn append_live_metric_series_page(
         &self,
         series_ids: &[SeriesId],
+        retention_cutoff: i64,
         listed: &mut Vec<MetricSeries>,
         dead_series_ids: &mut Vec<SeriesId>,
     ) -> Result<()> {
@@ -53,13 +51,7 @@ impl ChunkStorage {
             return Ok(());
         }
 
-        let missing_series_ids =
-            self.missing_visibility_summary_series_ids(series_ids.iter().copied());
-        if !missing_series_ids.is_empty() {
-            self.refresh_series_visible_timestamp_cache(missing_series_ids)?;
-        }
-
-        let retention_cutoff = self.active_retention_cutoff()?.unwrap_or(i64::MIN);
+        self.refresh_missing_visibility_summaries(series_ids.iter().copied())?;
         let (live_series_ids, dead_series_page) =
             self.partition_series_by_retention(series_ids.iter().copied(), retention_cutoff);
         dead_series_ids.extend(dead_series_page);

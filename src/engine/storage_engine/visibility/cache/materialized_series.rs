@@ -66,8 +66,7 @@ impl ChunkStorage {
         }
 
         // Keep a revival write from landing between the generation check
-        // and removal. An expired series can also become visible without
-        // a write if a deletion moves the retention cutoff backwards.
+        // and removal. Only prune series without any unmasked points.
         let _visibility = self.visibility_read_fence();
         if self.live_series_pruning_generation() != generation {
             return;

@@ -7,10 +7,10 @@ use parking_lot::{RwLockReadGuard, RwLockWriteGuard};
 use roaring::RoaringTreemap;
 
 use super::{
-    persisted_chunk_payload, Arc, AtomicI64, AtomicU64, BTreeSet, Chunk, ChunkPoint, ChunkStorage,
-    Encoder, HashMap, MemoryDeltaBytes, Mutex, Ordering, PathBuf, PersistedChunkRef,
-    PersistedIndexState, Result, RwLock, SeriesId, SeriesVisibilityRangeSummary,
-    SeriesVisibilitySummary, TsinkError, VisibilityState,
+    persisted_chunk_payload, Arc, AtomicU64, BTreeSet, Chunk, ChunkPoint, ChunkStorage, Encoder,
+    HashMap, MemoryDeltaBytes, Mutex, Ordering, PathBuf, PersistedChunkRef, PersistedIndexState,
+    Result, RwLock, SeriesId, SeriesVisibilityRangeSummary, SeriesVisibilitySummary, TsinkError,
+    VisibilityState,
 };
 use crate::engine::tombstone::{self, TombstoneMap, TombstoneRange};
 
@@ -19,44 +19,12 @@ mod fence;
 mod retention;
 mod tombstones;
 
-pub(super) use retention::Retention;
-
 impl ChunkStorage {
     pub(super) fn latest_visible_timestamp_for_series_locked(
         &self,
         series_id: SeriesId,
         persisted_index: &PersistedIndexState,
         tombstone_ranges: Option<&[tombstone::TombstoneRange]>,
-    ) -> Result<Option<i64>> {
-        self.latest_visible_timestamp_for_series_locked_with_ceiling(
-            series_id,
-            persisted_index,
-            tombstone_ranges,
-            i64::MAX,
-        )
-    }
-
-    pub(super) fn latest_visible_bounded_timestamp_for_series_locked(
-        &self,
-        series_id: SeriesId,
-        persisted_index: &PersistedIndexState,
-        tombstone_ranges: Option<&[tombstone::TombstoneRange]>,
-        ceiling_inclusive: i64,
-    ) -> Result<Option<i64>> {
-        self.latest_visible_timestamp_for_series_locked_with_ceiling(
-            series_id,
-            persisted_index,
-            tombstone_ranges,
-            ceiling_inclusive,
-        )
-    }
-
-    fn latest_visible_timestamp_for_series_locked_with_ceiling(
-        &self,
-        series_id: SeriesId,
-        persisted_index: &PersistedIndexState,
-        tombstone_ranges: Option<&[tombstone::TombstoneRange]>,
-        ceiling_inclusive: i64,
     ) -> Result<Option<i64>> {
         let mut latest = i64::MIN;
 
@@ -68,7 +36,7 @@ impl ChunkStorage {
                     state.points_in_partition_order(),
                     tombstone_ranges,
                     latest,
-                    ceiling_inclusive,
+                    i64::MAX,
                 ) {
                     latest = latest.max(active_latest);
                 }
@@ -79,7 +47,7 @@ impl ChunkStorage {
                         chunk,
                         tombstone_ranges,
                         latest,
-                        ceiling_inclusive,
+                        i64::MAX,
                     )? {
                         latest = latest.max(chunk_latest);
                     }
@@ -94,7 +62,7 @@ impl ChunkStorage {
                     chunk_ref,
                     tombstone_ranges,
                     latest,
-                    ceiling_inclusive,
+                    i64::MAX,
                 )? {
                     latest = latest.max(chunk_latest);
                 }

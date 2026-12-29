@@ -7,7 +7,7 @@ so Cargo resolves dependencies independently of the repository lockfile.
 
 ```sh
 cargo fmt --all --check
-cargo check --locked --all-targets
+cargo check --locked --all-targets --all-features
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked
 cargo test --locked --all-features
@@ -21,7 +21,7 @@ The normal suite includes model histories, corruption and I/O regressions,
 subprocess crashes, concurrent access and snapshots. Integration tests
 create databases in temporary directories through the public API. Rustdoc
 runs the examples in the [README](../README.md), [query guide](queries.md)
-and API reference. Run them separately with `cargo test --locked --doc`.
+and API reference. Run them separately with `cargo test --locked --doc --all-features`.
 The database integration tests also open, write and reopen a database on
 a 1 MiB thread stack to catch regressions in the Windows examples.
 
@@ -33,16 +33,19 @@ library workflow can select `macos-26-intel` for an Intel macOS check.
 
 The reference model stores distinct samples in ordered sets. It checks
 deletions, atomic range replacements, last-row-wins upserts and permanent
-masks. Each history runs four ways, combining memory and disk storage with
-wall-clock retention and the earlier 15-minute skew policy. It compares
+masks. Each history runs in memory and on disk with an injected clock.
+The model uses only that clock and the configured retention window to
+compute the cutoff, even for batches with future points. It compares
 public reads after writes, retries, expiry, edits, masks, flushes,
 compactions and reopens. It also reconciles the storage memory counters
 after each step. In memory, cleanup takes the place of disk maintenance.
 
 The [exact-key model](../src/engine/storage_engine/tests/model/exact.rs) uses five
 identities, a fixed limit and an integer clock in Unix seconds. It stores
-float bits and excluded seconds independently, derives merged intervals
-and checks disjoint discovery and sample windows after each operation.
+float bits and excluded seconds independently. A live point anywhere or
+an excluded second makes the key eligible for an exact mask. The model
+derives merged intervals and checks disjoint discovery and sample windows
+after each operation.
 The same histories run in memory and on disk. A disk reopen can include
 a normal close or leave the synchronized WAL for recovery.
 
@@ -159,8 +162,8 @@ the native suite. Miri cannot execute the Zstandard C calls.
 cargo +nightly miri test --locked --lib -- engine::encoder:: \
   mmap::tests::owned_segments unique_label_ids_promote sparse_tail_grows \
   rollback_reclaims_unused_strings rollback_preserves_shared_strings \
-  rollback_invalidates_missing_label deleting_the_retention_anchor \
-  expiration_trims_sealed_and_active_points cleanup_preserves_temporarily_hidden_points \
+  rollback_invalidates_missing_label deleting_a_future_series_preserves_discovery \
+  expiration_trims_sealed_and_active_points cleanup_preserves_live_points \
   scheduled_cleanup_reuses_a_slot rejected_edits_do_not_trigger_expiry \
   failed_edit_admission_leaves_expiry
 ```
@@ -173,42 +176,32 @@ and benchmarks from the repository.
 ```sh
 cargo package --locked --list
 cargo package --locked
-cargo test --locked --manifest-path target/package/tsink-1.2.0/Cargo.toml
+cargo test --locked --all-features --manifest-path target/package/tsink-1.3.0/Cargo.toml
 ```
 
-## Compare with 1.1.1
+## Measure reads and cleanup
 
-Run `scripts/c12/check.sh` from a Git checkout
-containing commit `5e66d31779fa507d8d444ee2ff0e0c4b27da5ad6`. It builds
-the old basic example and an unchanged consumer against both versions
-with default features, compares their output and opens a copy of the old
-fixture twice. The lockfile comparison permits only tsink's own version
-change from 1.1.1 to 1.2.0. Every other dependency must match.
-In reverse, the old reader opens a disposable
-copy of the new checkpoint and replays a synchronized backfill. This
-last test assumes a system clock between 1970 and 2100. The script
-uses Bash, Git, tar, sed, diff and Cargo. Set `CARGO_TARGET_DIR` to reuse builds.
+Use the [standalone read driver](../scripts/c12/reads.rs) as the main
+program in a disposable edition 2021 Rust application with tsink as a
+path dependency. Compare release binaries with the same toolchain,
+dependency versions, LTO and one code generation unit. The driver checks
+that a time-bounded selection returns 40 of 128 hosts, then times discovery
+and reads on warm data and counts allocation calls and requested bytes.
 
 ```sh
-scripts/c12/check.sh
-TSINK_CANDIDATE="$PWD/target/package/tsink-1.2.0" scripts/c12/check.sh
-TSINK_READ_RUNS=11 scripts/c12/check.sh
-TSINK_CHURN_RUNS=5 scripts/c12/check.sh
 cargo test --locked --release --lib measure_retention_churn -- --ignored --nocapture --test-threads=1
 ```
 
-The optional read run alternates release binaries on identical warm
-data and counts allocation calls and requested bytes. It also times
-opening and closing an empty in-memory database. Set `TSINK_CPU`
-to a CPU number on Linux to pin the runs with `taskset`. The churn
-test contrasts a saturated finite limit with the unlimited policy,
-holds an iterator across cleanup and checks the database after reopen.
-The script also runs the unlimited control on the tag by copying only
-the test harness into the disposable archive. The tag cannot complete
-the capped case. Set `TMPDIR` to a directory on the intended filesystem.
-A memory-backed temporary directory can hide the cost of syncing files.
-In the Git checkout, see `docs/releases/1.2.0-verification.md` for the
-measurements and remaining platform checks.
+The churn test holds an iterator across cleanup and checks the database
+after reopen. Both the finite and unlimited runs must return to the same
+live population. Use each revision's own assertions for older releases.
+Set `TMPDIR` to a directory on the intended filesystem. A memory-backed
+temporary directory can hide the cost of syncing files.
+
+The [historical 1.1.1 and 1.2.0 comparison](https://github.com/cantrepro/tsink/blob/69cf878f3884134e858db51522a7ac9ae154af36/scripts/c12/check.sh)
+uses the old API and runs only from revision `69cf878f3884134e858db51522a7ac9ae154af36`
+with the v1.1.1 Git history. Its [verification report](https://github.com/cantrepro/tsink/blob/69cf878f3884134e858db51522a7ac9ae154af36/docs/releases/1.2.0-verification.md)
+records the original environment and results.
 
 For measurement commands, datasets and limitations see
 [Performance](performance.md). Run timings separately from correctness tests.

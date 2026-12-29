@@ -4,29 +4,20 @@ use crate::storage::QueryOptions;
 #[test]
 fn select_many_returns_points_in_request_order() {
     let storage = ChunkStorage::new(2, None);
-    let series_a = MetricSeries {
-        name: "cpu".to_string(),
-        labels: vec![Label::new("host", "a")],
-    };
-    let series_b = MetricSeries {
-        name: "cpu".to_string(),
-        labels: vec![Label::new("host", "b")],
-    };
-    let missing = MetricSeries {
-        name: "cpu".to_string(),
-        labels: vec![Label::new("host", "missing")],
-    };
+    let series_a = MetricSeries::new("cpu", vec![Label::new("host", "a")]);
+    let series_b = MetricSeries::new("cpu", vec![Label::new("host", "b")]);
+    let missing = MetricSeries::new("cpu", vec![Label::new("host", "missing")]);
 
     storage
         .insert_rows(&[
             Row::with_labels(
                 series_a.name.clone(),
-                series_a.labels.clone(),
+                series_a.labels().to_vec(),
                 DataPoint::new(10, 1.0),
             ),
             Row::with_labels(
                 series_b.name.clone(),
-                series_b.labels.clone(),
+                series_b.labels().to_vec(),
                 DataPoint::new(20, 2.0),
             ),
         ])
@@ -65,24 +56,15 @@ fn exact_and_batched_reads_decode_only_matching_persisted_chunks() {
 
     let temp_dir = TempDir::new().unwrap();
     let storage = persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Seconds, 1);
-    let series_a = MetricSeries {
-        name: "cpu".to_string(),
-        labels: vec![Label::new("host", "a")],
-    };
-    let series_b = MetricSeries {
-        name: "cpu".to_string(),
-        labels: vec![Label::new("host", "b")],
-    };
-    let missing = MetricSeries {
-        name: "cpu".to_string(),
-        labels: vec![Label::new("host", "missing")],
-    };
+    let series_a = MetricSeries::new("cpu", vec![Label::new("host", "a")]);
+    let series_b = MetricSeries::new("cpu", vec![Label::new("host", "b")]);
+    let missing = MetricSeries::new("cpu", vec![Label::new("host", "missing")]);
 
-    for (series, timestamp, value) in [(series_a.clone(), 10, 1.0), (series_b.clone(), 20, 2.0)] {
+    for (series, timestamp, value) in [(&series_a, 10, 1.0), (&series_b, 20, 2.0)] {
         storage
             .insert_rows(&[Row::with_labels(
-                series.name,
-                series.labels,
+                &series.name,
+                series.labels().to_vec(),
                 DataPoint::new(timestamp, value),
             )])
             .unwrap();
@@ -99,7 +81,7 @@ fn exact_and_batched_reads_decode_only_matching_persisted_chunks() {
     });
     let mut out = vec![DataPoint::new(-1, -1.0)];
     storage
-        .select_into("cpu", &series_a.labels, 0, 100, &mut out)
+        .select_into("cpu", series_a.labels(), 0, 100, &mut out)
         .unwrap();
     assert_eq!(out, vec![DataPoint::new(10, 1.0)]);
     assert_eq!(decodes.swap(0, Ordering::Relaxed), 1);

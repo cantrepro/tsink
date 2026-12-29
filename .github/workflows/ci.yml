@@ -93,9 +93,9 @@ jobs:
           cargo miri test --locked --lib -- engine::encoder::
           mmap::tests::owned_segments unique_label_ids_promote sparse_tail_grows
           rollback_reclaims_unused_strings rollback_preserves_shared_strings
-          rollback_invalidates_missing_label deleting_the_retention_anchor
+          rollback_invalidates_missing_label deleting_a_future_series_preserves_discovery
           expiration_trims_sealed_and_active_points
-          cleanup_preserves_temporarily_hidden_points
+          cleanup_preserves_live_points
           scheduled_cleanup_reuses_a_slot
           rejected_edits_do_not_trigger_expiry
           failed_edit_admission_leaves_expiry

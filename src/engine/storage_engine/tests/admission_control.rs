@@ -72,7 +72,6 @@ fn write_limiter_respects_configured_timeout() {
         ChunkStorageOptions {
             timestamp_precision: TimestampPrecision::Nanoseconds,
             retention_window: i64::MAX,
-            future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
@@ -119,7 +118,6 @@ fn wal_pressure_with_busy_writer_permit_returns_limit_error_not_timeout() {
         ChunkStorageOptions {
             timestamp_precision: TimestampPrecision::Nanoseconds,
             retention_window: i64::MAX,
-            future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
@@ -245,7 +243,6 @@ fn close_cancels_writer_waiting_for_admission_pressure() {
             ChunkStorageOptions {
                 timestamp_precision: TimestampPrecision::Nanoseconds,
                 retention_window: i64::MAX,
-                future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
                 retention_enforced: false,
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:
@@ -326,7 +323,6 @@ fn memory_pressure_relief_completes_with_busy_writer_permit() {
         ChunkStorageOptions {
             timestamp_precision: TimestampPrecision::Nanoseconds,
             retention_window: i64::MAX,
-            future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
@@ -387,7 +383,6 @@ fn memory_admission_backpressure_uses_background_flush_without_sealing_current_h
             ChunkStorageOptions {
                 timestamp_precision: TimestampPrecision::Nanoseconds,
                 retention_window: i64::MAX,
-                future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
                 retention_enforced: false,
                 partition_window: 10,
                 max_active_partition_heads_per_series:
@@ -562,7 +557,6 @@ fn wal_admission_backpressure_rejects_without_flushing_current_head() {
         ChunkStorageOptions {
             timestamp_precision: TimestampPrecision::Nanoseconds,
             retention_window: i64::MAX,
-            future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
@@ -684,7 +678,6 @@ fn wal_size_limit_rejects_writes_against_many_segment_wals() {
         ChunkStorageOptions {
             timestamp_precision: TimestampPrecision::Nanoseconds,
             retention_window: i64::MAX,
-            future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
@@ -738,7 +731,6 @@ fn close_blocks_until_in_flight_writer_releases_permit() {
             ChunkStorageOptions {
                 timestamp_precision: TimestampPrecision::Nanoseconds,
                 retention_window: i64::MAX,
-                future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
                 retention_enforced: false,
                 partition_window: i64::MAX,
                 max_active_partition_heads_per_series:

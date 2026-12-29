@@ -11,7 +11,6 @@ fn new_memory_budget_test_storage(temp_dir: &TempDir, memory_budget_bytes: u64) 
         ChunkStorageOptions {
             timestamp_precision: TimestampPrecision::Nanoseconds,
             retention_window: i64::MAX,
-            future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
@@ -239,6 +238,49 @@ fn visibility_accounting_tracks_table_resizes_and_sparse_backfills() -> crate::R
 }
 
 #[test]
+fn compacting_sparse_edits_releases_temporary_chunk_references() -> crate::Result<()> {
+    let root = TempDir::new()?;
+    let config = Config::new()
+        .with_memory_budget(4 << 20)
+        .with_data_path(root.path());
+    let storage = super::super::bootstrap::open(config, false)?;
+    let rows: Vec<_> = (0..224)
+        .map(|id| {
+            Row::with_labels(
+                "load",
+                vec![Label::new("id", id.to_string())],
+                DataPoint::new(1, id),
+            )
+        })
+        .collect();
+    for batch in rows.chunks(223) {
+        storage.edit_rows(None, batch)?;
+    }
+    assert_eq!(storage.stats().segments, 2);
+    let before = storage.memory_used();
+    storage.compact_until_settled()?;
+    storage.sync_persisted_segments_from_disk_if_dirty()?;
+    assert_eq!(storage.stats().segments, 1);
+    assert_engine_memory_usage_reconciled(&storage);
+    // Each key still has just one point in one chunk. Installing the new
+    // root before retiring its inputs must not leave space for both.
+    assert!(storage.memory_used() <= before);
+    // Replacing just the first group must also reuse the table while
+    // leaving the other series alone.
+    for _ in 0..3 {
+        storage.edit_rows(None, &rows[..223])?;
+        assert_eq!(
+            storage.select("load", rows[223].labels(), 1, 2)?,
+            [DataPoint::new(1, 223)]
+        );
+        assert_engine_memory_usage_reconciled(&storage);
+        assert!(storage.memory_used() <= before);
+    }
+    assert_eq!(storage.list_metrics()?.len(), rows.len());
+    storage.close()
+}
+
+#[test]
 fn a_large_batch_does_not_leave_a_point_sized_visibility_index() {
     let storage = Config::new()
         .with_memory_budget(4 * 1024 * 1024)
@@ -330,7 +372,6 @@ fn memory_budget_rejects_registry_heavy_new_series_before_mutating_registry() {
         ChunkStorageOptions {
             timestamp_precision: TimestampPrecision::Nanoseconds,
             retention_window: i64::MAX,
-            future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
@@ -803,7 +844,6 @@ fn cardinality_limit_rejection_does_not_grow_string_dictionaries() {
         ChunkStorageOptions {
             timestamp_precision: TimestampPrecision::Nanoseconds,
             retention_window: i64::MAX,
-            future_skew_window: default_future_skew_window(TimestampPrecision::Nanoseconds),
             retention_enforced: false,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:

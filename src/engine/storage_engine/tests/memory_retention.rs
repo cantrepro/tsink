@@ -11,14 +11,12 @@ fn rolling(now: i64, window: u64, chunk_points: usize) -> Config {
 fn read_budget_uses_the_captured_cutoff_before_physical_expiration() -> crate::Result<()> {
     for (disk, flush) in [(false, false), (false, true), (true, true)] {
         let dir = TempDir::new()?;
-        let mut config = rolling(1_000, 100, 128)
-            .with_retention_future_skew(Duration::from_secs(100))
-            .with_query_memory_budget(4096);
+        let mut config = rolling(1_000, 100, 128).with_query_memory_budget(4096);
         if disk {
             config = config.with_data_path(dir.path());
         }
         let storage = super::super::bootstrap::open(config, false)?;
-        let db = crate::Database::from_storage(storage);
+        let db = crate::Database::from_storage(Arc::clone(&storage));
         db.insert("event", 900, "x".repeat(10_000))?;
         if flush {
             db.flush()?;
@@ -26,8 +24,9 @@ fn read_budget_uses_the_captured_cutoff_before_physical_expiration() -> crate::R
         db.insert("event", 950, "boundary")?;
         db.insert("other", 901, 1)?;
         let pinned = db.query("other").iter()?;
-        // A future reading hides old points without physically expiring them.
-        db.insert("anchor", 1_050, 1)?;
+        db.insert("ahead", 1_050, 1)?;
+        assert_eq!(db.stats().retention_cutoff, Some(900));
+        storage.set_current_time_override(1_050);
         assert_eq!(db.stats().retention_cutoff, Some(950));
         assert_eq!(db.query("other").latest()?, None);
         assert_eq!(
@@ -41,7 +40,9 @@ fn read_budget_uses_the_captured_cutoff_before_physical_expiration() -> crate::R
             std::slice::from_ref(&boundary)
         );
         assert_eq!(db.query("event").latest()?, Some(boundary));
-        db.mask(&SeriesSelection::new().with_metric("anchor"))?;
+        db.mask(&SeriesSelection::new().with_metric("ahead"))?;
+        assert_eq!(db.stats().retention_cutoff, Some(950));
+        storage.set_current_time_override(1_000);
         assert_eq!(db.stats().retention_cutoff, Some(900));
         assert!(matches!(
             db.query("event").collect(),
@@ -174,9 +175,7 @@ fn admission_reclaims_heads_before_the_periodic_sweep_is_due() -> crate::Result<
 
 #[test]
 fn correction_only_writes_reclaim_expired_chunks_and_preserve_snapshots() -> crate::Result<()> {
-    let storage = rolling(100, 8, 64)
-        .with_retention_future_skew(Duration::ZERO)
-        .build()?;
+    let storage = rolling(100, 8, 64).build()?;
     let db = crate::Database::from_storage(Arc::clone(&storage));
     db.upsert("s", 100, 1)?;
     let before = db.query("s").iter()?;
@@ -197,10 +196,7 @@ fn correction_only_writes_reclaim_expired_chunks_and_preserve_snapshots() -> cra
 
 #[test]
 fn correction_admission_reclaims_before_the_next_scheduled_sweep() -> crate::Result<()> {
-    let storage = rolling(100, 80, 64)
-        .with_retention_future_skew(Duration::ZERO)
-        .with_memory_budget(96 * 1024)
-        .build()?;
+    let storage = rolling(100, 80, 64).with_memory_budget(96 * 1024).build()?;
     let db = crate::Database::from_storage(Arc::clone(&storage));
     db.insert("anchor", 100, 0)?;
     db.upsert("s", 20, vec![1u8; 56 * 1024])?;
@@ -222,7 +218,7 @@ fn correction_admission_reclaims_before_the_next_scheduled_sweep() -> crate::Res
 }
 
 #[test]
-fn cleanup_preserves_temporarily_hidden_points_and_permanent_masks() -> crate::Result<()> {
+fn cleanup_preserves_live_points_and_permanent_masks() -> crate::Result<()> {
     let storage = rolling(100, 10, 2).build()?;
     let db = crate::Database::from_storage(Arc::clone(&storage));
     db.insert("a", 90, 1)?;
@@ -231,7 +227,7 @@ fn cleanup_preserves_temporarily_hidden_points_and_permanent_masks() -> crate::R
     db.insert("ahead", 120, 3)?;
     storage.set_current_time_override(101);
     db.flush()?;
-    assert!(db.query("a").collect()?.is_empty());
+    assert_eq!(db.query("a").collect()?, [DataPoint::new(100, 2)]);
     db.delete(&SeriesSelection::new().with_metric("ahead"))?;
     assert_eq!(db.query("a").collect()?, [DataPoint::new(100, 2)]);
     storage.set_current_time_override(111);
@@ -283,10 +279,9 @@ fn concurrent_rolling_writes_keep_the_boundary_and_their_series_types() -> crate
     storage.set_current_time_override(131);
     db.flush()?;
     assert!(db.series(&SeriesSelection::new())?.is_empty());
-    assert!(matches!(
-        db.insert("shared", 131, true),
-        Err(TsinkError::ValueTypeMismatch { .. })
-    ));
+    assert_eq!(db.stats().series, 0);
+    db.insert("shared", 131, true)?;
+    assert_eq!(db.query("shared").collect()?, [DataPoint::new(131, true)]);
     assert_engine_memory_usage_reconciled(&storage);
     db.close()
 }

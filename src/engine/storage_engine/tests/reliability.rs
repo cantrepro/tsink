@@ -583,7 +583,7 @@ fn startup_retention_runs_synchronously_when_background_fail_fast_is_enabled() {
         .unwrap();
     assert_eq!(visible.len(), 1);
     assert_eq!(visible[0].name, metric);
-    assert_eq!(visible[0].labels, labels);
+    assert_eq!(visible[0].labels(), labels);
 
     assert!(
         !old_root.exists(),
@@ -766,7 +766,6 @@ fn retention_maintenance_rejects_corrupt_runtime_inventory_before_rewriting_othe
         ChunkStorageOptions {
             timestamp_precision: TimestampPrecision::Seconds,
             retention_window: 100,
-            future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
             retention_enforced: true,
             background_threads_enabled: false,
             #[cfg(test)]

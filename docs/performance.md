@@ -231,12 +231,11 @@ points and that expired data stays gone after reopening without retention.
 
 ## Selection reads and retention
 
-The 1.2 comparison script needs a checkout with the v1.1.1 Git history.
-On Linux, set `TSINK_CPU` to an available CPU for the timed runs.
-
-```sh
-TSINK_CPU=2 TSINK_READ_RUNS=11 TSINK_CHURN_RUNS=5 bash scripts/c12/check.sh
-```
+These historical results use the [1.1.1 and 1.2.0 comparison](https://github.com/cantrepro/tsink/blob/69cf878f3884134e858db51522a7ac9ae154af36/scripts/c12/check.sh)
+at revision `69cf878f3884134e858db51522a7ac9ae154af36` with the v1.1.1
+Git history. The Linux run used `TSINK_CPU=2`, `TSINK_READ_RUNS=11`
+and `TSINK_CHURN_RUNS=5`. For current builds see
+[measuring reads and cleanup](testing.md#measure-reads-and-cleanup).
 
 On a fixed in-memory dataset, a label filter selected 40 of 128 hosts
 using timestamps `16..32`. Both paths read the same 640 points from

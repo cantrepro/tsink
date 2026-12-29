@@ -275,7 +275,7 @@ fn mask_series_reports_only_changed_tombstones_for_mixed_matches() {
 }
 
 #[test]
-fn deleting_newest_bounded_sample_repairs_recency_reference() {
+fn masking_the_current_sample_does_not_revive_expired_points() {
     let now = current_unix_seconds();
     let older = now - 16;
     let current = now;
@@ -285,59 +285,47 @@ fn deleting_newest_bounded_sample_repairs_recency_reference() {
     storage.set_current_time_override(older);
     storage
         .insert_rows(&[Row::new(
-            "delete_recency_metric",
+            "delete_retention_metric",
             DataPoint::new(older, 1.0),
         )])
         .unwrap();
     storage.set_current_time_override(current);
     storage
         .insert_rows(&[Row::new(
-            "delete_recency_metric",
+            "delete_retention_metric",
             DataPoint::new(current, 2.0),
         )])
         .unwrap();
     storage
         .insert_rows(&[Row::new(
-            "delete_recency_metric",
+            "delete_retention_metric",
             DataPoint::new(future, 3.0),
         )])
         .unwrap();
 
     assert_eq!(
         storage
-            .select("delete_recency_metric", &[], older - 1, future + 1)
+            .select("delete_retention_metric", &[], older - 1, future + 1)
             .unwrap(),
         vec![DataPoint::new(current, 2.0), DataPoint::new(future, 3.0)]
     );
-    assert_eq!(
-        storage
-            .observability_snapshot()
-            .retention
-            .recency_reference_timestamp,
-        Some(now)
-    );
+    assert_eq!(storage.active_retention_cutoff(), Some(now - 15));
 
     storage
         .mask_series(
             &SeriesSelection::new()
-                .with_metric("delete_recency_metric")
+                .with_metric("delete_retention_metric")
                 .with_range(current..current + 1),
         )
         .unwrap();
 
     assert_eq!(
         storage
-            .select("delete_recency_metric", &[], older - 1, future + 1)
+            .select("delete_retention_metric", &[], older - 1, future + 1)
             .unwrap(),
         vec![DataPoint::new(future, 3.0)]
     );
-    assert_eq!(
-        storage
-            .observability_snapshot()
-            .retention
-            .recency_reference_timestamp,
-        Some(now)
-    );
+    assert_eq!(storage.active_retention_cutoff(), Some(now - 15));
 }
 
 #[test]
@@ -591,7 +579,7 @@ fn restart_without_registry_snapshot_keeps_tombstoned_series_ids_reserved() {
 }
 
 #[test]
-fn masked_bounded_anchor_rebuilds_recency_across_restart() {
+fn masking_the_current_sample_preserves_the_cutoff_across_restart() {
     let temp_dir = TempDir::new().unwrap();
     super::identify_fixture(temp_dir.path(), TimestampPrecision::Seconds);
     let now = current_unix_seconds();
@@ -605,38 +593,32 @@ fn masked_bounded_anchor_rebuilds_recency_across_restart() {
         storage.set_current_time_override(older);
         storage
             .insert_rows(&[Row::new(
-                "restart_delete_recency_metric",
+                "restart_delete_retention_metric",
                 DataPoint::new(older, 1.0),
             )])
             .unwrap();
         storage.set_current_time_override(current);
         storage
             .insert_rows(&[Row::new(
-                "restart_delete_recency_metric",
+                "restart_delete_retention_metric",
                 DataPoint::new(current, 2.0),
             )])
             .unwrap();
         storage
             .insert_rows(&[Row::new(
-                "restart_delete_recency_metric",
+                "restart_delete_retention_metric",
                 DataPoint::new(future, 3.0),
             )])
             .unwrap();
         storage
             .mask_series(
                 &SeriesSelection::new()
-                    .with_metric("restart_delete_recency_metric")
+                    .with_metric("restart_delete_retention_metric")
                     .with_range(current..current + 1),
             )
             .unwrap();
 
-        assert_eq!(
-            storage
-                .observability_snapshot()
-                .retention
-                .recency_reference_timestamp,
-            Some(current)
-        );
+        assert_eq!(storage.active_retention_cutoff(), Some(current - 15));
         storage.close().unwrap();
     }
 
@@ -649,17 +631,16 @@ fn masked_bounded_anchor_rebuilds_recency_across_restart() {
 
     assert_eq!(
         reopened
-            .select("restart_delete_recency_metric", &[], older - 1, future + 1)
+            .select(
+                "restart_delete_retention_metric",
+                &[],
+                older - 1,
+                future + 1
+            )
             .unwrap(),
         vec![DataPoint::new(future, 3.0)]
     );
-    assert_eq!(
-        reopened
-            .observability_snapshot()
-            .retention
-            .recency_reference_timestamp,
-        Some(current)
-    );
+    assert_eq!(reopened.active_retention_cutoff(), Some(current - 15));
     reopened.close().unwrap();
 }
 
@@ -667,10 +648,7 @@ fn masked_bounded_anchor_rebuilds_recency_across_restart() {
 fn metadata_queries_reuse_cached_tombstone_liveness_without_persisted_payloads() {
     let temp_dir = TempDir::new().unwrap();
     let labels = vec![Label::new("host", "a")];
-    let expected_series = MetricSeries {
-        name: "cpu_usage".to_string(),
-        labels: labels.clone(),
-    };
+    let expected_series = MetricSeries::new("cpu_usage", labels.clone());
     let storage = persistent_numeric_storage(temp_dir.path(), TimestampPrecision::Milliseconds, 1);
 
     storage
@@ -718,10 +696,7 @@ fn metadata_queries_reuse_cached_tombstone_liveness_without_persisted_payloads()
 fn metadata_queries_rebuild_tombstone_liveness_cache_across_restart() {
     let temp_dir = TempDir::new().unwrap();
     let labels = vec![Label::new("host", "a")];
-    let expected_series = MetricSeries {
-        name: "cpu_usage".to_string(),
-        labels: labels.clone(),
-    };
+    let expected_series = MetricSeries::new("cpu_usage", labels.clone());
 
     {
         let storage =
@@ -796,10 +771,7 @@ fn mask_series_blocks_point_queries_until_visibility_refresh_commits() {
         .unwrap(),
     );
     let labels = vec![Label::new("host", "a")];
-    let expected_series = MetricSeries {
-        name: "visibility_delete_metric".to_string(),
-        labels: labels.clone(),
-    };
+    let expected_series = MetricSeries::new("visibility_delete_metric", labels.clone());
 
     storage
         .insert_rows(&[
@@ -925,10 +897,7 @@ fn mask_series_reconciles_metadata_before_and_after_restart() {
 
         assert_eq!(
             storage.list_metrics().unwrap(),
-            vec![MetricSeries {
-                name: "memory_usage".to_string(),
-                labels: retained_labels.clone(),
-            }]
+            vec![MetricSeries::new("memory_usage", retained_labels.clone())]
         );
         assert!(storage
             .select_series(&SeriesSelection::new().with_metric("cpu_usage"))
@@ -946,10 +915,7 @@ fn mask_series_reconciles_metadata_before_and_after_restart() {
 
     assert_eq!(
         reopened.list_metrics().unwrap(),
-        vec![MetricSeries {
-            name: "memory_usage".to_string(),
-            labels: retained_labels.clone(),
-        }]
+        vec![MetricSeries::new("memory_usage", retained_labels.clone())]
     );
     assert!(reopened
         .select_series(&SeriesSelection::new().with_metric("cpu_usage"))
@@ -1060,12 +1026,9 @@ fn exact_mask_resolves_a_reintroduced_key_after_draining_writers() -> crate::Res
         }
         let storage = super::super::bootstrap::open(cfg, false)?;
         let db = crate::Database::from_storage(storage.clone());
-        let key = MetricSeries {
-            name: "m".into(),
-            labels: vec![Label::new("a", "")],
-        };
-        db.insert_labeled("m", &key.labels, 10, 1_i64)?;
-        let old = db.query("m").labels(&key.labels).iter()?;
+        let key = MetricSeries::new("m", vec![Label::new("a", "")]);
+        db.insert_labeled("m", key.labels(), 10, 1_i64)?;
+        let old = db.query("m").labels(key.labels()).iter()?;
 
         let timeout = Duration::from_secs(10);
         let (ready, started) = mpsc::channel();
@@ -1081,15 +1044,15 @@ fn exact_mask_resolves_a_reintroduced_key_after_draining_writers() -> crate::Res
         started.recv_timeout(timeout).unwrap();
         assert_eq!(db.delete_exact(&key, 10..20)?.matched_series, 1);
         assert_eq!(db.stats().series, 0);
-        db.insert_labeled("m", &key.labels, 11, "new")?;
+        db.insert_labeled("m", key.labels(), 11, "new")?;
         resume.send(()).unwrap();
         assert_eq!(task.join().unwrap()?.matched_series, 1);
         storage.clear_tombstone_pre_publication_hook();
 
         assert_eq!(db.masked_ranges(&key)?, vec![10..20]);
-        assert!(db.query("m").labels(&key.labels).collect()?.is_empty());
+        assert!(db.query("m").labels(key.labels()).collect()?.is_empty());
         assert!(matches!(
-            db.insert_labeled("m", &key.labels, 19, "again"),
+            db.insert_labeled("m", key.labels(), 19, "again"),
             Err(TsinkError::RangeMasked { timestamp: 19 })
         ));
         assert_eq!(
@@ -1109,13 +1072,11 @@ fn compaction_preserves_masked_identities_without_visible_samples() -> crate::Re
         .with_data_path(dir.path());
     let storage = super::super::bootstrap::open(config.clone(), false)?;
     let db = crate::Database::from_storage(Arc::clone(&storage));
-    let keys = ["amount", "note"].map(|metric| MetricSeries {
-        name: metric.to_owned(),
-        labels: vec![Label::new("a", "")],
-    });
+    let keys =
+        ["amount", "note"].map(|metric| MetricSeries::new(metric, vec![Label::new("a", "")]));
     for ts in 0..8 {
-        db.insert_labeled("amount", &keys[0].labels, ts, ts)?;
-        db.insert_labeled("note", &keys[1].labels, ts, "secret")?;
+        db.insert_labeled("amount", keys[0].labels(), ts, ts)?;
+        db.insert_labeled("note", keys[1].labels(), ts, "secret")?;
         db.insert("amount", ts, ts)?;
         db.flush()?;
     }
@@ -1136,7 +1097,7 @@ fn compaction_preserves_masked_identities_without_visible_samples() -> crate::Re
         for key in &keys {
             assert_eq!(db.masked_ranges(key)?, vec![0..8]);
             assert!(matches!(
-                db.insert_labeled(&key.name, &key.labels, 7, true),
+                db.insert_labeled(&key.name, key.labels(), 7, true),
                 Err(TsinkError::RangeMasked { timestamp: 7 })
             ));
         }

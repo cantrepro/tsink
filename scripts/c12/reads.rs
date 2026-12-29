@@ -1,4 +1,4 @@
-// Standalone downstream microbenchmark. See docs/testing.md for how to build both revisions.
+// Standalone downstream microbenchmark for tsink 1.2.0 and newer. See docs/testing.md.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -74,20 +74,19 @@ fn main() -> Result<()> {
         .with_range(16..32);
     let keys = db.series(&selection)?;
     assert_eq!(keys.len(), 40);
+    assert!(db.series(&selection.clone().with_range(32..33))?.is_empty());
     println!("read,iterations,p50_ns,p95_ns,allocs,bytes");
     measure("exact", 40000, || {
         db.query("load").labels(&labels).range(0..16).collect()
     })?;
+    measure("discovery", 2000, || db.series(&selection))?;
     measure("many", 2000, || db.read_many(&keys, 0..16))?;
     measure("two", 2000, || db.read_many(&db.series(&selection)?, 0..16))?;
-    #[cfg(feature = "candidate")]
-    {
-        assert_eq!(
-            db.read_selection(&selection, 0..16)?,
-            db.read_many(&keys, 0..16)?
-        );
-        measure("one", 2000, || db.read_selection(&selection, 0..16))?;
-    }
+    assert_eq!(
+        db.read_selection(&selection, 0..16)?,
+        db.read_many(&keys, 0..16)?
+    );
+    measure("one", 2000, || db.read_selection(&selection, 0..16))?;
     db.close()?;
     // Also price the fixed cost of an empty retention candidate set.
     measure("open_close", 2000, || Database::in_memory()?.close())

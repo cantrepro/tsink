@@ -145,8 +145,6 @@ impl ChunkStorage {
             Self::hash_map_memory_usage_bytes(&self.chunks.persisted_chunk_watermarks.read());
         let visibility = Self::series_visibility_state_memory_usage_bytes(
             &self.visibility.series_visibility_summaries.read(),
-            &self.visibility.series_visible_max_timestamps.read(),
-            &self.visibility.series_visible_bounded_max_timestamps.read(),
         );
         pending
             .saturating_add(expiring)

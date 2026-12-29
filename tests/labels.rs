@@ -4,6 +4,88 @@ use tempfile::tempdir;
 use tsink::{DataPoint, Database, Label, MetricSeries, Result, Row, SeriesSelection, TsinkError};
 
 #[test]
+fn series_keys_agree_across_construction_discovery_and_reads() -> Result<()> {
+    use std::collections::{BTreeSet, HashMap, HashSet};
+
+    let raw = vec![Label::new("zone", "a"), Label::new("host", "b")];
+    let expected = vec![Label::new("host", "b"), Label::new("zone", "a")];
+    let reversed = MetricSeries::new("m", raw.clone());
+    let canonical = MetricSeries::new("m", expected.clone());
+    assert_eq!(reversed.labels(), expected);
+    assert_eq!(reversed, canonical);
+    assert_eq!(reversed.cmp(&canonical), std::cmp::Ordering::Equal);
+    let pair = [reversed.clone(), canonical.clone()];
+    assert_eq!(HashSet::from(pair.clone()).len(), 1);
+    assert_eq!(BTreeSet::from(pair).len(), 1);
+
+    let missing = MetricSeries::new("m", vec![Label::new("host", "b")]);
+    let requested = [reversed, missing, canonical];
+    let check = |db: &Database| -> Result<()> {
+        let points = [DataPoint::new(5, 3)];
+        let rows = db.read_many(&requested, 0..10)?;
+        assert_eq!(rows.len(), 3);
+        for (row, key) in rows.iter().zip(&requested) {
+            assert_eq!(&row.series, key);
+        }
+        assert_eq!(rows[0].series.labels(), expected);
+        assert_eq!(rows[0].points, points);
+        assert!(rows[1].points.is_empty());
+        assert_eq!(rows[2], rows[0]);
+        assert_eq!(db.query("m").labels(&raw).collect()?, points);
+        let map = HashMap::from([(rows[0].series.clone(), &rows[0].points)]);
+        let filter = SeriesSelection::new().with_metric("m");
+        let discovered = db.series(&filter)?;
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].labels(), expected);
+        assert_eq!(map[&discovered[0]], &points);
+        for result in [
+            db.read_metric("m", 0..10)?,
+            db.read_selection(&filter, 0..10)?,
+        ] {
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].series.labels(), expected);
+            assert_eq!(map[&result[0].series], &result[0].points);
+        }
+        Ok(())
+    };
+    let dir = tempdir()?;
+    for db in [Database::in_memory()?, Database::open(dir.path())?] {
+        db.insert_labeled("m", &raw, 5, 3)?;
+        check(&db)?;
+        db.close()?;
+    }
+    assert_eq!(raw[0].name, "zone");
+    let db = Database::open(dir.path())?;
+    check(&db)?;
+    db.close()
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn deserialization_orders_labels_even_in_nested_keys() {
+    use tsink::SeriesPoints;
+    let raw = vec![Label::new("zone", "a"), Label::new("host", "b")];
+    let expected = [Label::new("host", "b"), Label::new("zone", "a")];
+    let json = serde_json::json!({"name": "m", "labels": raw});
+    let key: MetricSeries = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(key.labels(), expected);
+    let nested: SeriesPoints =
+        serde_json::from_value(serde_json::json!({"series": json, "points": []})).unwrap();
+    assert_eq!(nested.series, key);
+    let bytes = bincode::serialize(&("m", &raw)).unwrap();
+    assert_eq!(bincode::deserialize::<MetricSeries>(&bytes).unwrap(), key);
+    let bytes = bincode::serialize(&(("m", raw), Vec::<DataPoint>::new())).unwrap();
+    assert_eq!(
+        bincode::deserialize::<SeriesPoints>(&bytes).unwrap(),
+        nested
+    );
+    assert_eq!(
+        bincode::serialize(&key).unwrap(),
+        bincode::serialize(&("m", &expected[..])).unwrap()
+    );
+}
+
+#[test]
 fn read_metric_groups_points_by_complete_label_set() -> Result<()> {
     let dir = tempdir()?;
     let db = Database::open(dir.path())?;
@@ -25,7 +107,7 @@ fn read_metric_groups_points_by_complete_label_set() -> Result<()> {
         (&groups[2], &west[..], &[2, 4][..]),
     ] {
         assert_eq!(group.series.name, "cpu");
-        assert_eq!(group.series.labels, labels);
+        assert_eq!(group.series.labels(), labels);
         let points: Vec<_> = timestamps.iter().map(|&t| DataPoint::new(t, t)).collect();
         assert_eq!(group.points, points);
     }
@@ -39,7 +121,7 @@ fn read_metric_includes_the_unlabeled_series() -> Result<()> {
     db.insert("requests", 3, 12_u64)?;
     let unlabeled = db.read_metric("requests", 0..4)?;
     assert_eq!(unlabeled.len(), 1);
-    assert!(unlabeled[0].series.labels.is_empty());
+    assert!(unlabeled[0].series.labels().is_empty());
     assert_eq!(unlabeled[0].points, db.query("requests").collect()?);
 
     let route = [Label::new("path", "/status")];
@@ -47,7 +129,7 @@ fn read_metric_includes_the_unlabeled_series() -> Result<()> {
     let all = db.read_metric("requests", 0..4)?;
     assert_eq!(all.len(), 2);
     assert_eq!(all[0], unlabeled[0]);
-    assert_eq!(all[1].series.labels, route);
+    assert_eq!(all[1].series.labels(), route);
     assert_eq!(all[1].points, [DataPoint::new(2, 7_u64)]);
     assert_eq!(db.query("requests").collect()?, unlabeled[0].points);
     db.close()
@@ -128,17 +210,15 @@ fn invalid_labels_are_rejected_on_writes_and_reads() -> Result<()> {
         vec![Label::new("", "value")],
         vec![Label::new("key", "x".repeat(16 * 1024 + 1))],
         vec![Label::new("key", "x"), Label::new("key", "y")],
+        vec![Label::new("key", "x"), Label::new("key", "x")],
     ] {
-        let series = MetricSeries {
-            name: "temperature".into(),
-            labels,
-        };
+        let series = MetricSeries::new("temperature", labels);
         assert!(matches!(
-            db.insert_labeled(&series.name, &series.labels, 1, 1.0),
+            db.insert_labeled(&series.name, series.labels(), 1, 1.0),
             Err(TsinkError::InvalidLabel(_))
         ));
         assert!(matches!(
-            db.query(&series.name).labels(&series.labels).collect(),
+            db.query(&series.name).labels(series.labels()).collect(),
             Err(TsinkError::InvalidLabel(_))
         ));
         assert!(matches!(

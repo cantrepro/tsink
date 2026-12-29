@@ -4,20 +4,25 @@
 use super::super::*;
 
 impl ChunkStorage {
-    // The unlimited 1.1 path retains type information after expiry (including
-    // rejecting a different family in the same session). A finite limit
-    // opts into retiring the key and its type to make that capacity reusable.
-    pub(in super::super) fn reclaims_expired_identities(&self) -> bool {
-        self.runtime.retention_enforced && self.runtime.cardinality_limit != usize::MAX
-    }
-
     pub(in super::super) fn retention_prune_pending(&self) -> bool {
-        self.reclaims_expired_identities() && !self.catalog.retention_candidates.lock().is_empty()
+        self.runtime.retention_enforced && !self.catalog.retention_candidates.lock().is_empty()
     }
 
     pub(in super::super) fn queue_retention_candidates(&self, ids: impl Iterator<Item = SeriesId>) {
-        if self.reclaims_expired_identities() {
+        if self.runtime.retention_enforced {
             self.update_candidates(|candidates| candidates.extend(ids));
+        }
+    }
+
+    // Disk corrections remove inputs before installing outputs. A replacement
+    // is a physical reference again. Its final removal will requeue the ID.
+    pub(in super::super) fn cancel_retirement_for_persisted_ids(&self, ids: &[SeriesId]) {
+        if self.retention_prune_pending() {
+            self.update_candidates(|candidates| {
+                for id in ids {
+                    candidates.remove(id);
+                }
+            });
         }
     }
 
@@ -170,10 +175,10 @@ impl ChunkStorage {
             }
             watermarks.shrink_to_fit();
             drop(watermarks);
-            let mut index = self.persisted.persisted_index.write();
-            index.chunk_refs.shrink_to_fit();
-            index.chunk_timestamp_indexes.shrink_to_fit();
-            index.segment_maps.shrink_to_fit();
+            self.persisted
+                .persisted_index
+                .write()
+                .shrink_reference_tables();
         }
     }
 }

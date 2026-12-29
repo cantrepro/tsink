@@ -180,6 +180,10 @@ pub enum TsinkError {
     #[error("Compression error: {0}")]
     Compression(String),
 
+    /// An exact mask targeted a key with no live samples or permanent masks.
+    #[error("Cannot mask an unknown or expired series without a permanent mask")]
+    SeriesNotFound,
+
     /// A write targeted a permanent mask. The entire batch was rejected.
     #[error("A permanent mask covers timestamp {timestamp}")]
     RangeMasked {

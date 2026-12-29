@@ -790,7 +790,7 @@ fn startup_replays_only_logically_published_wal_writes() {
             .list_metrics()
             .unwrap()
             .into_iter()
-            .any(|series| series.name == "wal_staged_boundary" && series.labels == labels),
+            .any(|series| series.name == "wal_staged_boundary" && series.labels() == labels),
         "staged WAL metadata must stay hidden across restart until publication",
     );
 

@@ -644,19 +644,13 @@ fn first_write_populates_pending_series_and_live_metadata_indexes() {
 
     assert_eq!(
         storage.list_metrics().unwrap(),
-        vec![MetricSeries {
-            name: metric.to_string(),
-            labels: labels.clone(),
-        }]
+        vec![MetricSeries::new(metric, labels.clone())]
     );
     assert_eq!(
         storage
             .select_series(&SeriesSelection::new().with_metric(metric))
             .unwrap(),
-        vec![MetricSeries {
-            name: metric.to_string(),
-            labels: labels.clone(),
-        }]
+        vec![MetricSeries::new(metric, labels.clone())]
     );
 }
 

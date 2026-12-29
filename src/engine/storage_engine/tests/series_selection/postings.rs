@@ -88,28 +88,28 @@ fn mixed_runtime_high_cardinality_broad_negative_regex_uses_persisted_postings_w
     assert_eq!(selected.len(), series_count - excluded_present_count + 2);
     assert!(selected.iter().all(|series| {
         series
-            .labels
+            .labels()
             .iter()
             .find(|label| label.name == "job")
             .is_none_or(|label| !label.value.starts_with("job-1"))
     }));
     assert!(selected.iter().any(|series| {
         series
-            .labels
+            .labels()
             .iter()
             .find(|label| label.name == "instance")
             .is_some_and(|label| label.value == "live-a")
     }));
     assert!(selected.iter().any(|series| {
         series
-            .labels
+            .labels()
             .iter()
             .find(|label| label.name == "instance")
             .is_some_and(|label| label.value == "live-c")
     }));
     assert!(!selected.iter().any(|series| {
         series
-            .labels
+            .labels()
             .iter()
             .find(|label| label.name == "instance")
             .is_some_and(|label| label.value == "live-b")
@@ -211,7 +211,7 @@ fn reopened_storage_high_cardinality_broad_matchers_use_persisted_postings_witho
     assert_eq!(regex_selected.len(), regex_match_count);
     assert!(regex_selected.iter().all(|series| {
         series
-            .labels
+            .labels()
             .iter()
             .find(|label| label.name == "job")
             .is_some_and(|label| label.value.starts_with("job-2"))
@@ -223,7 +223,7 @@ fn reopened_storage_high_cardinality_broad_matchers_use_persisted_postings_witho
     );
     assert!(negative_selected.iter().all(|series| {
         series
-            .labels
+            .labels()
             .iter()
             .find(|label| label.name == "job")
             .is_none_or(|label| !label.value.starts_with("job-1"))
@@ -321,7 +321,7 @@ fn reopened_storage_high_cardinality_exact_and_missing_matchers_stay_on_indexed_
     assert_eq!(exact_selected.len(), 1);
     assert_eq!(
         exact_selected[0]
-            .labels
+            .labels()
             .iter()
             .find(|label| label.name == "instance")
             .map(|label| label.value.as_str()),
@@ -330,7 +330,7 @@ fn reopened_storage_high_cardinality_exact_and_missing_matchers_stay_on_indexed_
     assert_eq!(broad_exact_selected.len(), broad_exact_count);
     assert!(broad_exact_selected.iter().all(|series| {
         series
-            .labels
+            .labels()
             .iter()
             .find(|label| label.name == "tenant")
             .is_some_and(|label| label.value == "tenant-03")
@@ -338,7 +338,7 @@ fn reopened_storage_high_cardinality_exact_and_missing_matchers_stay_on_indexed_
     assert_eq!(missing_selected.len(), missing_count);
     assert!(missing_selected
         .iter()
-        .all(|series| series.labels.iter().all(|label| label.name != "job")));
+        .all(|series| series.labels().iter().all(|label| label.name != "job")));
     assert!(
         persisted_postings_uses.load(Ordering::SeqCst) > 0,
         "reopened high-cardinality exact and missing-label selectors should keep using persisted postings",
@@ -526,7 +526,7 @@ fn mixed_runtime_metadata_selection_keeps_persisted_postings_during_ingest() {
 
     fn label_value<'a>(series: &'a MetricSeries, name: &str) -> Option<&'a str> {
         series
-            .labels
+            .labels()
             .iter()
             .find(|label| label.name == name)
             .map(|label| label.value.as_str())
@@ -792,7 +792,6 @@ fn runtime_segment_adoption_uses_merged_persisted_postings_for_metadata_selectio
         ChunkStorageOptions {
             timestamp_precision: TimestampPrecision::Seconds,
             retention_window: i64::MAX,
-            future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
             retention_enforced: true,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:
@@ -1008,7 +1007,6 @@ fn persisted_merged_postings_update_across_segment_removal_and_re_adoption() {
         ChunkStorageOptions {
             timestamp_precision: TimestampPrecision::Seconds,
             retention_window: i64::MAX,
-            future_skew_window: default_future_skew_window(TimestampPrecision::Seconds),
             retention_enforced: true,
             partition_window: i64::MAX,
             max_active_partition_heads_per_series:

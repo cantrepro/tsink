@@ -26,12 +26,6 @@ impl ChunkStorage {
     ) -> Option<bool> {
         self.with_series_visibility_summaries(|summaries| {
             let summary = summaries.get(&id)?;
-            if summary
-                .latest_visible_timestamp
-                .is_some_and(|ts| (start..end).contains(&ts))
-            {
-                return Some(true);
-            }
             match Self::series_visibility_summary_decision_for_time_range(summary, start, end) {
                 SeriesVisibilitySummaryDecision::Match => Some(true),
                 SeriesVisibilitySummaryDecision::Reject => Some(false),
@@ -45,11 +39,11 @@ impl ChunkStorage {
         start: i64,
         end: i64,
     ) -> SeriesVisibilitySummaryDecision {
-        if summary
-            .latest_visible_timestamp
-            .is_none_or(|latest| latest < start)
-        {
-            return SeriesVisibilitySummaryDecision::Reject;
+        match summary.latest_visible_timestamp {
+            None => return SeriesVisibilitySummaryDecision::Reject,
+            Some(latest) if latest < start => return SeriesVisibilitySummaryDecision::Reject,
+            Some(latest) if latest < end => return SeriesVisibilitySummaryDecision::Match,
+            Some(_) => {}
         }
 
         let mut overlaps_coarse = false;
@@ -259,51 +253,37 @@ impl ChunkStorage {
             return Ok(series_ids);
         }
 
-        let effective_start = start.max(self.active_retention_cutoff()?.unwrap_or(i64::MIN));
-        if effective_start >= end {
+        if start >= end {
             return Ok(RoaringTreemap::new());
         }
 
-        self.refresh_missing_visibility_summaries(&series_ids)?;
+        self.refresh_missing_visibility_summaries(series_ids.iter())?;
 
         #[cfg(test)]
-        if !series_ids.is_empty() {
-            self.invoke_metadata_time_range_summary_hook();
-        }
+        self.invoke_metadata_time_range_summary_hook();
 
         let mut filtered = RoaringTreemap::new();
         let mut exact_scan_series_ids = RoaringTreemap::new();
-        self.visibility_cache_read_context()
-            .with_visibility_cache_state(
-                |summaries: &std::collections::HashMap<SeriesId, SeriesVisibilitySummary>, _, _| {
-                    for series_id in series_ids {
-                        let Some(summary) = summaries.get(&series_id) else {
-                            continue;
-                        };
-                        match Self::series_visibility_summary_decision_for_time_range(
-                            summary,
-                            effective_start,
-                            end,
-                        ) {
-                            SeriesVisibilitySummaryDecision::Match => {
-                                filtered.insert(series_id);
-                            }
-                            SeriesVisibilitySummaryDecision::Reject => {}
-                            SeriesVisibilitySummaryDecision::NeedsExactScan => {
-                                exact_scan_series_ids.insert(series_id);
-                            }
-                        }
+        self.with_series_visibility_summaries(|summaries| {
+            for series_id in series_ids {
+                let Some(summary) = summaries.get(&series_id) else {
+                    continue;
+                };
+                match Self::series_visibility_summary_decision_for_time_range(summary, start, end) {
+                    SeriesVisibilitySummaryDecision::Match => {
+                        filtered.insert(series_id);
                     }
-                },
-            );
+                    SeriesVisibilitySummaryDecision::Reject => {}
+                    SeriesVisibilitySummaryDecision::NeedsExactScan => {
+                        exact_scan_series_ids.insert(series_id);
+                    }
+                }
+            }
+        });
 
         let mut persisted_exact_scan_series_ids = RoaringTreemap::new();
         for series_id in exact_scan_series_ids {
-            if self.series_has_visible_in_memory_data_in_time_range(
-                series_id,
-                effective_start,
-                end,
-            )? {
+            if self.series_has_visible_in_memory_data_in_time_range(series_id, start, end)? {
                 filtered.insert(series_id);
             } else {
                 persisted_exact_scan_series_ids.insert(series_id);
@@ -312,14 +292,10 @@ impl ChunkStorage {
 
         for series_id in self.prune_series_postings_without_persisted_segment_overlap_in_time_range(
             persisted_exact_scan_series_ids,
-            effective_start,
+            start,
             end,
         ) {
-            if self.series_has_visible_persisted_chunk_refs_in_time_range(
-                series_id,
-                effective_start,
-                end,
-            )? {
+            if self.series_has_visible_persisted_chunk_refs_in_time_range(series_id, start, end)? {
                 filtered.insert(series_id);
             }
         }
@@ -335,19 +311,10 @@ impl ChunkStorage {
         start: i64,
         end: i64,
     ) -> Result<Vec<SeriesId>> {
+        let start = start.max(self.active_retention_cutoff().unwrap_or(i64::MIN));
         Ok(self
             .series_postings_with_data_in_time_range(series_ids.into_iter().collect(), start, end)?
             .iter()
             .collect())
-    }
-}
-
-impl ChunkStorage {
-    fn refresh_missing_visibility_summaries(&self, series_ids: &RoaringTreemap) -> Result<()> {
-        let missing_series_ids = self.missing_visibility_summary_series_ids(series_ids.iter());
-        if !missing_series_ids.is_empty() {
-            self.refresh_series_visible_timestamp_cache(missing_series_ids)?;
-        }
-        Ok(())
     }
 }

@@ -20,8 +20,6 @@ pub(super) struct EngineMetrics {
     pub(super) compactions: AtomicU64,
     pub(super) health: WorkerHealth,
     #[cfg(test)]
-    pub(super) retention: test_metrics::RetentionCounters,
-    #[cfg(test)]
     pub(super) flush: test_metrics::FlushCounters,
     #[cfg(test)]
     pub(super) query: test_metrics::QueryCounters,
@@ -72,15 +70,10 @@ impl ChunkStorage {
         let memory = self.memory_observability_snapshot();
         let series = self.catalog.registry.read().series_count();
         let segments = self.persisted.persisted_index.read().segments_by_root.len();
-        let retention_cutoff = self.active_retention_cutoff().unwrap_or_else(|err| {
-            self.observability
-                .record_maintenance_error("refresh retention cutoff", &err);
-            None
-        });
         crate::Stats {
             series,
             segments,
-            retention_cutoff,
+            retention_cutoff: self.active_retention_cutoff(),
             memory_bytes: memory.budgeted_bytes,
             reserved_write_bytes: *self.memory.write_reservations.lock(),
             query_memory_bytes: self.memory.queries.used(),

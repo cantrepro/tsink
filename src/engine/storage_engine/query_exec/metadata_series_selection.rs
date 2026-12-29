@@ -63,14 +63,14 @@ impl ChunkStorage {
         plan.candidate_series_ids
     }
 
-    fn live_candidates(&self, filter: &CompiledSelection<'_>) -> Result<RoaringTreemap> {
-        let mut ids = self.live_series_postings(self.selection_candidates(filter), true)?;
+    fn live_candidates(
+        &self,
+        filter: &CompiledSelection<'_>,
+        cutoff: i64,
+    ) -> Result<RoaringTreemap> {
+        let mut ids = self.live_series_postings(self.selection_candidates(filter), cutoff, true)?;
         if let Some((start, end)) = filter.range {
-            #[cfg(test)]
-            if !ids.is_empty() {
-                self.invoke_metadata_time_range_summary_hook();
-            }
-            ids = self.series_postings_with_data_in_time_range(ids, start, end)?;
+            ids = self.series_postings_with_data_in_time_range(ids, start.max(cutoff), end)?;
         }
         Ok(ids)
     }
@@ -80,8 +80,9 @@ impl ChunkStorage {
     pub(in crate::engine::storage_engine) fn matching_series_ids(
         &self,
         filter: &CompiledSelection<'_>,
+        cutoff: i64,
     ) -> Result<Vec<SeriesId>> {
-        let ids = self.live_candidates(filter)?;
+        let ids = self.live_candidates(filter, cutoff)?;
         if filter.selection.metric.is_none() && filter.matchers.is_empty() {
             return Ok(ids.into_iter().collect());
         }
@@ -101,9 +102,10 @@ impl ChunkStorage {
         selection: &SeriesSelection,
     ) -> Result<Vec<MetricSeries>> {
         let filter = selection.compile()?;
-        let mut series = self.metric_series_for_ids(self.live_candidates(&filter)?);
-        series.retain(|item| filter.matches_key(&item.name, &item.labels));
-        series.sort();
+        let cutoff = self.active_retention_cutoff().unwrap_or(i64::MIN);
+        let mut series = self.metric_series_for_ids(self.live_candidates(&filter, cutoff)?);
+        series.retain(|item| filter.matches_key(&item.name, item.labels()));
+        series.sort_unstable();
         Ok(series)
     }
 }
